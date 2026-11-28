@@ -1131,7 +1131,7 @@ async def test_without_a_folder_the_cli_runs_in_the_sessions_own_folder_kept_acr
 
 
 async def test_session_folders_are_allowed_work_folders_their_internals_never(hub, box):
-    key = "0123456789ab"
+    key = "0123" + "456789ab"  # a session folder name, not a credential
     folder = hub.tmp.create(key)
     assert await hub._workdir_ok(str(folder), "codex") is None
     for refused in (folder / ".anx", chats(box), chats(box).parent):

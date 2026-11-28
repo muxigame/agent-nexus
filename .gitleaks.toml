@@ -16,4 +16,6 @@ regexes = [
   # the agent chat's API provider tests (tests/test_agents_api.py, tests/test_api_admin_ui.cjs)
   '''^sk-test-0123456789abcd$''',
   '''^sk-abcdef123456$''',
+  # a session folder name in the agent chat's folder tests (tests/test_agents_gateway.py, tests/test_agents_hub.py)
+  '''^0123456789ab$''',
 ]

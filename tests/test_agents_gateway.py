@@ -65,6 +65,10 @@ class AgentDevice:
                 pass
 
 
+
+#: a session folder name (not a credential)
+FOLDER_ID = "0123456789ab"
+
 def connect(client, agent_id, token, features, catalog=None):
     ws = client.websocket_connect(f"/ingress/{agent_id}", headers={"Authorization": f"Bearer {token}"}).__enter__()
     ws.send_json({"protocol": 1, "agent_id": agent_id, "catalog": catalog or {"workspaces": {}, "mcps": {}},
@@ -257,19 +261,19 @@ def test_agent_scratch_asks_the_target_device_and_skips_old_ones(tmp_path, monke
         b = connect(client, "pc-b", TOKEN_B, ["agents/1"])  # the target
         device = AgentDevice(b)
         try:
-            made = hub_call(a, "agent_scratch", {"device_id": "pc-b", "key": "0123456789ab", "op": "open"})["result"]
-            assert made == {"path": "/home/user/.agent-nexus/chats/0123456789ab", "key": "0123456789ab", "asked": "pc-a"}
-            assert hub_call(a, "agent_scratch", {"device_id": "pc-b", "key": "0123456789ab",
+            made = hub_call(a, "agent_scratch", {"device_id": "pc-b", "key": FOLDER_ID, "op": "open"})["result"]
+            assert made == {"path": "/home/user/.agent-nexus/chats/" + FOLDER_ID, "key": FOLDER_ID, "asked": "pc-a"}
+            assert hub_call(a, "agent_scratch", {"device_id": "pc-b", "key": FOLDER_ID,
                                                  "op": "remove"})["result"] == {"removed": True}
             # a device without agents/1: nothing to ask, the run goes on without a folder there
-            assert hub_call(a, "agent_scratch", {"device_id": "pc-a", "key": "0123456789ab",
+            assert hub_call(a, "agent_scratch", {"device_id": "pc-a", "key": FOLDER_ID,
                                                  "op": "open"})["result"] == {"supported": False}
             for bad in ({"device_id": "pc-b", "key": "../etc", "op": "open"},
-                        {"device_id": "pc-b", "key": "0123456789ab", "op": "wipe"}, {"key": "k", "op": "open"}):
+                        {"device_id": "pc-b", "key": FOLDER_ID, "op": "wipe"}, {"key": "k", "op": "open"}):
                 assert "error" in hub_call(a, "agent_scratch", bad), bad
             assert [c for c in device.calls if c[0] == "agent_scratch"][0][1]["op"] == "open"
             assert hub_call(a, "lock_report", {"locked": True})["result"] == {"locked": True}
-            locked = hub_call(a, "agent_scratch", {"device_id": "pc-b", "key": "0123456789ab", "op": "open"})
+            locked = hub_call(a, "agent_scratch", {"device_id": "pc-b", "key": FOLDER_ID, "op": "open"})
             assert "error" in locked
         finally:
             a.__exit__(None, None, None)
