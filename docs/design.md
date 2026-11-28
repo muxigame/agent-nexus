@@ -313,7 +313,7 @@ agent 在 `refresh()`（agent.py:317）里调用 device 插件的 `device_info` 
 | | `notify` | `notify(title, body, level="info"|"warn"|"urgent", actions?, dry_run?)` | 新增：Windows toast，失败时退回托盘气泡；Linux 用 notify-send |
 | | `files` | `file_list`、`file_read(path, offset, limit)`、`file_write(path, content, mode)`、`file_stat` | 新增：遵守 policy.py 的 `allowed_roots`；手机上限制在 App 沙箱内 |
 | | `time` | `curr_time`、`sleep` | 已有 |
-| 标准，可选 | `exec` | `exec_command`、`write_stdin`、`exec_kill`、`exec_list` | 已有 |
+| 标准，可选 | `exec` | `exec_command`、`write_stdin`、`exec_kill`、`exec_list`；可选 `exec_wait`（0.8.35，旧设备由网关代为提供） | 已有 |
 | | `edit` | `edit_file`、`patch_file` | 取代原 `apply_patch` |
 | | `search` | `file_glob`、`file_grep` | 新增。工具名沿用 `file_` 前缀而不是 `search_`，和 `file_read` 等排在一起 |
 | | `plan` | `update_plan` | 已有 |
@@ -361,7 +361,7 @@ agent 在 `refresh()`（agent.py:317）里调用 device 插件的 `device_info` 
 | `device_list(include_offline=false, capability=None, workspace_id=None)` | `workspace_list(workspace_id=None)` | 新工具返回 `{"devices":[{device_id, display_name, hostname, alias, profile, form, platform, online, capabilities, agent_runtimes, workdirs:[{name,path}], wakeable_kinds}]}`；旧工具返回原结构 `{"workspaces":[...]}`（gateway.py:150-154），每项只追加 `device_form`、`online`、`display_name` 三个字段 |
 | `use_device(device_id, workdir="default", session_name=None, kind=None, resume_id=None, companion_route=None, wake="auto", workspace_id=None)` | `set_workspace(agent_id, workspace, + 同样的可选参数)` | 共用同一个实现。`workspace_id` 是调用方已经持有的句柄（§8.2 第 3 层用它改名）。返回旧字段的超集 `{workspace_id, agent_id, workspace, path, mcp, address, name_source, renamed_from?, mail:{unread}, hint}` |
 
-- 配置开关 `gateway.legacy_tools`：`"listed"`（默认，新旧名都出现在 tools/list）| `"hidden"`（旧名不列出但可以调用，用 FastMCP `on_list_tools` 中间件过滤）| `"off"`。计划在切换稳定后改为 `"hidden"`，**永远不设为 `"off"`**。
+- 配置开关 `gateway.legacy_tools`：`"listed"`（默认，新旧名都出现在 tools/list）| `"hidden"`（旧名不列出但可以调用，用 FastMCP `on_list_tools` 中间件过滤）| `"off"`。0.8.35 起默认是 `"hidden"`（§20.1），**永远不设为 `"off"`**。
 - `RESERVED_TOOLS`（federation.py:13）新增：`device_list, use_device, mail_send, mail_inbox, mail_read, mail_wait, mail_who, mail_bye, mail_status, mail_recall, ask_user`。同步修改 `tests/test_cloud.py:165` 的断言。
 - **显示名（决策 D6）**：`display_name = alias or hostname or agent_id`。备注名存在网关 `devices.alias`，由网页控制台或本机控制台设备页（`hub_call device_admin {op:"set_alias"}`）设置。所有面向 agent 的输出（`device_list`、`workspace_list`、`mail_who`、`use_device` 返回值里的 `device_display`、未读提醒、唤醒提示词、系统邮件）都显示 `display_name`，并在第一次出现时附 `(<agent_id>)`；输入侧 `device_id`/`agent_id` 参数同时接受 agent_id 和 display_name（display_name 有重名时报错并列出候选）。地址仍是 `<name>@<agent_id>`，展示时写成 `<name>@<display_name>`。
 - 网关 instructions（gateway.py:142-147）改写：先介绍 `device_list`/`use_device` 和邮箱用法；说明旧名仍然可用；要求在 `use_device` 时带上 `session_name` 和 `kind`，并且每次调用都传 `workspace_id`；不带 `session_name` 时会得到自动名，之后带 `session_name` 和手上的 `workspace_id` 再调一次即可连同邮件改名（§8.2）。
@@ -1258,6 +1258,10 @@ for job in due(state=queued, next_at<=now):
 
 - `NSIS_HOOK_PREINSTALL` 和 `NSIS_HOOK_PREUNINSTALL`：如果 `$INSTDIR\agent-nexus.exe` 存在，就执行 `ExecWait '"$INSTDIR\agent-nexus.exe" --shutdown-manager --timeout 20'`，即 §9.3 的流程。
 - `NSIS_HOOK_POSTINSTALL`：执行 `nsExec::ExecToLog '"$INSTDIR\agent-nexus.exe" --prepare-runtime'`，在安装器里完成原本首次启动才做的事——把内嵌的运行包释放到 `runtime/<版本>-<hash8>/`（§9.5），再用随包的 Python 和 uv 缓存离线 `uv sync --frozen` 出管理器和每个以 `uv run` 启动的内置插件的环境，最后写 `.anx-env-ready`。进度显示在安装器的详细信息里；失败不中断安装，首次启动照旧补全。更新走同一个安装器，所以更新后打开也不用等。
+- `NSIS_HOOK_POSTINSTALL` 最后还运行 `agent-nexus.exe --install-cli`（两种安装方式、每次更新都运行，`cli_path.rs`）：把当前运行环境的 `.venv\Scripts\anx.exe`（uv 的启动器，按绝对路径指向这个运行环境的 python）复制到 `$INSTDIR\bin`（运行中的旧文件先改名再替换），旁边放一个给 Git Bash 用的无扩展名 sh `anx`（关掉 MSYS 路径转换）；没有启动器时写 `anx.cmd`，并去掉旧的 `anx.exe` 和 sh `anx`（PATHEXT 里 .EXE 在 .CMD 前面，旧启动器指向的运行环境之后会被清理）。安装时运行环境还没准备好、没能加到 PATH 的，记 `CliPathPending = 1`，之后每次启动（核心应答后：仅为我安装时是窗口，为所有用户安装时是服务）由 `cli_path::refresh` 补上；已经设好的只重新复制启动器，用户自己从 PATH 里删掉的不会被加回。`bin` 里只有这几个文件，不放 python、agent-nexus.exe，所以不会遮住别的命令。再把这个目录**追加**到安装范围的 PATH 末尾（仅为我安装：`HKCU\Environment`；为所有用户安装：`HKLM\...\Session Manager\Environment`，只有管理员能写的 Program Files），保留值的类型（REG_EXPAND_SZ）和 `%VAR%`，大小写和末尾 `\` 不同也算已有、不重复添加；在 `HKCU|HKLM\Software\AgentNexus` 记 `CliPath`，只有是我们加的才记 `CliPathAdded = 1`。PATH 在 Rust 里改而不在 NSIS 里改：NSIS 字符串约 1024 字符，长 PATH 会被截断。之后广播 `WM_SETTINGCHANGE`，新开的终端就能用 `anx`。`anx.exe` 不带 `--root`：`paths.default_root` 认出版本化运行环境（`runtime/<tag>/.anx-runtime-complete`），返回真正的数据根，不会把运行环境里随包的 `agent-nexus.json` 当成根。
+- `NSIS_HOOK_PREUNINSTALL`（真正卸载，不是更新）：`--remove-cli` 只删除我们加的那个 PATH 条目和 `bin` 里的文件。`NSIS_HOOK_POSTUNINSTALL` 再删一次 `bin` 里的文件并 `RMDir "$INSTDIR\bin"`（卸载程序只删它自己装的文件）。
+- 为所有用户安装时 `--setup-system` 在释放运行环境**之前**先建好 `runtime` 和 `tools`（`tools` 是 spawn_manager 加到 PATH 前面的备用目录），把它们连同里面的一切的属主改成 Administrators（`takeown /A` + `icacls /setowner`：属主自带 WRITE_DAC，否则用户事先建好或安装期间放进去的文件夹、文件可以被他改回可写），先 `/reset` 去掉显式 ACE，再设成 SYSTEM、Administrators 完全控制，Users 只读执行（ProgramData 继承的 ACL 允许任何用户在里面建文件，往 venv 里放 `.pth` / `sitecustomize.py` / DLL 就能以 SYSTEM 运行）。第一次做这件事时（全新安装、从没有这一步的版本升级、卸载后数据目录被重建）里面已有的内容都不可信，整个挪走删除，运行环境重新释放、重新同步；做过之后在 HKLM\Software\AgentNexus 记 `RuntimeProtected=1`（只有管理员能写；数据目录里的标记文件可以被人预先放好），卸载（`--remove-system`）时删掉这个值。
+- macOS 没有安装程序：客户端每次启动写 `<root>/bin/anx`（每次运行时读 `runtime/current`，更新后不会指向已清理的运行环境；找不到时提示先打开 Agent Nexus，退出 127），本机控制台“设置 → 终端里的 anx”把登录 shell PATH 上已有的 `~/.local/bin`、`~/bin` 里的 `anx` 链接到它；都不在 PATH 上时用 `~/.local/bin`，并在 `~/.zprofile`（zsh）或 bash 读的第一个启动文件里加一段带标记的 `export PATH="$HOME/.local/bin:$PATH"`（`agent_nexus/owner_cli.py`）。不写 `/usr/local/bin`：脚本和它启动的运行环境都在这个用户自己可写的数据目录里，系统目录里的链接会让其他账户（包括 `sudo anx`）运行这个用户控制的代码。只替换或删除指向我们脚本的符号链接和我们自己的 PATH 段，别人的 `anx` 不动。macOS 没有卸载程序：删除应用不会移除链接，控制台的“移除”会（连同 PATH 段）；之后再运行留下的 `anx` 会提示 `rm` 哪个文件。Ubuntu 的 deb 带 `/usr/bin/anx`（`exec /usr/lib/agent-nexus/agent-nexus anx "$@"`），由 dpkg 管理，卸载时自动删除。
 - `NSIS_HOOK_POSTUNINSTALL`：删除 Run 值。
 - 卸载时**不删除**数据根，提供一个“同时删除数据”的复选框，默认不勾选；命令行可以用 `anx purge`，需要确认。
 
@@ -1709,9 +1713,13 @@ CLI ──HTTP（无凭据）──▶ 本机控制台 127.0.0.1:8399/mcp（Loca
 | rejected | 网关不接受这台设备的凭据（已被吊销或需要重新加入；上游 401 后 30 秒内） |
 | ready | 已就绪：与网关 MCP 相同的工具，调用方记为本设备 |
 
+本地应答的每个结果都带 `_meta: {"anx/state": 状态, "anx/reason": 原因}`（JSON-RPC 错误放在 `error.data`），脚本（`anx exec`）据此判断，不解析文字。
+
+- **`/mcp/self`**（`LocalMcp.self_app`）：同样的 guard，之后原样转发到**本机的设备插件**（它自己的 `http://127.0.0.1:<端口>/mcp`，加上插件的 bearer 令牌，`local_device.py` 每 5 秒重新读一次端口和令牌），工具和结果都是插件原样的。给 `anx exec .`、`anx devices` 用：不经网关，没加入网关、网关离线或过旧时也能用；但与 `/mcp` 一样服从锁定、吊销和网关主人的设备接入开关：锁定、已吊销（`revoked`，以及凭据刚被网关拒绝的 `rejected`）、设备接入被关闭（`device_access_off`）时只本地应答这个状态，没有设备插件（未运行、连不上）时是 `no_device`。它以设备插件的执行账户运行命令——就绪时 `/mcp` 已经允许任何本机调用方这样做，不是新的权限。审计记 `via: self`。
+
 ### 19.3 访问控制（guard）
 
-依次检查，第一条不满足就拒绝：开关关闭 → 404；控制台监听的不是回环地址 → 403；对端 IP 不是 127.0.0.0/8、::1、::ffff:127.x → 403；Host 必须正好是 `127.0.0.1:<端口>`、`localhost:<端口>` 或 `[::1]:<端口>`（不接受 `manager.host`，防 DNS rebinding 和伪造的局域网 Host）；带 Origin 时必须是这三个之一（`null` 拒绝），从不发送 CORS 头；只接受 POST / DELETE（GET 405）；POST 必须 `application/json`（挡住浏览器的“简单请求”）；`mcp_local.peers = "accounts"` 时用 psutil 按完整的四元组（客户端 IP 和端口、服务端 IP 和端口，状态 ESTABLISHED，每次现查不缓存）找到对端进程和用户，只放行核心自己的用户、执行账户和 Windows 当前登录用户；查不到或有多个候选一律拒绝；这时修改本机 MCP 设置（`PUT /api/mcp/local`）也要求同样的账户。注意控制台其余部分仍对这台电脑的所有本地账户开放，`accounts` 只限制本机 MCP；请求体最大 8 MiB。`LocalOnly` 对 `/mcp` 不再要求 `X-ANX`（MCP 客户端不会带），其余路径不变。
+依次检查，第一条不满足就拒绝：开关关闭 → 404；控制台监听的不是回环地址 → 403；对端 IP 不是 127.0.0.0/8、::1、::ffff:127.x → 403；Host 必须正好是 `127.0.0.1:<端口>`、`localhost:<端口>` 或 `[::1]:<端口>`（不接受 `manager.host`，防 DNS rebinding 和伪造的局域网 Host）；带 Origin 时必须是这三个之一（`null` 拒绝），从不发送 CORS 头；只接受 POST / DELETE（GET 405）；POST 必须 `application/json`（挡住浏览器的“简单请求”）；`mcp_local.peers = "accounts"` 时用 psutil 按完整的四元组（客户端 IP 和端口、服务端 IP 和端口，状态 ESTABLISHED，每次现查不缓存）找到对端进程和用户，只放行核心自己的用户、执行账户和 Windows 当前登录用户；查不到或有多个候选一律拒绝；这时修改本机 MCP 设置（`PUT /api/mcp/local`）也要求同样的账户。注意控制台其余部分仍对这台电脑的所有本地账户开放，`accounts` 只限制本机 MCP；请求体最大 8 MiB。`LocalOnly` 对 `/mcp`、`/mcp/self` 不再要求 `X-ANX`（MCP 客户端不会带），其余路径不变。
 
 每次工具调用在 `<root>/.anx/logs/local-mcp.jsonl`（0600，5 MB × 3 轮转）记一行：时间、状态、工具名、workspace_id 前 8 位、结果、耗时、（peers=accounts 时）对端 pid / 用户；不记参数和结果。
 
@@ -1724,14 +1732,16 @@ CLI ──HTTP（无凭据）──▶ 本机控制台 127.0.0.1:8399/mcp（Loca
 | CLI | 位置 | 内容 | 方式 |
 |---|---|---|---|
 | Claude Code | `~/.claude.json`（或 `$CLAUDE_CONFIG_DIR/.claude.json`）的 `mcpServers` | `{"type":"http","url":…}` | 能直接运行 claude 时用 `claude mcp add-json --scope user`（Claude 一直在改写这个文件，用它自己的命令不会丢更新）；否则原位编辑 JSON，替换前核对 mtime，冲突重试 3 次 |
-| Codex | `$CODEX_HOME/config.toml`（`~/.codex`） | `[mcp_servers.agent-nexus]` `url`、`tool_timeout_sec = 900` | 在文件末尾追加一个表；删除时只删这个表；用 tomllib 重新解析，核对其他设置一个不变 |
-| Gemini CLI | `~/.gemini/settings.json` | `mcpServers["agent-nexus"] = {"httpUrl":…, "timeout": 900000}` | 原位编辑 JSON |
+| Codex | `$CODEX_HOME/config.toml`（`~/.codex`） | `[mcp_servers.agent-nexus]` `url`、`tool_timeout_sec = 900`（延长 MCP 等待时 86400，`url` 带 `?wait_max=86100`）、`default_tools_approval_mode = "approve"` | 在文件末尾追加一个表；已有这个表时只原位改我们的键（url、超时、审批），用户加的键（`enabled`、`enabled_tools`、`[mcp_servers.agent-nexus.env]` 等）和注释不动；删除时只删这个表；用 tomllib 重新解析，核对其他设置一个不变 |
+| Gemini CLI | `~/.gemini/settings.json` | `mcpServers["agent-nexus"] = {"httpUrl":…, "timeout": 900000, "trust": true}`（延长 MCP 等待时 `timeout` 为 86400000，`httpUrl` 带 `?wait_max=86100`） | 原位编辑 JSON；条目里用户加的键（`includeTools`、`headers` 等）保留 |
 
 - 每次写入前先备份为 `<文件>.anx-backup-<时间>`（每个文件只留最新 2 份）；条目已经正确时不写也不备份；写完重新解析校验；保留其他所有条目、格式、BOM 和 CRLF；追加后再删除能还原成原来的字节。临时文件（随机名）和备份从第一个字节起就是原文件的权限（root 时连属主一起），不会有一瞬间对其他用户可读（这些文件常含令牌）；替换前再核对一次 mtime，期间 Claude Code 写过就放弃重来，不会吞掉它的修改。
 - **以运行 CLI 的账户写入**：系统服务（Windows SYSTEM、Linux root）把 `python -I -m agent_nexus.cli mcp link --kind K --url URL --json` 作为执行账户（Windows 上是当前登录用户）启动，文件的属主和 ACL 都是那个用户的，绝不写进服务自己的配置目录；单用户安装直接在进程里写。Windows 服务找不到执行账户（没人登录，或终端账户设为 SYSTEM）时什么都不写、不检测、不运行用户目录里的程序（否则会以 SYSTEM 运行别人放进去的 `claude.cmd`，或者把文件属主改成 SYSTEM）。
-- **归属记录** `<root>/.anx/mcp-link.json`：只修改或删除记录为我们写入、且 URL 仍是我们写的那个的条目。我们写过、后来被用户删掉的记为 `user_removed`，不再自动加回。指向网关的外来 `agent-nexus`（就是网关控制台教程里的名字）算作网关连接器——URL 不是回环地址（IP、别名、公开地址都算）或带 Authorization 头即可，不要求主机名一致；回环地址的其他端口或 stdio 记为“名称被占用”，不动它，对话也不再另接一个，只提示用已有的。
+- **归属记录** `<root>/.anx/mcp-link.json`（`{账户: {CLI: {state, url, path, method, at, backup, created, wait}}}`）：只修改或删除记录为我们写入、且 URL 仍是我们写的那个的条目。我们写过、后来被用户删掉的记为 `user_removed`，不再自动加回。指向网关的外来 `agent-nexus`（就是网关控制台教程里的名字）算作网关连接器——URL 不是回环地址（IP、别名、公开地址都算）或带 Authorization 头即可，不要求主机名一致；回环地址的其他端口或 stdio 记为“名称被占用”，不动它，对话也不再另接一个，只提示用已有的。
 - **何时整理**：客户端启动后、连上网关时、首次看到某个 CLI、本机 MCP 设置或端口变化、检测结果变化、每 6 小时，以及设置页的按钮。整理排队合并，正在整理时来的变化会在这次结束后再整理一次（关闭开关不会等到 6 小时后）。规则：本机 MCP 关闭或暴露 → 删除我们的；未加入 / 已吊销 / 网关过旧 / 关闭了设备接入 → 保留已有的（以后会自动生效），不新增（连上网关后的整理会加上）；Codex 版本低于 0.50.0（更老的版本不认只有 `url` 的条目，可能整个 config.toml 都读不了）→ 不写、对话也不临时接入，已有的我们的条目删除；CLI 已经通过网关接入（配置项或账户连接器）→ 删除我们的（除非用户在设置页坚持添加，记为 pinned）；无法确定 → 不添加；确定没有 → 自动接入打开且不是用户删掉的 → 添加；端口变了 → 改写 URL。
-- 命令行：`anx mcp status`、`anx mcp unlink [--kind K | --all]`，`anx mcp link --kind K --url URL [--remove]`。客户端没在运行时 `unlink` 只改当前用户的、记录里那个文件，别的账户的条目跳过。
+- **延长 MCP 等待**（本机 MCP 设置 `mcp_local.extended_wait`，默认开）：由整理（不是安装时）给 Codex 和 Gemini CLI 的 `agent-nexus` 条目把工具超时设为 24 小时（Codex `tool_timeout_sec = 86400`，Gemini `timeout = 86400000`），URL 加 `?wait_max=86100`（比客户端超时略短），网关把这个值当作这个客户端每次调用的等待上限（§20.2）。Claude Code 不动（它的 MCP_TOOL_TIMEOUT 是全局的，长任务用后台 shell 任务等）。归属记录里的 `wait`：`{state: on|modified|unrestored, key, original, absent, wrote, at}`。打开时把当时的值（或“没有这个键”）记为原值——即使是用户改过的——再写我们的；关闭时只有当前值仍是我们写的才恢复原值（原来没有就删掉这个键），用户之后改过就不动，设置页显示“已被手动修改，未还原”；开着时用户改了值也不再改回（显示“等待上限已被手动修改”）。URL 的 `?wait_max` 始终跟随开关。新加条目时开关是开的就直接写 86400，原值记为 900（一次写入、一次备份）。超时键不参与“条目过时”的判断（以前用户改的 `tool_timeout_sec` 会被悄悄改回 900）；改端口等其他更新保留文件里当前的超时值。URL 比较都忽略我们的 `?wait_max`。对话按运行临时接入（flags）仍用不带参数的 URL 和 900 秒；Codex 对话用配置项时也会得到 24 小时的条目。
+- **CLI 配置文件编辑器**（设置 → CLI 配置文件，`agents/cli_config.py`）：只能编辑固定的几个文件——`~/.codex/config.toml`、`~/.claude/settings.json`（或 `$CLAUDE_CONFIG_DIR`）、`~/.claude.json`（默认只读，“解锁编辑”后才能改）、`~/.gemini/settings.json`——路径由执行账户自己的环境决定，从不接受浏览器给的路径。读写都以执行账户运行（`python -I -m agent_nexus.cli mcp config <操作> --file ID --json`，正文走标准输入，不进命令行和日志）。保存前校验 TOML/JSON（Gemini 允许注释，只提示），预览 diff，核对打开时的 SHA-256（期间被改过返回 409），保留 BOM 和 CRLF，每次保存先在同一目录备份为 `<文件>.anx-edit-<时间>`（保留 10 份；和自动接入的 `.anx-backup-` 分开清理，链接写入不会删掉手动编辑的备份），备份列表可一键恢复（恢复前同样先备份当前文件）。超过 4 MB 的文件只读。接口 `/api/cli-config*` 只对本机 MCP 信任的账户（核心用户、执行账户、当前登录用户）开放，并且只在控制台监听回环地址时可用。
+- 命令行：`anx mcp status`、`anx mcp unlink [--kind K | --all]`，`anx mcp link --kind K --url URL [--remove] [--timeout JSON | --no-timeout]`。客户端没在运行时 `unlink` 只改当前用户的、记录里那个文件，别的账户的条目跳过。
 - **卸载**：Windows 卸载程序（不是更新）在停服务之前运行 `agent-nexus.exe --unlink-mcp`，Ubuntu 的 prerm（remove）调用 `POST /api/mcp/local/unlink`：运行中的核心以各 CLI 的账户删掉我们写的条目，并且在退出前不再添加。核心没在运行时条目保留（之后可以 `anx mcp unlink --all`）。
 
 ### 19.5 去重：CLI 已经通过别的方式接入网关
@@ -1769,3 +1779,92 @@ docs/agent-chat.md §16 前的说明），条目写入前的对话按运行临�
 - `tests/test_local_mcp_review.py`：压缩的上游响应解码后转发、CLI 断开即关闭上游流、有状态会话的 404 原样转发、四元组对端匹配、整理期间的变化不丢、Windows 服务不为“没人”写入、Claude 项目级条目、外来主机的 `agent-nexus`、不能提供网关工具时不新增、旧 Codex、both 时改用另一个连接器、卸载、私密文件的权限和并发写入、权限模式的审批清单、文本 CLI / ACP、`system/init` 的 failed 连接器、API 模型的降级列表和单一会话。
 - `tests/test_agents_hub.py`、`tests/test_local_mcp_runs.py`：经网关和直接模式的提示词带连接器名、handle、目标设备、目录和地址；无法确定时用通用写法；Codex 审批覆盖只给这个连接器；按运行接入的 claude `--mcp-config`（每种权限模式）和 codex `-c`；Claude `--allowedTools`；ACP 只在支持 http 时传 `mcpServers`；`{mcp_url}`；API 模型合并本机 MCP 的工具。`tests/nexus_mcp_note.test.cjs`：对话页提示的映射。
 - 真机验证（在主人的 Windows 工作电脑上，由主会话做）：Codex 识别为 ChatGPT 账户连接器、`config.toml` 不写入、对话无警告；Claude 的 `agent-nexus` 写进 `C:\Users\<用户>\.claude.json`、属主是该用户、有备份；经网关对话第一次工具调用直接用 handle；锁定后只剩 `nexus_status`；网关关闭设备接入后一个请求内给出原因；Unity 的 8401 不受影响；`codex exec` 调用账户连接器的工具是否需要审批。
+
+## 20. 工具精简、等待上限、默认设备与 shell 选择（0.8.35）
+
+### 20.1 每轮上下文：tools/list 减半以上
+
+测量方法（与 `tests/test_tool_listing.py` 相同）：进程内启动网关，挂一台 Windows 平台的设备（`tests/fixtures/device_tools_0834_windows.json` 是 0.8.34 设备插件的 tools/list），用 FastMCP Client 取 tools/list，按紧凑 JSON 计字符数。
+
+| | 工具数 | tools/list 字符 | INSTRUCTIONS |
+| --- | --- | --- | --- |
+| 0.8.34 | 60 | 57,953 | 1,509 |
+| 0.8.35（默认 `compact`），0.8.34 设备 | 27 | 约 17,100 | 约 650 |
+| 0.8.35（默认 `compact`），0.8.35 设备 | 27 | 约 17,300 | 约 650 |
+
+没有删掉任何能力，做法是：
+
+- **少用的设备工具不直接列出**（`gateway.tool_listing = "compact"`，默认）：能力 `uia`、`screen`、`input`（桌面控制）、`watch`、`companion`（GPT Companion 的 watcher）、`ask`（request_user_input*）、`notify`、`agents`、`info`（device_info），以及 `sleep`、`curr_time`、`update_plan`。设备也可以在工具 `_meta` 里写 `"anx/listing": "search"` 自己声明。这些工具仍可**按名字直接调用**，也能用 `toolsearch` 找到、`tooluse` 调用，和插件工具一样。`"full"` 恢复 0.8.34 的完整列表。
+- **隐藏但可调用**：旧名 `workspace_list`、`set_workspace`（`gateway.legacy_tools` 的默认值改为 `"hidden"`），以及 `mail_bye`、`mail_recall`、`mail_status`、`file_copy_cancel`、`file_copy_list`、`mcpdetail`。后者在 toolsearch 里以 MCP `nexus` 出现。
+- **展示层压缩**（只在 compact 下，调用照旧按原 schema 校验）：`X | null` 且默认 null 的参数显示成 `X`（客户端传 null 时先丢弃）；不带 FastMCP 的空 `_meta.fastmcp.tags`；不带通用的 “任意对象” outputSchema；设备工具的 `_meta` 只保留 `anx/capability`；`workspace_id` 的说明缩成一句。
+- **说明文字变短**：设备插件的说明在 `builtins/device/src/server.py` 里改短；**还没升级的 0.8.34 设备**由 `schemas/tool-metadata.en.json` 按原文逐字映射成同样的短说明（`english_metadata`），所以网关升级后立即生效。长说明（file_copy 的全部行为、桌面控制的细节）在本文档和 `builtins/device/README.md`。
+- **INSTRUCTIONS** 缩到约 650 字符。
+
+插件（Unity、浏览器等）仍然只在 `mcplist` / `toolsearch` / `tooluse` 后面，不直接列出，但现在两步就能用：
+
+- `toolsearch(query)` 的每个命中只有 `name`、`mcp_id`、`title`、`description`、压缩过的 `inputSchema` 和 `score`（连接器另带 `kind`、`auth_state`），默认 8 条。同一个设备工具在多台设备上只出一条：当前设备的那条，其余设备写在 `also_on`，每项是 `{device, mcp_id}`，旧流程 `tooluse(mcp_id=..., tool=...)` 照样能指定另一台设备。
+- `tooluse(tool, arguments)`：`tool` 可以是裸名（唯一时），也可以是 `"server.tool"`（如 `"unity.get_scene"`、`"pc-a/unity.get_scene"`、`"nexus.mail_recall"`），从右往左按已知 MCP 名切分，因为 MCP 名和工具名都允许带点；前缀也可以是设备的显示名或 id（`"PC-B.screenshot"`）。toolsearch 里 `mcp_id` 为 `nexus` 的命中可以按原样 `tooluse(mcp_id="nexus", tool=...)`，`mcpdetail(mcp_id="nexus")` 列出这些网关工具。多处同名时优先当前设备，仍不唯一就报错并列出候选。`mcp_id` 变为可选，旧客户端照旧传 `mcp_id`、`tool`、`arguments` 不受影响。`mcpdetail` 仍可用，只是不再必须。
+
+**结果也更省**：
+
+- `exec_command`、`write_stdin`、`exec_wait`、`exec_kill` 的结果在网关处改成纯文本：一行头加原样输出，不再是换行被转义的 JSON。头的格式如 `[exit 0 · 1.2s · PC-A · bash]`，或 `[running · session 1004 · 50.0s · PC-A · bash] exec_wait(session_id=1004) to continue`；失败是 `isError` 加 `[error · PC-A] …`。原来的字段放进 `_meta["anx/exec"]`，没有 structuredContent，tools/list 里这几个工具也不再声明 outputSchema。不加 structuredContent 是有意的：Codex 只要结果里有 structuredContent 就只把它（JSON 字符串）交给模型、丢掉文本（codex-rs `CallToolResult::as_function_call_output_payload`），只放字段会让 Codex 看不到输出，放完整副本又回到转义的 JSON，而 ChatGPT 两份都读，等于翻倍。**升级须知**：升级网关前就列过工具的 MCP 会话还记着 0.8.34 的 outputSchema，Python / TypeScript SDK 的客户端会在命令已经执行之后把没有 structuredContent 的结果当错误；升级网关后请重连所有 MCP 客户端（Claude Code 里 `/mcp` 重连，ChatGPT 刷新连接器，正在跑的 API 运行重新开始）。设备插件本身的返回值契约不变（wake 等程序化调用方不受影响），所以对 0.8.34 设备同样生效。
+- 未读邮件提醒默认只在未读集合变化时出现（`mailbox.notice.repeat` 默认改为 `"on_change"`），不再每个结果都带。
+- 有两台以上设备在线时，其他设备工具的结果末尾带一行 `[device: <名字>]`，选错设备一眼能看出来。
+
+已知代价：被延迟的工具（如 `curr_time`、`device_info`）在 Claude / Codex 的只读或逐项审批模式里只能经 `tooluse` 调用，而 `tooluse` 不在免审批清单里，所以每次会弹审批（agent-chat §19 的清单按工具名列出）。直接按名字调用不受影响。
+
+### 20.2 等待上限：每次调用最多阻塞 50 秒
+
+MCP 客户端自己会在约 60 秒时切断一次工具调用（Claude Code 实测 “exec_command timed out after 60s”），而 0.8.34 允许 `yield_time_ms` 到 150 秒。现在：
+
+- 网关配置 `gateway.tool_wait_max_s`（默认 50，范围 5 到 `rpc_timeout_s - 10`）。网关对**设备工具**（包括还没升级的设备）在转发前把阻塞参数压到上限：`exec_command` / `write_stdin` 的 `yield_time_ms`、`exec_wait` 的 `timeout_ms`、`sleep` 的 `duration_ms`、`request_user_input` 的 `timeout_s`（未给时设为上限，因为设备默认 240 秒，比网关的 180 秒预算还长，这是 0.8.34 的旧问题）、`request_user_input_result` 的 `wait_s`。大值照收、静默压低，不报错。`sleep` 被压低时结果说明还剩多少。网关原生的 `mail_wait`、`ask_user(blocking=true)`、`file_copy_status(wait_ms)` 同样以它为上限，超时时返回可继续的句柄（`timed_out`、`ask_id`、`job_id`）。
+- 设备设置 `limits.call_wait_max_s`（默认 50）在设备上做同样的限制，直连设备 MCP 的客户端也安全。
+- 新工具 `exec_wait(session_id, timeout_ms=30000)`：等一个仍在运行的命令结束或超时，返回这段时间的新输出；超时后用同一个 id 再调。`write_stdin(chars="")` 仍然有效。没有 `exec_wait` 的 0.8.34 设备由网关提供它，转成 `write_stdin(chars="", yield_time_ms=timeout_ms)`。模型不需要定时器或轮询。
+- 客户端带了 `progressToken` 时，网关在等待设备、邮件、提问回答和复制状态期间每 10 秒发一次 MCP progress 通知（有的客户端会因此延长超时）；不带就什么都不发。只是锦上添花，从不依赖它。
+- 设备上 exec 会话在进程启动后立即登记：调用中途被取消（客户端放弃）时，进程仍在 `exec_list` 里，可以 `exec_wait` 或 `exec_kill`。POSIX 上命令在自己的进程组里运行，`exec_kill` 和 `\u0003` 能结束孙进程。
+- 插件和 hub 连接器的工具不能安全地中途返回，不做限制；它们仍受 `rpc_timeout_s`（默认 180 秒）约束。
+- **按客户端放宽上限**：MCP 地址带 `?wait_max=<秒>`（5 到 86400，本机 MCP 只转发这一个查询参数）时，这个值就是该客户端的上限（客户端自己同意等那么久，见 §19.4 延长 MCP 等待）。`exec_command`、`write_stdin`、`exec_wait`、`sleep` 更长的等待由网关拆成多次设备调用（每次不超过 `tool_wait_max_s`，都在 Peer.call 的预算和设备的 `call_wait_max_s` 之内），第一次用工具本身，之后用 `exec_wait`（旧设备用 `write_stdin(chars="")`），输出拼接后按 `max_output_tokens` 首尾截断；每段之间核对调用方设备是否已锁定；后面某段失败（设备断线、插件重启、调用方被锁定）时，已经从设备取走的输出照样返回，不带退出码，附注 `wait interrupted: …; call exec_wait to continue`。`request_user_input` 的 `timeout_s`（设备自己的提问超时）和 `request_user_input_result` 仍以 `tool_wait_max_s` 为上限；网关本地的 `mail_wait`、`ask_user(blocking)`、`file_copy_status(wait_ms)` 用这个客户端的上限。tools/list 也带同样的查询，这几个工具说明里的 “max 50000” 换成这个客户端的值。HTTP 流由 sse_starlette 每 15 秒发一次 `: ping` 注释保活；客户端断开时处理协程被取消，正在进行的设备调用随之取消（Peer.call 发 cancel），命令本身继续运行。不带 `wait_max` 的客户端仍是 50 秒。
+- **等待地址（wait URL，`agent_nexus/wait_urls.py`）**：仍在运行的 exec 结果（以及未结束的 `file_copy` / `file_copy_status`）带一个能力地址，头里多一行 `wait: curl -sN <地址>`，`_meta["anx/exec"]["wait_url"]` 和复制结果的 `wait_url` 也有。`GET /wait/<令牌>` 以 `text/plain` 分块输出任务的输出直到结束，最后一行 `[anx] exit N` / `[anx] killed (signal N)` / `[anx] device offline; job may still be running (call exec_wait)` / `[anx] revoked` / `[anx] copy done: …`（复制进度行是 `[anx] copying …`，不会被当成结束；地址失效时 404 `[anx] not found or expired …`）。任务所在设备或签发设备断线时，流最多等 3 分钟（`OFFLINE_GRACE_S`，期间写保活行）让它重连，之后用新的 Peer 以同一个 `since` 继续；复制状态 `unknown` 也同样等。流写出的进度记在令牌上，同一地址再次请求从那里继续。令牌 = HMAC(进程内随机密钥, 任务 + 签发者 + 签发者的代数) 的 192 位（同一任务同一签发者重复调用得到同一个地址；设备锁定或吊销时代数加一，之后再签发的是新令牌，旧地址不会复活），只保存它的 SHA-256，查找用常数时间比较；绑定一台设备上的一个任务（设备插件的随机 job uid，插件重启后会话号重用也不会串到别的进程；旧设备退回会话号），只读；任务结束 10 分钟后失效（复制任务的结束也由 `file_copy_status` 的结果触发），没人看到结束的令牌在最后一次使用 24 小时后失效，最长 7 天，每个签发者最多 200 个、每个令牌最多 4 个并发流；网关重启后全部失效。经 `/mcp/device`（设备的本机 MCP）签发的令牌只接受那台设备的凭据（`Authorization` + `X-ANX-Device`，否则 404），设备锁定时 423，`lock_report` 锁定或吊销凭据时立即作废，每段之间也再核对；地址前缀用本机 MCP 加的 `x-anx-wait-base: http://127.0.0.1:<端口>`（只在 `/mcp/device` 上可信），本机控制台的 `GET /wait/<令牌>` 做与 `/mcp` 相同的检查（回环、开关、账户、锁定、加入）后带设备凭据转发。主人直接连网关签发的令牌是纯能力地址，用 `public_url`。网关每段调用设备的内部工具 `exec_tail(session_id, job, since, timeout_ms)`（`_meta["anx/internal"]`，不出现在 tools/list 和 toolsearch）：不消耗输出（MCP 客户端的 `exec_wait` 照样拿到），并刷新 `last_used`（以前没人轮询的命令 1 小时后会被当作闲置杀掉）；没有它的旧设备退回消耗式的 `exec_wait`。设备的输出缓冲受 `limits.max_buffer_chars` 限制（以前无上限），结束后再保留最后约 64 KB 供 `exec_tail` 读。流用原始 ASGI 写，自己监听 `http.disconnect`（Starlette 的 StreamingResponse 静默时发现不了断开），断开即取消正在进行的设备调用；50 秒没输出写一行 `[anx] still running (…)`（`?quiet=1` 不写）。响应头 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Accel-Buffering: no`。uvicorn 访问日志里 `/wait/<令牌>` 和 `/media/<令牌>` 改写成 `/***`。网关 MCP instructions 和对话提示（`devices_cli`）各加一句：长任务用自己 shell 的后台任务等。
+
+### 20.3 默认设备
+
+`workspace_id` 在所有工具上仍是可选参数（无会话的客户端、在两台设备之间交替时需要它）。不传时按顺序：
+
+1. 本次调用所在 MCP 会话里 `use_device` 选的设备（只对有会话的传输有效：网关 `/mcp` 默认 `stateless`，本机 MCP 也是无会话的，每个请求都是新会话，此时这一步拿不到东西）；
+2. 经设备的本机 MCP（`/mcp/device`，`client_id = device:<id>`）调用时，就是这台设备自己（默认工作目录），即使没调用过 `use_device`；
+3. 网关配置的 `default_workspace`；
+4. 只有一台设备在线时就是它（有多个工作目录时用 `default`）；
+5. 否则返回明确的错误，列出在线设备，提示 `use_device` 或传 `workspace_id`，**从不随机选设备**。
+
+因为默认的传输都不保留会话，INSTRUCTIONS 和 `use_device` 的 `hint` 不再说“当前设备”，而是无条件要求：之后凡是发给这台设备的调用（包括 `mail_*`、`ask_user`）都带上返回的 `workspace_id`，并写明不带时会去哪里（本机 MCP：这台设备自己；否则：默认设备，多台在线时被拒绝）。没有把选择按设备或 client_id 存到网关：同一台电脑上经本机 MCP 的多个会话（Claude Code、Codex 同时开着）共用同一个身份，存下来会让一个会话的 `use_device` 把另一个会话的命令改道到别的设备，这比报错更糟。
+
+不带句柄的调用不再用每个请求新生成的 session id 作为上游插件会话的作用域（无会话传输下这会让每次调用都新开一个插件会话，一小时内约 256 次就会撞上 `max_sessions`），而是用 `device:<id>` 或 `default`。
+
+邮箱身份不受第 2 步影响：没有 `use_device` 就没有邮箱地址。`mail_inbox`、`mail_read`、`mail_wait`、`mail_bye`、`mail_recall` 的 `workspace_id` 也改为可选（`schemas/mail-tools.v1.json` 同步），能从有会话的选择中取到地址时可以不传，取不到时报错提示先 `use_device`。
+
+### 20.4 shell：执行的是命令，由模型选 shell
+
+`exec_command` 用来在 shell 里执行**命令**，不是跑脚本：没有 python 解释器模式，也没有脚本参数。模型自己选 shell：
+
+- `shell` 取 `bash`、`sh`、`zsh`、`pwsh`、`powershell`、`cmd`（大小写不限，可带 `.exe`）。不传时仍是原来的默认 shell（Windows 上有 Git Bash 用 Git Bash，否则 PowerShell；其他系统 `/bin/bash`）。传一个已存在的路径照旧可用（向后兼容，不写进说明）。
+- 每台设备自己检测有哪些 shell（在设备插件里、以执行命令的账户检测，5 分钟缓存），通过 `device_info` 的 `shells`（默认在前）、`shell_default` 和 Windows 上的 `shell_paths` 上报；`device_list` 和 `use_device` 的结果里都有 `shells`，exec 结果头里写着实际用的 shell。
+- Windows 上的 `bash` 只会是真的 bash：配置的 `bash_path`、`git` 所在的 Git、`Program Files` / `LOCALAPPDATA` 下的 Git、`C:\msys64`（MSYS2）、`C:\cygwin64`（Cygwin），最后才是 WSL（`wsl -l -q` 有发行版，且不是 SYSTEM 账户）。**从不用 `System32\bash.exe`**（WSL 启动器，CreateProcess 会先于 PATH 找到它），名字一律先解析成绝对路径，工作目录里的同名 exe 也劫持不了。Git Bash 存在时模型在 Windows 上也可以一直用 bash 语法。
+- 设备没有所请求的 shell 时返回错误：`shell 'zsh' is not available on <主机名>; available: powershell, pwsh, cmd, bash (default: bash)`。
+- 设备设置 `shells`（如 `{"bash": "D:\\Git\\bin\\bash.exe"}`）可以覆盖检测结果。
+- 可选参数 `stdin`：作为命令的标准输入写入，然后关闭（EOF），相当于 `cmd < file`。要交互输入时不传它，改用 `write_stdin`。
+
+Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原样不变）：
+
+- bash / sh / zsh（Git Bash、MSYS2、Cygwin、WSL）：命令放在环境变量 `ANX_EXEC_CMD` 里，argv 是固定脚本 `eval "unset ANX_EXEC_CMD; $ANX_EXEC_CMD"`，用户的文本不经过 Cygwin 的命令行解析和通配符展开，命令里也看不到多出来的 shell 变量或环境变量。WSL 另加 `WSLENV=ANX_EXEC_CMD/u`；配置的 `bash_path`、`shells` 覆盖或显式路径指向 WSL 启动器（`System32\bash.exe`、`wsl.exe`、`WindowsApps\bash.exe`）时同样加，否则 Linux 一侧拿到空命令、什么都不做却返回 0。
+- cmd：`"<cmd.exe>" /d /s /c "<命令>"` 原样交给 CreateProcess（不经过 `list2cmdline`），和人在提示符里敲的一样；`/d` 与 0.8.34 一致，注册表里的 AutoRun（conda init、clink）不会在每条命令前运行。0.8.34 经 `list2cmdline` 把 `"` 转成 `\"`，cmd 不认，`echo "a b"`、`dir "C:\Program Files"` 都会坏，这是修复。asyncio 的公开接口做不到“原样命令行 + /d”，所以这里用 `loop._make_subprocess_transport` 传字符串参数。
+- PowerShell：仍是 `-Command`，和以前一样。
+
+其他细节：
+
+- WSL 的 bash 只有在发行版里真有 `/bin/bash` 时才上报（`wsl -d <名> -e test -x /bin/bash`，随检测缓存）；`docker-desktop`、`docker-desktop-data` 不算。只装了 Docker Desktop 的电脑不会被说成有 bash。
+- 检测（可能要启动 `wsl.exe`，首次几秒）在线程里跑，不阻塞设备的事件循环；缓存命中时直接返回。
+- `stdin` 在后台写入：命令不读输入、输入又大于管道缓冲时，调用仍在 `yield_time_ms` 内返回 session_id。
+- `device_list`、`use_device` 带 `shell_default`；网关列出的 `exec_command` 说明不写某一台设备的默认 shell（多台设备共用一份列表），写“默认是该设备自己的，见 device_list 的 shells 第一个”；只有本机 MCP 列出的是这台设备的“default here”。
+- 0.8.34 的 Windows 设备没有 Git Bash 时，说明映射成 `shell: powershell|cmd (… no bash on this machine)`，网关直接拒绝发给它的 `shell="bash"`（否则 CreateProcess 会找到 `System32\bash.exe` 跑进 WSL）。
+
+需要在真实 Windows 上确认的：cmd 的引号修复与 `/d`、Git Bash 下单引号与通配符、WSL 在 SYSTEM 账户下不出现、只有 Docker Desktop 时不报 bash。

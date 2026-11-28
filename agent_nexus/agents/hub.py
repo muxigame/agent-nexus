@@ -15,6 +15,7 @@ import asyncio
 import logging
 import os
 import re
+import secrets
 import socket
 import time
 import uuid
@@ -32,7 +33,12 @@ from .mcp_probe import NAME as MCP_NAME
 from .mcp_probe import codex_models, codex_models_cache
 from .prompts import Prompts
 from .runner import RunError, Runs
+from . import tmpdirs
 from .tmpdirs import TmpDirs
+from .fileview import FileView
+from . import attachments as attach_mod
+from .attachments import AttachError, Attachments
+from . import anx_shim
 from .workdirs import Recent
 
 log = logging.getLogger(__name__)
@@ -46,6 +52,8 @@ OPS: tuple[str, ...] = (
     "agent_run_list",
     "agent_dirs", "agent_prompts", "agent_prompt_save", "agent_prompt_preview",
     "agent_tmp_list", "agent_tmp_clean", "agent_models",
+    "agent_file_stat", "agent_file_read",
+    "agent_attach_begin", "agent_attach_put", "agent_attach_drop", "agent_scratch",
     *api_service.OPS,
 )
 READ_WAIT_S = 20.0
@@ -55,6 +63,9 @@ CALL_TIMEOUT_S = {"agent_info": 45.0, "agent_install": 45.0, "agent_sessions": 4
                   "agent_models": 45.0}
 DEFAULT_TIMEOUT_S = 30.0
 SWEEP_EVERY_S = 6 * 3600.0
+#: how long a run waits for the target device's scratch folder (gateway mode) before it goes on without one (the
+#: gateway gives the device 20 s)
+SCRATCH_TIMEOUT_S = 25.0
 NO_GATEWAY_NOTE = "无网关：ask_user / 邮件暂不可用，对话本身不受影响"
 
 
@@ -98,8 +109,11 @@ def configured_workspaces(root: Path) -> list[dict]:
     return out
 
 
-#: Agent Nexus tools that only read (claude readonly / ask: allowed without a prompt).
-READ_TOOLS = ("device_list", "curr_time", "device_info", "file_read", "file_list", "file_stat", "file_glob",
+#: Agent Nexus tools that only read (claude readonly / ask: allowed without a prompt). exec_wait only
+#: waits for and reads a command that was already approved. Tools the gateway keeps behind toolsearch
+#: (curr_time, device_info, ...; design.md §20.1) still pass when called by name; through tooluse
+#: they ask, like any tooluse call.
+READ_TOOLS = ("device_list", "curr_time", "device_info", "exec_wait", "file_read", "file_list", "file_stat", "file_glob",
               "file_grep", "view_image", "mail_inbox", "mail_read", "mail_who", "mail_status", "mcplist", "mcpdetail",
               "toolsearch", "file_copy_status", "file_copy_list")
 #: Agent Nexus tools that edit files on the workspace's device (gateway mode, ``edits``: without a prompt).
@@ -158,8 +172,7 @@ def mcp_hint(nx: dict | None, v: dict) -> str:
     """The ``nexus_mcp`` fragment's text: the connector to use and the ready workspace (needs a handle)."""
     tail = (f"工作区已经为你选好：workspace_id=\"{v.get('handle')}\"，指向 {v.get('target_device')} 上的 "
             f"{v.get('target_workdir')}；调用它的设备工具、mail_*、ask_user、file_copy 时每次都带上这个 workspace_id，"
-            f"不需要先调用 device_list / use_device。传 workdir 或路径时用 {v.get('target_workdir')} 下的绝对路径。"
-            f"你的邮箱地址是 {v.get('address')}。")
+            f"不需要先调用 device_list / use_device。传 workdir 或路径时用 {v.get('target_workdir')} 下的绝对路径。")
     name = connector_name(nx)
     if not name:
         if nx and nx.get("state") not in ("unknown", None) and not can_attach(nx):
@@ -183,6 +196,69 @@ def mcp_hint(nx: dict | None, v: dict) -> str:
     if ours and nx.get("local_state") not in (None, "ready"):
         head += f"注意：本机 MCP 现在不可用（{nx.get('local_reason')}），恢复前这些工具只会返回状态。"
     return head + tail
+
+
+def folder_hint(v: dict, *, scratch: bool) -> str:
+    """The ``workdir`` fragment's text (``$folder_hint``): the project folder and the session's scratch folder
+    (``$tmpdir``, docs/agent-chat.md §8), or -- no project folder here (none chosen, or it is on another device) --
+    that the CLI's own folder is the scratch folder, and what the real target is."""
+    internal = "其中的 .anx/ 是 Agent Nexus 的内部文件，不要动"
+    keep = "删除会话时它会一起被删除"
+    if v.get("mode") == "gateway":
+        target = f"项目是 {v.get('context_device')} 上的 {v.get('context_workdir')}，见下文"
+        if scratch:
+            text = (f"- 当前目录 {v.get('tmpdir')} 是本会话在 {v.get('device')} 上的草稿文件夹，不是项目（{target}）："
+                    f"在 {v.get('device')} 上的草稿和中间文件放这里，{internal}。")
+        else:  # an older session kept in the folder its CLI is bound to: the cwd is that folder, not the scratch one
+            text = (f"- 当前目录是 {v.get('workdir')}，不是项目（{target}）。在 {v.get('device')} 上的草稿和中间文件"
+                    f"放到本会话的文件夹 {v.get('tmpdir')}，不要写进当前目录；{internal}。")
+        if v.get("target_scratch"):
+            text += (f"\n- {v.get('context_device')} 上的临时文件放到 {v.get('target_scratch')}，"
+                     "不要放进项目目录或主目录。")
+        return text
+    if scratch:
+        return (f"- 这次没有选项目目录。当前目录 {v.get('tmpdir')} 是本会话的草稿文件夹：草稿、下载、中间文件都放这里，"
+                f"不要写进主目录或系统临时目录；{internal}。用户要处理别处的文件时用绝对路径。{keep}，"
+                "要保留的结果告诉用户位置。")
+    return (f"- 工作目录是 {v.get('workdir')}。项目文件在这里读写；目录之外的东西不要改，除非用户明确要求。\n"
+            f"- 草稿、日志、下载、构建中间产物、一次性脚本放到本会话的文件夹 {v.get('tmpdir')}，不要写进工作目录、"
+            f"主目录或系统临时目录；{internal}。{keep}，要保留的结果移到工作目录，或告诉用户位置。")
+
+
+#: 本机 MCP states in which ``anx`` cannot reach other devices for a long while (lock and offline pass: they may
+#: change mid-run, so the hint stays)
+NO_DEVICES_CLI = ("off", "exposed", "not_joined", "revoked", "rejected", "device_access_off", "gateway_old")
+
+
+def devices_cli_hint(*, kind: str, adapter: str, permission: str, runnable: bool, local_state: str,
+                     windows: bool = os.name == "nt") -> str:
+    """The ``devices_cli`` fragment's text: the ``anx`` commands for other devices, or "" when the run cannot use
+    them (an API model, no private anx, the 本机 MCP off / not joined, a read-only run, Codex outside full mode:
+    its sandbox blocks loopback).
+
+    The --stdin example follows the shell the CLI runs commands in: bash's heredoc, also for Claude Code on
+    Windows (Git Bash); PowerShell's here-string for the other CLIs on Windows, with ``$OutputEncoding`` set to
+    UTF-8 first -- Windows PowerShell 5.1 pipes to a native program as ASCII and turns non-ASCII into '?'. The
+    text never holds ``%``, ``!`` or a newline (a batch-launched CLI would mangle them)."""
+    if adapter == "api" or not runnable or local_state in NO_DEVICES_CLI or permission == "readonly":
+        return ""
+    if adapter == "codex-exec" and permission != "full":
+        return ""
+    if windows and kind != "claude":
+        example = ("PowerShell：`$OutputEncoding=[Text.UTF8Encoding]::new(); @'<换行>命令<换行>'@ | anx exec nas "
+                   "--stdin`，@' 和 '@ 各占一行；不设 $OutputEncoding 中文变成 ?")
+    else:
+        example = "`anx exec nas --stdin <<'EOF'`"
+    # run_in_background is Claude Code's Bash parameter; the other CLIs' shell calls time out on their own.
+    if kind == "claude":
+        long_jobs = "长任务用 run_in_background 作为后台任务运行；或加 --detach，之后 `anx wait <会话>` / `anx kill <会话>`"
+    else:
+        long_jobs = "长任务加 --detach，之后 `anx wait <会话>` 接着等，`anx kill <会话>` 结束"
+    return ("操作其他设备也可以在你自己的 shell 里用 anx 命令（经本机客户端）：`anx devices` 列出设备；"
+            "`anx exec <设备> [--shell S] [--cwd 目录] [--timeout 秒] -- <命令>` "
+            f"在那台设备上运行，输出和退出码原样返回（{long_jobs}）；"
+            "`anx cp <设备>:<路径> <设备>:<路径>` 复制文件或文件夹。设备写名称或ID。命令含引号、$、反斜杠或通配符时"
+            f"用 --stdin 传原文（如 {example}），免得本地 shell 先展开。")
 
 
 def shadow_hint(nx: dict | None) -> str:
@@ -217,6 +293,33 @@ def _cli_default_model(kind: str, home: Path, env: dict) -> str | None:
     return value if registry.model_ok(value) else None
 
 
+def codex_writable_roots(home: Path, env: dict) -> list[str]:
+    """``sandbox_workspace_write.writable_roots`` of the user's codex ``config.toml`` (kept when a chat run adds the
+    session folder to them: ``-c`` replaces the whole list)."""
+    try:
+        import tomllib
+        base = Path(env.get("CODEX_HOME") or Path(home) / ".codex")
+        value = tomllib.loads((base / "config.toml").read_text(encoding="utf-8-sig"))
+        roots = (value.get("sandbox_workspace_write") or {}).get("writable_roots") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [r for r in roots if isinstance(r, str) and r.strip()][:32] if isinstance(roots, list) else []
+
+
+#: what a session list shows for a session that works in its own folder (no project folder chosen)
+SCRATCH_LABEL = "会话文件夹"
+
+
+def _where(context: Any, cwd: Any, chats: Path) -> str | None:
+    """What a session list shows as a session's folder instead of its cwd: ``设备:目录`` for a gateway session (the
+    CLI's cwd is only its scratch folder there), :data:`SCRATCH_LABEL` for one in its own folder; None: the cwd."""
+    if isinstance(context, dict) and context.get("workdir"):
+        return f"{context.get('name') or context.get('device') or ''}:{context['workdir']}"
+    if tmpdirs.key_of(cwd, chats):
+        return SCRATCH_LABEL
+    return None
+
+
 def _error(message: str, code: str, **extra: Any) -> dict:
     return {"error": message, "code": code, **extra}
 
@@ -247,11 +350,22 @@ class AgentHub:
         self.recent = Recent(self.root)
         self.prompts = Prompts(self.root, context_defaults=self._prompt_defaults)
         self.installs = Installs(self.definitions, on_done=lambda kind, _job: registry.invalidate(kind))
-        self.runs = runs or Runs(self.definitions, account=self.account, roots=self._roots,
-                                 tmp_root=self.root / ".anx" / "agents" / "tmp")
+        self.runs = runs or Runs(self.definitions, account=self.account, roots=self._roots)
         self.runs.on_session = self._on_session
         self.runs.on_close = self._on_close
-        self.tmp = TmpDirs(self.root, active=lambda: set(self.runs.runs))
+        #: rid -> the key of the session folder the run uses (~/.agent-nexus/chats/<key>, §8)
+        self._keys: dict[str, str] = {}
+        self.tmp = TmpDirs(self.root, home=lambda: self._home(self._account()), active=self._active_keys,
+                           alive=self._folder_alive)
+        # paths named in chat messages: stat / preview / image / download (§17); the per-run folders of 0.8.34 (their
+        # attachments named in older transcripts) until the sweep removes them, 7 days after their run closed
+        self.files = FileView(lambda: self._home(self._account()), self._state_dirs,
+                              lambda: [str(self.tmp.base)] + ([str(self.tmp.legacy)] if self.tmp.legacy.is_dir() else []))
+        # files the console uploads for a message (§18), in the session folder's .anx/attachments
+        self.attachments = Attachments(lambda: self.tmp.base, owner=self._attach_owner)
+        #: stage (a session folder key) -> {kind, at, session, fresh}: folders handed out for the attachments of a
+        #: chat with no run yet (``session``: the session it is the folder of; ``fresh``: made for a new chat)
+        self._stages: dict[str, dict] = {}
         #: API providers as agents (§16.4): kinds ``api:<provider>/<model>``, in-process runs
         self.api = api_service.ApiAgents(self.root, config=self._config, gateway=self._gateway_call,
                                          env=lambda: self._env(self._account()))
@@ -298,6 +412,30 @@ class AgentHub:
         home = env.get("USERPROFILE") if os.name == "nt" else None
         return Path(home or env.get("HOME") or Path.home())
 
+    def _active_keys(self) -> set[str]:
+        """The session folders live runs use (never cleaned)."""
+        live = set(self.runs.runs)
+        return {key for rid, key in list(self._keys.items()) if rid in live}
+
+    def _folder_alive(self, item: dict) -> bool:
+        """A session folder whose session still exists (its metadata is still there and names this folder): kept
+        by the sweep, removed only with the session (§8)."""
+        kind, session = item.get("kind") or "", item.get("session") or ""
+        if not kind or not session:
+            return False
+        entry = self.meta.get(kind, session)
+        return bool(entry) and entry.get("chat") in (None, "", item.get("key"))
+
+    def _run_key(self, run) -> str:
+        return self._keys.get(run.rid, "")
+
+    def _attach_owner(self) -> tuple[int, int] | None:
+        account = self._account()
+        if account is None or getattr(account, "session", None) is not None:
+            return None
+        uid, gid = getattr(account, "uid", None), getattr(account, "gid", None)
+        return (int(uid), int(gid)) if isinstance(uid, int) and isinstance(gid, int) else None
+
     def _workspaces(self) -> list[dict]:
         try:
             return [w for w in (self.workspaces() or []) if isinstance(w, dict) and w.get("path")]
@@ -334,6 +472,15 @@ class AgentHub:
         why = await asyncio.to_thread(workdirs.cwd_refused, workdir, [self.root, home], [home])
         if why:
             return _error(f"不能把{why}当作工作目录：{workdir}（请选它下面的具体项目目录）", "workdir_not_allowed")
+        base = tmpdirs.chats_base(home)
+        if workdirs.allowed(workdir, [base.parent]):  # ~/.agent-nexus and below
+            if tmpdirs.key_of(workdir, base) and not os.path.islink(workdir):
+                return None  # a session's own folder (§8): made by us, in the run-as HOME
+            rel = Path(os.path.relpath(os.path.abspath(workdir), str(base))).parts
+            if not rel or rel[0] == ".." or len(rel) < 2 or rel[1] == tmpdirs.INTERNAL:
+                # ~/.agent-nexus itself, its chats folder, a session's .anx (our files): never a project
+                return _error(f"不能把 Agent Nexus 的会话文件夹或它的内部目录当作工作目录：{workdir}",
+                              "workdir_not_allowed")
         roots = await asyncio.to_thread(self._roots)
         if await asyncio.to_thread(workdirs.allowed, workdir, roots):
             return None
@@ -348,7 +495,8 @@ class AgentHub:
             try:
                 if resume_id:
                     found = await asyncio.to_thread(sessions.find, defs, home, kind, resume_id, env=env)
-                    if found and found.get("cwd") and workdirs.allowed(workdir, (), [found["cwd"]]):
+                    ran = [c for c in [(found or {}).get("cwd"), *((found or {}).get("cwds") or [])] if c]
+                    if ran and workdirs.allowed(workdir, (), ran):
                         return None
                 listed = await asyncio.to_thread(sessions.discover, defs, home, kind=kind, limit=200, env=env)
                 if workdirs.allowed(workdir, (), [s.get("cwd") for s in listed if s.get("cwd")]):
@@ -368,6 +516,26 @@ class AgentHub:
         info.setdefault("id", "")
         info.setdefault("gateway", "")
         return info
+
+    def _local_mcp(self) -> Any:
+        return getattr(self.mcp_link, "local", None) if self.mcp_link is not None else None
+
+    def _console_url(self) -> str | None:
+        """``http://127.0.0.1:<port>``: the console this hub runs in (None without a 本机 MCP to reach)."""
+        local = self._local_mcp()
+        url = getattr(local, "url", None) if local is not None else None
+        if not isinstance(url, str) or not url.endswith("/mcp"):
+            return None
+        return url[:-len("/mcp")]
+
+    def _local_mcp_state(self) -> str:
+        local = self._local_mcp()
+        if local is None:
+            return "off"
+        try:
+            return str(local.state())
+        except Exception:  # noqa: BLE001
+            return "unknown"
 
     def _prompt_defaults(self) -> dict:
         info = self._device()
@@ -392,15 +560,20 @@ class AgentHub:
             return
         try:
             fresh = not getattr(run.opts, "resume_id", None)  # a resumed session keeps the CLI's own title
+            context = run.context or {}
             self.meta.set(run.kind, session_id, managed=True, rid=run.rid, address=run.address or None,
                           context=self._meta_context(run.context), model=getattr(run.opts, "model", "") or None,
+                          chat=self._run_key(run) or None,
+                          scratch_on=context.get("context_device_id") if context.get("target_scratch") else None,
                           **({"first_prompt": run.last_prompt} if fresh and run.last_prompt else {}))
         except (OSError, ValueError):
             log.warning("agents: could not record session %s", session_id)
-        try:
-            self.tmp.update(run.rid, session=session_id)
-        except (OSError, ValueError):
-            pass
+        key = self._run_key(run)
+        if key:
+            try:
+                self.tmp.update(key, session=session_id)
+            except (OSError, ValueError):
+                pass
 
     @staticmethod
     def _meta_context(context: dict | None) -> dict | None:
@@ -408,12 +581,14 @@ class AgentHub:
         context = context or {}
         if context.get("mode") != "gateway":
             return None
-        return {"device": context.get("context_device_id") or "", "workdir": context.get("context_workdir_raw") or ""}
+        return {"device": context.get("context_device_id") or "", "workdir": context.get("context_workdir_raw") or "",
+                "name": context.get("context_device") or ""}
 
     def _on_close(self, run) -> None:
+        key = self._keys.pop(run.rid, "")
         try:
-            if not run.own_tmpdir:
-                self.tmp.close(run.rid)
+            if key and not run.own_tmpdir and key not in self._active_keys():
+                self.tmp.close(key)
         except (OSError, ValueError):
             pass
         handle = (run.context or {}).get("handle")
@@ -535,6 +710,10 @@ class AgentHub:
         agents += api_agents
         return {"agents": agents, "device": {"id": device.get("id"), "name": device.get("name"),
                                              "os": prompts_mod.os_name()},
+                # what this AgentHub can do beyond the first agents/1 ops: an older console simply ignores it
+                "caps": {"attachments": {"chunk": attach_mod.CHUNK_MAX, "file_max": attach_mod.FILE_MAX,
+                                         "files": attach_mod.MESSAGE_FILES, "message_max": attach_mod.MESSAGE_MAX},
+                         "relocate": 1},
                 "account": getattr(account, "name", None), "home": str(self._home(account, env))}
 
     async def agent_install(self, params: dict) -> dict:
@@ -590,11 +769,18 @@ class AgentHub:
             found.sort(key=lambda s: (not s["pinned"], -(s["updated_at"] or 0)))
         running = {(run.kind, run.session_id): run for run in self.runs.runs.values() if run.session_id}
         cwd_ok: dict[str, bool] = {}
+        chats = tmpdirs.chats_base(home)
         items = []
         for session in found:
             item = sessions.public(session)
             cwd = item.get("cwd")
-            if isinstance(cwd, str) and cwd:
+            where = _where(item.get("context"), cwd, chats)
+            if where is not None:
+                item["where"] = where
+            if tmpdirs.key_of(cwd, chats):
+                # the session's own folder (§8): made again at the same path when it is resumed, never "gone"
+                item["scratch"] = True
+            elif isinstance(cwd, str) and cwd:
                 if cwd not in cwd_ok:
                     cwd_ok[cwd] = await asyncio.to_thread(os.path.isdir, cwd)
                 if not cwd_ok[cwd]:
@@ -637,6 +823,9 @@ class AgentHub:
         return result
 
     async def agent_session_meta(self, params: dict) -> dict:
+        before = self.meta.get(str(params.get("kind") or ""), str(params.get("id") or "")) \
+            if params.get("delete_file") and params.get("kind") and params.get("id") else {}
+        chat_key = before.get("chat") if tmpdirs.valid_key(before.get("chat")) else ""
         if api_config.is_api_kind(params.get("kind")) and params.get("delete_file"):
             session_id = str(params.get("id") or "")
             if self._busy(str(params["kind"]), session_id):
@@ -648,11 +837,22 @@ class AgentHub:
             if not deleted:
                 return _error("找不到这个会话的文件，可能已经被删除", "not_found")
             self.meta.forget(str(params["kind"]), session_id)
+            await asyncio.to_thread(self.tmp.clean_session, session_id, str(params["kind"]), [chat_key])
+            self._drop_remote_scratch(before.get("scratch_on"), chat_key)
             return {"ok": True, "deleted": 1}
         account = self._account()
         env = self._env(account)
-        return await asyncio.to_thread(sessions.meta_op, self.definitions(), self._home(account, env), self.meta,
-                                       params, env=env, busy=self._busy)
+        result = await asyncio.to_thread(sessions.meta_op, self.definitions(), self._home(account, env), self.meta,
+                                         params, env=env, busy=self._busy)
+        if params.get("delete_file") and isinstance(result, dict) and result.get("ok"):
+            # its folder goes with it: attachments, drafts, the agent's own temp files (§8, §18), and the scratch
+            # folders other devices made for it (gateway mode), through the gateway
+            cleaned = await asyncio.to_thread(self.tmp.clean_session, str(params.get("id") or ""),
+                                              str(params.get("kind") or "") or None, [chat_key])
+            if cleaned:
+                result["tmp_removed"] = len(cleaned)
+            self._drop_remote_scratch(before.get("scratch_on"), chat_key)
+        return result
 
     # -- runs ------------------------------------------------------------------------------------------------
     async def _bind(self, kind: str, workdir: str, mode: str, context: dict, name: str | None) -> dict | None:
@@ -688,10 +888,20 @@ class AgentHub:
             return _error("经网关操作其他设备时，要选好目标设备和目录", "bad_context")
         account = self._account()
         workdir_raw = params.get("workdir")
-        workdir = os.path.abspath(os.path.expanduser(workdir_raw.strip())) if isinstance(workdir_raw, str) and \
-            workdir_raw.strip() else str(self._home(account))
-        if not os.path.isdir(workdir):
-            return _error(f"工作目录不存在：{workdir}", "bad_workdir")
+        chosen = os.path.abspath(os.path.expanduser(workdir_raw.strip())) if isinstance(workdir_raw, str) and \
+            workdir_raw.strip() else ""
+        if chosen and sessions.same_dir(chosen, str(self._home(account))):
+            # HOME is never a project folder (§8): what older consoles remember (their default, the Recent list,
+            # the cwd of sessions from before session folders) means "no folder"; an older session whose CLI is
+            # bound to HOME still goes on there (the relocate_unsupported fallback below)
+            chosen = ""
+        # the session's own folder (§8): the CLI's cwd when no project folder was chosen, or the project is on another
+        # device (gateway); else only its scratch folder. A path that is such a folder (the cwd a session list shows
+        # for one) means "that session's folder", never a project.
+        chosen_key = self.tmp.key_of(chosen) if chosen else None
+        scratch = mode == "gateway" or not chosen or chosen_key is not None
+        if not scratch and not os.path.isdir(chosen):
+            return _error(f"工作目录不存在：{chosen}", "bad_workdir")
         resume_id = str(params.get("resume_id") or "").strip()
 
         # A session that already runs here (another tab, the cloud and the local console at once): never a
@@ -699,6 +909,15 @@ class AgentHub:
         live = self._live_run(kind, resume_id) if resume_id else None
         if live is not None:
             return await self._attach(live, params)
+        stage = params.get("stage") if isinstance(params.get("stage"), str) else ""
+        if stage and (not self._stage_for(stage, kind, resume_id) or stage in self._active_keys()):
+            # unknown here (another device, a restart), handed out for another session, or a live run's: its files
+            # fail the check below
+            stage = ""
+        try:
+            files = await asyncio.to_thread(self.attachments.check, params.get("attachments"), [stage])
+        except AttachError as exc:
+            return _error(str(exc), exc.code)
 
         # The checks runs.open makes anyway, before the gateway hands out a handle and an address for nothing.
         if resume_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", resume_id):
@@ -708,30 +927,73 @@ class AgentHub:
         model = params.get("model")
         if model is not None and not (isinstance(model, str) and (not model.strip() or registry.model_ok(model.strip()))):
             return _error(registry.MODEL_ERROR, "bad_model")
-        refused = await self._workdir_ok(workdir, kind, resume_id)
-        if refused is not None:
-            return refused
+        # its key: the one the session already has, else the folder named, else the new chat's stage, else a new one
+        # (a session folder's path counts only for the session being resumed: a new chat never shares one)
+        key = self._known_key(kind, resume_id) or (chosen_key if resume_id else None) or stage or tmpdirs.new_key()
+        if key in self._active_keys():  # another live run's folder (never two CLIs on one folder's internals)
+            key = tmpdirs.new_key()
+        fresh_key = not os.path.lexists(self.tmp.path(key))
+        try:
+            chat_dir = await asyncio.to_thread(self.tmp.create, key, account, kind=kind, session=resume_id or None)
+        except (OSError, ValueError) as exc:
+            return _error(f"无法创建会话文件夹：{exc}", "tmpdir_failed")
+
+        async def discard() -> None:
+            if fresh_key and not stage:
+                await asyncio.to_thread(self.tmp.clean, key)
+            else:  # the session's own (or the stage's uploads, kept for the next try): swept like any closed one
+                await asyncio.to_thread(self.tmp.close, key)
+
+        workdir = str(chat_dir) if scratch else chosen
+        if not scratch:
+            refused = await self._workdir_ok(workdir, kind, resume_id)
+            if refused is not None:
+                await discard()
+                return refused
+        moved_from, strict = await self._relocation(d, kind, resume_id, workdir, account)
+        if isinstance(moved_from, dict) and scratch and moved_from.get("code") == "relocate_unsupported" \
+                and isinstance(moved_from.get("old"), str) and os.path.isdir(moved_from["old"]):
+            # a session from before session folders (it ran in HOME) whose CLI is bound to its folder: it goes on
+            # there; its internals and drafts still go to the session folder
+            workdir, moved_from, strict = moved_from["old"], None, False
+            refused = await self._workdir_ok(workdir, kind, resume_id)
+            if refused is not None:
+                await discard()
+                return refused
+        if isinstance(moved_from, dict):
+            await discard()
+            moved_from.pop("old", None)
+            return moved_from
         run_env = self.runs._env(account, None)
         api_spec: dict | None = None
         if d.adapter == "api":  # an API model (§16.4): no binary; its provider, model and key instead
             try:
                 api_spec = self.api.run_spec(kind, run_env)
             except LookupError as exc:
+                await discard()
                 return _error(str(exc), "unknown_kind")
             except PermissionError as exc:
+                await discard()
                 return _error(str(exc), getattr(exc, "code", "no_key"))
             if resume_id and not self.api.store.exists(resume_id) and self.meta.get(kind, resume_id) == {}:
+                await discard()
                 return _error("找不到这个会话，它可能已经被删除", "not_found")
             binary = "api"
         else:
             binary = await asyncio.to_thread(registry.locate, d, run_env)
         if not binary:
+            await discard()
             return _error(f"这台设备上没有找到 {d.label}，可以先在 Agent 菜单里安装", "not_installed")
+        if stage and stage != key and files:
+            # staged for a new chat, but the session already has a folder of its own: the files move there
+            try:
+                files = await asyncio.to_thread(self.attachments.move, files, key)
+            except (AttachError, OSError) as exc:
+                await discard()
+                return _error(str(exc), getattr(exc, "code", "bad_attachment"))
+        tmpdir = chat_dir
+        internal = self.tmp.internal(key)
         rid = uuid.uuid4().hex[:12]
-        try:
-            tmpdir = await asyncio.to_thread(self.tmp.create, rid, account, kind=kind, session=resume_id or None)
-        except (OSError, ValueError) as exc:
-            return _error(f"无法创建临时目录：{exc}", "tmpdir_failed")
 
         # The mailbox address: a resumed session keeps the one it had (§10).
         previous = self.meta.get(kind, resume_id).get("address") if resume_id else None
@@ -745,13 +1007,18 @@ class AgentHub:
             handle = bound.get("workspace_id") or ""
             address = bound.get("address_display") or bound.get("address") or ""
         elif mode == "gateway":
-            await asyncio.to_thread(self.tmp.clean, rid)
+            await discard()
             reason = (bound or {}).get("error") or "网关不可达"
             return _error(f"经网关操作其他设备需要网关签发工作区：{reason}", "no_gateway")
         else:
             reason = (bound or {}).get("error")
             events.append({"type": "status", "state": "starting", "note": NO_GATEWAY_NOTE if not reason
                            else f"网关没有为这个对话分配邮箱（{reason}）：ask_user / 邮件暂不可用", "gateway": False})
+
+        # gateway mode: the target device's own scratch folder for this session (its run-as HOME), reused by every
+        # later run and resume (the same key); an old gateway or device has none: skipped silently
+        target_scratch = await self._target_scratch(str(context.get("device") or ""), key) \
+            if mode == "gateway" and handle else ""
 
         device = self._device()
         nx = await asyncio.to_thread(self._connector, kind, account, run_env, api_spec is not None, workdir, d)
@@ -767,10 +1034,27 @@ class AgentHub:
             variables["context_workdir"] = (bound or {}).get("path") or str(context.get("workdir"))
         variables["target_device"] = variables.get("context_device") or variables["device"]
         variables["target_workdir"] = variables.get("context_workdir") or workdir
+        variables["target_scratch"] = target_scratch
+        variables["folder_hint"] = folder_hint(variables, scratch=scratch and workdir == str(chat_dir))
         connector = connector_name(nx)
         variables.update(mcp=connector or "", mcp_prefix=(nx or {}).get("tool_prefix") or "" if connector else "",
                          mcp_state=(nx or {}).get("state") or "")
         variables["mcp_hint"] = mcp_hint(nx, variables) if handle else shadow_hint(nx)
+        permission = str(params.get("permission") or "ask")
+        # `anx devices / exec / wait / kill / cp` for the CLI's own shell: a private anx first on PATH and the
+        # client's address (agents/anx_shim.py, docs/agent-chat.md §5)
+        cli_env: dict = {}
+        cli_path: list[str] = []
+        console_url = self._console_url() if api_spec is None else None
+        if console_url:
+            shim = await asyncio.to_thread(anx_shim.write, internal, self.root,
+                                         owner=tmpdirs.account_owner(account))
+            if shim:
+                cli_path.append(shim)
+            cli_env["ANX_CONSOLE_URL"] = console_url
+        variables["devices_cli"] = devices_cli_hint(
+            kind=kind, adapter=d.adapter, permission=permission, runnable=bool(cli_path),
+            local_state=self._local_mcp_state())
         draft = params.get("draft") if isinstance(params.get("draft"), dict) else None
         if draft is None and isinstance(params.get("fragments"), list):
             draft = {"fragments": params["fragments"], "presets": self.prompts.load()["presets"]}
@@ -794,7 +1078,6 @@ class AgentHub:
             if nx is not None and nx.get("ready"):
                 api_spec.update(mcp_url=nx["url"])  # the 本机 MCP's tools, the handle filled in
         extra: dict = {"api": api_spec} if api_spec is not None else {}
-        permission = str(params.get("permission") or "ask")
         if nx is not None and api_spec is None:
             use = nx.get("use")
             if nx.get("local_state") not in ("off", "exposed"):
@@ -839,14 +1122,27 @@ class AgentHub:
                                        "文件工具；先在 CLI 里加上网关的 MCP 地址"})
             elif names and kind == "codex" and permission != "readonly":
                 extra["mcp_approve"] = names
+        if d.adapter == "codex-exec" and not sessions.same_dir(workdir, str(tmpdir)):
+            # the sandbox (workspace-write) only lets codex write its cwd and the system temp: the session folder,
+            # where the prompt tells it to put its drafts, is added for this run (never to config.toml)
+            extra["codex_writable_roots"] = [str(tmpdir)] + await asyncio.to_thread(
+                codex_writable_roots, self._home(account, run_env), run_env)
+        self._keys[rid] = key
         try:
             result = await self.runs.open(console, binary=binary, system_prompt=system_prompt, tmpdir=str(tmpdir),
-                                          address=address, rid=rid, events=events, extra=extra, workdir_ok=True)
+                                          address=address, rid=rid, events=events, extra=extra, workdir_ok=True,
+                                          env=cli_env or None, path_first=cli_path or None, files=files,
+                                          strict_resume=strict)
         except RunError as exc:
-            await asyncio.to_thread(self.tmp.clean, rid)
+            self._keys.pop(rid, None)
+            await discard()
             if handle:
                 await self._release(handle)
             return _error(str(exc), exc.code)
+        staged = self._stages.pop(stage, None) if stage else None
+        if stage and stage != key and staged and staged["fresh"] and not await asyncio.to_thread(self._claimed, stage):
+            # a folder made for this new chat's uploads, whose files moved into the session's own folder: not needed
+            await asyncio.to_thread(self.tmp.remove, stage)
         run = self.runs.runs.get(rid)
         if run is None and handle:  # closed already (it failed at once): its on_close had no handle to release
             self._release_soon(handle)
@@ -859,9 +1155,12 @@ class AgentHub:
                            "context_device_id": str(context.get("device") or "") if mode == "gateway" else "",
                            "context_workdir_raw": str(context.get("workdir") or "") if mode == "gateway" else "",
                            "connector": {"state": (nx or {}).get("state"), "use": connector_name(nx) or None,
-                                         "attach": (nx or {}).get("attach")}}
+                                         "attach": (nx or {}).get("attach")},
+                           # the session folder (§8): the cwd when ``scratch``; the target device's own (gateway)
+                           "chat_key": key, "scratch": workdir == str(chat_dir), "target_scratch": target_scratch}
         try:
-            if mode == "direct":  # gateway mode: the folder is the other device's; the runner's cwd is only a base
+            if mode == "direct" and workdir != str(chat_dir) and not sessions.same_dir(workdir, str(self._home(account))):
+                # a chosen project folder only: gateway mode's and a session folder are no folder anyone picked
                 await asyncio.to_thread(self.recent.add, workdir, kind=kind)
         except (OSError, ValueError):
             pass
@@ -870,6 +1169,12 @@ class AgentHub:
                 self.meta.set(kind, resume_id, managed=True, rid=rid, address=address)
             except (OSError, ValueError):
                 pass
+        if resume_id and moved_from and run is not None:
+            try:  # listed in its new folder at once (no longer "目录已不存在"), before the CLI writes there
+                self.meta.set(kind, resume_id, cwd=workdir)
+            except (OSError, ValueError):
+                pass
+            result["moved_from"] = moved_from
         if resume_id and run is not None:  # the model this open asked for; None: the CLI's default (§16.7)
             try:
                 self.meta.set(kind, resume_id, model=result.get("model") or None)
@@ -880,29 +1185,70 @@ class AgentHub:
         session_id = resume_id or (getattr(run, "session_id", None) if run is not None else None)
         if session_id and run is not None:
             try:
-                self.meta.set(kind, session_id, context=self._meta_context(run.context))
+                self.meta.set(kind, session_id, context=self._meta_context(run.context), chat=key,
+                              scratch_on=str(context.get("device") or "") if target_scratch else None)
             except (OSError, ValueError):
                 pass
         result.update(mode=mode, handle=handle or None, gateway=bool(handle),
-                      system_prompt_chars=len(system_prompt))
+                      system_prompt_chars=len(system_prompt), chat_dir=str(chat_dir),
+                      scratch=workdir == str(chat_dir), target_scratch=target_scratch or None)
         if not handle:
             result["note"] = NO_GATEWAY_NOTE
         return result
 
+    async def _relocation(self, d: registry.AgentDef, kind: str, resume_id: str, workdir: str,
+                          account: Any) -> tuple[Any, bool]:
+        """A resume in another folder than the session's recorded one (§19): ``(old folder, True)`` when that is
+        fine (Claude Code's transcript is copied into the new folder's project directory first), ``(None, False)``
+        when it is not a move, or ``(error, False)``."""
+        if not resume_id or d.adapter == "api":
+            return None, False
+        env = self._env(account)
+        home = self._home(account, env)
+        try:
+            found = await asyncio.to_thread(sessions.find, {kind: d}, home, kind, resume_id, env=env)
+        except Exception:  # noqa: BLE001 - an unreadable transcript: resumed as before
+            log.debug("agents: finding session %s failed", resume_id, exc_info=True)
+            return None, False
+        if found:
+            found = dict(found)
+            self.meta.apply([found])  # a folder an earlier console run already moved it to
+        old = (found or {}).get("cwd")
+        if not old or sessions.same_dir(old, workdir):
+            return None, False
+        if not d.relocate:
+            return _error(f"{d.label} 的会话和它原来的目录（{old}）绑定，不能换到别的目录续接；"
+                          "可以在其他目录新开对话", "relocate_unsupported", old=old), False
+        if d.adapter == "claude-stream":
+            try:
+                await asyncio.to_thread(sessions.relocate_claude, home, found, workdir, env=env)
+            except OSError as exc:
+                return _error(f"没能把会话记录复制到新目录（{exc}），原记录没有改动", "relocate_failed"), False
+        return old, True
+
     async def _attach(self, run, params: dict) -> dict:
         """``agent_run_open`` for a session that already has a run: that run, and the message sent to it."""
         prompt = params.get("prompt") if isinstance(params.get("prompt"), str) else ""
+        stage = params.get("stage") if isinstance(params.get("stage"), str) and \
+            self._stage_for(params.get("stage"), run.kind, run.session_id or "") else ""
+        key = self._run_key(run)
+        try:
+            files = await asyncio.to_thread(self.attachments.check, params.get("attachments"), [key, stage])
+            if stage and files and key:  # staged for a new chat: into the run's own folder, where its CLI may read
+                files = await asyncio.to_thread(self.attachments.move, files, key)
+        except (AttachError, OSError) as exc:
+            return _error(str(exc), getattr(exc, "code", "bad_attachment"), rid=run.rid)
         view = {"rid": run.rid, "attached": True, "session_id": run.session_id, "state": run.state,
                 "address": run.address, "adapter": run.adapter.name, "tmpdir": run.tmpdir,
                 "permission": run.permission, "mode": (run.context or {}).get("mode", "direct"),
                 "handle": (run.context or {}).get("handle") or None,
                 "note": "这个会话已经在另一个窗口运行，已切换到那个对话"}
-        if prompt.strip():
+        if prompt.strip() or files:
             try:
                 sent = {"rid": run.rid, "prompt": prompt}
                 if params.get("model") is not None:
                     sent["model"] = params["model"]
-                await self.runs.send(sent)
+                await self.runs.send(sent, files=files)
             except RunError as exc:
                 if exc.code == "busy":
                     return _error("这个会话已经在另一个窗口运行，上一轮还没结束；已切换到那个对话，等它结束再发",
@@ -931,12 +1277,188 @@ class AgentHub:
                     view["mode"] = run.context.get("mode")
                     view["context_device"] = run.context.get("context_device")
                     view["context_workdir"] = run.context.get("context_workdir")
+                    if run.context.get("scratch"):
+                        view["scratch"] = True
+                        view["where"] = (f"{run.context.get('context_device') or ''}:{run.context.get('context_workdir')}"
+                                         if run.context.get("mode") == "gateway" else SCRATCH_LABEL)
                     if run.context.get("mode") == "gateway":
                         view["context"] = {"mode": "gateway", "device": run.context.get("context_device_id") or "",
                                            "workdir": run.context.get("context_workdir_raw") or ""}
             return result
 
-        return {**base, "agent_run_read": read, "agent_run_list": listing}
+        async def send(params: dict) -> dict:
+            params = dict(params) if isinstance(params, dict) else {}
+            given = params.pop("attachments", None)
+            files: list[dict] = []
+            if given:
+                run = self.runs.runs.get(str(params.get("rid") or ""))
+                if run is None:
+                    return _error("这个对话已经结束或不存在", "not_found")
+                stage = params.get("stage") if isinstance(params.get("stage"), str) and \
+                    self._stage_for(params["stage"], run.kind, run.session_id or "") else ""
+                key = self._run_key(run)
+                try:
+                    files = await asyncio.to_thread(self.attachments.check, given, [key, stage])
+                    if stage and files and key:
+                        files = await asyncio.to_thread(self.attachments.move, files, key)
+                except (AttachError, OSError) as exc:
+                    return _error(str(exc), getattr(exc, "code", "bad_attachment"))
+            try:
+                return await self.runs.send(params, files=files)
+            except RunError as exc:
+                return _error(str(exc), exc.code)
+
+        return {**base, "agent_run_read": read, "agent_run_list": listing, "agent_run_send": send}
+
+    # -- attachments (§18) -----------------------------------------------------------------------------------
+    async def agent_attach_begin(self, params: dict) -> dict:
+        """The session folder for the attachments of a chat that has no run yet: ``{stage, dir, limits}``. A resumed
+        session gets its own folder (the key its metadata names), a new chat a new one; ``agent_run_open {stage}``
+        then runs in it (§8, §18)."""
+        now = time.time()
+        for old, entry in list(self._stages.items()):
+            if now - entry["at"] > attach_mod.STAGE_TTL_S:
+                self._stages.pop(old, None)
+        kind = params.get("kind") if isinstance(params.get("kind"), str) and params.get("kind") else None
+        resume_id = params.get("resume_id") if isinstance(params.get("resume_id"), str) else None
+        if resume_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", resume_id):
+            resume_id = None
+        known = self._known_key(kind or "", resume_id or "")
+        stage = known or tmpdirs.new_key()
+        account = self._account()
+        try:
+            await asyncio.to_thread(self.tmp.create, stage, account, kind=kind, session=resume_id)
+            if stage not in self._active_keys():  # swept like a closed run's unless a run takes it
+                await asyncio.to_thread(self.tmp.close, stage)
+        except (OSError, ValueError) as exc:
+            return _error(f"无法创建会话文件夹：{exc}", "tmpdir_failed")
+        # what it was handed out for: a session's own folder only ever takes that session's uploads, and only a
+        # fresh folder (a new chat's) may be removed once its files moved elsewhere
+        self._stages[stage] = {"kind": kind or "", "at": now, "session": resume_id or "", "fresh": not known}
+        return {"stage": stage, "dir": str(self.tmp.internal(stage) / attach_mod.FOLDER),
+                "limits": {"chunk": attach_mod.CHUNK_MAX, "file_max": attach_mod.FILE_MAX,
+                           "files": attach_mod.MESSAGE_FILES, "message_max": attach_mod.MESSAGE_MAX}}
+
+    def _stage_for(self, stage: str, kind: str, session_id: str) -> bool:
+        """``stage`` was handed out here for this conversation: the session's own folder for that very session, or a
+        fresh one (a new chat's uploads, which may go to whichever session the chat becomes)."""
+        entry = self._stages.get(stage) if isinstance(stage, str) else None
+        if entry is None:
+            return False
+        if entry["fresh"]:
+            return not entry["kind"] or not kind or entry["kind"] == kind
+        return bool(session_id) and entry["session"] == session_id
+
+    def _claimed(self, key: str) -> bool:
+        """A session's metadata or the folder index names ``key`` as some session's folder."""
+        if (self.tmp.entry(key) or {}).get("session"):
+            return True
+        try:
+            return any(entry.get("chat") == key for entry in self.meta.all().values())
+        except (OSError, ValueError):
+            return True
+
+    def _known_key(self, kind: str, session_id: str) -> str:
+        """The folder key a session already has: its metadata's, else the newest the folder index remembers."""
+        if not session_id:
+            return ""
+        key = self.meta.get(kind, session_id).get("chat") if kind else None
+        if not tmpdirs.valid_key(key):
+            key = self.tmp.key_for(session_id, kind or None)
+        return key if tmpdirs.valid_key(key) else ""
+
+    # -- session folders on another device (gateway mode, §8) ------------------------------------------------
+    async def agent_scratch(self, params: dict) -> dict:
+        """Another device's session works on a folder here (gateway mode): ``{op: open, key}`` makes (or reuses)
+        ``~/.agent-nexus/chats/<key>/`` in this device's run-as HOME for its temporary files and returns
+        ``{path}``; ``{op: remove, key}`` deletes such a folder (only one made this way, never a local session's)."""
+        key, op = params.get("key"), params.get("op") or "open"
+        if not tmpdirs.valid_key(key) or op not in ("open", "remove"):
+            return _error("会话文件夹的编号或操作不对", "bad_request")
+        entry = await asyncio.to_thread(self.tmp.entry, key)
+        local = bool(entry) and not entry.get("remote")
+        if op == "remove":
+            if local or key in self._active_keys():
+                return _error("这个文件夹属于这台设备自己的会话，不能远程删除", "not_allowed")
+            removed = await asyncio.to_thread(self.tmp.remove, key)
+            return {"removed": removed, "key": key}
+        if local:
+            return _error("这个编号已经是这台设备自己的会话文件夹", "key_taken")
+        source = params.get("from") if isinstance(params.get("from"), str) and params.get("from") else "remote"
+        try:
+            path = await asyncio.to_thread(self.tmp.create, key, self._account(), internal=False, kind="remote",
+                                           remote=source[:200])
+            await asyncio.to_thread(self.tmp.close, key)  # its 7 days of idleness count from the last open
+        except (OSError, ValueError) as exc:
+            return _error(f"无法创建会话文件夹：{exc}", "tmpdir_failed")
+        return {"path": str(path), "key": key}
+
+    async def _patient_call(self, op: str, args: dict) -> dict | None:
+        """``_gateway_call`` that is never cancelled (a cancelled link call can retire the link): after
+        :data:`SCRATCH_TIMEOUT_S` the answer is no longer awaited (None) and dropped when it comes."""
+        task = asyncio.ensure_future(self._gateway_call(op, args))
+        self._releases.add(task)
+        task.add_done_callback(self._releases.discard)
+        done, _ = await asyncio.wait({task}, timeout=SCRATCH_TIMEOUT_S)
+        return task.result() if done else None
+
+    async def _target_scratch(self, device_id: str, key: str) -> str:
+        """The scratch folder the target device of a gateway run made for this session ("" when the gateway or that
+        device is too old, or it failed: skipped silently)."""
+        if not device_id or not key:
+            return ""
+        result = await self._patient_call("agent_scratch", {"device_id": device_id, "key": key, "op": "open"})
+        path = (result or {}).get("path") if isinstance(result, dict) and "error" not in result else None
+        return path if isinstance(path, str) and path.strip() and len(path) < 2000 and "\n" not in path else ""
+
+    def _drop_remote_scratch(self, devices: Any, key: str) -> None:
+        """A deleted session's scratch folders on other devices: removed through the gateway, best effort."""
+        if not key or not isinstance(devices, list):
+            return
+
+        async def drop() -> None:
+            for device_id in devices[:8]:
+                if isinstance(device_id, str) and device_id:
+                    await self._patient_call("agent_scratch", {"device_id": device_id, "key": key, "op": "remove"})
+        try:
+            task = asyncio.get_running_loop().create_task(drop())
+        except RuntimeError:
+            return
+        self._releases.add(task)
+        task.add_done_callback(self._releases.discard)
+
+    def _attach_target(self, params: dict) -> str:
+        rid, stage = params.get("rid"), params.get("stage")
+        if isinstance(rid, str) and rid:
+            run = self.runs.runs.get(rid)
+            if run is None or run.closed:
+                raise AttachError("这个对话已经结束，请重新添加附件", "not_found")
+            key = self._run_key(run)
+            if not key or os.path.normcase(os.path.abspath(run.tmpdir)) != \
+                    os.path.normcase(os.path.abspath(self.tmp.path(key))):
+                raise AttachError("这个对话没有托管的会话文件夹，不能添加附件", "bad_request")
+            return key
+        if isinstance(stage, str) and stage in self._stages:
+            return stage
+        raise AttachError("附件的上传位置已经失效，请重新添加附件", "not_found")
+
+    def agent_attach_put(self, params: dict) -> dict:
+        """One chunk of an attachment (``{rid | stage, name, size, offset, data(base64), id?}``)."""
+        try:
+            return self.attachments.put(self._attach_target(params), params)
+        except AttachError as exc:
+            return _error(str(exc), exc.code)
+        except OSError as exc:
+            return _error(f"附件没能写入：{exc.strerror or exc}", "io_error")
+
+    def agent_attach_drop(self, params: dict) -> dict:
+        """Remove an attachment before it is sent (``{rid | stage, path | id}``)."""
+        try:
+            return self.attachments.drop(self._attach_target(params), params)
+        except AttachError as exc:
+            return _error(str(exc), exc.code)
+        except OSError as exc:
+            return _error(f"附件没能删除：{exc.strerror or exc}", "io_error")
 
     # -- models (§16.7) --------------------------------------------------------------------------------------
     async def agent_models(self, params: dict) -> dict:
@@ -1016,8 +1538,10 @@ class AgentHub:
         if "error" in listed:
             return listed
         kind = params.get("kind") if isinstance(params.get("kind"), str) else None
-        listed.update(home=home, workspaces=[r for r in roots if r["kind"] == "workspace"],
-                      recent=await asyncio.to_thread(self.recent.list, kind=kind))
+        # HOME is no project folder any more (§8): older versions put it in the Recent list for every chat without one
+        recent = [r for r in await asyncio.to_thread(self.recent.list, kind=kind)
+                  if not sessions.same_dir(r.get("path") if isinstance(r, dict) else r, home)]
+        listed.update(home=home, workspaces=[r for r in roots if r["kind"] == "workspace"], recent=recent)
         return listed
 
     # -- the handler table -----------------------------------------------------------------------------------
@@ -1058,6 +1582,12 @@ class AgentHub:
             "agent_prompt_preview": threaded(prompt_ops["agent_prompt_preview"]),
             "agent_tmp_list": threaded(self.tmp.op_list), "agent_tmp_clean": threaded(self.tmp.op_clean),
             "agent_models": self.agent_models,
+            "agent_file_stat": threaded(self.files.handlers()["agent_file_stat"]),
+            "agent_file_read": threaded(self.files.handlers()["agent_file_read"]),
+            "agent_attach_begin": self.agent_attach_begin,
+            "agent_attach_put": threaded(self.agent_attach_put),
+            "agent_attach_drop": threaded(self.agent_attach_drop),
+            "agent_scratch": self.agent_scratch,
             **self.api.handlers(),
         }
         assert set(table) == set(OPS), set(table) ^ set(OPS)
@@ -1067,12 +1597,30 @@ class AgentHub:
 FULL_REFUSED = "这台设备不允许远程以“完全信任”运行 Agent（agent-nexus.json 里 agents.allow_full_remote），请改用其他权限模式"
 
 
-def remote_handlers(handlers: dict, *, allow_full: bool) -> dict:
+def _threaded(fn: Callable[[dict], dict]) -> Callable[[Any], Awaitable[dict]]:
+    async def call(params: Any = None) -> dict:
+        try:
+            return await asyncio.to_thread(fn, params if isinstance(params, dict) else {})
+        except Exception as exc:  # noqa: BLE001 - a handler never raises to the wire
+            return _error(f"出错了：{exc}", "internal")
+    return call
+
+
+def remote_handlers(handlers: dict, *, allow_full: bool, files: FileView | None = None) -> dict:
     """The handlers other devices and the cloud console reach (feature ``agents/1``): the same table, except
     that ``permission: full`` is refused unless the device allows it (``agents.allow_full_remote``), and
-    ``agent_info`` says so (``policy.full``) so the console can grey the mode out instead of failing later."""
+    ``agent_info`` says so (``policy.full``) so the console can grey the mode out instead of failing later.
+
+    ``files`` is the hub's file view when the device's file share (``files.enabled``) is OFF: then
+    ``agent_file_stat`` / ``agent_file_read`` only reach the managed tmp area (the chat's attachments), so
+    the agents table is no way around the owner's "other devices may not fetch files here" switch."""
+    out = dict(handlers)
+    if files is not None:
+        confined = files.confined_view().handlers()
+        out["agent_file_stat"] = _threaded(confined["agent_file_stat"])
+        out["agent_file_read"] = _threaded(confined["agent_file_read"])
     if allow_full:
-        return dict(handlers)
+        return out
     base_open, base_info = handlers["agent_run_open"], handlers["agent_info"]
 
     async def run_open(params: Any = None) -> dict:
@@ -1088,7 +1636,7 @@ def remote_handlers(handlers: dict, *, allow_full: bool) -> dict:
                                            "full_reason": "这台设备不允许远程使用完全信任"}}
         return result
 
-    return {**handlers, "agent_run_open": run_open, "agent_info": info}
+    return {**out, "agent_run_open": run_open, "agent_info": info}
 
 
 __all__ = [

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -36,14 +37,21 @@ def shim(folder: Path, name: str, kind: str) -> Path:
 class FakeGateway:
     """``hub_call`` to a gateway: hands out a handle and address, or (``away``) is not there."""
 
-    def __init__(self, away: bool = False):
+    def __init__(self, away: bool = False, scratch: dict | None = None):
         self.away = away
+        #: device id -> the target AgentHub that answers agent_scratch for it (None: an old gateway / device)
+        self.scratch = scratch or {}
         self.calls: list[tuple[str, dict]] = []
 
     async def __call__(self, op: str, args: dict):
         self.calls.append((op, dict(args)))
         if self.away:
             return None
+        if op == "agent_scratch":
+            target = self.scratch.get(args.get("device_id"))
+            if target is None:
+                return None  # "unsupported hub_call op" on an old gateway: _gateway_call gives None
+            return await target.handlers()["agent_scratch"]({"op": args["op"], "key": args["key"], "from": "pc-1"})
         name = args.get("name") or f"{args['kind']}-{os.path.basename(args['workdir'])}"
         return {"workspace_id": f"h-{len(self.calls)}", "agent_id": args["device_id"], "workspace": "default",
                 "path": args["workdir"], "address": f"{name}@pc-1", "address_display": f"{name}@笔记本",
@@ -112,6 +120,12 @@ async def test_handlers_are_exactly_the_spec_ops_and_never_raise(hub):
         "agent_session_meta", "agent_run_open", "agent_run_send", "agent_run_read", "agent_run_answer",
         "agent_run_stop", "agent_run_close", "agent_run_list", "agent_dirs", "agent_prompts", "agent_prompt_save",
         "agent_prompt_preview", "agent_tmp_list", "agent_tmp_clean", "agent_models",
+        # §17: paths named in messages
+        "agent_file_stat", "agent_file_read",
+        # §18: attachments
+        "agent_attach_begin", "agent_attach_put", "agent_attach_drop",
+        # §8: a session's folder on the device a gateway run works on
+        "agent_scratch",
         # §16.4: API providers
         "agent_api_providers", "agent_api_provider_save", "agent_api_provider_delete", "agent_api_key_set",
         "agent_api_test", "agent_api_models"}
@@ -194,8 +208,11 @@ async def test_codex_run_open_send_with_prompt_tmpdir_address_and_close(hub, box
         assert "error" not in opened, opened
         rid = opened["rid"]
         assert opened["address"] == "codex-proj@笔记本" and opened["gateway"] and opened["mode"] == "direct"
-        assert opened["tmpdir"] == str(box["root"] / ".anx" / "agents" / "tmp" / rid)
-        assert Path(opened["tmpdir"]).is_dir()
+        # the session's folder in the run-as HOME (a chosen project folder stays the cwd), our files in its .anx
+        key = Path(opened["tmpdir"]).name
+        assert opened["tmpdir"] == opened["chat_dir"] == str(box["home"] / ".agent-nexus" / "chats" / key)
+        assert Path(opened["tmpdir"]).is_dir() and opened["scratch"] is False and key != rid
+        assert not (Path(work) / ".anx").exists()
         events = await read_until(handlers, rid, turns_ended(1))
         assert events[-1]["state"] == "done"
         session_id = next(e["session_id"] for e in events if e.get("session_id"))
@@ -230,16 +247,17 @@ async def test_codex_run_open_send_with_prompt_tmpdir_address_and_close(hub, box
         recent = (await handlers["agent_dirs"]({}))["recent"]
         assert recent[0]["path"] == work
         tmp = await handlers["agent_tmp_list"]({})
-        entry = next(i for i in tmp["items"] if i["rid"] == rid)
+        entry = next(i for i in tmp["items"] if i["key"] == key)
         assert entry["active"] and entry["session"] == session_id and entry["kind"] == "codex"
-        assert (await handlers["agent_tmp_clean"]({"rid": rid}))["code"] == "active"
+        assert hub.meta.get("codex", session_id)["chat"] == key
+        assert (await handlers["agent_tmp_clean"]({"key": key}))["code"] == "active"
 
         assert (await handlers["agent_run_close"]({"rid": rid}))["ok"]
         assert (await handlers["agent_run_read"]({"rid": rid}))["code"] == "not_found"
-        closed = next(i for i in (await handlers["agent_tmp_list"]({}))["items"] if i["rid"] == rid)
+        closed = next(i for i in (await handlers["agent_tmp_list"]({}))["items"] if i["key"] == key)
         assert not closed["active"] and closed["closed_at"]
         assert "rid" not in hub.meta.get("codex", session_id)
-        cleaned = await handlers["agent_tmp_clean"]({"rid": rid})
+        cleaned = await handlers["agent_tmp_clean"]({"rid": key})
         assert cleaned["removed"] == 1 and not Path(opened["tmpdir"]).exists()
     finally:
         os.environ.pop("FAKE_ARGV_LOG", None)
@@ -278,7 +296,7 @@ async def test_without_a_gateway_the_run_still_works_and_says_so(box):
                                                     "prompt": "hi", "context": {"mode": "gateway", "device": "pc-2",
                                                                                 "workdir": "/srv/app"}})
         assert refused["code"] == "no_gateway"
-        assert len(list((box["root"] / ".anx" / "agents" / "tmp").iterdir())) == 1
+        assert len(list((box["home"] / ".agent-nexus" / "chats").iterdir())) == 1
     finally:
         hub.close()
 
@@ -291,16 +309,23 @@ async def test_gateway_mode_binds_the_context_device_and_renders_its_fragment(hu
         opened = await handlers["agent_run_open"]({"kind": "codex", "workdir": str(box["home"] / "proj"), "prompt": "hi",
                                                    "context": {"mode": "gateway", "device": "pc-2", "workdir": "/srv/app"}})
         assert opened["mode"] == "gateway" and opened["handle"]
-        assert hub.gateway.calls[-1][1] == {"device_id": "pc-2", "workdir": "/srv/app", "kind": "codex"}
+        handle_call = next(args for op, args in hub.gateway.calls if op == "agent_handle")
+        assert handle_call == {"device_id": "pc-2", "workdir": "/srv/app", "kind": "codex"}
         await read_until(handlers, opened["rid"], turns_ended(1))
         argv = json.loads(log.read_text().splitlines()[0])["argv"]
         text = json.loads(next(a for a in argv if a.startswith("developer_instructions=")).split("=", 1)[1])
         assert f'workspace_id="{opened["handle"]}"' in text and "/srv/app" in text
+        # the CLI runs in the session's own folder, never in HOME or the folder the console sent
+        assert opened["scratch"] and argv[argv.index("-C") + 1] == opened["chat_dir"] != str(box["home"] / "proj")
+        assert f"当前目录 {opened['chat_dir']} 是本会话在 笔记本 上的草稿文件夹" in text and "笔记本 上的 /srv/app" in text
+        # an old gateway (agent_scratch unknown): no target scratch folder, nothing said about one
+        assert opened["target_scratch"] is None and "上的临时文件放到" not in text
         # the context travels with the run and its session (the chat restores it on reopen)
         listed = next(r for r in (await handlers["agent_run_list"]({}))["runs"] if r["rid"] == opened["rid"])
         assert listed["context"] == {"mode": "gateway", "device": "pc-2", "workdir": "/srv/app"}
         session_id = listed["session_id"]
-        assert hub.meta.get("codex", session_id)["context"] == {"device": "pc-2", "workdir": "/srv/app"}
+        assert hub.meta.get("codex", session_id)["context"] == {"device": "pc-2", "workdir": "/srv/app", "name": "笔记本"}
+        assert hub.meta.get("codex", session_id)["chat"] == Path(opened["chat_dir"]).name
         # the folder was the other device's: the runner's base folder is not a "recent" one
         assert all(item["path"] != str(box["home"] / "proj") for item in (await handlers["agent_dirs"]({}))["recent"])
         await handlers["agent_run_close"]({"rid": opened["rid"]})
@@ -350,6 +375,14 @@ def test_session_meta_keeps_a_gateway_context(box):
     assert "context" not in meta.get("codex", "s-1")
     meta.set("codex", "s-1", context={"device": "", "workdir": "/x"})  # incomplete: not stored
     assert "context" not in meta.get("codex", "s-1")
+    # the session folder's key is kept once set; the devices that made a scratch folder for it, newest last
+    meta.set("codex", "s-1", chat="0123456789ab", scratch_on="pc-2")
+    meta.set("codex", "s-1", chat="ffffffffffff", scratch_on="pc-3")
+    meta.set("codex", "s-1", chat="../x", scratch_on="pc-2")
+    entry = meta.get("codex", "s-1")
+    assert entry["chat"] == "0123456789ab" and entry["scratch_on"] == ["pc-3", "pc-2"]
+    meta.set("codex", "s-1", context={"device": "pc-2", "workdir": "/srv/app", "name": "Mac"})
+    assert meta.apply([{"kind": "codex", "id": "s-1"}])[0]["context"]["name"] == "Mac"
 
 
 async def test_open_refuses_bad_input_without_leaving_temp_folders(hub, box):
@@ -360,7 +393,7 @@ async def test_open_refuses_bad_input_without_leaving_temp_folders(hub, box):
     assert outside["code"] == "workdir_not_allowed"
     gemini = await handlers["agent_run_open"]({"kind": "gemini", "workdir": str(box["home"]), "prompt": "x"})
     assert gemini["code"] == "not_installed"
-    tmp = box["root"] / ".anx" / "agents" / "tmp"
+    tmp = box["home"] / ".agent-nexus" / "chats"
     assert not tmp.exists() or not list(tmp.iterdir())
 
 
@@ -447,6 +480,22 @@ async def test_remote_callers_cannot_use_full_unless_allowed(hub, box):
     info = await remote["agent_info"]({})
     assert info["policy"]["full"] is False
     assert hub_mod.remote_handlers(hub.handlers(), allow_full=True).keys() == set(OPS)
+
+
+async def test_remote_file_views_follow_the_file_share_switch(hub, box):
+    secret = box["home"] / "secret.txt"
+    secret.write_text("private")
+    open_remote = hub_mod.remote_handlers(hub.handlers(), allow_full=True)
+    assert (await open_remote["agent_file_read"]({"path": str(secret), "mode": "text"}))["text"] == "private"
+    closed = hub_mod.remote_handlers(hub.handlers(), allow_full=False, files=hub.files)
+    assert closed.keys() == set(OPS)
+    assert (await closed["agent_file_read"]({"path": str(secret), "mode": "bytes"}))["code"] == "files_disabled"
+    stat = (await closed["agent_file_stat"]({"paths": [str(secret)]}))["files"][0]
+    assert stat["exists"] is False and stat["code"] == "files_disabled"
+    inside = Path(hub.tmp.base) / "r-test" / "a.txt"
+    inside.parent.mkdir(parents=True, exist_ok=True)
+    inside.write_text("attachment")
+    assert (await closed["agent_file_read"]({"path": str(inside), "mode": "text"}))["text"] == "attachment"
 
 
 # ---------------------------------------------------------------------------------------------- 本机 MCP
@@ -818,3 +867,519 @@ async def test_codex_model_list_is_asked_once_at_a_time_and_a_failure_is_not_ret
     assert listed["source"] == "cli" and listed["models"][0]["id"] == "gpt-6" and len(calls) == 2
     assert (await handlers["agent_models"]({"kind": "codex", "fresh": True}))["models"][0]["id"] == "gpt-6"
     assert len(calls) == 2
+
+
+async def test_runs_get_a_private_anx_and_the_devices_cli_hint_only_where_it_works(box):
+    import subprocess
+    hub, link = linked_hub(box)
+    link.probe.put("user", "codex", {"state": "absent", "connectors": [], "source": "probe"})
+    link.account_name = lambda account: "user"
+    await link.reconcile("test")
+    handlers = hub.handlers()
+    log = box["tmp"] / "argv-cli.jsonl"
+    os.environ["FAKE_ARGV_LOG"] = str(log)
+    try:
+        opened, _, argv = await open_and_argv(handlers, log, {
+            "kind": "codex", "workdir": str(box["home"] / "proj"), "prompt": "hi", "permission": "full"})
+        record = json.loads(log.read_text().splitlines()[-1])
+        assert record["console"] == "http://127.0.0.1:8399"
+        first = record["path"].split(os.pathsep)[0]
+        assert first == os.path.join(opened["tmpdir"], ".anx", ".bin") and str(box["bin"]) in record["path"].split(os.pathsep)
+        shim = Path(first) / "anx"
+        assert os.access(shim, os.X_OK)
+        done = subprocess.run([str(shim), "exec", "--help"], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "PATH": record["path"]})
+        assert done.returncode == 0 and "用法：anx exec" in done.stderr
+        text = codex_prompt(argv)
+        assert "anx devices" in text and "--stdin" in text and "anx exec <设备>" in text
+        # Codex outside full mode: its sandbox blocks loopback, so no hint (the PATH is still there)
+        _, _, argv = await open_and_argv(handlers, log, {
+            "kind": "codex", "workdir": str(box["home"] / "proj"), "prompt": "hi", "permission": "ask"})
+        assert "anx devices" not in codex_prompt(argv)
+        assert json.loads(log.read_text().splitlines()[-1])["path"].split(os.pathsep)[0].endswith(".bin")
+    finally:
+        os.environ.pop("FAKE_ARGV_LOG", None)
+        hub.close()
+
+
+@pytest.mark.parametrize("kwargs,shown", [
+    ({}, True),
+    ({"kind": "codex", "adapter": "codex-exec", "permission": "full"}, True),
+    ({"kind": "codex", "adapter": "codex-exec", "permission": "ask"}, False),
+    ({"adapter": "api"}, False),
+    ({"runnable": False}, False),
+    ({"permission": "readonly"}, False),
+    ({"local_state": "not_joined"}, False),
+    ({"local_state": "off"}, False),
+    ({"local_state": "revoked"}, False),
+    ({"local_state": "rejected"}, False),
+    ({"local_state": "device_access_off"}, False),
+    ({"local_state": "gateway_old"}, False),
+    ({"local_state": "locked"}, True),
+    ({"local_state": "offline"}, True),
+])
+def test_devices_cli_hint_conditions(kwargs, shown):
+    args = {"kind": "claude", "adapter": "claude-stream", "permission": "ask", "runnable": True,
+            "local_state": "ready", **kwargs}
+    text = hub_mod.devices_cli_hint(**args)
+    assert bool(text) is shown
+    if text:
+        assert "%" not in text and "!" not in text and "\n" not in text  # a batch-launched CLI refuses those
+        assert len(text) < 400
+
+
+def test_devices_cli_hint_example_for_powershell():
+    # every CLI but Claude Code (Git Bash) runs commands in PowerShell on Windows: a multi-line here-string, with
+    # $OutputEncoding first (Windows PowerShell 5.1 pipes ASCII to a native program: Chinese would become '?')
+    for kind, adapter in (("codex", "codex-exec"), ("gemini", "acp"), ("dsh", "acp")):
+        text = hub_mod.devices_cli_hint(kind=kind, adapter=adapter, permission="full", runnable=True,
+                                        local_state="ready", windows=True)
+        assert "$OutputEncoding=[Text.UTF8Encoding]::new(); @'<换行>命令<换行>'@ | anx exec nas --stdin" in text
+        assert "<<'EOF'" not in text
+        assert "%" not in text and "!" not in text and "\n" not in text and len(text) < 460
+    text = hub_mod.devices_cli_hint(kind="claude", adapter="claude-stream", permission="ask", runnable=True,
+                                    local_state="ready", windows=True)
+    assert "anx exec nas --stdin <<'EOF'" in text and "OutputEncoding" not in text
+
+
+def test_devices_cli_hint_names_run_in_background_only_for_claude():
+    claude = hub_mod.devices_cli_hint(kind="claude", adapter="claude-stream", permission="ask", runnable=True,
+                                      local_state="ready")
+    assert "run_in_background" in claude
+    for kind, adapter in (("codex", "codex-exec"), ("gemini", "acp")):
+        text = hub_mod.devices_cli_hint(kind=kind, adapter=adapter, permission="full", runnable=True,
+                                        local_state="ready")
+        assert "run_in_background" not in text and "--detach" in text and "anx wait" in text
+
+
+# ---------------------------------------------------------------------------------------------- attachments (§18)
+
+PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                    "1f15c4890000000d49444154789c63f8cfc0f01f0005050200" "5fc8f1d20000000049454e44ae426082")
+
+
+async def put_file(handlers, where: dict, name: str, data: bytes) -> dict:
+    import base64
+    result = await handlers["agent_attach_put"]({**where, "name": name, "size": len(data), "offset": 0,
+                                                 "data": base64.b64encode(data).decode()})
+    assert "error" not in result and result["done"], result
+    return result
+
+
+async def test_attachments_go_to_the_stage_then_the_run_and_leave_with_the_session(hub, box):
+    handlers = hub.handlers()
+    log = box["tmp"] / "argv.jsonl"
+    os.environ["FAKE_ARGV_LOG"] = str(log)
+    session_id = "019a6f2e-3c4d-7e8f-9a0b-1c2d3e4f5a6b"
+    try:
+        info = await handlers["agent_info"]({})
+        assert info["caps"]["attachments"]["chunk"] == 512 * 1024 and info["caps"]["relocate"]
+        stage = await handlers["agent_attach_begin"]({"kind": "codex", "resume_id": session_id})
+        assert stage["dir"] == str(box["home"] / ".agent-nexus" / "chats" / stage["stage"] / ".anx" / "attachments")
+        shot = await put_file(handlers, {"stage": stage["stage"]}, "截图 1.png", PNG)
+        notes = await put_file(handlers, {"stage": stage["stage"]}, "notes.md", b"# hi")
+        gone = await put_file(handlers, {"stage": stage["stage"]}, "gone.txt", b"x")
+        assert (await handlers["agent_attach_drop"]({"stage": stage["stage"], "path": gone["path"]}))["ok"]
+        refused = await handlers["agent_attach_put"]({"stage": "s-unknown", "name": "a", "size": 1, "offset": 0, "data": "eA=="})
+        assert refused["code"] == "not_found"
+        outside = await handlers["agent_run_open"]({"kind": "codex", "workdir": str(box["home"] / "proj"), "prompt": "x",
+                                                    "stage": stage["stage"], "attachments": ["/etc/passwd"]})
+        assert outside["code"] == "bad_attachment" and not hub.runs.runs
+        opened = await handlers["agent_run_open"]({"kind": "codex", "workdir": str(box["home"] / "proj"), "prompt": "",
+                                                   "resume_id": session_id, "stage": stage["stage"],
+                                                   "attachments": [shot["path"], notes["path"]]})
+        assert "error" not in opened, opened
+        rid = opened["rid"]
+        assert opened["tmpdir"] == str(Path(stage["dir"]).parent.parent), "the stage is the session's folder"
+        assert hub.meta.get("codex", session_id)["chat"] == stage["stage"]
+        events = await read_until(handlers, rid, turns_ended(1))
+        user = next(e for e in events if e["type"] == "user")
+        assert [a["name"] for a in user["attachments"]] == ["截图_1.png", "notes.md"] and user["text"] == ""
+        argv = json.loads(log.read_text().splitlines()[-1])
+        assert f"--image={shot['path']}" in argv["argv"] and notes["path"] in argv["prompt"]
+        # the next message's attachments go straight to the run
+        more = await put_file(handlers, {"rid": rid}, "more.png", PNG)
+        sent = await handlers["agent_run_send"]({"rid": rid, "prompt": "and this", "attachments": [more["path"]]})
+        assert sent.get("ok"), sent
+        await read_until(handlers, rid, turns_ended(2))
+        assert f"--image={more['path']}" in json.loads(log.read_text().splitlines()[-1])["argv"]
+        bad = await handlers["agent_run_send"]({"rid": rid, "prompt": "x", "attachments": [str(box["home"] / "a")]})
+        assert bad["code"] == "bad_attachment"
+        await handlers["agent_run_close"]({"rid": rid})
+        assert Path(more["path"]).exists()
+        deleted = await handlers["agent_session_meta"]({"kind": "codex", "id": session_id, "delete_file": True})
+        assert deleted["ok"] and deleted.get("tmp_removed") == 1 and not Path(more["path"]).exists()
+    finally:
+        os.environ.pop("FAKE_ARGV_LOG", None)
+
+
+async def test_staged_attachments_follow_a_session_already_running_elsewhere(hub, box):
+    handlers = hub.handlers()
+    work = str(box["home"] / "proj")
+    first = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "prompt": "hi"})
+    events = await read_until(handlers, first["rid"], turns_ended(1))
+    session_id = next(e["session_id"] for e in events if e.get("session_id"))
+    stage = await handlers["agent_attach_begin"]({"kind": "codex"})
+    shot = await put_file(handlers, {"stage": stage["stage"]}, "a.png", PNG)
+    again = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "resume_id": session_id, "prompt": "",
+                                              "stage": stage["stage"], "attachments": [shot["path"]]})
+    assert again["attached"] and again.get("sent"), again
+    events = await read_until(handlers, first["rid"], turns_ended(2))
+    user = [e for e in events if e["type"] == "user"][-1]
+    assert user["attachments"][0]["path"] == os.path.join(first["tmpdir"], ".anx", "attachments", "a.png")
+    await handlers["agent_run_close"]({"rid": first["rid"]})
+
+
+# ---------------------------------------------------------------------------------------------- resume elsewhere (§19)
+
+CLAUDE_ID = "7f3c1e2a-5b4d-4c6e-8f90-1a2b3c4d5e6f"
+
+
+async def test_claude_continues_in_a_new_folder_from_a_copy_and_the_original_stays(hub, box):
+    handlers = hub.handlers()
+    original = box["home"] / ".claude" / "projects" / "-home-u-proj" / f"{CLAUDE_ID}.jsonl"
+    (original.parent / CLAUDE_ID / "subagents").mkdir(parents=True)
+    (original.parent / CLAUDE_ID / "subagents" / "agent-1.jsonl").write_text("{}\n")
+    before = original.read_bytes()
+    listed = {s["id"]: s for s in (await handlers["agent_sessions"]({"kind": "claude"}))["sessions"]}
+    assert listed[CLAUDE_ID]["cwd_missing"]
+    work = box["home"] / "proj"
+    opened = await handlers["agent_run_open"]({"kind": "claude", "workdir": str(work), "prompt": "继续",
+                                               "resume_id": CLAUDE_ID})
+    assert "error" not in opened, opened
+    assert opened["moved_from"] == "/home/u/proj"
+    events = await read_until(handlers, opened["rid"], turns_ended(1))
+    assert "echo: 继续" in "".join(e.get("text", "") for e in events if e["type"] == "message")
+    copy = box["home"] / ".claude" / "projects" / sessions.claude_project_name(str(work)) / f"{CLAUDE_ID}.jsonl"
+    assert copy.read_bytes() == before and original.read_bytes() == before
+    assert (copy.parent / CLAUDE_ID / "subagents" / "agent-1.jsonl").exists()
+    listed = {s["id"]: s for s in (await handlers["agent_sessions"]({"kind": "claude"}))["sessions"]}
+    assert listed[CLAUDE_ID]["cwd"] == str(work) and not listed[CLAUDE_ID].get("cwd_missing")
+    await handlers["agent_run_close"]({"rid": opened["rid"]})
+    # once more in the same folder: no second copy, no error
+    again = await handlers["agent_run_open"]({"kind": "claude", "workdir": str(work), "prompt": "再来",
+                                              "resume_id": CLAUDE_ID})
+    assert "error" not in again and "moved_from" not in again, again
+    await read_until(handlers, again["rid"], turns_ended(1))
+    await handlers["agent_run_close"]({"rid": again["rid"]})
+    assert original.read_bytes() == before
+
+
+async def test_codex_moves_without_a_copy_and_dsh_refuses_instead_of_starting_afresh(hub, box):
+    handlers = hub.handlers()
+    work = str(box["home"] / "proj")
+    session_id = "019a6f2e-3c4d-7e8f-9a0b-1c2d3e4f5a6b"
+    rollouts = sorted(str(p) for p in (box["home"] / ".codex").rglob("*.jsonl"))
+    opened = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "prompt": "hi", "resume_id": session_id})
+    assert opened["moved_from"] == "/home/u/proj"
+    await read_until(handlers, opened["rid"], turns_ended(1))
+    await handlers["agent_run_close"]({"rid": opened["rid"]})
+    assert sorted(str(p) for p in (box["home"] / ".codex").rglob("*.jsonl")) == rollouts
+    listed = {s["id"]: s for s in (await handlers["agent_sessions"]({"kind": "codex"}))["sessions"]}
+    assert listed[session_id]["cwd"] == work and not listed[session_id].get("cwd_missing")
+    dsh = await handlers["agent_run_open"]({"kind": "dsh", "workdir": work, "prompt": "hi",
+                                            "resume_id": "sess_01JD7ZK9Q8V2W3X4Y5Z6A7B8C9"})
+    assert dsh["code"] == "relocate_unsupported" and "/home/u/proj" in dsh["error"]
+    assert not hub.runs.runs
+
+
+# ---------------------------------------------------------------------------------------------- session folders (§8)
+
+def chats(box) -> Path:
+    return box["home"] / ".agent-nexus" / "chats"
+
+
+async def test_without_a_folder_the_cli_runs_in_the_sessions_own_folder_kept_across_runs(hub, box):
+    handlers = hub.handlers()
+    log = box["tmp"] / "argv-scratch.jsonl"
+    os.environ["FAKE_ARGV_LOG"] = str(log)
+    try:
+        # no folder chosen: never HOME any more -- the session's folder, which the prompt calls its scratch folder
+        opened, events, argv = await open_and_argv(handlers, log, {"kind": "codex", "prompt": "hi"})
+        chat_dir = opened["chat_dir"]
+        key = Path(chat_dir).name
+        assert Path(chat_dir).parent == chats(box) and opened["scratch"] and opened["tmpdir"] == chat_dir
+        assert argv[argv.index("-C") + 1] == chat_dir != str(box["home"])
+        text = codex_prompt(argv)
+        assert f"当前目录 {chat_dir} 是本会话的草稿文件夹" in text and ".anx/" in text and "工作目录是" not in text
+        session_id = next(e["session_id"] for e in events if e.get("session_id"))
+        assert hub.meta.get("codex", session_id)["chat"] == key
+        # our files in its .anx (the shim when there is a console; here at least the folder), never a "recent" dir
+        assert (Path(chat_dir) / ".anx").is_dir()
+        assert all(item["path"] != chat_dir for item in (await handlers["agent_dirs"]({}))["recent"])
+        # resumed (no folder, or the folder a session list shows for it): the same folder, the same key
+        for workdir in ("", chat_dir):
+            again, _, argv = await open_and_argv(handlers, log, {"kind": "codex", "prompt": "more", "workdir": workdir,
+                                                                 "resume_id": session_id})
+            assert again["chat_dir"] == chat_dir and argv[argv.index("-C") + 1] == chat_dir
+        assert sorted(p.name for p in chats(box).iterdir()) == [key]
+        # a chosen project folder stays the cwd; the session's folder still holds the drafts (named in the prompt)
+        work = str(box["home"] / "proj")
+        moved, _, argv = await open_and_argv(handlers, log, {"kind": "codex", "prompt": "x", "workdir": work,
+                                                             "resume_id": session_id})
+        assert argv[argv.index("-C") + 1] == work and moved["chat_dir"] == chat_dir and not moved["scratch"]
+        text = codex_prompt(argv)
+        assert f"工作目录是 {work}" in text and f"本会话的文件夹 {chat_dir}" in text
+        # deleting the session takes its folder with it
+        deleted = await handlers["agent_session_meta"]({"kind": "codex", "id": session_id, "delete_file": True})
+        if deleted.get("ok"):
+            assert not os.path.exists(chat_dir)
+        else:  # the fake writes no transcript: the folder goes with the session's metadata the next time
+            assert hub.tmp.clean_session(session_id, "codex", [key]) == [key]
+    finally:
+        os.environ.pop("FAKE_ARGV_LOG", None)
+
+
+async def test_session_folders_are_allowed_work_folders_their_internals_never(hub, box):
+    key = "0123" + "456789ab"  # a session folder name, not a credential
+    folder = hub.tmp.create(key)
+    assert await hub._workdir_ok(str(folder), "codex") is None
+    for refused in (folder / ".anx", chats(box), chats(box).parent):
+        refused.mkdir(parents=True, exist_ok=True)
+        result = await hub._workdir_ok(str(refused), "codex")
+        assert result and result["code"] == "workdir_not_allowed", refused
+    (folder / "draft").mkdir()
+    assert await hub._workdir_ok(str(folder / "draft"), "codex") is None, "a folder the model made there: as any in HOME"
+    # a project folder given to a direct run never gets our files
+    opened = await hub.handlers()["agent_run_open"]({"kind": "codex", "workdir": str(box["home"] / "proj"), "prompt": "hi"})
+    await read_until(hub.handlers(), opened["rid"], turns_ended(1))
+    assert not (box["home"] / "proj" / ".anx").exists() and Path(opened["chat_dir"], ".anx").is_dir()
+    await hub.handlers()["agent_run_close"]({"rid": opened["rid"]})
+
+
+async def test_attach_begin_for_a_resumed_session_uses_its_folder(hub, box):
+    handlers = hub.handlers()
+    opened = await handlers["agent_run_open"]({"kind": "codex", "prompt": "hi"})
+    events = await read_until(handlers, opened["rid"], turns_ended(1))
+    session_id = next(e["session_id"] for e in events if e.get("session_id"))
+    await handlers["agent_run_close"]({"rid": opened["rid"]})
+    stage = await handlers["agent_attach_begin"]({"kind": "codex", "resume_id": session_id})
+    assert stage["stage"] == Path(opened["chat_dir"]).name
+    assert stage["dir"] == os.path.join(opened["chat_dir"], ".anx", "attachments")
+    # a stage made before the session's own folder was known: its files move into the session's folder
+    other = await handlers["agent_attach_begin"]({"kind": "codex"})
+    assert other["stage"] != stage["stage"]
+    shot = await put_file(handlers, {"stage": other["stage"]}, "a.png", PNG)
+    again = await handlers["agent_run_open"]({"kind": "codex", "prompt": "", "resume_id": session_id,
+                                              "stage": other["stage"], "attachments": [shot["path"]]})
+    assert "error" not in again, again
+    events = await read_until(handlers, again["rid"], turns_ended(1))
+    user = next(e for e in events if e["type"] == "user")
+    assert user["attachments"][0]["path"] == os.path.join(opened["chat_dir"], ".anx", "attachments", "a.png")
+    assert not (chats(box) / other["stage"]).exists(), "the emptied stage is removed"
+    await handlers["agent_run_close"]({"rid": again["rid"]})
+
+
+async def test_gateway_runs_get_a_scratch_folder_on_the_target_device(box, tmp_path):
+    # the target device: its own AgentHub with its own run-as HOME
+    target_home = tmp_path / "target-home"
+    target_home.mkdir()
+    target_root = tmp_path / "target-root"
+    target_root.mkdir()
+    target = AgentHub(target_root, workspaces=list, device=lambda: {"id": "pc-2", "name": "Mac", "gateway": ""})
+    target._home = lambda account=None, env=None: target_home
+    gateway = FakeGateway(scratch={"pc-2": target})
+    hub = make_hub(box, gateway)
+    handlers = hub.handlers()
+    log = box["tmp"] / "argv-target.jsonl"
+    os.environ["FAKE_ARGV_LOG"] = str(log)
+    context = {"mode": "gateway", "device": "pc-2", "workdir": "/data/exp"}
+    try:
+        opened, events, argv = await open_and_argv(handlers, log, {"kind": "codex", "prompt": "hi", "context": context})
+        key = Path(opened["chat_dir"]).name
+        remote = target_home / ".agent-nexus" / "chats" / key
+        assert opened["target_scratch"] == str(remote) and remote.is_dir() and not (remote / ".anx").exists()
+        text = codex_prompt(argv)
+        assert f"笔记本 上的临时文件放到 {remote}" in text and "不要放进项目目录或主目录" in text
+        session_id = next(e["session_id"] for e in events if e.get("session_id"))
+        assert hub.meta.get("codex", session_id)["scratch_on"] == ["pc-2"]
+        listed = target.tmp.list()["items"]
+        assert [(i["key"], i["remote"]) for i in listed] == [(key, "pc-1")]
+        # resumed: the same folder on the target device
+        again, _, argv = await open_and_argv(handlers, log, {"kind": "codex", "prompt": "more", "context": context,
+                                                             "resume_id": session_id})
+        assert again["target_scratch"] == str(remote) and again["chat_dir"] == opened["chat_dir"]
+        # the target refuses to hand out or remove a folder of one of its own sessions
+        own = target.tmp.create("feedfacecafe")
+        assert (await target.handlers()["agent_scratch"]({"op": "open", "key": "feedfacecafe"}))["code"] == "key_taken"
+        assert (await target.handlers()["agent_scratch"]({"op": "remove", "key": "feedfacecafe"}))["code"] == "not_allowed"
+        assert (await target.handlers()["agent_scratch"]({"op": "open", "key": "../x"}))["code"] == "bad_request"
+        assert own.is_dir()
+        # deleting the session removes the target's folder too (best effort, through the gateway)
+        hub.meta.set("codex", session_id, alias="x")
+        await handlers["agent_session_meta"]({"kind": "codex", "id": session_id, "delete_file": True})
+        hub._drop_remote_scratch(["pc-2"], key)  # the fake leaves no transcript to delete: call it as delete does
+        for _ in range(50):
+            if not remote.exists():
+                break
+            await asyncio.sleep(0.05)
+        assert not remote.exists()
+    finally:
+        os.environ.pop("FAKE_ARGV_LOG", None)
+        hub.close()
+        target.close()
+
+
+async def test_session_lists_show_the_target_not_the_scratch_path(hub, box):
+    handlers = hub.handlers()
+    listed = (await handlers["agent_sessions"]({"kind": "codex"}))["sessions"]
+    first, second = listed[0], listed[1]
+    folder = str(hub.tmp.create("aaaaaaaaaaaa"))
+    hub.meta.set("codex", first["id"], cwd=folder)
+    hub.meta.set("codex", second["id"], cwd=str(hub.tmp.create("bbbbbbbbbbbb")),
+                 context={"device": "pc-2", "workdir": "/data/exp", "name": "Mac"})
+    by_id = {s["id"]: s for s in (await handlers["agent_sessions"]({"kind": "codex"}))["sessions"]}
+    assert by_id[first["id"]]["scratch"] and by_id[first["id"]]["where"] == hub_mod.SCRATCH_LABEL
+    assert by_id[second["id"]]["where"] == "Mac:/data/exp" and by_id[second["id"]]["scratch"]
+    assert not by_id[first["id"]].get("cwd_missing")
+    shutil.rmtree(folder)  # swept: made again at the same path when resumed, so never listed as gone
+    assert not {s["id"]: s for s in (await handlers["agent_sessions"]({"kind": "codex"}))["sessions"]}[first["id"]].get("cwd_missing")
+
+
+def test_the_codex_context_prompt_stays_small(box):
+    """Our default context prompt for a codex run (gateway mode, the longest): well under codex's own instruction
+    budget, so it never crowds out a user's AGENTS.md."""
+    hub = make_hub(box, FakeGateway())
+    try:
+        variables = {"kind": "codex", "mode": "gateway", "device": "笔记本", "device_id": "pc-1",
+                     "workdir": "/home/u/.agent-nexus/chats/0123456789ab", "tmpdir": "/home/u/.agent-nexus/chats/0123456789ab",
+                     "session": "codex-exp", "address": "codex-exp@笔记本", "gateway": "https://gw", "handle": "h" * 32,
+                     "context_device": "Mac", "context_workdir": "/data/exp", "target_device": "Mac",
+                     "target_workdir": "/data/exp", "target_scratch": "/Users/u/.agent-nexus/chats/0123456789ab",
+                     "mcp": "agent-nexus", "mcp_prefix": "", "mcp_state": "local"}
+        variables["folder_hint"] = hub_mod.folder_hint(variables, scratch=True)
+        variables["mcp_hint"] = hub_mod.mcp_hint({"state": "local", "use": "agent-nexus", "attach": "config"}, variables)
+        variables["devices_cli"] = hub_mod.devices_cli_hint(kind="codex", adapter="codex-exec", permission="full",
+                                                             runnable=True, local_state="ready")
+        text = hub.prompts.render("default", variables)["text"]
+        assert len(text.encode("utf-8")) < 6000, len(text.encode("utf-8"))
+        assert not re.search(r"\$[a-z_]+", text.replace("、$、", "")) and "/data/exp" in text and "0123456789ab" in text
+    finally:
+        hub.close()
+
+
+# ---------------------------------------------------------------------------------------------- review fixes (§8)
+
+async def test_an_upgraded_profile_never_runs_a_new_chat_in_home(hub, box):
+    """0.8.34 remembered HOME as the folder of every chat without one (prefs.workdir, the Recent list): sent again
+    as a "chosen" folder it means no folder -- the session's own folder is the cwd."""
+    handlers = hub.handlers()
+    home = str(box["home"])
+    hub.recent.add(home, kind="codex")
+    hub.recent.add(str(box["home"] / "proj"), kind="codex")
+    recent = [item["path"] for item in (await handlers["agent_dirs"]({}))["recent"]]
+    assert home not in recent and str(box["home"] / "proj") in recent
+    log = box["tmp"] / "argv-home.jsonl"
+    os.environ["FAKE_ARGV_LOG"] = str(log)
+    try:
+        for workdir in (home, home + "/"):
+            opened, _, argv = await open_and_argv(handlers, log, {"kind": "codex", "prompt": "hi", "workdir": workdir})
+            assert opened["scratch"] and argv[argv.index("-C") + 1] == opened["chat_dir"] != home
+            assert "当前目录" in codex_prompt(argv) and "草稿文件夹" in codex_prompt(argv)
+    finally:
+        os.environ.pop("FAKE_ARGV_LOG", None)
+
+
+async def test_a_stage_is_only_ever_the_folder_of_the_conversation_it_was_asked_for(hub, box):
+    """Review: session A's stage (its own folder) sent with session B or a new chat was reused, then deleted."""
+    handlers = hub.handlers()
+    first = await handlers["agent_run_open"]({"kind": "codex", "prompt": "a"})
+    events = await read_until(handlers, first["rid"], turns_ended(1))
+    a_id = next(e["session_id"] for e in events if e.get("session_id"))
+    await handlers["agent_run_close"]({"rid": first["rid"]})
+    a_dir = Path(first["chat_dir"])
+    (a_dir / "draft.md").write_text("A's work")
+    a_stage = await handlers["agent_attach_begin"]({"kind": "codex", "resume_id": a_id})
+    assert a_stage["stage"] == a_dir.name
+    shot = await put_file(handlers, {"stage": a_stage["stage"]}, "a.png", PNG)
+    # a new chat sent with A's stage: refused (the files are not this chat's), A's folder untouched
+    new = await handlers["agent_run_open"]({"kind": "codex", "prompt": "b", "stage": a_stage["stage"],
+                                            "attachments": [shot["path"]]})
+    assert new.get("code") == "bad_attachment", new
+    plain = await handlers["agent_run_open"]({"kind": "codex", "prompt": "b", "stage": a_stage["stage"]})
+    assert "error" not in plain and plain["chat_dir"] != str(a_dir), "a new chat never runs in A's folder"
+    await read_until(handlers, plain["rid"], turns_ended(1))
+    await handlers["agent_run_close"]({"rid": plain["rid"]})
+    # another session (B) sent with A's stage: refused, and A's folder is never removed
+    other = await handlers["agent_run_open"]({"kind": "codex", "prompt": "c", "resume_id": "019a6f2e-3c4d-7e8f-9a0b-1c2d3e4f5a6b",
+                                              "stage": a_stage["stage"], "attachments": [shot["path"]]})
+    assert other.get("code") == "bad_attachment", other
+    assert (a_dir / "draft.md").read_text() == "A's work" and Path(shot["path"]).exists()
+    # A itself with its stage: fine, in its own folder
+    again = await handlers["agent_run_open"]({"kind": "codex", "prompt": "", "resume_id": a_id,
+                                              "stage": a_stage["stage"], "attachments": [shot["path"]]})
+    assert "error" not in again and again["chat_dir"] == str(a_dir), again
+    await read_until(handlers, again["rid"], turns_ended(1))
+    await handlers["agent_run_close"]({"rid": again["rid"]})
+    assert (a_dir / "draft.md").exists() and Path(shot["path"]).exists()
+    # a fresh stage whose files moved to the session's folder is removed -- unless a session claims it
+    fresh = await handlers["agent_attach_begin"]({"kind": "codex"})
+    hub.tmp.update(fresh["stage"], session="someone-else")
+    pic = await put_file(handlers, {"stage": fresh["stage"]}, "b.png", PNG)
+    moved = await handlers["agent_run_open"]({"kind": "codex", "prompt": "", "resume_id": a_id,
+                                              "stage": fresh["stage"], "attachments": [pic["path"]]})
+    assert "error" not in moved, moved
+    await read_until(handlers, moved["rid"], turns_ended(1))
+    await handlers["agent_run_close"]({"rid": moved["rid"]})
+    assert (chats(box) / fresh["stage"]).is_dir(), "claimed by a session: never removed"
+
+
+async def test_the_sweep_keeps_folders_of_sessions_that_still_exist(hub, box):
+    handlers = hub.handlers()
+    opened = await handlers["agent_run_open"]({"kind": "codex", "prompt": "hi"})
+    events = await read_until(handlers, opened["rid"], turns_ended(1))
+    session_id = next(e["session_id"] for e in events if e.get("session_id"))
+    await handlers["agent_run_close"]({"rid": opened["rid"]})
+    orphan = hub.tmp.create("0badc0ffee00", kind="codex", session="gone-session")
+    later = time.time() + 30 * 86400
+    result = hub.tmp.sweep(now=later)
+    assert Path(opened["chat_dir"]).is_dir(), "the session is still listed: its workspace stays"
+    assert not orphan.exists() and result["rids"] == ["0badc0ffee00"]
+    hub.meta.forget("codex", session_id)  # deleted (or forgotten): the usual rules again
+    hub.tmp.sweep(now=later)
+    assert not Path(opened["chat_dir"]).exists()
+
+
+async def test_legacy_per_run_folders_stay_readable_until_swept(hub, box):
+    legacy = box["root"] / ".anx" / "agents" / "tmp" / "r1" / "attachments"
+    legacy.mkdir(parents=True)
+    (legacy / "a.txt").write_text("old attachment")
+    stat = (await hub.handlers()["agent_file_stat"]({"paths": [str(legacy / "a.txt")]}))["files"][0]
+    assert stat["exists"] and "error" not in stat, stat
+    assert hub.files._refused(box["root"] / ".anx" / "keys") is True, "the rest of the state stays refused"
+    shutil.rmtree(box["root"] / ".anx" / "agents" / "tmp")
+    assert hub.files._refused(legacy / "a.txt") is True, "swept: back to Agent Nexus' own state"
+
+
+async def test_codex_may_write_the_session_folder_besides_a_chosen_project(hub, box):
+    handlers = hub.handlers()
+    (box["home"] / ".codex").mkdir(exist_ok=True)
+    (box["home"] / ".codex" / "config.toml").write_text('[sandbox_workspace_write]\nwritable_roots = ["/opt/mine"]\n')
+    log = box["tmp"] / "argv-roots.jsonl"
+    os.environ["FAKE_ARGV_LOG"] = str(log)
+    work = str(box["home"] / "proj")
+    try:
+        for permission in ("ask", "edits"):
+            opened, _, argv = await open_and_argv(handlers, log, {"kind": "codex", "prompt": "hi", "workdir": work,
+                                                                  "permission": permission})
+            flag = next(a for a in argv if a.startswith("sandbox_workspace_write.writable_roots="))
+            assert flag == "sandbox_workspace_write.writable_roots=[" + ", ".join(
+                json.dumps(r) for r in (opened["chat_dir"], "/opt/mine")) + "]", flag
+            assert argv[argv.index(flag) - 1] == "-c" and argv.index(flag) < argv.index("--sandbox")
+        readonly, _, argv = await open_and_argv(handlers, log, {"kind": "codex", "prompt": "hi", "workdir": work,
+                                                                "permission": "readonly"})
+        assert not any(a.startswith("sandbox_workspace_write.") for a in argv)
+        scratch, _, argv = await open_and_argv(handlers, log, {"kind": "codex", "prompt": "hi"})
+        assert not any(a.startswith("sandbox_workspace_write.") for a in argv), "its cwd is the session folder already"
+    finally:
+        os.environ.pop("FAKE_ARGV_LOG", None)
+
+
+def test_gateway_folder_hint_names_the_real_cwd_of_a_session_kept_in_its_old_folder():
+    v = {"mode": "gateway", "device": "笔记本", "workdir": "/home/u", "tmpdir": "/home/u/.agent-nexus/chats/k1",
+         "context_device": "Mac", "context_workdir": "/data/exp"}
+    kept = hub_mod.folder_hint(v, scratch=False)
+    assert "当前目录是 /home/u" in kept and "本会话的文件夹 /home/u/.agent-nexus/chats/k1" in kept
+    assert "当前目录 /home/u/.agent-nexus/chats/k1 是" not in kept and "Mac 上的 /data/exp" in kept
+    moved = hub_mod.folder_hint({**v, "workdir": v["tmpdir"]}, scratch=True)
+    assert "当前目录 /home/u/.agent-nexus/chats/k1 是本会话在 笔记本 上的草稿文件夹" in moved

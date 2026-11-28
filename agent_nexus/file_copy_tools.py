@@ -23,6 +23,27 @@ COPY_CANCEL = ToolAnnotations(read_only_hint=False, destructive_hint=False, open
 FILE_COPY_TOOL_NAMES = ("file_copy", "file_copy_status", "file_copy_cancel", "file_copy_list")
 
 
+def with_wait_url(gateway: "Gateway", result: dict) -> dict:
+    """A running job's result also carries a wait URL (wait_urls.py): ``curl -sN <url>``.
+    A finished one starts the expiry of the URLs handed out for it ('unknown' is usually a
+    device that is reconnecting: those URLs live on, at most IDLE_MAX_S after their last use)."""
+    from .file_copy import TERMINAL
+    from .wait_urls import wait_hint
+    job_id = result.get("job_id") if isinstance(result, dict) else None
+    if not isinstance(job_id, str):
+        return result
+    agent_id = job_id.split(":", 1)[0]
+    if result.get("state") in TERMINAL:
+        gateway.wait_urls.ended("copy", agent_id, job_id=job_id)
+        return result
+    if result.get("state") == "unknown":
+        return result
+    url = gateway.wait_url("copy", agent_id=agent_id, job_id=job_id)
+    if url:
+        result = {**result, "wait_url": url, "wait_hint": wait_hint(url, windows=gateway.caller_windows())}
+    return result
+
+
 def register(server: "FastMCP", gateway: "Gateway") -> None:
     service = gateway.file_copy
 
@@ -30,33 +51,24 @@ def register(server: "FastMCP", gateway: "Gateway") -> None:
     async def file_copy(src_device: str, src_path: str, dst_device: str, dst_path: str, overwrite: bool = False,
                         route: Literal["auto", "p2p"] = "auto", concurrency: int | None = None,
                         workspace_id: str | None = None) -> dict:
-        """Copy, transfer or sync a file or a whole folder (recursively) from one device to another (or within
-        one device); binary and multi-GB data, and folders of many thousands of files, are fine. Devices accept a
-        display name or id. Paths are absolute in each device's own OS syntax (~ = that device's home). dst_path
-        is what the source becomes; end it with a separator to copy into that folder. Runs as a background job
-        and returns job_id at once: poll file_copy_status(job_id, wait_ms=30000) until state is completed,
-        completed_with_errors, failed, cancelled or interrupted. If it ends interrupted or failed (e.g. a device
-        went offline), or status says unknown, call file_copy again with the same arguments: finished files are
-        skipped and partial ones resume. Repeating a copy is also how to sync later changes one way (new and
-        changed files; nothing is ever deleted at the destination). Data goes directly between the devices when
-        possible (P2P or a relay device), otherwise through the gateway (slow); route="p2p" fails instead of
-        using the gateway. Every file is checked with sha256. overwrite=false never replaces a different
-        existing file (it reports an error for it); overwrite=true replaces it, keeping its permissions.
-        Symlinks inside the folder are not followed or copied. concurrency: files in parallel (1-8, default 4)."""
+        """Copy a file or folder (recursively, any size) between devices or within one, as a background
+        job; returns job_id: poll file_copy_status(job_id, wait_ms=30000). Paths are absolute on each device
+        (~ = its home); a dst_path ending in a separator copies into that folder. Calling it again with the
+        same arguments resumes or syncs (nothing is deleted). Details: docs/design.md §18."""
         await gateway._touch(workspace_id)
-        return await service.start(src_device, src_path, dst_device, dst_path, overwrite=overwrite, route=route,
-                                   concurrency=concurrency)
+        return with_wait_url(gateway, await service.start(src_device, src_path, dst_device, dst_path, overwrite=overwrite,
+                                                 route=route, concurrency=concurrency))
 
     @server.tool(title="Check a file copy", annotations=COPY_READ_ONLY)
     async def file_copy_status(job_id: str, wait_ms: int = 0, workspace_id: str | None = None) -> dict:
-        """Progress and result of a file_copy job: state (scanning, copying, finishing; then completed,
-        completed_with_errors, failed, cancelled or interrupted; unknown when the device running it cannot be
-        reached right now), files {total, done, skipped, failed, in_progress}, bytes {total, done}, rate_bps,
-        eta_s, current files, routes used, verified (sha256 / size), errors, message. wait_ms (up to 50000) waits
-        until the job ends or wait_ms passes before answering. After interrupted, failed or unknown, calling
-        file_copy again with the same arguments resumes the copy."""
+        """Progress of a file_copy job (state, files, bytes, errors); wait_ms (max 50000 unless this client
+        allows longer waits) waits for it to end; a running job also returns wait_hint (run it in your shell to wait).
+        After interrupted, failed or unknown: run the same file_copy again to resume."""
         await gateway._touch(workspace_id)
-        return await service.status(job_id, wait_ms)
+        from .gateway import progress_heartbeat
+        async with progress_heartbeat("file_copy_status"):
+            cap_ms = int(gateway.client_wait_max_s() * 1000) if gateway.client_wait_max_s() > 50 else None
+            return with_wait_url(gateway, await service.status(job_id, wait_ms, cap_ms=cap_ms))
 
     @server.tool(title="Cancel a file copy", annotations=COPY_CANCEL)
     async def file_copy_cancel(job_id: str, workspace_id: str | None = None) -> dict:

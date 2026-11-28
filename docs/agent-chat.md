@@ -95,13 +95,27 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 
 `agent_nexus/agents/runner.py`。一个 run = 一个会话窗口，在运行设备上：
 
-- `agent_run_open {kind, workdir, resume_id?, prompt, permission, preset?, fragments?, context?, model?}` → `{rid, session_id?, model}`
-- `agent_run_send {rid, prompt, model?}`：发下一轮（claude-stream 写入 stdin；codex-exec 启动 `exec resume`）；`model` 与当前不同时从这一轮起换模型（§16.7）
+- `agent_run_open {kind, workdir, resume_id?, prompt, permission, preset?, fragments?, context?, model?, attachments?, stage?}` → `{rid, session_id?, model, moved_from?}`
+  （`attachments` / `stage` 见 §18；`workdir` 和会话记录的目录不同时是“换目录续接”，见 §19，成功时带 `moved_from` = 原目录）
+- `agent_run_send {rid, prompt, model?, attachments?, stage?}`：发下一轮（claude-stream 写入 stdin；codex-exec 启动 `exec resume`）；`model` 与当前不同时从这一轮起换模型（§16.7）；
+  有附件时 `prompt` 可以为空
 - `agent_run_read {rid, cursor, wait≤20}` → `{events, cursor, state}`（长轮询，与 `term_read` 一样有上限，不取消进行中的调用）
 - `agent_run_answer {rid, approval_id, allow, remember?}`：回应审批
 - `agent_run_stop {rid}`：中断当前轮；`agent_run_close {rid}`；`agent_run_list {}`：在跑的 run
 
 进程一律以执行账户启动（`accounts.effective(root, "terminal")` 的 `popen_args` / env），工作目录必须存在且在允许范围内（§7）。
+
+**运行环境里的 `anx`**（`agents/anx_shim.py`，`Runs._env(..., path_first)`）：安装包从不把 `anx` 放进 PATH（Windows、macOS 直接用运行时
+venv 的 python 启动核心，deb 只装 `/usr/bin/agent-nexus`），而 venv 自己的 bin 目录也不能放进去（里面的 `python` 和依赖脚本会盖住用户的
+工具）。所以 hub 在会话文件夹的内部目录（`~/.agent-nexus/chats/<key>/.anx/`，§8）里建一个只有 `anx` 的 `.bin`，放在 PATH 最前面（PATH 的键名不分大小写，Windows 上是 `Path`）：
+POSIX 是一个 `#!/bin/sh` 脚本，`exec <这个客户端的 python> -P -m agent_nexus.cli --root <root> "$@"`；Windows 复制 venv 的 `anx.exe`
+（uv 的启动器，内含 python 的绝对路径，PowerShell / cmd 都能找到，也不经 cmd.exe 二次解析 `& | ^ %`），没有可用的启动器时改写
+`anx.cmd`；两种情况旁边都有一个无扩展名的 sh 脚本 `anx`，给 Git Bash（Windows 上 Claude Code 的 shell）用（与 npm 的做法相同：bash 优先
+运行它，PowerShell / cmd 按 PATHEXT 不会选它）。它先 `export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'` 再启动 `anx.exe`：否则 MSYS
+会把传给原生程序的 `/srv/app`、`/var/log` 这类参数改写成 `C:/Program Files/Git/srv/app`，在 Linux 设备上运行错误的命令。只对 anx
+关掉路径转换，不改整个 run 的环境（Claude 的其他命令仍按 Git Bash 的习惯转换）。会话文件夹在交给执行账户之后写入，账户可读可执行；Android 不写（应用数据不能执行，也没有 CLI Agent）。
+同时设置 `ANX_CONSOLE_URL=http://127.0.0.1:<控制台端口>`：`anx devices / exec / wait / kill / cp` 只连这个地址（本机 MCP 的 `/mcp`
+和 `/mcp/self`），不读根目录、不需要凭据；`ANX_ROOT` 照旧被去掉（所以脚本带 `--root`）。API 模型（§16.4）不写这些。
 事件缓冲每个 run 最多 2000 条 / 4 MB，超出丢最旧的并记录 `dropped`。run 空闲 30 分钟自动关闭进程（会话文件仍在，可续接）。
 
 **权限模式**（每个 CLI 映射到自己的参数）：
@@ -145,18 +159,40 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 ```
 
 - 内置片段可编辑，可“还原”；可新增、排序、启用/停用、按 CLI 和模式限定。
-- 变量：`$device $device_id $os $workdir $tmpdir $session $address $agent $date $time $owner $gateway $handle $context_device $context_workdir`，
-  未知变量原样保留并在预览里标黄；`$$` 输出 `$`。
+- 变量：`$device $device_id $os $workdir $tmpdir $session $address $agent $date $time $owner $gateway $handle $context_device $context_workdir`
+  `$target_device $target_workdir $target_scratch $folder_hint $mcp $mcp_prefix $mcp_state $mcp_hint $devices_cli`，
+  未知变量原样保留并在预览里标黄；`$$` 输出 `$`（变量的值不会再被展开）。
 - `prompt_preview {preset, context}` 返回 `{text, segments:[{id,title,chars}], unknown_vars}`。
 - 传给 CLI：Claude `--append-system-prompt <text>`；Codex `-c developer_instructions=<text>`；dsh / 其他：作为首条消息前缀。
 
-内置片段（中文）：身份与环境、工作目录与临时目录、与用户沟通（ask_user / mail）、团队协作（mail_who / @all）、
+内置片段（中文）：身份与环境、工作目录与会话文件夹（`$folder_hint`，两种模式都有，见 §8）、与用户沟通（ask_user / mail）、团队协作（mail_who / @all）、
+Agent Nexus MCP 与工作区（`$mcp_hint`）、用命令行操作其他设备（`$devices_cli`）、
 网关工作方式（仅 gateway 模式，含 use_device + $handle）、项目说明（提示读取 AGENTS.md / CLAUDE.md）。
+
+**用命令行操作其他设备**（`devices_cli`，紧跟 `nexus_mcp`，默认和精简预设都开着）：`$devices_cli` 由 hub 填（`hub.devices_cli_hint`），
+一段约 350 字的说明：`anx devices`、`anx exec <设备> [--shell S] [--cwd 目录] [--timeout 秒] -- <命令>`（输出和退出码原样返回，长任务
+`--detach` 后 `anx wait` / `anx kill`）、`anx cp <设备>:<路径> <设备>:<路径>`，以及引号提示：命令里有引号、`$`、反斜杠或通配符时用
+`--stdin` 传原文，否则本地 shell 会先展开一遍。例子按 CLI 实际用的 shell 选：bash 的 `<<'EOF'`（也包括 Windows 上的 Claude Code，
+它用 Git Bash）；Windows 上的其他 CLI（Codex、Gemini、dsh 用 PowerShell）给多行 here-string，并先设
+`$OutputEncoding=[Text.UTF8Encoding]::new()`——Windows PowerShell 5.1 经管道传给原生程序时按 ASCII 编码，中文会悄悄变成 `?`。
+这些命令只在这里出现，网关 MCP 的说明和工具描述里没有。以下情况为空（片段被跳过，不占 token）：API 模型；没写成 `anx`（Android）；
+本机 MCP 关闭、对外监听、未加入网关、已吊销、凭据被拒、网关过旧或网关主人关闭了设备接入（这些状态下 `anx exec <其他设备>` 一直
+失败，不值得每次付这段 token；锁定和离线可能在 run 中途恢复，照常提示）；只读模式；Codex 不是“完全访问”（`workspace-write` / `read-only` 沙箱不允许连回环地址）。
+Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文字里没有 `%`、`!` 和换行（批处理启动的 CLI 会拒绝这些参数）。
+存过的 prompts.json 会自动补上这个内置片段（`normalize` 放回原位）。
 
 ## 7. 工作目录
 
 - `agent_dirs {path?, drives?}`：列出 `path` 下的子目录（只列目录），根是执行账户的 HOME、设备已登记的工作区，Windows 上还有各磁盘的根
   （`C:\`、`D:\`…，默认就有，旧控制台不用另外要；`drives: false` 去掉）；不允许 `..` 越界。
+- **没选目录**（或经网关操作其他设备）时 CLI 在本会话自己的文件夹 `~/.agent-nexus/chats/<key>/` 里运行（§8），**不再**默认执行账户的 HOME；
+  控制台也不再把 HOME 当默认目录，没选目录可以直接发送（“目录”标签显示“选择目录”，提示“在本会话自己的文件夹里工作”）。
+  **HOME 本身不再算项目目录**：旧版本把 HOME 记成默认目录（控制台的 `prefs.workdir`、「最近使用」、旧会话的 cwd），升级后控制台照样会发过来；
+  `agent_run_open` 收到的目录就是执行账户的 HOME 时一律当作“没选目录”（`sessions.same_dir`），`agent_dirs` 的「最近使用」也去掉 HOME，
+  控制台的 `isHome` 在恢复偏好、`recentDirs()`、打开会话和接上 run 时同样把 HOME 当空。只有 CLI 绑定在原目录、换不了目录的旧会话
+  （`relocate_unsupported`，如 ACP 类）续接时还留在 HOME，它的内部文件和草稿仍放会话文件夹；这种运行也不进「最近使用」。
+  会话文件夹本身永远放行（`_workdir_ok` 的第一条放行规则：正好是 `~/.agent-nexus/chats/<key>`、不是链接）；`~/.agent-nexus`、`chats`
+  本身和任何会话的 `.anx/`（及其下面）永远拒绝；会话文件夹下模型自己建的子目录按普通规则（在 HOME 下面）处理。
 - **能在哪里运行**（`AgentHub._workdir_ok`，`agent_run_open` 在找网关要 handle 之前检查）：上面这些根之下；或者**正好是**这台设备的 CLI
   已经用过的目录——续接的会话自己记录的 cwd、这个 CLI 已发现会话的 cwd、「最近使用」里的目录（只有成功打开过才会进去）。
   只认这个目录本身，不含它的子目录（子目录先把上级登记为工作区）。真机：Codex 在 `D:\CPN\BMC5-workspace` 里建的会话原来连续接都被拒绝。
@@ -165,8 +201,8 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
   谁就能伪造）：文件系统或磁盘的根（`/`、`C:\`、`D:\`；磁盘根只是浏览的起点，选它下面的项目目录）、系统目录（POSIX 的 `/etc`、`/usr`、
   `/bin` 等及其子目录，`/home`、`/var`、`/tmp` 等本身；Windows 的 `%SystemRoot%`、Program Files、ProgramData 及其子目录）、
   Agent Nexus 的根目录本身和包含它的目录（如 `%LOCALAPPDATA%`；非完全信任的运行在那里能改 `agent-nexus.json` 给自己放开完全信任），
-  HOME 的上级目录。例外：执行账户的 HOME 本身仍可用（它是默认工作目录，而默认的根就在 HOME 下面；这是已知的残余风险，
-  要彻底关掉得把根移出 HOME 或给 CLI 加路径级的拒绝规则）。
+  HOME 的上级目录。例外：执行账户的 HOME 本身不被 `cwd_refused` 拒绝（默认的根就在 HOME 下面；这是已知的残余风险，
+  要彻底关掉得把根移出 HOME 或给 CLI 加路径级的拒绝规则），但它不再是新对话的工作目录（见上一条）。
   根目录（磁盘枚举、realpath）在线程里算（`asyncio.to_thread`），磁盘列表缓存 10 秒，网络映射盘（`DRIVE_REMOTE`）和没有根目录的盘
   （`GetDriveTypeW`）直接跳过：断开的 SMB 映射上 `isdir` 会卡几秒，不能卡住事件循环。
   工作目录是 CLI 自己的沙箱和项目边界（Codex 沙箱、Claude 的项目、API 模型的文件工具），不是授权边界（同一凭据本来就能用终端和文件）。
@@ -176,11 +212,68 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 - 最近使用的目录存在 `<root>/.anx/agents/recent.json`，每个 CLI 也会从发现的会话里得到常用 cwd。
 - UI：目录选择器 = 最近使用 + 已登记工作区 + 浏览（起点里磁盘用硬盘图标；说明文字只在设备给出磁盘时写“和各磁盘里的目录”）。
 
-## 8. 临时目录
+## 8. 会话文件夹（原“临时目录”）
 
-- 每个 run 一个 `$tmpdir` = `<root>/.anx/agents/tmp/<rid>`，以执行账户创建（Unix 下 chown）。
-- `agent_tmp_list` → `[{rid,path,size,files,updated_at,session,kind,active}]`；`agent_tmp_clean {rid?|older_than_days?}`。
-- 自动清理：run 关闭 7 天后删除；总量超过 2 GB 时从最旧删起；同时清理 `.anx/wake/*.log` 超过 14 天的。
+`agents/tmpdirs.py`（`TmpDirs`）。
+
+- **每个会话一个文件夹**：执行账户 HOME 下的 `~/.agent-nexus/chats/<key>/`（`.agent-nexus` 是完整名字，不是 `.anx`——`.anx` 是受保护的
+  内部状态目录名）。`<key>` 在会话第一次打开时生成（12 位十六进制；新对话先上传附件时由 `agent_attach_begin` 生成），这时 CLI 还没有自己的
+  会话 ID；CLI 报出会话 ID 后写进 sessions.json 的 `chat` 字段（只写一次），之后每次运行、续接都用同一个文件夹——Claude Code 按工作目录
+  存会话记录，续接必须回到同一路径。找不到 `chat` 时再看索引里记着这个会话的文件夹，都没有才新建。
+- `<key>/` 本身是会话的**草稿文件夹**（`$tmpdir`）：没选项目目录、或项目在另一台设备上（经网关）时它就是 CLI 的工作目录；
+  选了本机项目目录时 CLI 在项目目录里运行，草稿和中间文件放这里。
+- `<key>/.anx/` 放**我们的内部文件**：私有 `anx`（`.bin/`，§5）、Claude 审批用的 `--mcp-config`（`anx-mcp.json`、`anx_approve_mcp.py`）、
+  附件（`attachments/`，§18）。项目目录里从不写我们的文件。提示词告诉模型不要动 `.anx/`。
+- 片段“工作目录与会话文件夹”（`$folder_hint`，`hub.folder_hint`，两种模式都启用）按情况写：
+  选了项目目录——“工作目录是 X……草稿放到本会话的文件夹 F……”；没选——“这次没有选项目目录。当前目录 F 是本会话的草稿文件夹……”；
+  经网关——“当前目录 F 是本会话在 <运行设备> 上的草稿文件夹，不是项目（项目是 <目标设备> 上的 <目录>，见下文）……”，
+  目标设备给了自己的会话文件夹时再加一句“<目标设备> 上的临时文件放到 <路径>，不要放进项目目录或主目录。”
+  经网关但 CLI 留在旧会话原来的目录（上面的 `relocate_unsupported` 情况，cwd 不是会话文件夹）时改写成
+  “当前目录是 <原目录>，不是项目（……）。在 <运行设备> 上的草稿和中间文件放到本会话的文件夹 F，不要写进当前目录……”，不把 F 说成当前目录。
+- **Codex 的沙箱**：选了本机项目目录时 CLI 的 cwd 是项目、草稿文件夹在别处，而 `--sandbox workspace-write`（ask、edits）只让 Codex 写 cwd
+  和系统临时目录。所以这时每次 `codex exec`（新对话和 `resume` 都一样）在 `exec` 后加
+  `-c sandbox_workspace_write.writable_roots=["<会话文件夹>", <config.toml 里用户自己配的 writable_roots>…]`（`-c` 会替换整张表，所以带上用户的；
+  只在这次的命令行上，从不写 config.toml）。readonly、full 和 cwd 本来就是会话文件夹时不加。Claude 用 `--add-dir=<会话文件夹>`。
+- **建在执行账户名下**：root 服务其他账户时从 HOME 起用 `O_NOFOLLOW` 的目录描述符一级级建（`tmpdirs.make_dirs`），新建的交给执行账户，
+  已有的必须属于执行账户（或 root），HOME 里埋的链接不会让 root 在别处建目录。Windows 的会话账户照旧授予修改权限。
+- **往保留下来的会话文件夹里写文件**：`.anx/` 属于执行账户、跨运行保留，CLI（或注入的提示词）能在里面预先放链接。所以审批配置
+  （`Runs._approval_files`：`anx-mcp.json`、`anx_approve_mcp.py`）和私有 `anx`（`anx_shim.write`：`.bin/`、`.bin/anx`）在 POSIX 上都经
+  `tmpdirs.open_dir`（从 HOME 起 `O_NOFOLLOW` 一级级打开 `.agent-nexus`、`chats`、`<key>`、`.anx`、`.bin`）和 `tmpdirs.write_at`
+  （先相对目录描述符 unlink 同名的东西，再 `O_CREAT | O_EXCL | O_NOFOLLOW` 新建，`fchmod` / `fchown` 作用在打开的描述符上，从不按路径
+  chmod / chown）。把 `anx-mcp.json` 换成指向 `/etc/passwd` 的链接、把 `.bin` 换成指向别的目录的链接，都不会让 root 改写或 chmod 它们。
+- **列出和删除也走描述符**（POSIX，`shutil.rmtree.avoids_symlink_attacks` 为真时）：`list()` / `_remove()` 先以 `O_NOFOLLOW` 打开
+  HOME → `.agent-nexus` → `chats`，整轮只用这一个描述符：`os.scandir(fd)`、`tmpdirs.measure_at`（逐级 `O_NOFOLLOW`，链接只计数不跟随）、
+  `tmpdirs.remove_at`（`shutil.rmtree(key, dir_fd=chats_fd)`；遇到只读目录时经描述符改回 0700 再删一次）。删到一半执行账户把 `chats`
+  改名、换成指向 `/etc` 的链接，后面的 key 仍在原来的 `chats` 里删，不会删到 `/etc/ssh`。Windows 照旧按路径，先确认两级都不是链接。
+- 索引在 Agent Nexus 自己的状态里：`<root>/.anx/agents/chats.json`（`{key: {created_at, closed_at, kind, session, remote?}}`）。
+- `agent_tmp_list` → `{items: [{key, rid(=key，给旧控制台), path, size, files, updated_at, session, kind, remote, active}], total, path}`；
+  `agent_tmp_clean {key | rid | older_than_days}`。活跃的 run 用着的文件夹（hub 的 rid → key 表）永远不清理。
+- 自动清理（每 6 小时，启动时先跑一次）：
+  - **会话还在的文件夹不清**（`TmpDirs.alive` → `AgentHub._folder_alive`：索引记着它的会话，而 sessions.json 里这个会话的条目还在、
+    `chat` 指向它）。没选项目目录时它就是会话的工作区（草稿、下载、中间文件），用户隔一周回来续接也还在；只随会话一起删除。
+    这类文件夹也不算进 2 GB 总量。（这是按“删除会话时一起删除”定的；如果更想要按时间清理，再改回来。）
+  - 其余的（会话已删除或不认识、新对话暂存了附件却没发出去、其他设备经网关要的草稿文件夹 `remote`）：最后一次运行结束后闲置 7 天的删除；
+    总量超过 2 GB 时从最旧删起。被清掉的会话还能续接：在同一路径重新建文件夹，会话列表也不会把它标成“目录已不存在”。
+  - `.anx/wake/*.log` 超过 14 天的。
+  - 旧版本（0.8.34 及以前）的每 run 临时目录 `<root>/.anx/agents/tmp/<rid>/`：沿用当时的规则，`tmp.json` 里的 `closed_at`（或目录里最新的
+    写入）超过 7 天才删，删光后连 `tmp`、`tmp.json` 一起删；升级后第一次启动不会一下全清。删除之前它们仍在 `agent_file_stat` /
+    `agent_file_read` 的放行范围里（`FileView.allowed_dirs`），旧会话记录里的附件还能预览。
+- **删除会话时一起删掉它的文件夹**（`TmpDirs.clean_session`，sessions.json 的 `chat` 加上索引里记着这个会话的），以及其他设备为它建的
+  会话文件夹（下面的 `scratch_on`，经网关尽力删除）。
+- **会话列表显示目标，不显示草稿路径**：cwd 是会话文件夹的会话带 `scratch: true`；经网关的会话带 `where: "<设备名>:<目录>"`（如
+  `Mac:/data/exp`，sessions.json 的 `context.name` 记着设备的显示名），没有项目目录的带 `where: "会话文件夹"`；`agent_run_list` 同样。
+  控制台打开这样的会话时不把会话文件夹当作“目录”，“最近使用”也不收它。
+
+### 8.1 经网关：目标设备上的会话文件夹
+- 经网关模式下，运行设备在拿到 handle 之后调网关 `hub_call agent_scratch {device_id: 目标, key, op: "open"}`，网关转给目标设备的
+  `agent_scratch`（agents/1 的 op）：目标设备在**它自己**执行账户的 HOME 里建（或复用）`~/.agent-nexus/chats/<key>/`（不建 `.anx`，索引记
+  `remote: <请求的设备>`），把绝对路径报回来，写进提示词（`$target_scratch`）和 run 的 context；会话 ID 有了之后目标设备 ID 记进 sessions.json 的
+  `scratch_on`。同一会话的 key 不变，所以之后的运行和续接都复用同一个文件夹（目标设备不知道会话还在不在，仍按 7 天清理，从最后一次 open
+  算起；下次 open 时重新建）。
+- 删除会话时对 `scratch_on` 里的每台设备调 `agent_scratch {op: "remove"}`（后台、尽力）。目标设备只删 `remote` 标记的文件夹，
+  拒绝交出或删除它自己会话的文件夹（`key_taken` / `not_allowed`）。
+- 旧网关（没有这个 op）、旧设备（没有 agents/1 或没有这个 op）、25 秒内没回应（运行设备不取消这次调用，只是不再等）：跳过，不提示，提示词里不写这一句。网关转发时不取消
+  设备调用（取消会让整条设备连接退役，同 `agents_bridge.settle`），20 秒没回答就当作不支持。
 
 ## 9. 传输
 
@@ -189,6 +282,8 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
   只允许白名单里的 op，原样 `peer.call`。长轮询 `run_read` 的 wait ≤ 20 s。
 - 本机控制台：`/api/agents/local/{op}` 直接调进程内 AgentHub；`/api/agents/remote/{device_id}/{op}` 经网关中转（设备凭据，`lock.require_unlocked()`）。
 - 网关 op `agent_handle {device_id, workdir, kind, name}`：签发 workspace handle 并绑定邮箱地址（复用 `gateway.select` 的逻辑），供 run 注入。
+- 网关 op `agent_scratch {device_id, key, op: open|remove}`：转给目标设备的 `agent_scratch`，建或删它那边的会话文件夹（§8.1）；
+  设备锁定时拒绝，目标设备太旧时回 `{"supported": false}`。
 - 网关 op `agent_release {workspace_id}`：run 关闭（或打开失败）时由 AgentHub 调用，结束这个 handle，地址没有别的活跃 handle 时标记为已结束；
   下一个在同一目录开的对话因此拿回 `claude-proj`，而不是一路漂到 `-2`、`-3`……只接受 `agent_handle` 签发的 handle，且只能由申请它的设备、它指向的设备或 owner 释放。
   AgentHub 在找网关要 handle 之前先做本地检查（目录在允许范围内（§7）、CLI 已安装、会话 ID 和模型名合法），失败的打开不占用地址。
@@ -241,7 +336,7 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
   - 运行设备的 CLI 什么连接器都接不上时仍可选，目录菜单里没有提示；只有对话区上方的状态行和输入框上方写
     “Agent Nexus MCP：<原因>” / “{CLI} 无法使用 Agent Nexus MCP：<原因>”，修法在本机控制台 → 设置 → 本机 MCP（旧设备没有
     `nexus_mcp` 时仍按 `gateway_mcp: false` 提示添加网关 MCP）。目标设备离线、网关不可达时不能发送，提示里给“改用 X 上的目录”。
-  - 经网关时 `agent_run_open.workdir` 是运行设备上的起点：续接会话时用会话自己的 cwd（Claude 按目录存会话），新对话留空（主目录）；
+  - 经网关时 `agent_run_open.workdir` 是运行设备上的起点：续接会话时用会话自己的 cwd（Claude 按目录存会话），新对话留空（会话文件夹）；
     这个起点不进“最近使用”。打开会话时 `S.workdir` 总是取会话的 cwd（不论模式），
     所以改回 direct 后续接仍在会话自己的目录里，不会带上前一个对话的目录。会话仍按运行设备列出，副标题写「⇄ Y · D」；会话元数据记下 `context {device, workdir}`
     （`agent_sessions` 返回 `context: {mode: "gateway", …}`，`agent_run_list` 的 run 也带 `context`），重新打开 / 接上 run 时恢复。
@@ -319,14 +414,18 @@ def variables(context: dict) -> dict
 
 # workdirs.py / tmpdirs.py
 def list_dirs(path, roots) -> dict; class Recent
-class TmpDirs:  # create(rid, account) -> Path; list(); clean(rid=None, older_than_days=None); sweep()
+class TmpDirs:  # 会话文件夹 ~/.agent-nexus/chats/<key>：create(key, account, internal=True) -> Path; internal(key);
+                #  key_of(path); key_for(session); list(); clean(rid=None, older_than_days=None);
+                #  clean_session(session, kind, keys); remove(key); sweep()
 
 # hub.py
 class AgentHub:  # 组合以上；handlers() -> {"agent_info": …, "agent_install": …, "agent_install_job": …,
                  #  "agent_sessions": …, "agent_session_read": …, "agent_session_meta": …,
                  #  "agent_run_open"/"send"/"read"/"answer"/"stop"/"close"/"list",
                  #  "agent_dirs", "agent_prompts", "agent_prompt_save", "agent_prompt_preview",
-                 #  "agent_tmp_list", "agent_tmp_clean"}
+                 #  "agent_tmp_list", "agent_tmp_clean", "agent_models",
+                 #  "agent_file_stat", "agent_file_read",   # 见 §17（fileview.py）
+                 #  "agent_attach_begin", "agent_attach_put", "agent_attach_drop"}   # 见 §18（attachments.py）
 FEATURE = "agents/1"
 ```
 
@@ -417,7 +516,7 @@ FEATURE = "agents/1"
 ACP `mcpServers` 的 http 项、自定义 CLI 的 `{mcp_url}`）；检测结果是“无法确定”（unknown）时什么都不接，提示词只写“如果你有 Agent Nexus
 的工具，只用其中一个连接器”。免审批的工具按权限模式给出明确清单（只读：只读工具；逐项审批：再加 mail_send + ask_user；自动改文件：
 经网关时再加 file_write / edit_file / patch_file；完全：全部），exec_command 等在完全之外从不免审批：Codex 用 `enabled_tools` 只留下清单里的
-工具再加审批覆盖，Claude 用 `--allowedTools` 列出清单。`agent_info` 的 `nexus_mcp` 报告每个 CLI
+工具再加审批覆盖，Claude 用 `--allowedTools` 列出清单。只读清单里有 `exec_wait`（只等待、读取已经批准过的命令）。0.8.35 起网关默认不直接列出少用的工具（design.md §20.1）：`curr_time`、`device_info` 等按名字调用仍免审批，经 `tooluse` 调用时和其它 `tooluse` 一样要审批。`agent_info` 的 `nexus_mcp` 报告每个 CLI
 用哪个连接器（`gateway_mcp` 保留一版，只有什么都接不上时为 false）；“没有配置连接器”的提示已删除。
 
 **Codex 的 ChatGPT 账户连接器**（真机，codex-cli 0.164.0）：账户里的连接器是 `codex_apps` 下的 app（工具名 `<app>.<tool>`），`codex exec`
@@ -435,6 +534,8 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 **0.8.34 起（主人的决定）**：既然账户连接器在 `codex exec` 里批准不了、工具列表又是快照，Codex 只有账户连接器（`gateway_account`，或
 `both` 且另一个不是配置项）时，客户端照样把专用配置项永久写进 `~/.codex/config.toml`，并且无需审批：
 `[mcp_servers.agent-nexus]` 带 `url`、`tool_timeout_sec`、`default_tools_approval_mode = "approve"`（Gemini 的条目同理带 `"trust": true`）。
+“延长 MCP 等待”开着时（默认），这个条目的超时是 24 小时、URL 带 `?wait_max=86100`（docs/design.md §19.4），所以使用配置项的 Codex 对话也能
+在一次调用里等长命令结束；按运行临时接入的仍是 900 秒。对话提示（`devices_cli`）另外建议长任务把 `anx exec` 作为 CLI 自己 shell 的后台任务运行。
 之后状态是 `both`，对话里用 `agent-nexus`；主人手动删除的条目不再加回。早先写入的、缺少审批设置的条目会自动补上。上面“按运行临时接入”
 只在本机 MCP 当时提供不了网关工具、条目还没写入时才用得上。读取各 CLI 的配置文件时忽略 BOM（Windows 编辑器常带）。
 
@@ -489,7 +590,12 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 - 服务商列表（名称、协议、地址、密钥状态 ●已设置 ****1a2b / ○未设置、模型数）；新增/编辑弹窗：预设模板（OpenAI、DeepSeek、通义、Kimi、OpenRouter、Ollama、Anthropic、Gemini、自定义 OpenAI 兼容/NewAPI），选模板自动填 protocol + base_url；密钥输入框只写不读；「测试」按钮；「从服务商拉取模型」（openai 协议）。
 - 每个模型一行：启用开关、显示名、上下文窗口、是否允许工具。
 
-### 16.6 Codex 配置警告
+### 16.6 Codex 配置警告与 AGENTS.md 上限
+- 对话里的每次 `codex exec` 都在 `exec` 后面加 `-c project_doc_max_bytes=262144`（只在这次的命令行上，从不写 config.toml；命令里已经有就不加）：
+  Codex 默认只读 AGENTS.md 的前 32 KiB，较大的项目说明会被截掉，并提示“Loaded only N of M bytes from AGENTS.md…”和“Combined user
+  instructions use … above the 32768-byte project_doc_max_bytes”。我们自己的上下文提示词（`developer_instructions`）默认预设在经网关模式下约 3.6 KB
+  （UTF-8），直连约 3.1 KB（测试 `test_the_codex_context_prompt_stays_small` 卡在 6 KB 以下）；`$mcp_hint` 不再重复邮箱地址（身份片段里已有），
+  经网关时 `$folder_hint` 只点到目标、细节留给“网关工作方式”。
 - `Codex is ignoring … unrecognized configuration setting` 这类来自 CLI 自身配置的提示：适配器发 `{"type":"error","level":"notice",…}`；界面把 `notice` 显示成一行灰色小字（可展开），同一会话同一文本只显示一次。`warn` 仍为黄色，无 level 为红色。
 
 ### 16.7 选择模型
@@ -526,3 +632,186 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
   分隔线、“其他模型…”（输入框，同一个正则先在浏览器里检查，示例“opus、gpt-5.6-sol、gemini-2.5-pro”）。选择按 CLI 记在控制台存储的
   `modelByKind` 里（别名到处一样，所以不按设备）；模型列表（`agent_models` 的结果、ACP 报告的选项）按“设备:CLI”缓存，换设备不串。打开对话时带上 `model`；已有对话里改了模型，下一次 `agent_run_send` 带上新的
   `model`，正在运行时提示“下一轮起使用 X”。
+
+### 16.8 长会话不变卡
+
+长会话（上千个事件、大段工具输出、子 Agent）以前越聊越卡，最后整个桌面应用卡死。用合成的长会话（每轮约 75 个事件）测出的原因和对策：
+
+- **动画让每一帧都遍历整个文档**：会话列表里运行中的绿点用 `box-shadow` 脉冲、消息流底部的“正在工作”三个点，都让浏览器每帧对整个文档做
+  pre-paint / paint，文档越大每帧越贵——没有新事件时主线程也一直忙，这是“越来越卡直到卡死”的主因。现在绿点的脉冲是一个只动
+  `transform` / `opacity` 的 `::after` 圆环（合成层），页面不可见时（`chat-bg`，桌面窗口隐藏也算）两个动画都暂停，`prefers-reduced-motion` 时不动。
+- **消息流的 DOM 有上限**：文档里最多留 `DOM_KEEP = 240` 块（超出 60 块时整理一次），更早的块移出文档（能按事件重建的块只留事件，不留 DOM），消息流顶部出现
+  “显示更早的内容（还有 N 条）”，每次拿回 200 块并保持滚动位置。内存里最多 `OLDER_KEEP = 4000` 块，再早的丢掉，
+  按钮改为“更早的 N 条已不在这里显示，可以重新打开会话查看”。待批准的请求、没回答的提问永远留在文档里。
+- **往上翻着看、或点了“显示更早”时也有上限** `DOM_HARD = 640` 块：超过时先把视野上方一屏以外的块移出（视野里的内容不动，
+  按移走的高度校正滚动位置）；没有可移的，新到的块只记事件、不建 DOM，底部按钮显示“有 N 条新内容”，回到底部（或点按钮）时才建，
+  超过 240 块的部分直接进“更早的内容”。“显示更早”拿回一页后，视野下方超出上限的块同样退回“新内容”。待批准 / 提问总是立刻显示。
+  每块有一个序号，留在原处的块（当时待批准）之后被移出或拿回时按序号插回原来的位置，不会排到更新的块后面。
+- **打开历史记录只建最后 240 块**：`agent_session_read` 最多 2000 个事件，读入时只记下每块的事件和构建函数，更早的块在点“显示更早的内容”时
+  才建。工具输出、diff、思考过程的正文在第一次展开时才建（多数块从来不展开，而 8 KB 的输出占了节点内存的大头）。
+- **流式回答增量渲染**：以前每帧把整段回答重新解析成 DOM，越长越慢。现在以“代码块外的空行、且下一行开始新的顶层块（不缩进、不是列表项）”
+  为界（`markdown.js` 的 `stableCut`），界前的部分只渲染一次，每帧只重画最后一段；思考过程的增量也合并到每帧一次。
+- **邮件和提问轮询不重建卡片**：`/api/inbox/conversation` 每 4 秒（空闲 12 秒）返回最多 200 封邮件，以前每次都重建全部卡片；现在内容没变就不动
+  DOM（这也修了“Agent 在问你”卡片每隔几秒被替换、正在输入的回答丢失的问题）。
+- 其他：每个事件不再扫描全部块来判断“等你回应”，`renderWelcome` / `renderComposer` 只在需要时调用。
+
+压测页：`docs/mockups/agent-chat-bench.html`（参数见文件头；`?ui=<目录>` 可以加载另一份 `static/ui` 做对比），驱动脚本
+`docs/mockups/agent-chat-bench.cjs`（playwright + CDP `Performance.getMetrics`）。2026-11 在同一台机器上、同一份合成数据的结果
+（“以前”是改动前的 `static/ui`）：
+
+| 场景 | 以前 | 现在 |
+|---|---|---|
+| 16000 个事件（约 210 轮）：每个事件的主线程时间，第 1k / 8k / 16k 个 | 1.18 / 6.56 / 14.0 ms（线性增长） | 1.49 / 2.55 / 2.90 ms |
+| 同上：每 1000 个事件的耗时（固定节奏） | 2.1 s → 14.3 s | 2.3 s → 3.7 s |
+| 同上：长任务（>50 ms） | 541 个，共 42 s，最长 277 ms | 2 个（启动时），最长 71 ms |
+| 16000 个事件之后空闲 5 秒的主线程时间 | 4666 ms（几乎占满） | 44 ms |
+| 文档里的元素数 / 消息流的块数 / GC 后的 DOM 节点 | 61282 / 2742 / 135505 | 5460 / 241 / 14252 |
+| 一段 1500 个增量、约 90 KB 的回答：末尾每个事件 / 长任务 | 19.5 ms（布局 9.4 ms）/ 156 个 | 3.6 ms（布局 0.3 ms）/ 0 个 |
+| 打开 5000 个事件的历史：最长任务 / 消息流块数 / DOM 节点 | 179 ms / 661 / 42377 | 112 ms / 241 / 7677 |
+| 200 封邮件 + 1 个提问，空闲 12 秒 | 126 ms，DOM 节点 6.3k → 11.2k | 19 ms，不增长 |
+
+现在的 JS 堆比以前大一些（16000 个事件后 GC 后约 34 MB）：移出文档的块只保留事件，事件里有工具输出的文字。
+
+## 17. 消息里的 Markdown、图片和文件链接
+
+### 17.1 渲染（安全）
+- `ui/markdown.js` 是纯解析器：文本 → 普通对象组成的树，没有 DOM、没有 HTML；`chat.js` 的 `renderTree` 只用 `el()` 和文本节点建 DOM，
+  从不用 `innerHTML`。原文里的 HTML 标签原样显示为文字。属性只有固定几种：链接 `href` 只能是 `http(s):` / `mailto:`；图片 `src` 只能是
+  原文里的 `data:image/(png|jpeg|gif|webp|bmp|avif|svg+xml);base64,…`（≤ 5 MB）或我们从设备读到的字节拼成的 `data:` 地址；有序列表的 `start`
+  是解析出的整数；任务列表的勾选框总是 `disabled`。
+- 支持：`#`–`######` 标题（5、6 级按 4 级的样子）、段落（保留换行）、`---` / `***` / `___` 分隔线、` ``` ` 和 `~~~` 代码块（结束标记要同一字符且
+  不短于开头；没结束的代码块标记为 `open`，流式输出时用）、GFM 表格（对齐、`\|` 转义、代码里的 `|` 不分列，最多 2000 行，横向滚动）、
+  引用（可嵌套，最多 6 层，里面可以有列表和代码）、嵌套列表（续行缩进到内容列；有序列表保留起始编号；换符号或换类型开始新列表；项之间可以有空行）、
+  任务列表 `- [ ]` / `- [x]`；行内：`` `代码` ``（任意个反引号）、`\` 转义、`**粗**` / `__粗__`、`*斜*` / `_斜_`（下划线要求两边不是字母数字，
+  `snake_case_name` 不变斜体，中文正常）、`~~删除线~~`（单个 `~` 不算，`1~2 天`）、`***粗斜***`、链接 `[文字](url)` / `<https://…>` / 裸网址、图片 `![说明](地址)`。
+  不安全的链接（`javascript:` 等）原样显示为文字。用户自己发的消息也按 Markdown 显示。
+- 邮件正文和“Agent 在问你”的上下文来自别的会话或设备，也按 Markdown 显示，但其中的路径**不**变成链接（不按这次运行的设备解析）。
+
+### 17.2 路径识别
+- 形状：`/a/b`、`~/a`（或 `~\a`）、`C:\a` / `C:/a`、`./a`、`../a`、带斜杠的相对路径 `a/b.ext`；名字里可以有中文（`docs/设计/方案.md`）。
+  行号后缀：`:12`、`:12:5`、`:12-20`、`#L12`、`#L12-L20`。
+- 排除：网址里的路径、版本号（`v0.8.35`、`1.2.3`、`3/4`）、只有一级的路由（`/mcp`、`/s`）、通配符（`*`、`?`）；正文里的相对路径要有斜杠且最后一级有扩展名
+  （`a/b` 只在代码里算）；没有斜杠的文件名（`chat.js`）只在整个代码片段就是它、且扩展名在已知列表里时才算，所以正文里的 `node.js`、`e.g.` 不是；
+  空格只在整个代码片段、尖括号链接或 `file://` 里允许；末尾的标点去掉；和中文粘在一起时取出 ASCII 部分（`修改了src/app.py文件` → `src/app.py`）。
+  Windows 路径先于 `\` 转义处理（`C:\Users\me\.codex` 不被拆开），代码片段里的 Windows 路径保持原样。
+- **最后一道关是文件是否存在**：识别出的路径先显示成普通的 `span.chat-path`，向它所在的设备查过、确认是文件才变成链接；所以 `/api/agents`
+  这类形状像路径的文字不会变成死链接。正在流式输出的最后一段不查，回答结束（或下一块出现）后才查；只查屏幕上和附近一屏的，
+  300–400 ms 合并一次，每个设备和目录一次最多 200 个，结果按“设备 + 目录 + 原文”缓存（最多 2000 条）。
+- 在哪台设备、哪个目录解析：直连模式是运行所在的设备和会话目录（运行中用这次运行的目录）；经网关模式先查工作上下文的设备和目录，
+  不存在的绝对路径再到运行所在的设备上查（临时目录和附件在那里）。`~` 和相对路径都**在设备上**按它自己的系统规则解析，浏览器只发原文和目录。
+  工具卡片标题里的文件（Read / Edit / Write 的 `file_path`、其他工具的 `path`）和文件改动卡片的路径也是这样的链接；点它们打开文件，不展开卡片。
+
+### 17.3 设备端：`agent_file_stat` / `agent_file_read`（`agents/fileview.py`）
+- `agent_file_stat {base, paths: [≤200 个原文]}` → `{files: [{raw, path(解析后的绝对路径), exists, dir, size, mtime_ns, kind: text|image|binary, mime, name}]}`。
+  `kind` 按扩展名和前 8 KB 里有没有 NUL 字节判断。
+- `agent_file_read {path, base?, mode}`：`mode: "text"` 带 `line` 时返回该行附近约 1000 行 `{text, first_line, total_lines, truncated, scanned_all, encoding}`，
+  依次按 utf-8、utf-8-sig、gb18030（中文 Windows 的文件）解码，最多扫描 8 MB；`mode: "bytes"` 带 `offset` / `length`（≤ 1 MiB）返回
+  `{data(base64), size, mime, eof}`。
+- 权限和文件共享（files/1）、终端一样：核心进程读，`~` 是执行账户的 HOME。**拒绝 Agent Nexus 自己的数据目录**（`.anx`、`.mcp-manager`，
+  里面有网关凭据；先解析符号链接再判断）。会话文件夹 `~/.agent-nexus/chats`（附件、草稿和 Agent 的临时文件在那里，§8）在文件共享关闭时也能看。
+- **拒绝网络路径**（`network`）：`\\host\share`、`//host/share`、`\\?\UNC\…`、`\\.\…`、`file://host/…`，以及这样的 `base`，在任何
+  realpath / stat 之前就拒绝——Windows 上一次 stat 就会向模型写出的主机发起 SMB 连接并送出账户的 NTLM 凭据，而页面会自动查看屏幕附近的路径。
+  浏览器端（`markdown.js` 的 `isNetworkPath`）也不把这类路径做成链接或设备图片，旧设备的 files/1 回退同样不读。
+- **设备关了文件共享（`files.enabled = false`）时**，其他设备和云端控制台经 `agents/1` 调这两个 op 只能看托管临时目录（对话的附件），
+  其他路径返回 `files_disabled`；本机控制台不受影响（`hub.remote_handlers(..., files=...)`）。
+  远程调用和其他 op 一样经 `agents/1`；网关只转发它自己版本的 op 列表，所以要设备和网关都升级。
+- 旧设备或旧网关（`unknown_op` / `gateway_too_old` / 404）：不查是否存在，只把绝对路径（和浏览器按目录分隔符拼出的相对路径）当链接，
+  经 files/1 读：云端控制台 `GET /api/devices/{id}/files/read`，本地控制台 `GET /api/remote/devices/{id}/files/download`。
+
+### 17.4 预览、图片和下载
+- 点链接：文本文件在右侧抽屉里预览（行号、跳到并高亮那一行，显示复制路径 / 下载）；图片在弹窗里放大（可下载）；其他文件直接下载。
+- `![说明](路径)` 的图片：确认存在后从设备分块读（每块 768 KB，最多 10 MB）拼成 `data:` 地址显示（最大高 320 px，点开放大）；更大的显示为“点击下载”。
+  缓存最多 64 MB，切换会话时清空。用 `data:` 而不用 `blob:`，因为云端控制台页面的 CSP 是 `img-src 'self' data:`。
+- 外部 `http(s)` 图片默认不加载（隐私）：显示“加载外部图片（域名）”，本地控制台点了才加载（`referrerpolicy=no-referrer`）；
+  云端控制台的 CSP 不允许外部图片，点了在新标签页打开（`noopener noreferrer`）。适配器上的 `externalImages` 决定是哪种。
+- 下载：分块读成 `application/octet-stream` 的 Blob，用 `<a download>` 保存，最多 256 MB；旧设备在本地控制台走 files/1 的下载地址。
+  **从不在页面里打开 `blob:` / `data:` 文件**（SVG、HTML 文件在本站源下打开会运行脚本），也不用 iframe / object：图片只进 `<img>`，其他只下载。
+
+## 18. 附件（上传到运行设备，再交给 CLI）
+
+`agents/attachments.py`。输入框可以点回形针选文件、粘贴截图、把文件拖进来；文件**立刻**上传到 CLI 所在的设备，放进托管的临时目录，
+发消息时把路径交给 CLI。和其他 op 一样走 `agents/1`（本机、其他设备、云端控制台同一条路），所以 `files` 关掉时也能用。
+
+### 18.1 放在哪里
+- 会话文件夹的 `.anx/attachments/`：`~/.agent-nexus/chats/<key>/.anx/attachments/`（§8）。
+- 新对话还没有 run：先 `agent_attach_begin {kind, resume_id?}` → `{stage, dir, limits}`，`stage` 就是会话文件夹的 key（续接的会话给它
+  已有的 key；新对话新建一个，建好就标记为已关闭，没被用上就按 7 天规则清掉）；之后 `agent_run_open {…, stage}` 就在这个文件夹里运行，
+  所以 Claude 的 `--add-dir=<会话文件夹>`、提示词里的 `$tmpdir` 都正好包含附件。暂存时还不知道会话已有文件夹（或会话已经在别的窗口运行，
+  §5 “同一会话只跑一个进程”）时，附件被移进会话自己的文件夹再发过去，空了的暂存文件夹随即删除。
+- **暂存文件夹只属于要它的那个对话**：hub 记下每个 stage 是为哪个会话发的（`_stages[stage] = {kind, at, session, fresh}`）。会话自己的
+  文件夹（`fresh: false`）只接受同一个 `resume_id` 的 `agent_run_open` / `agent_run_send`；新建的（`fresh: true`）可以给新对话，也可以
+  移进它后来变成的会话。别的会话或新对话拿着 A 的 stage 来，stage 作废，附件检查不过（`bad_attachment`），A 的文件夹不动。只有 `fresh`
+  而且没有任何会话认领（索引的 `session`、sessions.json 的 `chat`）的暂存文件夹才会在文件移走后删除。控制台在 `clearAtts()`
+  （换会话、新对话、换设备）里把 `att.stage / stageKey / staging` 一起清掉，不再把上一个对话的 stage 带过去。
+- 属主和会话文件夹一样是执行账户（root 服务时 `fchown`；Windows 继承目录的权限）。整个文件夹都在执行账户的 HOME 里，它能改任何一级，所以
+  服务端对附件的所有读写都从 HOME 起用 `O_NOFOLLOW` 的目录描述符一级级打开（`.agent-nexus`、`chats`、`<key>`、`.anx`、`attachments`，POSIX；
+  审批配置、私有 `anx` 和清理见 §8），
+  只开普通文件：把其中任何一级换成指向别处的链接都不会让核心写到或读到别的地方。
+  文件以 `O_NONBLOCK` 打开后立刻 fstat，不是普通文件就拒绝：执行账户把 `.part` 换成 FIFO 也不会让上传线程（以及等同一把锁的所有上传）卡住。
+- 删除会话时连同附件一起删除（§8）。
+
+### 18.2 上传
+- `agent_attach_put {rid | stage, name, size, offset, data(base64), id?}`（`rid`：写进那个 run 的会话文件夹）：每块最多 512 KiB 原始字节（base64 后仍在网关 1 MiB 的请求上限内）；
+  `offset` 0 且没有 `id` 时开始一个上传，返回 `{id, have, size, done}`，最后一块写完后从 `.<id>.part` 改名，返回 `{path, name, display, mime}`。
+  块必须连续（`bad_offset`），超过声明大小拒绝；一小时没有新块的上传被丢弃。
+- 文件名：去掉目录、控制字符和 `, % ! ^ & | < > " * ? : ; $ ' `` ` ``（Codex 的 `--image` 按逗号分割；Windows `.cmd` 启动器不能带
+  `% ! ^ & | < > "`），去掉开头的 `.` 和 `-`，最长 120 个字符，空白换成 `_`（消息里的路径到空格就断了），保留扩展名；同名时加 `-2`。界面上仍显示原名。
+- `agent_attach_drop {rid | stage, path | id}`：发送前移除（只能删这个目录里的文件）。
+- 限制（服务端检查）：单个文件 50 MB，一条消息最多 10 个、合计 100 MB，一个 run 的附件目录合计 500 MB。`agent_info.caps.attachments`
+  告诉界面这些数字；没有 `caps.attachments` 的旧设备不显示回形针。网关只转发它自己版本的 op，旧网关上传会失败（界面提示版本太旧）。
+
+### 18.3 交给 CLI
+`agent_run_open` / `agent_run_send` 的 `attachments: [path, …]` 由 hub 逐个检查：必须是这个 run（或它的 stage）的 `attachments/` 里的普通文件，
+数量和合计大小在限制内（`bad_attachment` / `too_many` / `too_large`）。runner 只接受 hub 检查过的列表（`Runs.open/send(files=…)`，
+控制台参数里的同名字段无效），`user` 事件带 `attachments: [{path, name, size, mime}]`（不含文件内容）。消息只有附件时，发给 CLI 的文字是“请查看附件。”。
+
+| CLI | 图片（png / jpeg / gif / webp） | 其他文件 |
+|---|---|---|
+| Codex | 每张一个 `--image=<绝对路径>`：`exec` 放在提示词前，`exec resume` 放在 `resume` 后面（`-i a.png 提示词` 会把提示词当成第二张图；相对路径按进程目录而不是 `-C` 解析） | 消息里写出路径（沙箱能读工作目录外的文件） |
+| Claude Code | stream-json 的 `image` 内容块（base64，≤ 3.75 MB，API 的 5 MB base64 上限）；更大的写路径。注意 base64 会写进 Claude 的会话记录 | 写路径；启动时带 `--add-dir=<tmpdir>`（-p 模式默认拒绝读工作目录外的文件，实测 `permission_denials`） |
+| ACP（Gemini、dsh） | 代理声明 `promptCapabilities.image` 时用 ACP `image` 块（≤ 7 MB，带 `file://` uri），否则写路径 | 写路径 |
+| 文本方式、API 模型 | 写路径 | 写路径 |
+
+“写路径”= 消息末尾加一段“附件（已上传到这台设备，可以直接读取）：”和每个文件的绝对路径。ACP 排队等握手的那一轮、回退到文本方式时
+重发的那一轮都带着附件（`Run.last_files`）。
+
+### 18.4 界面
+- 待发附件是输入框上方的一排小卡片：图片有缩略图（浏览器本地读成 `data:` 地址，云端控制台的 CSP 不允许 `blob:` 图片），上传中显示百分比和进度条，
+  失败显示原因，每个都能移除（调 `agent_attach_drop`）。上传没完成或有失败的附件时不能发送。切换会话、设备或新开对话时丢弃未发出的附件。
+- 粘贴：剪贴板里只有文件时才当附件（从 Office 复制的文字会同时带一张图片，那时按文字粘贴）；粘贴的截图命名为 `截图-年月日-时分秒.png`。
+- 已发出的消息里，附件显示在气泡里：图片是缩略图，点开放大（可下载）；文本文件点开在侧边预览、旁边有下载按钮；其他文件点了直接下载。
+  都经 `agent_file_read` 从运行设备读（§17.4 的规则：`data:` 图片、`<a download>` 的 octet-stream，从不在页面里打开文件）。
+  回答里提到的附件路径和其他路径一样变成链接（§17）。
+
+## 19. 原目录没了，换个目录续接
+
+会话记录里的工作目录已经不存在（项目删了、改名了、换了盘符）时，列表标 `cwd_missing`。能不能在别的目录接着聊同一个会话，取决于 CLI：
+
+- **Codex**：会话按日期存（`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`），和目录无关；`codex exec -C <新目录> … resume <id>` 直接在新目录续接，
+  新的一轮写一条新 cwd 的 `turn_context`。我们的模板本来就是这样，不需要额外处理。
+- **Claude Code**：会话存在 `<配置目录>/projects/<目录名>/<id>.jsonl`（配置目录是 `$CLAUDE_CONFIG_DIR` 或 `~/.claude`），旁边的 `<id>/` 里是子代理和工具结果。
+  目录名的规则（从 2.1.332 的程序里读出，`sessions.claude_project_name`）：路径先做 NFC，每个不是 `[A-Za-z0-9]` 的 UTF-16 单元换成 `-`；
+  超过 200 个字符时截到 200 再加 `-` 和路径的 Java 式 32 位哈希的绝对值的 36 进制。实测：在 b 目录 `--resume <id>` 一个 a 目录的会话，
+  新版会找到并**往 a 的原文件里追加**（旧版找不到：“No conversation found”）；`--fork-session` 会换成新的会话 ID。
+  所以我们**先把 `<id>.jsonl` 和 `<id>/` 复制到新目录对应的项目目录，再普通地 `--resume <id>`**：Claude 优先用当前项目目录里的那份
+  （实测副本从 2 行增长到 27 行，原文件一个字节不变），会话 ID 不变，旧版也能用。复制而不是硬链接（CLI 追加写，硬链接会改到原文件）；
+  目标已经有这份时不再复制。项目目录名按新目录的**物理路径**算（POSIX 上先 realpath）：Claude Code 用 `process.cwd()`，
+  经符号链接进入的目录（macOS 的 `/tmp` → `/private/tmp`、链接过去的 home 或项目目录）否则会复制到它从不读的地方。root 服务时只复制执行账户自己的普通文件，所有目录从 `/` 开始以 `O_NOFOLLOW` 逐级打开，新建的东西交给执行账户（`sessions.relocate_claude`）。
+- **dsh**：`session/resume`、`session/load` 都要求 cwd 和会话记录的一致（`session cwd does not match`），记录在 zstd 压缩的会话文件里，改它太脆弱：**不支持**。
+- **Gemini CLI**：`session/load` 只在新目录的项目存储（按 `~/.gemini/projects.json` 的短 ID）里找，换目录找不到；我们的注册表里 Gemini 本来也没开续接。**不支持**。
+
+实现：
+- `AgentDef.relocate`（Claude、Codex 为真；自定义 CLI 可在 `agents.custom` 里设），`supports.relocate` 告诉界面。
+- `agent_run_open` 带 `resume_id` 且 `workdir` 和会话记录的目录不同（`sessions.same_dir`：规范化、Windows / macOS 不分大小写、解析链接）时：
+  不支持的 CLI 返回 `relocate_unsupported`（不再像以前那样悄悄开一个新会话）；Claude 先复制（失败返回 `relocate_failed`，原记录不动）；
+  ACP 代理带 `strict_resume`：加载失败就让这次运行失败，而不是开新会话、也不回退到文本方式。成功后在会话元数据里记 `cwd`（带时间），
+  CLI 还没写新记录之前列表就显示新目录、不再是 `cwd_missing`。
+- 列表的 cwd 取**最近的**记录（Claude 每条记录的 `cwd`，Codex 最后一条 `turn_context`），合并多个文件时取最近写过的那个文件的；
+  `cwds` 列出用过的目录，`_workdir_ok` 都认（和以前认会话记录的 cwd 一样的信任程度）。在终端里换过目录的会话也因此不再显示目录不存在。
+- 界面：打开这样的会话时，输入框上方写“这个会话原来的目录 X 已不存在”，按钮“选择新目录续接”（Claude、Codex）和“在其他目录新开对话”；
+  选好后写“将在 Y 续接这个会话（原目录已不存在，原记录保持不变）”，可以“换一个”。dsh、Gemini 只有“在其他目录新开对话”，并说明会话和原目录绑定。
+  经网关模式下换的是运行设备上 CLI 自己的目录，工作上下文不变。
+
+新开的对话（不续接）：直连模式的工作目录就是“目录”里选的那个；没选目录、或经网关操作另一台设备时，CLI 在会话自己的文件夹里启动（§8）。
+有会话文件夹之前（0.8.34 及更早）经网关开的会话记录的 cwd 是 HOME：续接时 Claude 照 §19 把记录复制进会话文件夹对应的项目目录；
+和目录绑定的 CLI（dsh、Gemini）就留在原来的目录里续接，内部文件和草稿仍然放会话文件夹。

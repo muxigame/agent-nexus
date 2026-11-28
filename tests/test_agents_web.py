@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import socket
 import sys
+import os
 import time
 
 import httpx
@@ -78,7 +79,8 @@ def test_local_ops_run_in_process_without_a_gateway(local):
     assert gone.status_code == 200 and gone.json()["code"] == "not_found"
     assert post(client, "/api/agents/local/agent_run_close", {"rid": opened["rid"]}).json() == {"ok": True}
     tmp = post(client, "/api/agents/local/agent_tmp_list").json()
-    assert tmp["items"][0]["rid"] == opened["rid"] and not tmp["items"][0]["active"]
+    # the session's folder (~/.agent-nexus/chats/<key>, §8): its key is not the run id
+    assert tmp["items"][0]["key"] == os.path.basename(opened["chat_dir"]) and not tmp["items"][0]["active"]
 
 
 def test_local_routes_check_the_op_the_body_and_the_header(local):

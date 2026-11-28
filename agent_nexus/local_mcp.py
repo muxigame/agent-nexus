@@ -35,6 +35,8 @@ from . import __version__
 log = logging.getLogger(__name__)
 
 PATH = "/mcp"
+#: ``anx exec .`` and friends: this computer's own device plugin, without the gateway (see :meth:`LocalMcp.self_app`)
+SELF_PATH = "/mcp/self"
 BODY_MAX = 8 * 1024 * 1024
 AUDIT_MAX = 5 * 1024 * 1024
 AUDIT_KEEP = 3
@@ -57,10 +59,11 @@ REASONS = {
     "locked": "这台设备已锁定，解锁后才能使用 Agent Nexus 网关工具",
     "gateway_old": "网关版本过旧，不支持本机 MCP 接入；请把网关更新到 0.8.31 或更新版本",
     "device_access_off": "网关主人关闭了设备 MCP 接入",
+    "no_device": "本机的设备插件没有运行（本机控制台 → 插件 → device）",
     "ready": "已就绪：与网关 MCP 相同的工具，调用方记为本设备",
 }
 #: States in which the endpoint answers at all (off: 404; exposed: 403 to everybody).
-SERVING = tuple(state for state in REASONS if state not in ("off", "exposed"))
+SERVING = tuple(state for state in REASONS if state not in ("off", "exposed", "no_device"))
 
 
 def is_loopback(host: str | None) -> bool:
@@ -80,11 +83,30 @@ def is_loopback(host: str | None) -> bool:
 
 
 def settings_of(data: Any) -> dict:
-    """``mcp_local`` of agent-nexus.json, with defaults: ``{enabled, auto_config, peers}``."""
+    """``mcp_local`` of agent-nexus.json, with defaults: ``{enabled, auto_config, extended_wait, peers}``.
+
+    ``extended_wait`` (延长 MCP 等待): our Codex / Gemini CLI entries get a 24 h tool timeout and ``?wait_max=``
+    (agents/mcp_link.py); applied by the client's reconcile."""
     data = data if isinstance(data, dict) else {}
     peers = data.get("peers")
     return {"enabled": data.get("enabled") is not False, "auto_config": data.get("auto_config") is not False,
+            "extended_wait": data.get("extended_wait") is not False,
             "peers": peers if peers in PEERS else "any"}
+
+
+def wait_max_of(scope: dict) -> int | None:
+    """``wait_max`` of the request's query string: digits only, at most 86400; every other key is dropped."""
+    from urllib.parse import parse_qs
+    try:
+        query = parse_qs((scope.get("query_string") or b"").decode("latin-1"), max_num_fields=20)
+    except ValueError:
+        return None
+    values = query.get("wait_max") or []
+    raw = values[0] if values else ""
+    if not raw.isdigit() or len(raw) > 6:
+        return None
+    value = int(raw)
+    return value if 0 < value <= 86400 else None
 
 
 def _headers(scope: dict) -> dict[str, str]:
@@ -116,7 +138,8 @@ class LocalMcp:
 
     def __init__(self, cfg: Any, cloud_status: dict, hub: Any, lock: Any, *,
                  credentials: Callable[[Path], tuple[str, str, str]] | None = None,
-                 http: Callable[[], Any] | None = None, accounts: Callable[[], set[str]] | None = None):
+                 http: Callable[[], Any] | None = None, accounts: Callable[[], set[str]] | None = None,
+                 device_plugin: Callable[[], tuple[str, str | None] | None] | None = None):
         self.cfg = cfg
         self.cloud_status = cloud_status
         self.hub = hub
@@ -125,6 +148,11 @@ class LocalMcp:
         self._credentials_fn = credentials or remote.credentials
         self._http = http or remote.gateway_http
         self._accounts = accounts or self._allowed_users
+        if device_plugin is None:
+            from .local_device import DevicePluginCache
+            device_plugin = DevicePluginCache(Path(cfg.root)).get
+        #: () -> (endpoint, token) of this computer's device plugin, or None (``/mcp/self``)
+        self._device_plugin = device_plugin
         self._creds: tuple[float, tuple[str, str, str]] | None = None
         self._device_off_until = 0.0
         self._rejected_until = 0.0
@@ -177,6 +205,28 @@ class LocalMcp:
         if time.monotonic() < self._rejected_until:
             return "rejected"
         return "ready"
+
+    def self_state(self) -> str:
+        """The state of ``/mcp/self``: the switch, the console's address, the lock, and -- as on ``/mcp`` -- a
+        revocation and the gateway owner's device-MCP switch. Not being joined, the gateway being offline or old
+        do not matter: this route never uses the network."""
+        if not self.settings["enabled"]:
+            return "off"
+        if not is_loopback(getattr(self.cfg, "host", "127.0.0.1")):
+            return "exposed"
+        if self.cloud_status.get("state") == "revoked":
+            return "revoked"
+        try:
+            locked = bool(self.lock.locked)
+        except Exception:  # noqa: BLE001
+            locked = False
+        if locked:
+            return "locked"
+        if self.cloud_status.get("gateway_device_mcp") is False or time.monotonic() < self._device_off_until:
+            return "device_access_off"
+        if time.monotonic() < self._rejected_until:
+            return "rejected"
+        return "ready" if self._device_plugin() is not None else "no_device"
 
     def status(self) -> dict:
         state = self.state()
@@ -291,6 +341,19 @@ class LocalMcp:
 
     # -- ASGI ------------------------------------------------------------------------------------------------
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        await self._serve(scope, receive, send, local=False)
+
+    @property
+    def wait_app(self) -> "WaitRelay":
+        """The ASGI app of ``/wait/{token}`` (see :class:`WaitRelay`)."""
+        return WaitRelay(self)
+
+    @property
+    def self_app(self) -> "SelfEndpoint":
+        """The ASGI app of ``/mcp/self`` (see :class:`SelfEndpoint`)."""
+        return SelfEndpoint(self)
+
+    async def _serve(self, scope: dict, receive: Any, send: Any, *, local: bool) -> None:
         if scope.get("type") != "http":  # pragma: no cover - LocalOnly closes websockets on /mcp
             return
         headers = _headers(scope)
@@ -317,13 +380,13 @@ class LocalMcp:
                                          "error": {"code": -32700, "message": "Parse error"}})
             return
         messages, batch = parsed
-        state = self.state()
+        state = self.self_state() if local else self.state()
         outcome = state
         if state == "ready":
-            outcome = await self._forward(scope, headers, body, send, messages, batch, receive)
+            outcome = await self._forward(scope, headers, body, send, messages, batch, receive, local=local)
         else:
             await self.degraded(send, state, messages, batch, method=scope["method"])
-        self._audit(scope, messages, outcome, started)
+        self._audit(scope, messages, outcome, started, local=local)
 
     async def _plain(self, send: Any, status: int, text: str, extra: dict | None = None) -> None:
         data = text.encode("utf-8")
@@ -345,6 +408,16 @@ class LocalMcp:
         if "method" not in message or "id" not in message or message.get("id") is None:
             return None
         reason = REASONS.get(state, state)
+        answer = self._local_answer(state, reason, message)
+        # machine-readable for `anx exec` and other scripts: never parse the text
+        if isinstance(answer.get("result"), dict):
+            answer["result"]["_meta"] = {"anx/state": state, "anx/reason": reason}
+        elif isinstance(answer.get("error"), dict):
+            answer["error"]["data"] = {"anx/state": state, "anx/reason": reason}
+        return answer
+
+    @staticmethod
+    def _local_answer(state: str, reason: str, message: dict) -> dict:
         method = message.get("method")
         rid = message.get("id")
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
@@ -421,34 +494,54 @@ class LocalMcp:
         return None
 
     async def _forward(self, scope: dict, headers: dict[str, str], body: bytes, send: Any,
-                       messages: list[dict], batch: bool, receive: Any = None) -> str:
+                       messages: list[dict], batch: bool, receive: Any = None, *, local: bool = False) -> str:
+        """Pass the request on: to ``<gateway>/mcp/device`` with this device's credential, or (``local``) to this
+        computer's device plugin with its bearer token."""
         import httpx
-        mcp_path = str(self.cloud_status.get("gateway_mcp_path") or "/mcp")
-        try:
-            origin, agent_id, token = await self.credentials()
-        except Exception as exc:  # noqa: BLE001 - RemoteError: not joined / no credential
-            log.info("local mcp: no device credential (%s)", getattr(exc, "code", type(exc).__name__))
-            await self.degraded(send, "not_joined", messages, batch, method=scope["method"])
-            return "not_joined"
-        from . import remote
         forward = {key: headers[key] for key in FORWARD_HEADERS if key in headers}
-        forward.update(remote.headers(agent_id, token))
+        if local:
+            target = self._device_plugin()
+            if target is None:
+                await self.degraded(send, "no_device", messages, batch, method=scope["method"])
+                return "no_device"
+            url, plugin_token = target
+            if plugin_token:
+                forward["authorization"] = f"Bearer {plugin_token}"
+            unreachable = "no_device"
+        else:
+            mcp_path = str(self.cloud_status.get("gateway_mcp_path") or "/mcp")
+            try:
+                origin, agent_id, token = await self.credentials()
+            except Exception as exc:  # noqa: BLE001 - RemoteError: not joined / no credential
+                log.info("local mcp: no device credential (%s)", getattr(exc, "code", type(exc).__name__))
+                await self.degraded(send, "not_joined", messages, batch, method=scope["method"])
+                return "not_joined"
+            from . import remote
+            forward.update(remote.headers(agent_id, token))
+            url = origin.rstrip("/") + mcp_path + "/device"
+            # 延长 MCP 等待: the CLI entry's ?wait_max= (only that key, digits only) is this client's cap.
+            wait_max = wait_max_of(scope)
+            if wait_max is not None:
+                url += f"?wait_max={wait_max}"
+            # wait URLs handed to this CLI point at this console's loopback relay (/wait/<token>)
+            forward["x-anx-wait-base"] = f"http://127.0.0.1:{int(self.cfg.port)}"
+            unreachable = "offline"
         # the body is streamed on as it comes: never let a proxy in front of the gateway compress it
         forward["accept-encoding"] = "identity"
-        url = origin.rstrip("/") + mcp_path + "/device"
         client = self._http()
         timeout = httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0)
         try:
             request = client.build_request(scope["method"], url, content=body, headers=forward, timeout=timeout)
             upstream = await client.send(request, stream=True)
         except (httpx.HTTPError, OSError) as exc:
-            log.info("local mcp: gateway unreachable (%s)", type(exc).__name__)
-            await self.degraded(send, "offline", messages, batch, method=scope["method"])
-            return "offline"
+            log.info("local mcp: %s unreachable (%s)", "device plugin" if local else "gateway", type(exc).__name__)
+            await self.degraded(send, unreachable, messages, batch, method=scope["method"])
+            return unreachable
         try:
             if upstream.status_code >= 400:
                 data = await upstream.aread()
-                mapped = self._upstream_state(upstream.status_code, data, session="mcp-session-id" in headers)
+                mapped = None if local else self._upstream_state(upstream.status_code, data,
+                                                                 session="mcp-session-id" in headers)
                 if mapped is not None:
                     await self.degraded(send, mapped, messages, batch, method=scope["method"])
                     return mapped
@@ -503,7 +596,7 @@ class LocalMcp:
                 await upstream.aclose()
 
     # -- audit -----------------------------------------------------------------------------------------------
-    def _audit(self, scope: dict, messages: list[dict], outcome: str, started: float) -> None:
+    def _audit(self, scope: dict, messages: list[dict], outcome: str, started: float, *, local: bool = False) -> None:
         calls = [m for m in messages if m.get("method") == "tools/call" and isinstance(m.get("params"), dict)]
         if not calls:
             return
@@ -512,9 +605,12 @@ class LocalMcp:
         for call in calls:
             params = call["params"]
             arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            entry = {"ts": round(time.time(), 3), "state": self.state(), "tool": str(params.get("name") or "")[:80],
+            entry = {"ts": round(time.time(), 3), "state": self.self_state() if local else self.state(),
+                     "tool": str(params.get("name") or "")[:80],
                      "ws": str(arguments.get("workspace_id") or "")[:8], "outcome": outcome,
                      "ms": int((time.monotonic() - started) * 1000)}
+            if local:
+                entry["via"] = "self"
             if peer.get("pid"):
                 entry["peer_pid"] = peer["pid"]
             if peer.get("user"):
@@ -535,3 +631,104 @@ class LocalMcp:
                 handle.write("\n".join(lines) + "\n")
         except OSError as exc:
             log.debug("local mcp: audit log not written: %s", exc)
+
+
+class SelfEndpoint:
+    """``/mcp/self``: the same guard as ``/mcp``, then this computer's own device plugin as it is (its own tools,
+    raw results), with the plugin's bearer token added by the console. Used by ``anx exec .`` / ``anx devices``
+    and works when not joined. It runs commands as the plugin's account -- what ``/mcp`` already lets any loopback
+    caller do once joined, so no new privilege; the lock applies as on ``/mcp``."""
+
+    def __init__(self, owner: LocalMcp):
+        self.owner = owner
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        await self.owner._serve(scope, receive, send, local=True)
+
+
+class WaitRelay:
+    """``GET /wait/{token}`` on the local console: a wait URL handed out through this device's 本机 MCP.
+
+    The same checks as ``/mcp`` (loopback client and Host, enabled, the peers rule, the lock, joined), then
+    the gateway's ``/wait/<token>`` with this device's credential, streamed on until it ends or the caller
+    leaves (closing the upstream ends the gateway's stream, which cancels the device's wait)."""
+
+    def __init__(self, owner: LocalMcp):
+        self.owner = owner
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        from .wait_urls import NOT_FOUND, PLAIN_HEADERS, TOKEN_RE, plain, watch_disconnect
+        if scope.get("type") != "http":
+            return
+        owner = self.owner
+        headers = _headers(scope)
+        settings = owner.settings
+        client = scope.get("client") or ("", 0)
+        if not settings["enabled"] or not is_loopback(getattr(owner.cfg, "host", "127.0.0.1")):
+            await plain(send, 404, "not found\n")
+            return
+        if not is_loopback(client[0]) or headers.get("host") not in owner.hosts:
+            await plain(send, 403, "forbidden\n")
+            return
+        if scope.get("method") != "GET":
+            await plain(send, 405, "method not allowed\n")
+            return
+        if settings["peers"] == "accounts" and not owner.peer_allowed(scope):
+            await plain(send, 403, "forbidden: 这个账户不能使用本机 MCP（mcp_local.peers = accounts）\n")
+            return
+        state = owner.state()
+        if state != "ready":
+            await plain(send, 423 if state == "locked" else 503, f"[anx] {REASONS.get(state, state)}\n")
+            return
+        token = str(scope.get("path") or "").rsplit("/", 1)[-1]
+        if not TOKEN_RE.match(token):
+            await plain(send, 404, NOT_FOUND)
+            return
+        import httpx
+        try:
+            origin, agent_id, credential = await owner.credentials()
+        except Exception:  # noqa: BLE001
+            await plain(send, 503, f"[anx] {REASONS['not_joined']}\n")
+            return
+        from . import remote
+        forward = {**remote.headers(agent_id, credential), "accept-encoding": "identity"}
+        query = (scope.get("query_string") or b"").decode("latin-1")
+        url = origin.rstrip("/") + "/wait/" + token + ("?quiet=1" if "quiet=1" in query.split("&") else "")
+        client_http = owner._http()
+        timeout = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
+        try:
+            upstream = await client_http.send(client_http.build_request("GET", url, headers=forward, timeout=timeout),
+                                              stream=True)
+        except (httpx.HTTPError, OSError):
+            await plain(send, 502, f"[anx] {REASONS['offline']}\n")
+            return
+        try:
+            if upstream.status_code != 200:
+                await upstream.aread()
+                await plain(send, upstream.status_code if upstream.status_code in (404, 423, 429) else 502,
+                            NOT_FOUND if upstream.status_code == 404 else f"[anx] gateway: {upstream.status_code}\n")
+                return
+            await send({"type": "http.response.start", "status": 200, "headers": list(PLAIN_HEADERS)})
+
+            async def pump() -> None:
+                async for chunk in upstream.aiter_bytes():
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+
+            streaming = asyncio.ensure_future(pump())
+            watcher = asyncio.ensure_future(watch_disconnect(receive))
+            try:
+                await asyncio.wait({streaming, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in (streaming, watcher):
+                    if not task.done():
+                        task.cancel()
+                for task in (streaming, watcher):
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+            if streaming.done() and not streaming.cancelled():
+                tail = b"" if streaming.exception() is None else "\n[anx] gateway connection lost; job may still be running\n".encode()
+                with contextlib.suppress(Exception):
+                    await send({"type": "http.response.body", "body": tail})
+        finally:
+            with contextlib.suppress(Exception):
+                await upstream.aclose()

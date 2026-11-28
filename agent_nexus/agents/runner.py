@@ -45,7 +45,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import adapters, registry, sessions, workdirs
+from . import adapters, attachments, registry, sessions, workdirs
+from . import tmpdirs
+from .tmpdirs import INTERNAL
 from .adapters import AdapterOptions
 from .registry import AgentDef
 
@@ -76,6 +78,21 @@ MAX_PROMPT = 200_000
 STRIP_ENV = ("VIRTUAL_ENV", "ANX_ROOT", "MCPM_ROOT", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_PYTHON_PREFERENCE",
              "ANX_SYSTEM_SERVICE", "ANX_GUI_EXE", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT")
 STATES = ("starting", "running", "idle", "done", "failed", "stopped", "closed")
+
+
+def prepend_path(env: dict, folders: list[str], *, windows: bool = WINDOWS) -> None:
+    """Put ``folders`` first on ``env``'s PATH (in place), found case-insensitively ("Path" on Windows), once."""
+    key = next((k for k in env if k.upper() == "PATH"), "Path" if windows else "PATH")
+    sep = ";" if windows else ":"
+
+    def norm(path: str) -> str:
+        path = path.rstrip("\\/") or path
+        return path.lower() if windows else path
+
+    first = [folder for folder in folders if folder]
+    wanted = {norm(folder) for folder in first}
+    rest = [part for part in str(env.get(key) or "").split(sep) if part and norm(part) not in wanted]
+    env[key] = sep.join([*first, *rest])
 
 
 class RunError(Exception):
@@ -367,6 +384,7 @@ class Run:
     remembered: set = field(default_factory=set)
     stderr: collections.deque = field(default_factory=lambda: collections.deque(maxlen=STDERR_LINES))
     last_prompt: str = ""
+    last_files: list = field(default_factory=list)  # the last turn's attachments (§18), re-sent by the fallback
     closed: bool = False
     timers: list = field(default_factory=list)
     known_session: str = ""  # the session id last reported to Runs.on_session
@@ -614,6 +632,12 @@ class Runs:
         """An ACP agent that did not start: run its ``fallback_command`` as text, a process per turn."""
         old = run.adapter
         self._kill(run)
+        if run.opts.strict_resume and old.session_id:
+            # a resume in another folder that the agent refused: neither a fresh session nor the text fallback
+            old.turn_active = False
+            self._push_all(run, [{"type": "error", "text": reason},
+                                 {"type": "status", "state": "failed", "session_id": old.session_id}])
+            return
         new = adapters.fallback(run.d, run.opts, old.session_id)
         if new is None:
             old.turn_active = False
@@ -628,10 +652,14 @@ class Runs:
             self._push(run, {"type": "error", "level": "notice",
                              "text": f"{run.d.label} 的这种运行方式不能选择模型，沿用默认模型（{run.opts.model} 没有生效）"})
         if old.turn_active and run.last_prompt:
-            self._start_turn(run, run.last_prompt)
+            self._start_turn(run, run.last_prompt, run.last_files)
 
-    def _start_turn(self, run: Run, prompt: str) -> None:
+    def _start_turn(self, run: Run, prompt: str, files: list[dict] | None = None) -> None:
         adapter = run.adapter
+        files = list(files or [])
+        if files and not adapter.takes_files:  # this adapter cannot attach them: their paths in the text (§18)
+            prompt, files = attachments.name_files(prompt, files), []
+        adapter.turn_files = files
         if getattr(adapter, "in_process", False):  # an API model's loop: a task on this event loop
             self._push_all(run, adapter.begin_turn(prompt))
             return
@@ -760,33 +788,41 @@ class Runs:
     def _approval_files(self, run: Run, url: str | None, attach: dict | None = None) -> str:
         """Write the run's ``--mcp-config``: anx's approval server (``url``, claude ``ask``; plus a copy of its script
         the run-as account can read) and/or the 本机 MCP as ``attach["name"]`` (a run attached by flags). Only this
-        run's temp folder is written; the user's own config is never touched."""
-        folder = Path(run.tmpdir)
-        servers: dict = {}
-        written = []
-        if url:
-            script = folder / "anx_approve_mcp.py"
-            shutil.copyfile(Path(__file__).with_name("approve_mcp.py"), script)
-            written.append(script)
-            python = sys.executable
-            if WINDOWS and python.lower().endswith("pythonw.exe"):
-                console = python[:-len("pythonw.exe")] + "python.exe"
-                python = console if os.path.isfile(console) else python
-            servers["anx"] = {"type": "stdio", "command": python, "args": ["-I", str(script), "--url", url],
-                              "env": {"ANX_APPROVE_TOKEN": run.token}}
-        if isinstance(attach, dict) and attach.get("url"):
-            servers[str(attach.get("name") or "agent-nexus")] = {"type": "http", "url": str(attach["url"])}
-        config = {"mcpServers": servers}
-        path = folder / "anx-mcp.json"
-        path.write_text(json.dumps(config, ensure_ascii=False, indent=1), encoding="utf-8")
-        written.append(path)
-        for item in written:
+        run's session folder (its ``.anx``, tmpdirs.INTERNAL) is written; the user's own config is never touched."""
+        folder = Path(run.tmpdir) / INTERNAL
+        owner = None
+        if run.run_as and "user" in run.run_as and not WINDOWS and hasattr(os, "geteuid") and os.geteuid() == 0:
             try:
-                os.chmod(item, 0o600)
-                if run.run_as and "user" in run.run_as and not WINDOWS:
-                    os.chown(item, int(run.run_as["user"]), int(run.run_as.get("group", -1)))
-            except OSError:
-                pass
+                owner = (int(run.run_as["user"]), int(run.run_as.get("group", -1)))
+            except (TypeError, ValueError):
+                owner = None
+        # The session folder is the run-as account's and kept across runs: anything in it may have been planted
+        # (a link to /etc/passwd named anx-mcp.json). So the folders are opened one level at a time without
+        # following links, every file is made anew (O_EXCL | O_NOFOLLOW) and its mode / owner set on the open
+        # descriptor (tmpdirs.open_dir / write_at); never a path-based chmod or chown.
+        dir_fd = tmpdirs.open_dir(run.tmpdir, [INTERNAL], owner)
+        if dir_fd is None:  # Windows
+            if folder.is_symlink():
+                raise OSError("会话文件夹里的 .anx 是链接")
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            servers: dict = {}
+            if url:
+                script = tmpdirs.write_at(dir_fd, folder, "anx_approve_mcp.py",
+                                          Path(__file__).with_name("approve_mcp.py").read_bytes(), 0o600, owner)
+                python = sys.executable
+                if WINDOWS and python.lower().endswith("pythonw.exe"):
+                    console = python[:-len("pythonw.exe")] + "python.exe"
+                    python = console if os.path.isfile(console) else python
+                servers["anx"] = {"type": "stdio", "command": python, "args": ["-I", script, "--url", url],
+                                  "env": {"ANX_APPROVE_TOKEN": run.token}}
+            if isinstance(attach, dict) and attach.get("url"):
+                servers[str(attach.get("name") or "agent-nexus")] = {"type": "http", "url": str(attach["url"])}
+            data = json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=1).encode("utf-8")
+            path = tmpdirs.write_at(dir_fd, folder, "anx-mcp.json", data, 0o600, owner)
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
         return str(path)
 
     # -- handlers
@@ -796,11 +832,13 @@ class Runs:
             raise RunError("这个对话已经结束或不存在", "not_found")
         return run
 
-    def _env(self, account: Any, extra: dict | None) -> dict:
+    def _env(self, account: Any, extra: dict | None, path_first: list[str] | None = None) -> dict:
         env = account.env() if account is not None else dict(os.environ)
         for key in STRIP_ENV:
             env.pop(key, None)
         env.update({key: str(value) for key, value in (extra or {}).items() if value is not None})
+        if path_first:
+            prepend_path(env, path_first)
         return env
 
     def _workdir(self, value: Any, account: Any, *, checked: bool = False) -> str:
@@ -818,13 +856,17 @@ class Runs:
     async def open(self, params: dict, *, binary: str | None = None, env: dict | None = None,
                    run_as: dict | None | bool = False, system_prompt: str | None = None, tmpdir: str | None = None,
                    address: str = "", rid: str | None = None, events: list[dict] | None = None,
-                   extra: dict | None = None, workdir_ok: bool = False) -> dict:
+                   extra: dict | None = None, workdir_ok: bool = False, path_first: list[str] | None = None,
+                   files: list[dict] | None = None, strict_resume: bool = False) -> dict:
         """Start a run. ``params`` (from the console): ``kind, workdir, prompt, resume_id?, permission?,
         title?``. The keyword arguments come from the hub, never from the console: an explicit ``binary``,
         extra ``env``, ``run_as`` (``Account.popen_args()``; False = the account's), the rendered
         ``system_prompt``, the run's ``tmpdir`` and mailbox ``address``, and ``events`` to show right after
         the starting status (the hub's notes, e.g. that there is no gateway). ``workdir_ok``: the hub already allowed
-        the work folder (it also accepts folders this device ran a CLI in), so the roots are not checked again."""
+        the work folder (it also accepts folders this device ran a CLI in), so the roots are not checked again.
+        ``path_first``: folders put first on the run's PATH (the hub's private ``anx``, agents/anx_shim.py).
+        ``files``: the first message's attachments, already checked by the hub (§18; ``params`` never carries them).
+        ``strict_resume``: the session is continued in another folder; an agent that refuses fails the run."""
         self._reap()
         self._ensure_reaper()
         if len(self.runs) >= self.max_runs:
@@ -861,7 +903,7 @@ class Runs:
                 raise RunError(f"{d.label} 不支持“{_MODE_NAMES.get(permission, permission)}”权限模式", "bad_permission")
         account = self.account()
         workdir = self._workdir(params.get("workdir"), account, checked=workdir_ok)
-        run_env = self._env(account, env)
+        run_env = self._env(account, env, path_first)
         popen = (account.popen_args() if account is not None else None) if run_as is False else (run_as or None)
         if d.adapter == "api":  # an API model: no binary, the loop runs in process (§16.4)
             binary = binary or "api"
@@ -873,7 +915,8 @@ class Runs:
         if system_prompt is None:
             system_prompt = params.get("system_prompt") if isinstance(params.get("system_prompt"), str) else ""
         opts = AdapterOptions(binary=binary, workdir=workdir, permission=permission, system_prompt=system_prompt or "",
-                              resume_id=resume_id, batch=batch, extra=dict(extra or {}), model=model)
+                              resume_id=resume_id, batch=batch, extra=dict(extra or {}), model=model,
+                              strict_resume=bool(strict_resume and resume_id))
         if d.adapter == "codex-exec":  # the context window lives in the thread's rollout (§16.3)
             opts.context_lookup = _codex_lookup(account, run_env)
         rid = rid or uuid.uuid4().hex[:12]
@@ -888,6 +931,7 @@ class Runs:
                     os.chown(tmpdir, int(popen["user"]), int(popen.get("group", -1)))
                 except OSError:
                     pass
+        opts.tmpdir = str(tmpdir)
         run = Run(rid=rid, d=d, adapter=adapters.make(d, opts), opts=opts, workdir=workdir, env=run_env,
                   run_as=popen, prefix=prefix, batch=batch, permission=permission, address=address,
                   title=str(params.get("title") or "")[:200], tmpdir=str(tmpdir), own_tmpdir=own)
@@ -915,10 +959,14 @@ class Runs:
         for text in notices:
             self._push(run, {"type": "error", "level": "warn", "text": text})
         try:
-            if prompt.strip():
-                self._push(run, {"type": "user", "text": prompt})
-                run.last_prompt = prompt
-                self._start_turn(run, prompt)
+            files = list(files or [])
+            if prompt.strip() or files:
+                files = await self._load_files(run, files)
+                self._push(run, self._user_event(prompt, files))
+                # kept without the image bytes: only the text fallback re-sends it, and it names the paths
+                run.last_prompt, run.last_files = (prompt if prompt.strip() else attachments.EMPTY_PROMPT,
+                                                   attachments.public(files))
+                self._start_turn(run, run.last_prompt, files)
             elif run.adapter.persistent:  # warm start: the process waits for the first message
                 self._spawn(run, run.adapter.argv())
                 self._push_all(run, run.adapter.start())
@@ -933,10 +981,26 @@ class Runs:
                 "adapter": run.adapter.name, "tmpdir": run.tmpdir, "permission": permission,
                 "model": model or None}
 
-    async def send(self, params: dict) -> dict:
+    @staticmethod
+    def _user_event(prompt: str, files: list[dict]) -> dict:
+        event: dict = {"type": "user", "text": prompt}
+        if files:
+            event["attachments"] = attachments.public(files)
+        return event
+
+    async def _load_files(self, run: Run, files: list[dict]) -> list[dict]:
+        """The inline images' bytes for adapters that send them (Claude, ACP), read in a thread."""
+        limit = run.adapter.inline_image_max if run.adapter.takes_files else 0
+        if not files or not limit:
+            return files
+        return await asyncio.to_thread(attachments.load_images, files, limit)
+
+    async def send(self, params: dict, *, files: list[dict] | None = None) -> dict:
+        """The next message. ``files``: its attachments, already checked by the hub (§18)."""
         run = self._run(params)
         prompt = params.get("prompt") if isinstance(params.get("prompt"), str) else ""
-        if not prompt.strip():
+        files = list(files or [])
+        if not prompt.strip() and not files:
             raise RunError("消息是空的", "empty")
         if len(prompt) > MAX_PROMPT:
             raise RunError("消息太长了", "too_long")
@@ -945,9 +1009,13 @@ class Runs:
             raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
         if model is not None and model != (run.opts.model or "") and run.d.adapter != "api":
             self.set_model(run, model)
-        self._push(run, {"type": "user", "text": prompt})
-        run.last_prompt = prompt
-        self._start_turn(run, prompt)
+        files = await self._load_files(run, files)
+        if run.adapter.turn_active or run.closed:  # a turn began while the images were read
+            raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
+        self._push(run, self._user_event(prompt, files))
+        run.last_prompt, run.last_files = (prompt if prompt.strip() else attachments.EMPTY_PROMPT,
+                                           attachments.public(files))
+        self._start_turn(run, run.last_prompt, files)
         return {"ok": True, "session_id": run.session_id, "state": run.state, "model": run.opts.model or None}
 
     def set_model(self, run: Run, model: str) -> None:

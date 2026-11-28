@@ -1,11 +1,13 @@
 """Working-directory picker and per-run temporary directories (docs/agent-chat.md §7, §8)."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
 
 import pytest
+from pathlib import Path
 
 from agent_nexus.agents import tmpdirs as T
 from agent_nexus.agents import workdirs as W
@@ -147,7 +149,7 @@ def test_create_list_and_index(tmp_path):
     active = {"r1"}
     tmp = T.TmpDirs(tmp_path, active=lambda: active)
     path = tmp.create("r1", kind="codex", session="codex-proj")
-    assert path == tmp_path / ".anx" / "agents" / "tmp" / "r1" and path.is_dir()
+    assert path == tmp_path / ".agent-nexus" / "chats" / "r1" and path.is_dir() and (path / ".anx").is_dir()
     if sys.platform != "win32":
         assert (path.stat().st_mode & 0o777) == 0o700
     (path / "sub").mkdir()
@@ -281,3 +283,153 @@ def test_windows_lists_drive_roots_by_default(tree, monkeypatch):
     assert [r["kind"] for r in W.default_roots(home, [ws])] == ["home", "workspace", "drive"]
     monkeypatch.setattr(W, "WINDOWS", False)
     assert [r["kind"] for r in W.default_roots(home, [ws])] == ["home", "workspace"]
+
+
+# ------------------------------------------------------------------ session folders (§8)
+
+def test_session_folders_live_in_the_home_and_the_old_per_run_folders_go(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    tmp = T.TmpDirs(tmp_path / "root", home=lambda: home)
+    path = tmp.create("abc123", kind="codex")
+    assert path == home / ".agent-nexus" / "chats" / "abc123" and tmp.internal("abc123") == path / ".anx"
+    assert (path / ".anx").is_dir() and tmp.index_path == tmp_path / "root" / ".anx" / "agents" / "chats.json"
+    assert not tmp.create("remote1", internal=False, remote="pc-1").joinpath(".anx").exists()
+    assert tmp.list()["items"][0]["remote"] in ("", "pc-1")
+    assert tmp.key_of(str(path)) == "abc123" and tmp.key_of(str(path / ".anx")) is None
+    assert tmp.key_of(str(home)) is None and tmp.key_of("") is None and T.key_of(str(path) + "/", tmp.base) == "abc123"
+    tmp.update("abc123", session="s-1")
+    assert tmp.key_for("s-1", "codex") == "abc123" and tmp.key_for("s-1", "claude") is None and tmp.key_for("") is None
+    # 0.8.34's per-run folders: the old rule -- 7 days after their run closed -- never a wipe on the first start
+    legacy = tmp_path / "root" / ".anx" / "agents" / "tmp" / "r1"
+    (legacy / "attachments").mkdir(parents=True)
+    (legacy / "attachments" / "a.png").write_bytes(b"x")
+    recent = legacy.parent / "r2"
+    (recent / "attachments").mkdir(parents=True)
+    (recent / "attachments" / "b.png").write_bytes(b"y")
+    old = time.time() - 9 * T.DAY
+    for item in (legacy / "attachments" / "a.png", legacy / "attachments", legacy):
+        os.utime(item, (old, old))
+    index = tmp_path / "root" / ".anx" / "agents" / "tmp.json"
+    index.write_text(json.dumps({"version": 1, "runs": {"r1": {"closed_at": old}, "r2": {"closed_at": time.time() - 3600}}}))
+    assert tmp.sweep()["legacy"] == 1
+    assert not legacy.exists() and (recent / "attachments" / "b.png").exists(), "a session closed an hour ago keeps its files"
+    assert set(json.loads(index.read_text())["runs"]) == {"r2"}
+    assert path.is_dir(), "a fresh session folder stays"
+    tmp.alive = lambda item: item["session"] == "s-1"   # its session is still listed
+    assert tmp.sweep(now=time.time() + 8 * T.DAY)["legacy"] == 1
+    assert not legacy.parent.exists() and not index.exists(), "nothing left: the folder and its index go"
+    assert path.is_dir(), "a listed session's folder is its workspace: never swept"
+    assert not (tmp.base / "remote1").exists(), "another device's scratch folder: the 7-day rule"
+    # a session's folder named explicitly goes with it even if the index never heard of the session
+    assert tmp.clean_session("nobody", None, ["abc123"]) == ["abc123"] and not path.exists()
+    assert T.valid_key(T.new_key()) and len(T.new_key()) == 12
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not hasattr(os, "fchown"), reason="POSIX ownership")
+def test_folders_made_for_another_account_never_follow_a_planted_link(tmp_path):
+    home = tmp_path / "home"
+    (home / ".agent-nexus").mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (home / ".agent-nexus" / "chats").symlink_to(elsewhere)
+    owner = (os.getuid(), os.getgid())  # the fd walk (root serving an account), handing the folders to ourselves
+    with pytest.raises(OSError):
+        T.make_dirs(home, [".agent-nexus", "chats", "k1"], owner)
+    assert not list(elsewhere.iterdir())
+    # and nothing is listed or removed through it
+    tmp = T.TmpDirs(tmp_path / "root", home=home)
+    (elsewhere / "k2").mkdir()
+    assert tmp.list()["items"] == [] and tmp.clean_session("x", None, ["k2"]) == [] and (elsewhere / "k2").is_dir()
+    (home / ".agent-nexus" / "chats").unlink()
+    made = T.make_dirs(home, [".agent-nexus", "chats", "k1", ".anx"], owner)
+    assert made.is_dir() and (made.stat().st_mode & 0o777) == 0o700
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not hasattr(os, "fchown"), reason="POSIX descriptors")
+def test_files_written_into_a_kept_session_folder_never_follow_planted_links(tmp_path):
+    """Review: the run-as account owns ~/.agent-nexus/chats/<key>/.anx and it is kept across runs; root wrote the
+    approval config and the anx shim through links planted there (overwriting and chowning their targets)."""
+    from types import SimpleNamespace
+    from agent_nexus.agents import anx_shim
+    from agent_nexus.agents.runner import Runs
+    home = tmp_path / "home"
+    tmp = T.TmpDirs(tmp_path / "root", home=home)
+    folder = tmp.create("k1")
+    victim = tmp_path / "passwd"
+    victim.write_text("root:x:0:0\n")
+    victim.chmod(0o644)
+    victim_dir = tmp_path / "etc"
+    victim_dir.mkdir()
+    victim_dir.chmod(0o700)
+    (folder / ".anx" / "anx-mcp.json").symlink_to(victim)
+    (folder / ".anx" / "anx_approve_mcp.py").symlink_to(victim)
+    (folder / ".anx" / ".bin").symlink_to(victim_dir)
+    run = SimpleNamespace(tmpdir=str(folder), run_as={"user": os.getuid(), "group": os.getgid()}, token="t")
+    path = Runs._approval_files(SimpleNamespace(), run, "http://127.0.0.1:1/approve")
+    assert victim.read_text() == "root:x:0:0\n" and (victim.stat().st_mode & 0o777) == 0o644
+    written = Path(path)
+    assert not written.is_symlink() and json.loads(written.read_text())["mcpServers"]["anx"]["args"][0] == "-I"
+    assert (written.stat().st_mode & 0o777) == 0o600 and not (folder / ".anx" / "anx_approve_mcp.py").is_symlink()
+    # the shim: a linked .bin is refused, its target neither written nor chmodded
+    assert anx_shim.write(folder / ".anx", tmp_path / "root", owner=(os.getuid(), os.getgid())) is None
+    assert list(victim_dir.iterdir()) == [] and (victim_dir.stat().st_mode & 0o777) == 0o700
+    (folder / ".anx" / ".bin").unlink()
+    (folder / ".anx" / ".bin").mkdir()
+    (folder / ".anx" / ".bin" / "anx").symlink_to(victim)
+    bin_dir = anx_shim.write(folder / ".anx", tmp_path / "root", owner=(os.getuid(), os.getgid()))
+    assert bin_dir == str(folder / ".anx" / ".bin") and victim.read_text() == "root:x:0:0\n"
+    assert not Path(bin_dir, "anx").is_symlink() and (Path(bin_dir, "anx").stat().st_mode & 0o777) == 0o755
+    # a link for a whole level of the session folder: refused before anything is written
+    (folder / ".anx" / ".bin" / "anx").unlink()
+    os.rmdir(folder / ".anx" / ".bin")
+    os.rename(folder / ".anx", tmp_path / "moved")
+    (folder / ".anx").symlink_to(victim_dir)
+    with pytest.raises(OSError):
+        Runs._approval_files(SimpleNamespace(), run, None)
+    assert list(victim_dir.iterdir()) == []
+
+
+@pytest.mark.skipif(not T._FD_REMOVE, reason="descriptor-based removal (POSIX)")
+def test_removal_holds_the_chats_folder_so_a_swapped_link_redirects_nothing(tmp_path, monkeypatch):
+    """Review: root removing session folders by full path could be sent into /etc by renaming chats away and
+    linking it there between two keys."""
+    home = tmp_path / "home"
+    tmp = T.TmpDirs(tmp_path / "root", home=home)
+    for key in ("aaa", "ssh"):
+        tmp.create(key)
+    target = tmp_path / "etc"
+    (target / "ssh").mkdir(parents=True)
+    (target / "ssh" / "sshd_config").write_text("keep")
+    real_remove = T.remove_at
+    swapped = []
+
+    def remove_then_swap(fd, name):
+        done = real_remove(fd, name)
+        if not swapped:  # after the first key: chats renamed away and replaced by a link to "/etc"
+            os.rename(tmp.base, tmp.base.with_name("chats-moved"))
+            tmp.base.symlink_to(target)
+            swapped.append(True)
+        return done
+
+    monkeypatch.setattr(T, "remove_at", remove_then_swap)
+    assert sorted(tmp.clean_session("x", None, ["aaa", "ssh"])) == ["aaa", "ssh"]
+    assert (target / "ssh" / "sshd_config").read_text() == "keep", "the link swapped in was never followed"
+    assert not (tmp.base.with_name("chats-moved") / "ssh").exists(), "the real folder went"
+    # listing goes through the descriptor too: nothing below the link is listed
+    assert tmp.list()["items"] == []
+
+
+@pytest.mark.skipif(not T._FD_REMOVE, reason="descriptor-based removal (POSIX)")
+def test_descriptor_removal_clears_read_only_folders_and_measures_without_links(tmp_path):
+    home = tmp_path / "home"
+    tmp = T.TmpDirs(tmp_path / "root", home=home)
+    folder = tmp.create("k1")
+    locked = folder / "go" / "mod"
+    locked.mkdir(parents=True)
+    (locked / "f.go").write_text("package x")
+    (folder / "out").symlink_to(tmp_path)  # counted, never followed
+    locked.chmod(0o500)
+    item = tmp.list()["items"][0]
+    assert item["files"] == 2 and item["size"] == len("package x") + len(str(tmp_path))
+    assert tmp.remove("k1") and not folder.exists() and tmp_path.is_dir()
