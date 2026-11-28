@@ -1046,7 +1046,11 @@ class Gateway:
                 self.wait_urls.ended("exec", peer.agent_id, session_id=session)
             text, failed = exec_text(data, device, windows="wait_url" in data and self.caller_windows())
             meta = {**(result.meta or {}), "anx/exec": fields}
-            return ToolResult(content=[TextContent(type="text", text=text)], meta=meta, is_error=failed)
+            # structured_content as well: a client that listed the tools from an older gateway holds an outputSchema
+            # for exec tools (any object) and refuses a result without it ("has an output schema but did not
+            # return structured content") -- sessions and connectors that were open across the upgrade.
+            return ToolResult(content=[TextContent(type="text", text=text)], structured_content=data, meta=meta,
+                              is_error=failed)
         notes = []
         if clamped and tool == "sleep":
             requested, used = clamped["duration_ms"]
