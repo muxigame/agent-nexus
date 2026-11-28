@@ -170,7 +170,8 @@ async def test_exec_results_are_plain_text_and_old_devices_get_exec_wait_and_the
         names = {tool.name for tool in await client.list_tools()}
         assert "exec_wait" in names  # 0.8.34 has no exec_wait: the gateway provides it
         started = await client.call_tool_mcp("exec_command", {"cmd": "make", "yield_time_ms": 150000})
-        assert started.structuredContent is None
+        # still structured too: clients that listed the tools from an older gateway hold an outputSchema for it
+        assert started.structuredContent["session_id"] == 1004 and started.structuredContent["output"].startswith("line 1")
         text = started.content[0].text
         assert text.startswith("[running · session 1004 · 50.0s · PC-A · bash] exec_wait(session_id=1004)")
         assert text.endswith("line 1\nline 2\n")
