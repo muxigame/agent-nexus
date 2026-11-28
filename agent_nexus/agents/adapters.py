@@ -1158,7 +1158,7 @@ class Acp(Adapter):
                                                                          [f for f in files if f not in images])})
         for f in images:  # after the text (and the system prompt resource): agents read the first block as the ask
             blocks.append({"type": "image", "mimeType": f.get("mime") or "image/png", "data": f["data"],
-                           "uri": Path(f["path"]).as_uri()})
+                           "uri": Path(os.path.abspath(f["path"])).as_uri()})
         self._call("session/prompt", {"sessionId": self.session_id, "prompt": blocks})
 
     def stop(self) -> list[dict]:

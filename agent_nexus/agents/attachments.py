@@ -121,6 +121,18 @@ def public(files: Iterable[dict]) -> list[dict]:
 
 # ------------------------------------------------------------------------------------------ the folder walk
 
+_REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: symlinks and junctions on Windows
+
+
+def _linkish(path: Path) -> bool:
+    """A symlink, a junction or another reparse point (an absent path is not)."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat_mod.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT)
+
+
 class _Dir:
     """``<base>/<key>/.anx/attachments`` opened without following links (POSIX: from ``base``'s parent's parent,
     the HOME, one level at a time); a plain path on Windows."""
@@ -130,10 +142,12 @@ class _Dir:
         self.path = base / key / INTERNAL / FOLDER
         self.fd: int | None = None
         if not _FD_WALK:
+            # No dir_fd walk (Windows): every level under the run-as account's HOME is checked instead --
+            # ~/.agent-nexus, chats, the session, .anx, attachments -- none may be a link or a junction.
             chat_dir = base / key
-            if chat_dir.is_symlink() or not chat_dir.is_dir():
+            if any(_linkish(level) for level in (base.parent, base, chat_dir)) or not chat_dir.is_dir():
                 raise AttachError("这个对话的文件夹不存在", "not_found")
-            if (chat_dir / INTERNAL).is_symlink() or self.path.is_symlink():
+            if _linkish(chat_dir / INTERNAL) or _linkish(self.path):
                 raise AttachError("附件目录不对", "bad_attachment")
             if create:
                 self.path.mkdir(parents=True, exist_ok=True)
@@ -193,9 +207,14 @@ class _Dir:
                     raise AttachError("附件不是普通文件", "bad_attachment") from exc
                 raise
         else:
-            if (self.path / name).is_symlink():
+            if _linkish(self.path / name):
                 raise AttachError("附件不是普通文件", "bad_attachment")
-            fd = os.open(str(self.path / name), flags, mode)
+            try:
+                fd = os.open(str(self.path / name), flags, mode)
+            except OSError as exc:
+                if exc.errno in (errno.ENXIO, errno.ELOOP, errno.EWOULDBLOCK):
+                    raise AttachError("附件不是普通文件", "bad_attachment") from exc
+                raise
         try:
             if not stat_mod.S_ISREG(os.fstat(fd).st_mode):
                 raise AttachError("附件不是普通文件", "bad_attachment")
@@ -245,7 +264,10 @@ def _split(base: Path, path: Any) -> tuple[str, str]:
     """``(key, name)`` of ``<base>/<key>/.anx/attachments/<name>``; AttachError for anything else."""
     if not isinstance(path, str) or not path or "\x00" in path:
         raise AttachError("附件的路径不对")
-    rel = os.path.relpath(os.path.abspath(path), os.path.abspath(str(base)))
+    try:
+        rel = os.path.relpath(os.path.abspath(path), os.path.abspath(str(base)))
+    except ValueError:  # Windows: another drive than the chats folder
+        raise AttachError("附件必须是这个对话上传的文件") from None
     parts = Path(rel).parts
     if len(parts) != 4 or parts[1] != INTERNAL or parts[2] != FOLDER or parts[0] in (".", "..") \
             or parts[3] in (".", "..") or parts[3].startswith("."):

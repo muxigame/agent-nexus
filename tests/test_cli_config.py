@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import sys
 import types
 
@@ -52,7 +53,7 @@ def test_stale_invalid_and_restore(tmp_path):
     assert not cli_config.validate("claude_settings", '{"a": 1 // why\n}')["ok"]
     assert not cli_config.validate("claude_settings", "[1]")["ok"]
     saved = cli_config.save("gemini", '{"a": 2}\n', info["sha256"], env, now=1_700_000_000)
-    backup = saved["backup"].rsplit("/", 1)[-1]
+    backup = Path(saved["backup"]).name
     restored = cli_config.restore("gemini", backup, saved["sha256"], env)
     assert restored["ok"] and path.read_text() == '{"a": 1}\n'
     for bad in ("../settings.json", "settings.json", "settings.json.anx-edit-x", "other.anx-edit-20240101-000000"):

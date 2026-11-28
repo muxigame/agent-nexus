@@ -206,13 +206,14 @@ def test_codex_images_are_one_flag_each_in_the_right_place():
     codex.turn_files = files
     argv = codex.argv("看看")
     prompt = argv[-1]
-    assert argv[-3:-1] == ["--image=/t/attachments/a.png", "--image=/t/attachments/b.jpg"]
+    img = lambda p: "--image=" + os.path.abspath(p)  # noqa: E731 - the adapter passes absolute paths (D:\\t\\... on Windows)
+    assert argv[-3:-1] == [img("/t/attachments/a.png"), img("/t/attachments/b.jpg")]
     assert prompt.startswith("看看") and "/t/attachments/notes.pdf" in prompt and "a.png" not in prompt
     resumed = adapters.CodexExec(defs["codex"], _opts(resume_id="019a-1"))
     resumed.turn_files = files[:1]
     argv = resumed.argv("again")
     at = argv.index("resume")
-    assert argv[at + 1:at + 3] == ["--image=/t/attachments/a.png", "019a-1"] and argv[-1] == "again"
+    assert argv[at + 1:at + 3] == [img("/t/attachments/a.png"), "019a-1"] and argv[-1] == "again"
 
 
 def test_claude_sends_image_blocks_names_the_rest_and_reaches_its_tmpdir():
