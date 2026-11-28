@@ -2348,8 +2348,10 @@ def same_dir(a: str | None, b: str | None) -> bool:
 class SessionMeta:
     """The console's own metadata per session in ``<root>/.anx/agents/sessions.json``:
     ``{"version": 1, "sessions": {"<kind>:<id>": {alias, pinned, archived, hidden, managed, rid, context, updated}}}``.
-    ``context`` = ``{device, workdir}``: the session's last console run worked on another device's folder through the
-    gateway (§1 mode ``gateway``); the chat restores it when the session is opened again.
+    ``context`` = ``{device, workdir, name?}``: the session's last console run worked on another device's folder
+    through the gateway (§1 mode ``gateway``; ``name``: that device's display name); the chat restores it when the
+    session is opened again. ``chat``: the key of the session's own folder (``~/.agent-nexus/chats/<key>``, §8);
+    ``scratch_on``: the other devices that made a scratch folder for it (gateway mode), removed with the session.
     Only keys that were set are stored; writes are atomic (temporary file + ``os.replace``)."""
 
     FIELDS = ("alias", "pinned", "archived", "hidden", "managed")
@@ -2469,8 +2471,18 @@ class SessionMeta:
                     workdir = value.get("workdir") if isinstance(value, dict) else None
                     if isinstance(device, str) and device.strip() and isinstance(workdir, str) and workdir.strip():
                         entry["context"] = {"device": device.strip()[:200], "workdir": workdir.strip()[:1000]}
+                        label = value.get("name")
+                        if isinstance(label, str) and label.strip():
+                            entry["context"]["name"] = label.strip()[:200]
                     else:
                         entry.pop("context", None)
+                elif name == "chat" and (value is None or isinstance(value, str)):
+                    # the session folder's key (tmpdirs.py): kept once set, so every run of the session shares it
+                    if value and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value) and "chat" not in entry:
+                        entry["chat"] = value
+                elif name == "scratch_on" and isinstance(value, str) and value.strip():
+                    devices = [d for d in entry.get("scratch_on") or [] if isinstance(d, str) and d != value.strip()]
+                    entry["scratch_on"] = (devices + [value.strip()[:200]])[-8:]
                 elif name == "cwd" and (value is None or isinstance(value, str)):
                     # the folder a console run continued the session in (§19): listed until the CLI's own records say
                     if value:

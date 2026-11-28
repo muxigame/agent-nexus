@@ -178,7 +178,8 @@ export { shortPath };
 // ---------------------------------------------------------------- temp dirs (§8)
 
 /**
- * mountTmpManager(container, api, {device}) — every run's $tmpdir with its size; clean one, or everything
+ * mountTmpManager(container, api, {device}) — every session's folder (~/.agent-nexus/chats/<key>) with its size;
+ * clean one, or everything
  * older than 7 days. Active runs cannot be cleaned (their row says why).
  */
 export function mountTmpManager(container, api, { device = null } = {}) {
@@ -227,7 +228,7 @@ export function mountTmpManager(container, api, { device = null } = {}) {
         el("button", { class: "btn btn-ghost btn-sm btn-icon", type: "button", "aria-label": "刷新", title: "刷新", onclick: load }, icon("refresh-cw", { size: 14 })),
         cleanOld));
     if (!items.length) {
-      mount(root, head, emptyState({ icon: "folder-open", title: "没有临时目录", text: "每次对话会在 .anx/agents/tmp 下得到一个 $tmpdir；对话关闭 7 天后自动清理。", compact: true }));
+      mount(root, head, emptyState({ icon: "folder-open", title: "没有会话文件夹", text: "每个会话在执行账户的 ~/.agent-nexus/chats 下有一个自己的文件夹（草稿、附件、临时文件），删除会话时一起删除；会话已不在的文件夹闲置 7 天后自动清理。", compact: true }));
       return;
     }
     const sorted = items.slice().sort((a, b) => toSeconds(b.updated_at) - toSeconds(a.updated_at));
@@ -250,7 +251,7 @@ export function mountTmpManager(container, api, { device = null } = {}) {
           el("span", { class: "faint xs" }, `${item.files ?? 0} 个文件 · ${relTime(item.updated_at)}`)),
         button);
     }));
-    mount(root, head, list, el("p", { class: "faint xs aa-tmp-note" }, "对话关闭 7 天后自动删除；总量超过 2 GB 时从最旧的开始删。"));
+    mount(root, head, list, el("p", { class: "faint xs aa-tmp-note" }, "会话还在的文件夹一直保留，删除会话时一起删除；会话已不在（或从没发出消息）的文件夹闲置 7 天后自动删除，总量超过 2 GB 时从最旧的开始删。"));
   }
 
   load();

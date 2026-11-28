@@ -1207,6 +1207,41 @@ class Gateway:
             ended = True
         return {"released": True, "address": address, "ended": ended}
 
+    async def agent_scratch(self, args: Any, *, caller: str | None = None) -> dict:
+        """A console run's session folder on its TARGET device (gateway mode, docs/agent-chat.md §8):
+        ``{device_id, key, op: open|remove}`` is forwarded to that device's ``agent_scratch`` (agents/1), which makes
+        (or removes) ``~/.agent-nexus/chats/<key>/`` in its run-as HOME and answers ``{path}`` / ``{removed}``.
+        ``{"supported": false}`` when the device's client is too old or does not answer -- the run goes on without
+        one. ``caller``: the device whose run it is (None = the owner)."""
+        if not isinstance(args, dict):
+            raise RoutingError("agent_scratch needs an object")
+        op, key = args.get("op"), args.get("key")
+        if op not in ("open", "remove") or not isinstance(key, str) or not _SESSION_NAME.fullmatch(key):
+            raise RoutingError("agent_scratch needs op (open or remove) and key")
+        device = args.get("device_id")
+        if not isinstance(device, str) or not device:
+            raise RoutingError("agent_scratch needs device_id")
+        agent_id = self.devices.resolve(device)
+        if caller is not None and agent_id != caller:
+            requester = self.hub.peers.get(caller)
+            if requester is not None and getattr(requester, "locked", False):
+                raise RoutingError("locked: 这台设备已锁定，解锁后才能操作其他设备")
+        peer = self.hub.peer(agent_id)  # RoutingError when offline
+        if "agents/1" not in getattr(peer, "features", frozenset()):
+            return {"supported": False}
+        # never cancelled (a cancel retires the device link, see agents_bridge.settle): a late answer is dropped
+        task = asyncio.ensure_future(peer.call("agent_scratch", {"op": op, "key": key, "from": caller or "owner"}))
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        done, _ = await asyncio.wait({task}, timeout=20.0)
+        if not done or task.exception() is not None:
+            log.info("agent_scratch %s on %s: no answer (%s)", op, agent_id,
+                     task.exception() if done else "timeout")
+            return {"supported": False}
+        result = task.result()
+        if not isinstance(result, dict) or (result.get("code") in ("unknown_op", "internal") and "error" in result):
+            return {"supported": False}
+        return result
+
     def _console_run_address(self, args: Any, caller: str | None, op: str) -> tuple[str, str]:
         """``(handle, address)`` of a live console run's handle (:meth:`agent_handle`), checked like
         :meth:`agent_release`: only the device that asked for it, the device it points at, or the owner."""
@@ -1350,6 +1385,9 @@ class Gateway:
         if op == "agent_release":
             # That run closed: its handle ends and its automatic address is free again.
             return self.agent_release(args, caller=peer.agent_id)
+        if op == "agent_scratch":
+            # That run's session folder on the device it works on (made, or removed with the session).
+            return await self.agent_scratch(args, caller=peer.agent_id)
         if op == "api_config_get":
             # The agent chat's API providers (docs/agent-chat.md §16.4): the non-secret config devices merge in.
             return self.api_config_get()

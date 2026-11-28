@@ -57,7 +57,8 @@ class AdapterOptions:
     context_lookup: Callable[[str], dict | None] | None = None
     #: The model the console asked for ("" = the CLI's own default; checked with registry.MODEL_RE), §16.7
     model: str = ""
-    #: The run's managed temp folder (attachments live in its ``attachments/``, §18): claude gets ``--add-dir``
+    #: The session's folder (``~/.agent-nexus/chats/<key>``, §8; attachments in its ``.anx/attachments/``, §18):
+    #: claude gets ``--add-dir``
     tmpdir: str = ""
     #: ACP: a resume in another folder was asked for (§19): a refused session/load fails the run instead of
     #: quietly starting a new session there
@@ -723,7 +724,8 @@ class CodexExec(Adapter):
                                      values=self._values(text), template=template)
         if images:
             argv = _codex_images(argv, [f["path"] for f in images], text, resume=template == "resume_command")
-        argv = _codex_mcp_attach(_codex_approval_flag(argv), self.opts.extra.get("mcp_attach"))
+        argv = _codex_mcp_attach(_codex_doc_limit(_codex_approval_flag(argv)), self.opts.extra.get("mcp_attach"))
+        argv = _codex_writable_roots(argv, self.opts.extra.get("codex_writable_roots"))
         return _codex_mcp_approve(argv, self.opts.extra.get("mcp_approve") or [],
                                   self.opts.extra.get("mcp_enabled_tools"))
 
@@ -1006,6 +1008,37 @@ def _codex_mcp_attach(argv: list[str], attach: Any) -> list[str]:
              "-c", f"mcp_servers.{name}.tool_timeout_sec=900"]
     at = argv.index("exec") + 1
     return argv[:at] + flags + argv[at:]
+
+
+#: ``project_doc_max_bytes`` for chat runs (codex's default is 32 KiB): a user's AGENTS.md is read whole instead of
+#: "Loaded only N of M bytes from AGENTS.md" / "Combined user instructions use ... above the 32768-byte
+#: project_doc_max_bytes". Only on the command line of our runs; config.toml is never written.
+CODEX_PROJECT_DOC_MAX = 262144
+
+
+def _codex_doc_limit(argv: list[str]) -> list[str]:
+    """``-c project_doc_max_bytes=262144`` right after ``exec``, unless the command already sets it."""
+    if "exec" not in argv or any(isinstance(a, str) and a.startswith("project_doc_max_bytes=") for a in argv):
+        return argv
+    at = argv.index("exec") + 1
+    return argv[:at] + ["-c", f"project_doc_max_bytes={CODEX_PROJECT_DOC_MAX}"] + argv[at:]
+
+
+def _codex_writable_roots(argv: list[str], roots: Any) -> list[str]:
+    """``-c sandbox_workspace_write.writable_roots=[...]`` right after ``exec`` when the run's sandbox is
+    ``workspace-write`` (ask, edits): the session folder (§8, its drafts) besides the cwd, on exec and on resume.
+    ``roots`` already holds the user's own configured roots (``-c`` replaces the list)."""
+    if not isinstance(roots, list) or not roots or "exec" not in argv or "workspace-write" not in argv:
+        return argv
+    if any(isinstance(a, str) and a.startswith("sandbox_workspace_write.writable_roots=") for a in argv):
+        return argv
+    seen: list[str] = []
+    for root in roots:
+        if isinstance(root, str) and root.strip() and root not in seen:
+            seen.append(root)
+    value = "[" + ", ".join(json.dumps(root) for root in seen) + "]"  # a TOML array of basic strings
+    at = argv.index("exec") + 1
+    return argv[:at] + ["-c", f"sandbox_workspace_write.writable_roots={value}"] + argv[at:]
 
 
 def _codex_approval_flag(argv: list[str]) -> list[str]:

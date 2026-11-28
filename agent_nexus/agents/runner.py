@@ -46,6 +46,8 @@ from pathlib import Path
 from typing import Any
 
 from . import adapters, attachments, registry, sessions, workdirs
+from . import tmpdirs
+from .tmpdirs import INTERNAL
 from .adapters import AdapterOptions
 from .registry import AgentDef
 
@@ -786,33 +788,41 @@ class Runs:
     def _approval_files(self, run: Run, url: str | None, attach: dict | None = None) -> str:
         """Write the run's ``--mcp-config``: anx's approval server (``url``, claude ``ask``; plus a copy of its script
         the run-as account can read) and/or the 本机 MCP as ``attach["name"]`` (a run attached by flags). Only this
-        run's temp folder is written; the user's own config is never touched."""
-        folder = Path(run.tmpdir)
-        servers: dict = {}
-        written = []
-        if url:
-            script = folder / "anx_approve_mcp.py"
-            shutil.copyfile(Path(__file__).with_name("approve_mcp.py"), script)
-            written.append(script)
-            python = sys.executable
-            if WINDOWS and python.lower().endswith("pythonw.exe"):
-                console = python[:-len("pythonw.exe")] + "python.exe"
-                python = console if os.path.isfile(console) else python
-            servers["anx"] = {"type": "stdio", "command": python, "args": ["-I", str(script), "--url", url],
-                              "env": {"ANX_APPROVE_TOKEN": run.token}}
-        if isinstance(attach, dict) and attach.get("url"):
-            servers[str(attach.get("name") or "agent-nexus")] = {"type": "http", "url": str(attach["url"])}
-        config = {"mcpServers": servers}
-        path = folder / "anx-mcp.json"
-        path.write_text(json.dumps(config, ensure_ascii=False, indent=1), encoding="utf-8")
-        written.append(path)
-        for item in written:
+        run's session folder (its ``.anx``, tmpdirs.INTERNAL) is written; the user's own config is never touched."""
+        folder = Path(run.tmpdir) / INTERNAL
+        owner = None
+        if run.run_as and "user" in run.run_as and not WINDOWS and hasattr(os, "geteuid") and os.geteuid() == 0:
             try:
-                os.chmod(item, 0o600)
-                if run.run_as and "user" in run.run_as and not WINDOWS:
-                    os.chown(item, int(run.run_as["user"]), int(run.run_as.get("group", -1)))
-            except OSError:
-                pass
+                owner = (int(run.run_as["user"]), int(run.run_as.get("group", -1)))
+            except (TypeError, ValueError):
+                owner = None
+        # The session folder is the run-as account's and kept across runs: anything in it may have been planted
+        # (a link to /etc/passwd named anx-mcp.json). So the folders are opened one level at a time without
+        # following links, every file is made anew (O_EXCL | O_NOFOLLOW) and its mode / owner set on the open
+        # descriptor (tmpdirs.open_dir / write_at); never a path-based chmod or chown.
+        dir_fd = tmpdirs.open_dir(run.tmpdir, [INTERNAL], owner)
+        if dir_fd is None:  # Windows
+            if folder.is_symlink():
+                raise OSError("会话文件夹里的 .anx 是链接")
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            servers: dict = {}
+            if url:
+                script = tmpdirs.write_at(dir_fd, folder, "anx_approve_mcp.py",
+                                          Path(__file__).with_name("approve_mcp.py").read_bytes(), 0o600, owner)
+                python = sys.executable
+                if WINDOWS and python.lower().endswith("pythonw.exe"):
+                    console = python[:-len("pythonw.exe")] + "python.exe"
+                    python = console if os.path.isfile(console) else python
+                servers["anx"] = {"type": "stdio", "command": python, "args": ["-I", script, "--url", url],
+                                  "env": {"ANX_APPROVE_TOKEN": run.token}}
+            if isinstance(attach, dict) and attach.get("url"):
+                servers[str(attach.get("name") or "agent-nexus")] = {"type": "http", "url": str(attach["url"])}
+            data = json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=1).encode("utf-8")
+            path = tmpdirs.write_at(dir_fd, folder, "anx-mcp.json", data, 0o600, owner)
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
         return str(path)
 
     # -- handlers

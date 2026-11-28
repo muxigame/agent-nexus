@@ -6,8 +6,8 @@ download. Paths are resolved here, by this device's own OS rules: ``~`` is the r
 path is joined to the folder the message was rendered with.
 
 Same trust as the device's file share (``files/1``) and its terminal: the core process reads as itself. Agent
-Nexus' own state (keys, device credentials) is refused, except the managed per-run tmp area (``.anx/agents/tmp``,
-attachments and the agents' own temp files live there)."""
+Nexus' own state (keys, device credentials) is refused. The session folders (``~/.agent-nexus/chats``, tmpdirs.py:
+attachments, drafts and the agents' own temp files live there) stay readable even when the rest is confined."""
 from __future__ import annotations
 
 import base64
@@ -55,7 +55,7 @@ def _error(message: str, code: str) -> dict:
 
 class FileView:
     """``home()`` -> the run-as account's HOME; ``state_dirs()`` -> folders never read; ``allowed_dirs()`` ->
-    folders inside those that may be read anyway (the managed tmp area)."""
+    folders that may be read anyway (the session folders, ``~/.agent-nexus/chats``)."""
 
     def __init__(self, home: Callable[[], Path], state_dirs: Callable[[], Iterable[str]],
                  allowed_dirs: Callable[[], Iterable[str]] = lambda: (), *, confined: bool = False) -> None:

@@ -873,7 +873,8 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .chat-chip-model.icon-only { min-width: 0; padding: 0 7px; color: var(--text-2); }
 .chat-chip.fit { flex-shrink: 0; }  /* a short name ("本机", "Codex") is never cut; only long ones give way */
 .chat-chip-dir .chat-chip-value { font-family: var(--font-mono); font-size: 11.5px; }
-.chat-chip-dir.no-dir .chat-chip-value { color: var(--warn); font-family: var(--font); font-size: var(--fs-xs); }
+/* no folder chosen: fine (the session works in its own folder), so a quiet label, not a warning */
+.chat-chip-dir.no-dir .chat-chip-value { color: var(--text-2); font-family: var(--font); font-size: var(--fs-xs); }
 /* a folder on another device (gateway mode): "<folder> · <device>", in the accent; amber when it cannot run now */
 .chat-chip-dir.via { max-width: 260px; color: var(--accent-text); }
 .chat-chip-dir.via .chat-chip-icon { color: var(--accent-text); }

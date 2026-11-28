@@ -1,13 +1,14 @@
 """Chat attachments (docs/agent-chat.md §18): files the console uploads to the device where the CLI runs.
 
-They land in the run's managed temp folder, ``<root>/.anx/agents/tmp/<rid>/attachments/`` (a new chat that has no
-run yet first gets a *stage* folder of the same shape, which ``agent_run_open`` then uses as the run's own), so they
-share its owner (the run-as account), its listing in 临时目录, its 7-day / 2 GB sweep and its removal with the
-session. ``agent_attach_put`` writes them in chunks (base64, at most :data:`CHUNK_MAX` raw bytes: under the
-gateway's 1 MiB request limit), part file first, renamed when the last byte arrived.
+They land in the session's own folder, ``~/.agent-nexus/chats/<key>/.anx/attachments/`` (tmpdirs.py; a new chat
+that has no run yet first gets its folder from ``agent_attach_begin``, which ``agent_run_open`` then uses as the
+session's), so they share its owner (the run-as account), its listing in 临时目录, its 7-day / 2 GB sweep and its
+removal with the session. ``agent_attach_put`` writes them in chunks (base64, at most :data:`CHUNK_MAX` raw bytes:
+under the gateway's 1 MiB request limit), part file first, renamed when the last byte arrived.
 
-The run-as account owns the run folder, so it could swap ``attachments`` for a link: every write and read here
-walks the folders with ``O_NOFOLLOW`` directory descriptors (POSIX) and only ever opens regular files.
+The run-as account owns the whole folder (it is in its HOME), so it could swap any level for a link: every write
+and read here walks the folders from HOME with ``O_NOFOLLOW`` directory descriptors (POSIX) and only ever opens
+regular files.
 
 How each CLI gets them is the adapters' business (adapters.py: Codex ``--image``, Claude image blocks, ACP image
 blocks); whatever is not delivered inline is named in the message text (:func:`name_files`)."""
@@ -33,6 +34,8 @@ except ImportError:  # Windows
 
 WINDOWS = sys.platform == "win32"
 FOLDER = "attachments"
+#: the session folder's internal folder that holds :data:`FOLDER` (tmpdirs.INTERNAL)
+INTERNAL = ".anx"
 #: Raw bytes per ``agent_attach_put`` call (base64 in JSON stays under the gateway's 1 MiB body limit).
 CHUNK_MAX = 512 * 1024
 FILE_MAX = 50 * 1024 * 1024
@@ -119,47 +122,54 @@ def public(files: Iterable[dict]) -> list[dict]:
 # ------------------------------------------------------------------------------------------ the folder walk
 
 class _Dir:
-    """``<base>/<rid>/attachments`` opened without following links (POSIX); a plain path on Windows."""
+    """``<base>/<key>/.anx/attachments`` opened without following links (POSIX: from ``base``'s parent's parent,
+    the HOME, one level at a time); a plain path on Windows."""
 
-    def __init__(self, base: Path, rid: str, *, create: bool, owner: tuple[int, int] | None = None) -> None:
-        self.path = Path(base) / rid / FOLDER
+    def __init__(self, base: Path, key: str, *, create: bool, owner: tuple[int, int] | None = None) -> None:
+        base = Path(base)
+        self.path = base / key / INTERNAL / FOLDER
         self.fd: int | None = None
         if not _FD_WALK:
-            run_dir = Path(base) / rid
-            if run_dir.is_symlink() or not run_dir.is_dir():
-                raise AttachError("这个对话的临时目录不存在", "not_found")
-            if self.path.is_symlink():
+            chat_dir = base / key
+            if chat_dir.is_symlink() or not chat_dir.is_dir():
+                raise AttachError("这个对话的文件夹不存在", "not_found")
+            if (chat_dir / INTERNAL).is_symlink() or self.path.is_symlink():
                 raise AttachError("附件目录不对", "bad_attachment")
             if create:
-                self.path.mkdir(exist_ok=True)
+                self.path.mkdir(parents=True, exist_ok=True)
             elif not self.path.is_dir():
                 raise AttachError("找不到附件", "not_found")
             return
-        base_fd = os.open(str(base), os.O_RDONLY | _O_DIR)
+        fd = os.open(str(base.parent.parent), os.O_RDONLY | _O_DIR)
         try:
-            try:
-                run_fd = os.open(rid, os.O_RDONLY | _O_DIR | _O_NOFOLLOW, dir_fd=base_fd)
-            except OSError as exc:
-                raise AttachError("这个对话的临时目录不存在", "not_found") from exc
-        finally:
-            os.close(base_fd)
-        try:
-            if create:
+            for part in (base.parent.name, base.name, key):
                 try:
-                    os.mkdir(FOLDER, 0o700, dir_fd=run_fd)
-                except FileExistsError:
-                    pass
-            try:
-                self.fd = os.open(FOLDER, os.O_RDONLY | _O_DIR | _O_NOFOLLOW, dir_fd=run_fd)
-            except OSError as exc:
-                raise AttachError("找不到附件" if not create else "附件目录不对", "not_found") from exc
+                    child = os.open(part, os.O_RDONLY | _O_DIR | _O_NOFOLLOW, dir_fd=fd)
+                except OSError as exc:
+                    raise AttachError("这个对话的文件夹不存在", "not_found") from exc
+                os.close(fd)
+                fd = child
+            for part in (INTERNAL, FOLDER):
+                if create:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                try:
+                    child = os.open(part, os.O_RDONLY | _O_DIR | _O_NOFOLLOW, dir_fd=fd)
+                except OSError as exc:
+                    raise AttachError("找不到附件" if not create else "附件目录不对", "not_found") from exc
+                os.close(fd)
+                fd = child
+                if owner is not None and create:
+                    try:
+                        os.fchown(fd, *owner)
+                    except OSError:
+                        pass
+            self.fd, fd = fd, -1
         finally:
-            os.close(run_fd)
-        if owner is not None:
-            try:
-                os.fchown(self.fd, *owner)
-            except OSError:
-                pass
+            if fd >= 0:
+                os.close(fd)
 
     def close(self) -> None:
         if self.fd is not None:
@@ -232,29 +242,38 @@ class _Dir:
 
 
 def _split(base: Path, path: Any) -> tuple[str, str]:
-    """``(rid, name)`` of ``<base>/<rid>/attachments/<name>``; AttachError for anything else."""
+    """``(key, name)`` of ``<base>/<key>/.anx/attachments/<name>``; AttachError for anything else."""
     if not isinstance(path, str) or not path or "\x00" in path:
         raise AttachError("附件的路径不对")
     rel = os.path.relpath(os.path.abspath(path), os.path.abspath(str(base)))
     parts = Path(rel).parts
-    if len(parts) != 3 or parts[1] != FOLDER or parts[0] in (".", "..") or parts[2] in (".", "..") \
-            or parts[2].startswith("."):
+    if len(parts) != 4 or parts[1] != INTERNAL or parts[2] != FOLDER or parts[0] in (".", "..") \
+            or parts[3] in (".", "..") or parts[3].startswith("."):
         raise AttachError("附件必须是这个对话上传的文件")
-    return parts[0], parts[2]
+    return parts[0], parts[3]
 
 
 # ------------------------------------------------------------------------------------------ the store
 
 class Attachments:
-    """``base``: ``.anx/agents/tmp``. ``owner()`` -> ``(uid, gid)`` the files are handed to (root serving a run-as
-    account), or None."""
+    """``base``: the session folders, ``~/.agent-nexus/chats`` (a path, or a callable returning it: the run-as
+    account's HOME can change). ``owner()`` -> ``(uid, gid)`` the files are handed to (root serving a run-as
+    account), or None. Every method takes the session folder's key where it says ``rid``."""
 
-    def __init__(self, base: Path, *, owner: Callable[[], tuple[int, int] | None] = lambda: None) -> None:
-        self.base = Path(base)
+    def __init__(self, base: Path | Callable[[], Path], *,
+                 owner: Callable[[], tuple[int, int] | None] = lambda: None) -> None:
+        self._base = base
         self.owner = owner
         self.lock = threading.RLock()
         #: upload id -> {rid, part, name, display, size, have, at}
         self.uploads: dict[str, dict] = {}
+
+    @property
+    def base(self) -> Path:
+        return Path(self._base() if callable(self._base) else self._base)
+
+    def path_of(self, rid: str, name: str) -> str:
+        return str(self.base / rid / INTERNAL / FOLDER / name)
 
     def _owner(self) -> tuple[int, int] | None:
         if WINDOWS or not hasattr(os, "geteuid") or os.geteuid() != 0:
@@ -357,7 +376,7 @@ class Attachments:
                     final = _numbered(item["name"], n)
                 folder.rename(item["part"], final)
                 self.uploads.pop(upload_id, None)
-            return {**result, "done": True, "path": str(self.base / rid / FOLDER / final), "name": final,
+            return {**result, "done": True, "path": self.path_of(rid, final), "name": final,
                     "display": item["display"], "mime": mime_of(final)}
 
     def drop(self, rid: str, params: dict) -> dict:
@@ -412,15 +431,16 @@ class Attachments:
             total += info.st_size
             if total > MESSAGE_MAX:
                 raise AttachError(f"一条消息的附件合计不能超过 {MESSAGE_MAX // (1024 * 1024)} MB", "too_large")
-            full = str(self.base / rid / FOLDER / name)
+            full = self.path_of(rid, name)
             if any(f["path"] == full for f in out):
                 continue
             out.append({"path": full, "name": name, "size": info.st_size, "mime": mime_of(name)})
         return out
 
     def move(self, files: list[dict], rid: str) -> list[dict]:
-        """Files staged for a new chat that turned out to belong to a run already going (another window): into
-        that run's own folder, where its CLI is allowed to read."""
+        """Files staged for a new chat that turned out to belong to another session folder (a run already going in
+        another window, or a resumed session that has a folder of its own): into that folder, where its CLI is
+        allowed to read."""
         out = []
         with _Dir(self.base, rid, create=True, owner=self._owner()) as target:
             for f in files:
@@ -441,7 +461,7 @@ class Attachments:
                         os.rename(name, final, src_dir_fd=source.fd, dst_dir_fd=target.fd)
                     else:
                         os.rename(source.path / name, target.path / final)
-                out.append({**f, "path": str(self.base / rid / FOLDER / final), "name": final})
+                out.append({**f, "path": self.path_of(rid, final), "name": final})
         return out
 
 
@@ -453,7 +473,7 @@ def load_images(files: list[dict], limit: int) -> list[dict]:
         f = dict(f)
         if limit and is_inline_image(f.get("name") or "") and 0 < int(f.get("size") or 0) <= limit:
             try:
-                base = Path(f["path"]).parent.parent.parent
+                base = Path(f["path"]).parent.parent.parent.parent
                 rid, name = _split(base, f["path"])
                 with _Dir(base, rid, create=False) as folder:
                     fd = folder.open(name, os.O_RDONLY)

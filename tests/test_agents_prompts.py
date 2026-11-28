@@ -7,9 +7,12 @@ import tomllib
 import pytest
 
 from agent_nexus.agents import prompts as P
+from agent_nexus.agents.hub import folder_hint
 
 CTX = {"kind": "codex", "mode": "direct", "device": "pc", "device_id": "dev_1", "os": "Linux", "workdir": "/w",
        "tmpdir": "/t/r1", "session": "codex-w", "address": "codex-w@pc", "owner": "小王", "now": 1764150000}
+# the workdir fragment is ``$folder_hint``, worked out by the hub (project folder + the session's folder, §8)
+CTX["folder_hint"] = folder_hint(CTX, scratch=False)
 
 
 @pytest.fixture
@@ -63,10 +66,13 @@ def test_builtins_and_default_render(store):
 
 
 def test_gateway_mode_includes_handle(store):
-    out = store.render(None, {**CTX, "mode": "gateway", "handle": "ws_abc", "context_device": "nas",
-                              "context_workdir": "/srv"})
+    ctx = {**CTX, "mode": "gateway", "handle": "ws_abc", "context_device": "nas", "context_workdir": "/srv"}
+    ctx["folder_hint"] = folder_hint(ctx, scratch=True)
+    out = store.render(None, ctx)
     assert "gateway" in [s["id"] for s in out["segments"]]
-    assert "workdir" not in [s["id"] for s in out["segments"]]  # the run's own workdir is not the target
+    # the run's own folder is not the target: the workdir fragment says it is the session's scratch folder
+    workdir = next(s for s in out["segments"] if s["id"] == "workdir")
+    assert workdir and "当前目录 /t/r1 是本会话在 pc 上的草稿文件夹" in out["text"] and "nas 上的 /srv" in out["text"]
     assert 'workspace_id="ws_abc"' in out["text"] and "nas" in out["text"]
 
 

@@ -49,6 +49,9 @@ class AgentDevice:
             time.sleep(self.delay)
         if method == "agent_info":
             result = {"agents": [{"kind": "codex", "installed": True, "login": "ok"}]}
+        elif method == "agent_scratch":
+            result = {"path": f"/home/user/.agent-nexus/chats/{params['key']}", "key": params["key"],
+                      "asked": params.get("from")} if params.get("op") == "open" else {"removed": True}
         elif method == "agent_run_read":
             result = {"error": "这个对话已经结束或不存在", "code": "not_found"} if params.get("rid") == "gone" else \
                 {"events": [{"seq": 1, "type": "message", "text": "hi"}], "cursor": 1, "state": "idle"}
@@ -242,6 +245,32 @@ def test_a_released_console_run_frees_its_address_for_the_next_chat(tmp_path, mo
             second = hub_call(a, "agent_handle", {"device_id": "pc-a", "workdir": "/srv/work/app", "kind": "codex"})["result"]
             assert second["address"] == first["address"], "no claude-proj-2, -3 … drift"
             assert hub_call(a, "agent_release", {"workspace_id": "unknown"})["result"] == {"released": False}
+        finally:
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+
+
+def test_agent_scratch_asks_the_target_device_and_skips_old_ones(tmp_path, monkeypatch):
+    """A gateway run's session folder on the device it works on (docs/agent-chat.md §8)."""
+    with TestClient(build_cloud_app(network_config(tmp_path, monkeypatch), tmp_path), base_url=ORIGIN) as client:
+        a = connect(client, "pc-a", TOKEN_A, [])          # the run's device (here too old to answer agent_scratch)
+        b = connect(client, "pc-b", TOKEN_B, ["agents/1"])  # the target
+        device = AgentDevice(b)
+        try:
+            made = hub_call(a, "agent_scratch", {"device_id": "pc-b", "key": "0123456789ab", "op": "open"})["result"]
+            assert made == {"path": "/home/user/.agent-nexus/chats/0123456789ab", "key": "0123456789ab", "asked": "pc-a"}
+            assert hub_call(a, "agent_scratch", {"device_id": "pc-b", "key": "0123456789ab",
+                                                 "op": "remove"})["result"] == {"removed": True}
+            # a device without agents/1: nothing to ask, the run goes on without a folder there
+            assert hub_call(a, "agent_scratch", {"device_id": "pc-a", "key": "0123456789ab",
+                                                 "op": "open"})["result"] == {"supported": False}
+            for bad in ({"device_id": "pc-b", "key": "../etc", "op": "open"},
+                        {"device_id": "pc-b", "key": "0123456789ab", "op": "wipe"}, {"key": "k", "op": "open"}):
+                assert "error" in hub_call(a, "agent_scratch", bad), bad
+            assert [c for c in device.calls if c[0] == "agent_scratch"][0][1]["op"] == "open"
+            assert hub_call(a, "lock_report", {"locked": True})["result"] == {"locked": True}
+            locked = hub_call(a, "agent_scratch", {"device_id": "pc-b", "key": "0123456789ab", "op": "open"})
+            assert "error" in locked
         finally:
             a.__exit__(None, None, None)
             b.__exit__(None, None, None)

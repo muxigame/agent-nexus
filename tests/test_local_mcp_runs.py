@@ -66,7 +66,8 @@ def test_the_hint_names_one_connector_or_stays_generic():
     both = mcp_hint({"state": "both", "use": "agent-nexus", "also": ["claude.ai Agent Nexus"],
                      "tool_prefix": "mcp__agent-nexus__", "local_state": "ready"}, v)
     assert "连接器 agent-nexus" in both and "只用 agent-nexus" in both and 'workspace_id="h1"' in both
-    assert "/srv/app" in both and "codex-app@pc-2" in both
+    # the mailbox address is in the identity fragment already (§16.6): the hint no longer repeats it
+    assert "/srv/app" in both and "codex-app@pc-2" not in both
     unknown = mcp_hint({"state": "unknown"}, v)
     assert "只用其中一个连接器" in unknown and 'workspace_id="h1"' in unknown
     down = mcp_hint({"state": "local", "use": "agent-nexus", "local_state": "offline",

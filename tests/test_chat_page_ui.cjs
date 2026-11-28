@@ -290,9 +290,9 @@ test("picking a folder on another device is gateway mode; the run, the session a
   assert.ok(open.includes("adoptContext(s.context)"));
   assert.ok(chat.includes("if (run.context) adoptContext({ ...run.context, name: run.context.name || run.context_device });"));
   // the run device's folder is the session's in either mode: back in direct mode it resumes where Claude keeps it
-  assert.ok(open.includes("if (s.cwd && !s.cwd_missing) S.workdir = s.cwd;") && !open.includes("!gatewayCtx()) S.workdir"));
+  assert.ok(open.includes('if (s.cwd && !s.cwd_missing) S.workdir = s.scratch || isHome(s.cwd) ? "" : s.cwd;') && !open.includes("!gatewayCtx()) S.workdir"));
   const attach = chat.slice(chat.indexOf("function attachRun("), chat.indexOf("async function poll("));
-  assert.ok(attach.includes("if (run.workdir) S.workdir = run.workdir;") && attach.includes('run.mode === "gateway"'));
+  assert.ok(attach.includes('if (run.workdir) S.workdir = run.scratch || isHome(run.workdir) ? "" : run.workdir;') && attach.includes('run.mode === "gateway"'));
   assert.ok(chat.includes("adoptContext(prefs.context);") && /const prefs = \{ kind: S\.kind, workdir: S\.workdir, [^}]*context: S\.context/.test(chat));
   // offline target / gateway out of reach: blocked with a way back to the run device's folders
   const blocked = chat.slice(chat.indexOf("function blockedReason("), chat.indexOf("function renderComposer("));
@@ -300,7 +300,33 @@ test("picking a folder on another device is gateway mode; the run, the session a
   // browsing another device: its AgentHub, or files/1 for a device without agents/1
   assert.ok(chat.includes('callOp(api, "agent_dirs", params, t.call)') && chat.includes("api.files(t.id"));
   // the session row says whose folder a gateway session works on
-  assert.ok(chat.includes("whereText(s.context, s.cwd)") && chat.includes("whereText(run.context, run.workdir)"));
+  assert.ok(chat.includes("whereText(s.context, s.cwd, s.where)") && chat.includes("whereText(run.context, run.workdir, run.where)"));
+});
+
+test("without a folder the chat works in the session's own folder: no gate, no HOME default, never a project", async () => {
+  const chat = read("ui/chat.js");
+  const { folderChip } = await load("ui/chat.js");
+  assert.match(folderChip({ workdir: "", context: null, runnerName: "X" }).title, /本会话自己的文件夹/);
+  const blocked = chat.slice(chat.indexOf("function blockedReason("), chat.indexOf("function renderComposer("));
+  assert.ok(!blocked.includes("先选择工作目录"), "sending without a folder is allowed");
+  const def = chat.slice(chat.indexOf("function defaultDir("), chat.indexOf("function persist("));
+  assert.ok(!def.includes("home") && !def.includes("roots"), "HOME is never the default folder");
+  assert.ok(chat.includes("S.workdir = s.scratch || isHome(s.cwd) ? \"\" : s.cwd;") && chat.includes("!session.scratch) push(session.cwd)"));
+  // an upgraded profile: the saved prefs.workdir, the Recent list and older sessions' cwd all say HOME -- none of
+  // them becomes the new chat's folder
+  const recent = chat.slice(chat.indexOf("function recentDirs("), chat.indexOf("function defaultDir("));
+  assert.ok(recent.includes("!isHome(path)"), "HOME is dropped from the recent folders");
+  assert.ok(chat.includes("if (!S.workdir || isHome(S.workdir)) S.workdir = defaultDir();"), "a remembered HOME is no folder");
+  assert.ok(chat.includes('if (run.workdir) S.workdir = run.scratch || isHome(run.workdir) ? "" : run.workdir;'));
+  const home = chat.slice(chat.indexOf("function isHome("), chat.indexOf("function recentDirs("));
+  const isHome = new Function("S", home + "; return isHome;");
+  assert.equal(isHome({ dirs: { home: "/home/u" } })("/home/u/"), true);
+  assert.equal(isHome({ dirs: { home: "/home/u" } })("/home/u/proj"), false);
+  assert.equal(isHome({ dirs: { home: "C:\\Users\\U" } })("c:\\users\\u\\"), true);
+  assert.equal(isHome({ dirs: null })("/home/u"), false);
+  // the list shows what the device says ("会话文件夹" / the target), not the scratch path
+  const where = chat.slice(chat.indexOf("function whereText("), chat.indexOf("function runItem("));
+  assert.ok(where.includes("if (where) return where;"));
 });
 
 test("the 目录 menu redraws only a device's folder list, so typing and focus survive its folders arriving", () => {
@@ -356,6 +382,10 @@ test("attachments are uploaded through agent_attach_* and sent with the message"
   assert.ok(/case "user": return \(\) => userNode\(ev\.text, ev\.attachments\)/.test(chat), "a rebuilt user block keeps its attachments");
   // thumbnails are data: URLs (the cloud console's CSP has no blob: images); never a blob opened as a page
   assert.ok(!/createObjectURL\(item\.file\)/.test(chat));
+  // the stage is the conversation's (a saved session's stage is that session's own folder): another session or a
+  // new chat asks for its own (review: session A's folder reused by session B, then deleted)
+  const clear = chat.slice(chat.indexOf("function clearAtts("), chat.indexOf("function renderAtts("));
+  assert.ok(clear.includes("stage: null, stageKey: null, staging: null, stagingKey: null"), clear);
 });
 
 test("a session whose folder is gone: 选择新目录续接 only where the CLI can move (§19)", () => {

@@ -53,7 +53,7 @@ VARIABLES: tuple[tuple[str, str], ...] = (
     ("device_id", "设备 ID"),
     ("os", "操作系统"),
     ("workdir", "工作目录"),
-    ("tmpdir", "本次对话的临时目录"),
+    ("tmpdir", "本会话的文件夹（草稿和临时文件；没有项目目录时就是当前目录）"),
     ("session", "会话名"),
     ("address", "会话的邮箱地址"),
     ("agent", "CLI 名称"),
@@ -66,6 +66,8 @@ VARIABLES: tuple[tuple[str, str], ...] = (
     ("context_workdir", "要操作的目录（经网关）"),
     ("target_device", "工具要操作的设备（经网关时是目标设备，否则是运行设备）"),
     ("target_workdir", "工具要操作的目录"),
+    ("target_scratch", "目标设备上本会话的临时文件夹（经网关；旧设备上为空）"),
+    ("folder_hint", "工作目录与本会话文件夹的说明（一段说明）"),
     ("mcp", "本次使用的 Agent Nexus MCP 连接器名"),
     ("mcp_prefix", "该连接器的工具名前缀"),
     ("mcp_state", "连接器状态（local / gateway_config / gateway_account / both / none / unknown）"),
@@ -84,10 +86,7 @@ BUILTIN_FRAGMENTS: tuple[dict, ...] = (
         "- 本次会话名为 $session，邮箱地址 $address。\n"
         "- 用户在 Agent Nexus 控制台的对话窗口里看你的输出。回复用用户的语言（默认简体中文），"
         "先说结论和做了什么，再说细节；不要复述用户的话。")},
-    {"id": "workdir", "title": "工作目录与临时目录", "scope": "direct", "kinds": [], "text": (
-        "- 工作目录是 $workdir。项目文件在这里读写；目录之外的东西不要改，除非用户明确要求。\n"
-        "- 临时文件（草稿、日志、下载、构建中间产物、一次性脚本）放到 $tmpdir，不要写进工作目录或系统临时目录。"
-        "这个目录在对话结束 7 天后会被自动清理，要保留的结果请移到工作目录，或在回复里告诉用户位置。")},
+    {"id": "workdir", "title": "工作目录与会话文件夹", "scope": "all", "kinds": [], "text": "$folder_hint"},
     {"id": "communicate", "title": "与用户沟通", "scope": "all", "kinds": [], "text": (
         "用户不一定一直盯着这个窗口。\n"
         "- 需要用户做决定或补充信息时，用 Agent Nexus 的 ask_user 工具提问：一次问全，给出 2–4 个具体选项并说明你倾向哪个。"
@@ -107,8 +106,7 @@ BUILTIN_FRAGMENTS: tuple[dict, ...] = (
         "每次调用都带上 workspace_id=\"$handle\"。\n"
         "- 不要用 use_device 换到别的设备或目录，除非用户要求。workspace_id 失效时，"
         "调用 use_device(device=\"$context_device\", workdir=\"$context_workdir\") 重新获取。\n"
-        "- 你自带的文件工具和 shell 只作用于 $device，不要用它们去改 $context_device 上的文件。\n"
-        "- 临时文件放到 $device 上的 $tmpdir，对话结束 7 天后自动清理。")},
+        "- 你自带的文件工具和 shell 只作用于 $device，不要用它们去改 $context_device 上的文件。")},
     {"id": "project", "title": "项目说明", "scope": "all", "kinds": [], "text": (
         "开始前先读项目根目录里的 AGENTS.md 和 CLAUDE.md（改动某个子目录时，也看那里的同名文件）。"
         "其中的约定——怎么构建、怎么测试、代码风格、哪些事不能做——优先于你的默认习惯；"

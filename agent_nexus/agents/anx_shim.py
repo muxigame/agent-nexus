@@ -21,7 +21,6 @@ scripts would shadow the user's tools. So each run gets a folder holding only ``
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 import sysconfig
 from pathlib import Path
@@ -82,31 +81,44 @@ def launcher_exe(python: str | None = None) -> Path | None:
 
 
 def write(tmpdir: str | os.PathLike, root: str | os.PathLike, *, python: str | None = None,
-          windows: bool = WINDOWS) -> str | None:
-    """Write the shim into ``<tmpdir>/.bin``; returns that folder, or None (Android, or it could not be written)."""
+          windows: bool = WINDOWS, owner: tuple[int, int] | None = None) -> str | None:
+    """Write the shim into ``<tmpdir>/.bin``; returns that folder, or None (Android, or it could not be written).
+    ``tmpdir`` is the session folder's ``.anx``: the run-as account's and kept across runs, so the folders are opened
+    without following links and every file is made anew on POSIX (tmpdirs.open_dir / write_at: a link planted as
+    ``.bin`` or ``.bin/anx`` never makes root write or chmod anything else). ``owner``: who the new files and folder
+    belong to (root serving another account)."""
+    from . import tmpdirs
     if sys.platform == "android":
         return None  # nothing in app data may be executed there, and no CLI agent runs on Android
     python = python or sys.executable
     if not python:
         return None
     folder = Path(tmpdir) / FOLDER
+    dir_fd = None
     try:
-        folder.mkdir(parents=True, exist_ok=True)
-        script = folder / "anx"
+        dir_fd = None if windows else tmpdirs.open_dir(tmpdir, [FOLDER], owner)
+        if dir_fd is None:
+            if folder.is_symlink():
+                return None
+            folder.mkdir(parents=True, exist_ok=True)
         if windows:
             exe = launcher_exe(python)
             if exe is not None:
-                shutil.copyfile(exe, folder / "anx.exe")
-                script.write_text(GIT_BASH_SHIM, encoding="utf-8")
+                tmpdirs.write_at(dir_fd, folder, "anx.exe", exe.read_bytes(), 0o755, owner)
+                tmpdirs.write_at(dir_fd, folder, "anx", GIT_BASH_SHIM.encode("utf-8"), 0o755, owner)
                 return str(folder)
-            (folder / "anx.cmd").write_text(
-                f'@"{python}" -P -m agent_nexus.cli --root "{root}" %*\r\n', encoding="utf-8")
-        script.write_text("#!/bin/sh\n" + (NO_PATHCONV if windows else "") +
-                          f"exec {_sh_quote(str(python))} -P -m agent_nexus.cli --root {_sh_quote(str(root))} \"$@\"\n",
-                          encoding="utf-8")
-        if not windows:
+            tmpdirs.write_at(dir_fd, folder, "anx.cmd",
+                             f'@"{python}" -P -m agent_nexus.cli --root "{root}" %*\r\n'.encode("utf-8"), 0o755, owner)
+        text = ("#!/bin/sh\n" + (NO_PATHCONV if windows else "") +
+                f"exec {_sh_quote(str(python))} -P -m agent_nexus.cli --root {_sh_quote(str(root))} \"$@\"\n")
+        tmpdirs.write_at(dir_fd, folder, "anx", text.encode("utf-8"), 0o755, owner)
+        if dir_fd is not None:
+            os.fchmod(dir_fd, 0o755)
+        elif not windows:
             os.chmod(folder, 0o755)
-            os.chmod(script, 0o755)
         return str(folder)
     except OSError:
         return None
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)

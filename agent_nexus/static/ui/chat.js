@@ -128,7 +128,8 @@ export function folderChip({ workdir, context, runnerName, targetName }) {
     return { value: folderBase(context.workdir), device, gateway: true,
       title: `目录：${device} 上的 ${context.workdir}（经网关；CLI 在 ${runnerName} 上运行）` };
   }
-  if (!workdir) return { value: "选择目录", device: "", gateway: false, title: "目录：未选择" };
+  // no folder: the CLI works in the session's own folder on the run device (~/.agent-nexus/chats/<key>, §8)
+  if (!workdir) return { value: "选择目录", device: "", gateway: false, title: "目录：未选择（在本会话自己的文件夹里工作）" };
   return { value: folderBase(shortPath(workdir)) || workdir, device: "", gateway: false, title: `目录：${workdir}` };
 }
 
@@ -762,6 +763,9 @@ export function mountChat(container, api, opts = {}) {
   function clearAtts({ drop = true } = {}) {
     for (const item of att.items) { if (drop && item.state !== "gone") dropAtt(item); item.state = "gone"; }
     att.items = [];
+    // the stage belongs to the conversation it was asked for (a saved session's stage is that session's own
+    // folder): another chat asks for its own, never reuses it
+    Object.assign(att, { stage: null, stageKey: null, staging: null, stagingKey: null });
     renderAtts();
   }
   function renderAtts() {
@@ -987,7 +991,7 @@ export function mountChat(container, api, opts = {}) {
     S.runs = runs.status === "fulfilled" ? listOf(runs.value, "runs") : [];
     S.presets = prompts.status === "fulfilled" ? listOf(prompts.value, "presets") : [];
     if (!S.kind || !agentInfo(S.kind)) S.kind = (S.agents.find((a) => agentStatus(a).state === "ready") || S.agents[0] || {}).kind || null;
-    if (!S.workdir) S.workdir = defaultDir();
+    if (!S.workdir || isHome(S.workdir)) S.workdir = defaultDir();
     fitPermission({ quiet: true });
     S.loading = false;
     for (const agent of S.agents) if (jobActive(agent.install) && agent.install.job_id) followInstall(agent.kind, agent.install.job_id);
@@ -1011,16 +1015,25 @@ export function mountChat(container, api, opts = {}) {
 
   function listOf(value, key) { return Array.isArray(value) ? value : Array.isArray(value?.[key]) ? value[key] : []; }
 
+  /** HOME is never a project folder (§8): what older versions remembered as the default means "no folder". */
+  function isHome(path) {
+    const home = S.dirs?.home;
+    if (!path || !home) return false;
+    const norm = (p) => { const t = String(p).replace(/[\\/]+$/, ""); return /^[a-z]:/i.test(t) || t.includes("\\") ? t.toLowerCase().replace(/\\/g, "/") : t; };
+    return norm(path) === norm(home);
+  }
   function recentDirs() {
     const seen = new Set(), out = [];
-    const push = (path) => { if (path && !seen.has(path)) { seen.add(path); out.push(path); } };
+    const push = (path) => { if (path && !seen.has(path) && !isHome(path)) { seen.add(path); out.push(path); } };
     for (const path of S.dirs?.recent || []) push(typeof path === "string" ? path : path.path);
     // (a gateway session's cwd is only the run device's base, not a folder anyone picked)
-    for (const session of S.sessions.slice().sort((a, b) => toSeconds(b.updated_at) - toSeconds(a.updated_at))) if (!session.cwd_missing && !session.context) push(session.cwd);
+    // (nor is a session's own folder: `scratch`)
+    for (const session of S.sessions.slice().sort((a, b) => toSeconds(b.updated_at) - toSeconds(a.updated_at))) if (!session.cwd_missing && !session.context && !session.scratch) push(session.cwd);
     return out;
   }
   function defaultDir() {
-    return recentDirs()[0] || S.dirs?.home || (S.dirs?.roots || [])[0]?.path || "";
+    // never HOME by default: without a folder the chat works in the session's own folder (§8)
+    return recentDirs()[0] || "";
   }
 
   function persist() {
@@ -1143,12 +1156,15 @@ export function mountChat(container, api, opts = {}) {
 
   // A session row's folder: a gateway session lists under its run device like any other, and says whose folder
   // it works on ("⇄ NAS · photos"); the run device's own cwd is only its base then.
-  function whereText(ctx, cwd) {
+  // `where`: the device says the cwd is the session's own folder ("会话文件夹"), not a project.
+  function whereText(ctx, cwd, where) {
     if (ctx?.mode === "gateway" && ctx.workdir) return `⇄ ${targetName(ctx.device)} · ${shortPath(ctx.workdir)}`;
+    if (where) return where;
     return shortPath(cwd) || "—";
   }
-  function whereTitle(ctx, cwd) {
+  function whereTitle(ctx, cwd, where) {
     if (ctx?.mode === "gateway" && ctx.workdir) return `经网关操作 ${targetName(ctx.device)} 上的 ${ctx.workdir}`;
+    if (where && cwd) return `${where}（没有项目目录）：${cwd}`;
     return cwd || "";
   }
 
@@ -1160,7 +1176,7 @@ export function mountChat(container, api, opts = {}) {
         showKind ? kindMark(run.kind, { label: kindLabel(run.kind, agentInfo(run.kind)) }) : null,
         el("span", { class: "chat-sess-body" },
           el("span", { class: "chat-sess-title" }, busy ? el("span", { class: "chat-live", title: "进行中" }) : null, el("span", { class: "truncate" }, run.title || "新对话")),
-          el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(run.context, run.workdir)), el("span", { class: "chat-sess-time" }, busy ? "进行中" : "空闲")))));
+          el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(run.context, run.workdir, run.where)), el("span", { class: "chat-sess-time" }, busy ? "进行中" : "空闲")))));
   }
 
   function sessionItem(s, showKind) {
@@ -1173,10 +1189,10 @@ export function mountChat(container, api, opts = {}) {
       s.pinned ? xicon("pin", { size: 12, cls: "chat-pin" }) : null,
       el("span", { class: "truncate" }, sessionTitle(s)));
     const node = el("div", { class: `chat-sess ${active ? "active" : ""} ${s.archived ? "archived" : ""}`, role: "listitem", dataset: { id: s.id, kind: s.kind } },
-      el("button", { class: "chat-sess-main", type: "button", "aria-current": active ? "true" : null, title: whereTitle(s.context, s.cwd), onclick: () => openSession(s) },
+      el("button", { class: "chat-sess-main", type: "button", "aria-current": active ? "true" : null, title: whereTitle(s.context, s.cwd, s.where), onclick: () => openSession(s) },
         showKind ? kindMark(s.kind, { label: kindLabel(s.kind, agentInfo(s.kind)) }) : null,
         el("span", { class: "chat-sess-body" }, title,
-          el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(s.context, s.cwd)),
+          el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(s.context, s.cwd, s.where)),
             s.subagents > 0 ? el("span", { class: "chat-sess-subagents", title: `${s.subagents} 个子代理会话` }, `子代理 ${s.subagents}`) : null,
             el("span", { class: "chat-sess-time" }, relTime(s.updated_at))))),
       more);
@@ -1838,7 +1854,7 @@ export function mountChat(container, api, opts = {}) {
         el("p", {}, S.kind
           ? ["在 ", el("strong", {}, deviceName()), " 上用 ", el("strong", {}, kindLabel(S.kind, info)),
             gatewayCtx() ? ["，经网关在 ", el("strong", {}, targetName(S.context.device)), " 的 ", el("code", {}, shortPath(S.context.workdir)), " 里工作。"]
-              : S.workdir ? ["，在 ", el("code", {}, shortPath(S.workdir)), " 里工作。"] : "。先选一个工作目录。"]
+              : S.workdir ? ["，在 ", el("code", {}, shortPath(S.workdir)), " 里工作。"] : "。没选目录时在本会话自己的文件夹里工作。"]
           : "先选一个 Agent。")),
       agents.length ? el("div", { class: "chat-welcome-agents", role: "radiogroup", "aria-label": "Agent" }, agents.map((a) => {
         const st = installStatus(a);
@@ -1894,8 +1910,7 @@ export function mountChat(container, api, opts = {}) {
     }
     const problem = contextProblem();
     if (problem) return { text: problem, action: { label: `改用${deviceName()}上的目录`, icon: "folder-open", onClick: () => { S.context = directContext(); persist(); renderBar(); renderComposer(); renderWelcome(); } } };
-    if (!S.workdir && !gatewayCtx()) return { text: "先选择工作目录", action: { label: "选择目录", icon: "folder-open", onClick: () => browseDirs() } };
-    return null;
+    return null;   // no folder is fine: the CLI then works in the session's own folder
   }
 
   function renderComposer() {
@@ -2943,7 +2958,8 @@ export function mountChat(container, api, opts = {}) {
     adoptContext(s.context);
     // the run device's folder is the session's own in either mode (a gateway session's cwd is where its CLI ran):
     // going back to direct mode then resumes it where Claude keeps it, never in the previous chat's folder
-    if (s.cwd && !s.cwd_missing) S.workdir = s.cwd;
+    // (a session that ran in its own folder resumes there: no folder, never that folder as a "project")
+    if (s.cwd && !s.cwd_missing) S.workdir = s.scratch || isHome(s.cwd) ? "" : s.cwd;
     fitPermission({ quiet: true });
     persist();
     clearStream();
@@ -3009,7 +3025,7 @@ export function mountChat(container, api, opts = {}) {
       if (t) adoptContext({ mode: "gateway", device: t.id, workdir: run.context_workdir, name: t.name });
       else if (!gatewayCtx()) adoptContext(null);
     }
-    if (run.workdir) S.workdir = run.workdir;
+    if (run.workdir) S.workdir = run.scratch || isHome(run.workdir) ? "" : run.workdir;
     toggleSide(false);
     renderSessions(); renderBar(); renderComposer(); renderWelcome();
     setWorking(["starting", "running"].includes(S.runState));

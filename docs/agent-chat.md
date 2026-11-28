@@ -107,13 +107,13 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 
 **运行环境里的 `anx`**（`agents/anx_shim.py`，`Runs._env(..., path_first)`）：安装包从不把 `anx` 放进 PATH（Windows、macOS 直接用运行时
 venv 的 python 启动核心，deb 只装 `/usr/bin/agent-nexus`），而 venv 自己的 bin 目录也不能放进去（里面的 `python` 和依赖脚本会盖住用户的
-工具）。所以 hub 在每个 run 的临时目录里建一个只有 `anx` 的 `.bin`，放在 PATH 最前面（PATH 的键名不分大小写，Windows 上是 `Path`）：
+工具）。所以 hub 在会话文件夹的内部目录（`~/.agent-nexus/chats/<key>/.anx/`，§8）里建一个只有 `anx` 的 `.bin`，放在 PATH 最前面（PATH 的键名不分大小写，Windows 上是 `Path`）：
 POSIX 是一个 `#!/bin/sh` 脚本，`exec <这个客户端的 python> -P -m agent_nexus.cli --root <root> "$@"`；Windows 复制 venv 的 `anx.exe`
 （uv 的启动器，内含 python 的绝对路径，PowerShell / cmd 都能找到，也不经 cmd.exe 二次解析 `& | ^ %`），没有可用的启动器时改写
 `anx.cmd`；两种情况旁边都有一个无扩展名的 sh 脚本 `anx`，给 Git Bash（Windows 上 Claude Code 的 shell）用（与 npm 的做法相同：bash 优先
 运行它，PowerShell / cmd 按 PATHEXT 不会选它）。它先 `export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'` 再启动 `anx.exe`：否则 MSYS
 会把传给原生程序的 `/srv/app`、`/var/log` 这类参数改写成 `C:/Program Files/Git/srv/app`，在 Linux 设备上运行错误的命令。只对 anx
-关掉路径转换，不改整个 run 的环境（Claude 的其他命令仍按 Git Bash 的习惯转换）。临时目录在交给执行账户之后写入，账户可读可执行；Android 不写（应用数据不能执行，也没有 CLI Agent）。
+关掉路径转换，不改整个 run 的环境（Claude 的其他命令仍按 Git Bash 的习惯转换）。会话文件夹在交给执行账户之后写入，账户可读可执行；Android 不写（应用数据不能执行，也没有 CLI Agent）。
 同时设置 `ANX_CONSOLE_URL=http://127.0.0.1:<控制台端口>`：`anx devices / exec / wait / kill / cp` 只连这个地址（本机 MCP 的 `/mcp`
 和 `/mcp/self`），不读根目录、不需要凭据；`ANX_ROOT` 照旧被去掉（所以脚本带 `--root`）。API 模型（§16.4）不写这些。
 事件缓冲每个 run 最多 2000 条 / 4 MB，超出丢最旧的并记录 `dropped`。run 空闲 30 分钟自动关闭进程（会话文件仍在，可续接）。
@@ -160,12 +160,12 @@ POSIX 是一个 `#!/bin/sh` 脚本，`exec <这个客户端的 python> -P -m age
 
 - 内置片段可编辑，可“还原”；可新增、排序、启用/停用、按 CLI 和模式限定。
 - 变量：`$device $device_id $os $workdir $tmpdir $session $address $agent $date $time $owner $gateway $handle $context_device $context_workdir`
-  `$target_device $target_workdir $mcp $mcp_prefix $mcp_state $mcp_hint $devices_cli`，
+  `$target_device $target_workdir $target_scratch $folder_hint $mcp $mcp_prefix $mcp_state $mcp_hint $devices_cli`，
   未知变量原样保留并在预览里标黄；`$$` 输出 `$`（变量的值不会再被展开）。
 - `prompt_preview {preset, context}` 返回 `{text, segments:[{id,title,chars}], unknown_vars}`。
 - 传给 CLI：Claude `--append-system-prompt <text>`；Codex `-c developer_instructions=<text>`；dsh / 其他：作为首条消息前缀。
 
-内置片段（中文）：身份与环境、工作目录与临时目录、与用户沟通（ask_user / mail）、团队协作（mail_who / @all）、
+内置片段（中文）：身份与环境、工作目录与会话文件夹（`$folder_hint`，两种模式都有，见 §8）、与用户沟通（ask_user / mail）、团队协作（mail_who / @all）、
 Agent Nexus MCP 与工作区（`$mcp_hint`）、用命令行操作其他设备（`$devices_cli`）、
 网关工作方式（仅 gateway 模式，含 use_device + $handle）、项目说明（提示读取 AGENTS.md / CLAUDE.md）。
 
@@ -185,6 +185,14 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
 
 - `agent_dirs {path?, drives?}`：列出 `path` 下的子目录（只列目录），根是执行账户的 HOME、设备已登记的工作区，Windows 上还有各磁盘的根
   （`C:\`、`D:\`…，默认就有，旧控制台不用另外要；`drives: false` 去掉）；不允许 `..` 越界。
+- **没选目录**（或经网关操作其他设备）时 CLI 在本会话自己的文件夹 `~/.agent-nexus/chats/<key>/` 里运行（§8），**不再**默认执行账户的 HOME；
+  控制台也不再把 HOME 当默认目录，没选目录可以直接发送（“目录”标签显示“选择目录”，提示“在本会话自己的文件夹里工作”）。
+  **HOME 本身不再算项目目录**：旧版本把 HOME 记成默认目录（控制台的 `prefs.workdir`、「最近使用」、旧会话的 cwd），升级后控制台照样会发过来；
+  `agent_run_open` 收到的目录就是执行账户的 HOME 时一律当作“没选目录”（`sessions.same_dir`），`agent_dirs` 的「最近使用」也去掉 HOME，
+  控制台的 `isHome` 在恢复偏好、`recentDirs()`、打开会话和接上 run 时同样把 HOME 当空。只有 CLI 绑定在原目录、换不了目录的旧会话
+  （`relocate_unsupported`，如 ACP 类）续接时还留在 HOME，它的内部文件和草稿仍放会话文件夹；这种运行也不进「最近使用」。
+  会话文件夹本身永远放行（`_workdir_ok` 的第一条放行规则：正好是 `~/.agent-nexus/chats/<key>`、不是链接）；`~/.agent-nexus`、`chats`
+  本身和任何会话的 `.anx/`（及其下面）永远拒绝；会话文件夹下模型自己建的子目录按普通规则（在 HOME 下面）处理。
 - **能在哪里运行**（`AgentHub._workdir_ok`，`agent_run_open` 在找网关要 handle 之前检查）：上面这些根之下；或者**正好是**这台设备的 CLI
   已经用过的目录——续接的会话自己记录的 cwd、这个 CLI 已发现会话的 cwd、「最近使用」里的目录（只有成功打开过才会进去）。
   只认这个目录本身，不含它的子目录（子目录先把上级登记为工作区）。真机：Codex 在 `D:\CPN\BMC5-workspace` 里建的会话原来连续接都被拒绝。
@@ -193,8 +201,8 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
   谁就能伪造）：文件系统或磁盘的根（`/`、`C:\`、`D:\`；磁盘根只是浏览的起点，选它下面的项目目录）、系统目录（POSIX 的 `/etc`、`/usr`、
   `/bin` 等及其子目录，`/home`、`/var`、`/tmp` 等本身；Windows 的 `%SystemRoot%`、Program Files、ProgramData 及其子目录）、
   Agent Nexus 的根目录本身和包含它的目录（如 `%LOCALAPPDATA%`；非完全信任的运行在那里能改 `agent-nexus.json` 给自己放开完全信任），
-  HOME 的上级目录。例外：执行账户的 HOME 本身仍可用（它是默认工作目录，而默认的根就在 HOME 下面；这是已知的残余风险，
-  要彻底关掉得把根移出 HOME 或给 CLI 加路径级的拒绝规则）。
+  HOME 的上级目录。例外：执行账户的 HOME 本身不被 `cwd_refused` 拒绝（默认的根就在 HOME 下面；这是已知的残余风险，
+  要彻底关掉得把根移出 HOME 或给 CLI 加路径级的拒绝规则），但它不再是新对话的工作目录（见上一条）。
   根目录（磁盘枚举、realpath）在线程里算（`asyncio.to_thread`），磁盘列表缓存 10 秒，网络映射盘（`DRIVE_REMOTE`）和没有根目录的盘
   （`GetDriveTypeW`）直接跳过：断开的 SMB 映射上 `isdir` 会卡几秒，不能卡住事件循环。
   工作目录是 CLI 自己的沙箱和项目边界（Codex 沙箱、Claude 的项目、API 模型的文件工具），不是授权边界（同一凭据本来就能用终端和文件）。
@@ -204,13 +212,68 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
 - 最近使用的目录存在 `<root>/.anx/agents/recent.json`，每个 CLI 也会从发现的会话里得到常用 cwd。
 - UI：目录选择器 = 最近使用 + 已登记工作区 + 浏览（起点里磁盘用硬盘图标；说明文字只在设备给出磁盘时写“和各磁盘里的目录”）。
 
-## 8. 临时目录
+## 8. 会话文件夹（原“临时目录”）
 
-- 每个 run 一个 `$tmpdir` = `<root>/.anx/agents/tmp/<rid>`，以执行账户创建（Unix 下 chown）。
-- `agent_tmp_list` → `[{rid,path,size,files,updated_at,session,kind,active}]`；`agent_tmp_clean {rid?|older_than_days?}`。
-- 自动清理：run 关闭 7 天后删除；总量超过 2 GB 时从最旧删起；同时清理 `.anx/wake/*.log` 超过 14 天的。
-- 附件在 `$tmpdir/attachments/`（§18），跟着这个目录一起被列出、计入总量、自动清理。
-- **删除会话时一起删掉它的临时目录**（`TmpDirs.clean_session`）：索引里记着这个会话的、已不活动的 run 目录和附件暂存目录。
+`agents/tmpdirs.py`（`TmpDirs`）。
+
+- **每个会话一个文件夹**：执行账户 HOME 下的 `~/.agent-nexus/chats/<key>/`（`.agent-nexus` 是完整名字，不是 `.anx`——`.anx` 是受保护的
+  内部状态目录名）。`<key>` 在会话第一次打开时生成（12 位十六进制；新对话先上传附件时由 `agent_attach_begin` 生成），这时 CLI 还没有自己的
+  会话 ID；CLI 报出会话 ID 后写进 sessions.json 的 `chat` 字段（只写一次），之后每次运行、续接都用同一个文件夹——Claude Code 按工作目录
+  存会话记录，续接必须回到同一路径。找不到 `chat` 时再看索引里记着这个会话的文件夹，都没有才新建。
+- `<key>/` 本身是会话的**草稿文件夹**（`$tmpdir`）：没选项目目录、或项目在另一台设备上（经网关）时它就是 CLI 的工作目录；
+  选了本机项目目录时 CLI 在项目目录里运行，草稿和中间文件放这里。
+- `<key>/.anx/` 放**我们的内部文件**：私有 `anx`（`.bin/`，§5）、Claude 审批用的 `--mcp-config`（`anx-mcp.json`、`anx_approve_mcp.py`）、
+  附件（`attachments/`，§18）。项目目录里从不写我们的文件。提示词告诉模型不要动 `.anx/`。
+- 片段“工作目录与会话文件夹”（`$folder_hint`，`hub.folder_hint`，两种模式都启用）按情况写：
+  选了项目目录——“工作目录是 X……草稿放到本会话的文件夹 F……”；没选——“这次没有选项目目录。当前目录 F 是本会话的草稿文件夹……”；
+  经网关——“当前目录 F 是本会话在 <运行设备> 上的草稿文件夹，不是项目（项目是 <目标设备> 上的 <目录>，见下文）……”，
+  目标设备给了自己的会话文件夹时再加一句“<目标设备> 上的临时文件放到 <路径>，不要放进项目目录或主目录。”
+  经网关但 CLI 留在旧会话原来的目录（上面的 `relocate_unsupported` 情况，cwd 不是会话文件夹）时改写成
+  “当前目录是 <原目录>，不是项目（……）。在 <运行设备> 上的草稿和中间文件放到本会话的文件夹 F，不要写进当前目录……”，不把 F 说成当前目录。
+- **Codex 的沙箱**：选了本机项目目录时 CLI 的 cwd 是项目、草稿文件夹在别处，而 `--sandbox workspace-write`（ask、edits）只让 Codex 写 cwd
+  和系统临时目录。所以这时每次 `codex exec`（新对话和 `resume` 都一样）在 `exec` 后加
+  `-c sandbox_workspace_write.writable_roots=["<会话文件夹>", <config.toml 里用户自己配的 writable_roots>…]`（`-c` 会替换整张表，所以带上用户的；
+  只在这次的命令行上，从不写 config.toml）。readonly、full 和 cwd 本来就是会话文件夹时不加。Claude 用 `--add-dir=<会话文件夹>`。
+- **建在执行账户名下**：root 服务其他账户时从 HOME 起用 `O_NOFOLLOW` 的目录描述符一级级建（`tmpdirs.make_dirs`），新建的交给执行账户，
+  已有的必须属于执行账户（或 root），HOME 里埋的链接不会让 root 在别处建目录。Windows 的会话账户照旧授予修改权限。
+- **往保留下来的会话文件夹里写文件**：`.anx/` 属于执行账户、跨运行保留，CLI（或注入的提示词）能在里面预先放链接。所以审批配置
+  （`Runs._approval_files`：`anx-mcp.json`、`anx_approve_mcp.py`）和私有 `anx`（`anx_shim.write`：`.bin/`、`.bin/anx`）在 POSIX 上都经
+  `tmpdirs.open_dir`（从 HOME 起 `O_NOFOLLOW` 一级级打开 `.agent-nexus`、`chats`、`<key>`、`.anx`、`.bin`）和 `tmpdirs.write_at`
+  （先相对目录描述符 unlink 同名的东西，再 `O_CREAT | O_EXCL | O_NOFOLLOW` 新建，`fchmod` / `fchown` 作用在打开的描述符上，从不按路径
+  chmod / chown）。把 `anx-mcp.json` 换成指向 `/etc/passwd` 的链接、把 `.bin` 换成指向别的目录的链接，都不会让 root 改写或 chmod 它们。
+- **列出和删除也走描述符**（POSIX，`shutil.rmtree.avoids_symlink_attacks` 为真时）：`list()` / `_remove()` 先以 `O_NOFOLLOW` 打开
+  HOME → `.agent-nexus` → `chats`，整轮只用这一个描述符：`os.scandir(fd)`、`tmpdirs.measure_at`（逐级 `O_NOFOLLOW`，链接只计数不跟随）、
+  `tmpdirs.remove_at`（`shutil.rmtree(key, dir_fd=chats_fd)`；遇到只读目录时经描述符改回 0700 再删一次）。删到一半执行账户把 `chats`
+  改名、换成指向 `/etc` 的链接，后面的 key 仍在原来的 `chats` 里删，不会删到 `/etc/ssh`。Windows 照旧按路径，先确认两级都不是链接。
+- 索引在 Agent Nexus 自己的状态里：`<root>/.anx/agents/chats.json`（`{key: {created_at, closed_at, kind, session, remote?}}`）。
+- `agent_tmp_list` → `{items: [{key, rid(=key，给旧控制台), path, size, files, updated_at, session, kind, remote, active}], total, path}`；
+  `agent_tmp_clean {key | rid | older_than_days}`。活跃的 run 用着的文件夹（hub 的 rid → key 表）永远不清理。
+- 自动清理（每 6 小时，启动时先跑一次）：
+  - **会话还在的文件夹不清**（`TmpDirs.alive` → `AgentHub._folder_alive`：索引记着它的会话，而 sessions.json 里这个会话的条目还在、
+    `chat` 指向它）。没选项目目录时它就是会话的工作区（草稿、下载、中间文件），用户隔一周回来续接也还在；只随会话一起删除。
+    这类文件夹也不算进 2 GB 总量。（这是按“删除会话时一起删除”定的；如果更想要按时间清理，再改回来。）
+  - 其余的（会话已删除或不认识、新对话暂存了附件却没发出去、其他设备经网关要的草稿文件夹 `remote`）：最后一次运行结束后闲置 7 天的删除；
+    总量超过 2 GB 时从最旧删起。被清掉的会话还能续接：在同一路径重新建文件夹，会话列表也不会把它标成“目录已不存在”。
+  - `.anx/wake/*.log` 超过 14 天的。
+  - 旧版本（0.8.34 及以前）的每 run 临时目录 `<root>/.anx/agents/tmp/<rid>/`：沿用当时的规则，`tmp.json` 里的 `closed_at`（或目录里最新的
+    写入）超过 7 天才删，删光后连 `tmp`、`tmp.json` 一起删；升级后第一次启动不会一下全清。删除之前它们仍在 `agent_file_stat` /
+    `agent_file_read` 的放行范围里（`FileView.allowed_dirs`），旧会话记录里的附件还能预览。
+- **删除会话时一起删掉它的文件夹**（`TmpDirs.clean_session`，sessions.json 的 `chat` 加上索引里记着这个会话的），以及其他设备为它建的
+  会话文件夹（下面的 `scratch_on`，经网关尽力删除）。
+- **会话列表显示目标，不显示草稿路径**：cwd 是会话文件夹的会话带 `scratch: true`；经网关的会话带 `where: "<设备名>:<目录>"`（如
+  `Mac:/data/exp`，sessions.json 的 `context.name` 记着设备的显示名），没有项目目录的带 `where: "会话文件夹"`；`agent_run_list` 同样。
+  控制台打开这样的会话时不把会话文件夹当作“目录”，“最近使用”也不收它。
+
+### 8.1 经网关：目标设备上的会话文件夹
+- 经网关模式下，运行设备在拿到 handle 之后调网关 `hub_call agent_scratch {device_id: 目标, key, op: "open"}`，网关转给目标设备的
+  `agent_scratch`（agents/1 的 op）：目标设备在**它自己**执行账户的 HOME 里建（或复用）`~/.agent-nexus/chats/<key>/`（不建 `.anx`，索引记
+  `remote: <请求的设备>`），把绝对路径报回来，写进提示词（`$target_scratch`）和 run 的 context；会话 ID 有了之后目标设备 ID 记进 sessions.json 的
+  `scratch_on`。同一会话的 key 不变，所以之后的运行和续接都复用同一个文件夹（目标设备不知道会话还在不在，仍按 7 天清理，从最后一次 open
+  算起；下次 open 时重新建）。
+- 删除会话时对 `scratch_on` 里的每台设备调 `agent_scratch {op: "remove"}`（后台、尽力）。目标设备只删 `remote` 标记的文件夹，
+  拒绝交出或删除它自己会话的文件夹（`key_taken` / `not_allowed`）。
+- 旧网关（没有这个 op）、旧设备（没有 agents/1 或没有这个 op）、25 秒内没回应（运行设备不取消这次调用，只是不再等）：跳过，不提示，提示词里不写这一句。网关转发时不取消
+  设备调用（取消会让整条设备连接退役，同 `agents_bridge.settle`），20 秒没回答就当作不支持。
 
 ## 9. 传输
 
@@ -219,6 +282,8 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
   只允许白名单里的 op，原样 `peer.call`。长轮询 `run_read` 的 wait ≤ 20 s。
 - 本机控制台：`/api/agents/local/{op}` 直接调进程内 AgentHub；`/api/agents/remote/{device_id}/{op}` 经网关中转（设备凭据，`lock.require_unlocked()`）。
 - 网关 op `agent_handle {device_id, workdir, kind, name}`：签发 workspace handle 并绑定邮箱地址（复用 `gateway.select` 的逻辑），供 run 注入。
+- 网关 op `agent_scratch {device_id, key, op: open|remove}`：转给目标设备的 `agent_scratch`，建或删它那边的会话文件夹（§8.1）；
+  设备锁定时拒绝，目标设备太旧时回 `{"supported": false}`。
 - 网关 op `agent_release {workspace_id}`：run 关闭（或打开失败）时由 AgentHub 调用，结束这个 handle，地址没有别的活跃 handle 时标记为已结束；
   下一个在同一目录开的对话因此拿回 `claude-proj`，而不是一路漂到 `-2`、`-3`……只接受 `agent_handle` 签发的 handle，且只能由申请它的设备、它指向的设备或 owner 释放。
   AgentHub 在找网关要 handle 之前先做本地检查（目录在允许范围内（§7）、CLI 已安装、会话 ID 和模型名合法），失败的打开不占用地址。
@@ -271,7 +336,7 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
   - 运行设备的 CLI 什么连接器都接不上时仍可选，目录菜单里没有提示；只有对话区上方的状态行和输入框上方写
     “Agent Nexus MCP：<原因>” / “{CLI} 无法使用 Agent Nexus MCP：<原因>”，修法在本机控制台 → 设置 → 本机 MCP（旧设备没有
     `nexus_mcp` 时仍按 `gateway_mcp: false` 提示添加网关 MCP）。目标设备离线、网关不可达时不能发送，提示里给“改用 X 上的目录”。
-  - 经网关时 `agent_run_open.workdir` 是运行设备上的起点：续接会话时用会话自己的 cwd（Claude 按目录存会话），新对话留空（主目录）；
+  - 经网关时 `agent_run_open.workdir` 是运行设备上的起点：续接会话时用会话自己的 cwd（Claude 按目录存会话），新对话留空（会话文件夹）；
     这个起点不进“最近使用”。打开会话时 `S.workdir` 总是取会话的 cwd（不论模式），
     所以改回 direct 后续接仍在会话自己的目录里，不会带上前一个对话的目录。会话仍按运行设备列出，副标题写「⇄ Y · D」；会话元数据记下 `context {device, workdir}`
     （`agent_sessions` 返回 `context: {mode: "gateway", …}`，`agent_run_list` 的 run 也带 `context`），重新打开 / 接上 run 时恢复。
@@ -349,7 +414,9 @@ def variables(context: dict) -> dict
 
 # workdirs.py / tmpdirs.py
 def list_dirs(path, roots) -> dict; class Recent
-class TmpDirs:  # create(rid, account) -> Path; list(); clean(rid=None, older_than_days=None); sweep()
+class TmpDirs:  # 会话文件夹 ~/.agent-nexus/chats/<key>：create(key, account, internal=True) -> Path; internal(key);
+                #  key_of(path); key_for(session); list(); clean(rid=None, older_than_days=None);
+                #  clean_session(session, kind, keys); remove(key); sweep()
 
 # hub.py
 class AgentHub:  # 组合以上；handlers() -> {"agent_info": …, "agent_install": …, "agent_install_job": …,
@@ -523,7 +590,12 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 - 服务商列表（名称、协议、地址、密钥状态 ●已设置 ****1a2b / ○未设置、模型数）；新增/编辑弹窗：预设模板（OpenAI、DeepSeek、通义、Kimi、OpenRouter、Ollama、Anthropic、Gemini、自定义 OpenAI 兼容/NewAPI），选模板自动填 protocol + base_url；密钥输入框只写不读；「测试」按钮；「从服务商拉取模型」（openai 协议）。
 - 每个模型一行：启用开关、显示名、上下文窗口、是否允许工具。
 
-### 16.6 Codex 配置警告
+### 16.6 Codex 配置警告与 AGENTS.md 上限
+- 对话里的每次 `codex exec` 都在 `exec` 后面加 `-c project_doc_max_bytes=262144`（只在这次的命令行上，从不写 config.toml；命令里已经有就不加）：
+  Codex 默认只读 AGENTS.md 的前 32 KiB，较大的项目说明会被截掉，并提示“Loaded only N of M bytes from AGENTS.md…”和“Combined user
+  instructions use … above the 32768-byte project_doc_max_bytes”。我们自己的上下文提示词（`developer_instructions`）默认预设在经网关模式下约 3.6 KB
+  （UTF-8），直连约 3.1 KB（测试 `test_the_codex_context_prompt_stays_small` 卡在 6 KB 以下）；`$mcp_hint` 不再重复邮箱地址（身份片段里已有），
+  经网关时 `$folder_hint` 只点到目标、细节留给“网关工作方式”。
 - `Codex is ignoring … unrecognized configuration setting` 这类来自 CLI 自身配置的提示：适配器发 `{"type":"error","level":"notice",…}`；界面把 `notice` 显示成一行灰色小字（可展开），同一会话同一文本只显示一次。`warn` 仍为黄色，无 level 为红色。
 
 ### 16.7 选择模型
@@ -636,7 +708,7 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
   依次按 utf-8、utf-8-sig、gb18030（中文 Windows 的文件）解码，最多扫描 8 MB；`mode: "bytes"` 带 `offset` / `length`（≤ 1 MiB）返回
   `{data(base64), size, mime, eof}`。
 - 权限和文件共享（files/1）、终端一样：核心进程读，`~` 是执行账户的 HOME。**拒绝 Agent Nexus 自己的数据目录**（`.anx`、`.mcp-manager`，
-  里面有网关凭据；先解析符号链接再判断），只放行其中的托管临时目录 `.anx/agents/tmp`（附件和 Agent 的临时文件在那里）。
+  里面有网关凭据；先解析符号链接再判断）。会话文件夹 `~/.agent-nexus/chats`（附件、草稿和 Agent 的临时文件在那里，§8）在文件共享关闭时也能看。
 - **拒绝网络路径**（`network`）：`\\host\share`、`//host/share`、`\\?\UNC\…`、`\\.\…`、`file://host/…`，以及这样的 `base`，在任何
   realpath / stat 之前就拒绝——Windows 上一次 stat 就会向模型写出的主机发起 SMB 连接并送出账户的 NTLM 凭据，而页面会自动查看屏幕附近的路径。
   浏览器端（`markdown.js` 的 `isNetworkPath`）也不把这类路径做成链接或设备图片，旧设备的 files/1 回退同样不读。
@@ -661,18 +733,25 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 发消息时把路径交给 CLI。和其他 op 一样走 `agents/1`（本机、其他设备、云端控制台同一条路），所以 `files` 关掉时也能用。
 
 ### 18.1 放在哪里
-- 已有 run：`<root>/.anx/agents/tmp/<rid>/attachments/`（就是这次运行的 `$tmpdir` 下面）。
-- 新对话还没有 run：先 `agent_attach_begin {kind, resume_id?}` → `{stage, dir, limits}` 要一个**暂存目录**（同样在 `.anx/agents/tmp/<stage>/`，
-  建好就标记为已关闭，没被用上就按 7 天规则清掉）；之后 `agent_run_open {…, stage}` 直接把它当作这次运行的目录（rid = stage），
-  所以 Claude 的 `--add-dir`、提示词里的 `$tmpdir` 都正好包含附件。会话已经在别的窗口运行时（§5 “同一会话只跑一个进程”），
-  暂存的附件被移进那个 run 的目录再发过去。
-- 属主和 run 目录一样是执行账户（root 服务时 `fchown`；Windows 继承目录的权限）。执行账户能改自己的 run 目录，所以服务端所有读写都用
-  `O_NOFOLLOW` 的目录描述符一级级打开（POSIX），只开普通文件：把 `attachments` 换成指向别处的链接不会让核心写到或读到别的地方。
+- 会话文件夹的 `.anx/attachments/`：`~/.agent-nexus/chats/<key>/.anx/attachments/`（§8）。
+- 新对话还没有 run：先 `agent_attach_begin {kind, resume_id?}` → `{stage, dir, limits}`，`stage` 就是会话文件夹的 key（续接的会话给它
+  已有的 key；新对话新建一个，建好就标记为已关闭，没被用上就按 7 天规则清掉）；之后 `agent_run_open {…, stage}` 就在这个文件夹里运行，
+  所以 Claude 的 `--add-dir=<会话文件夹>`、提示词里的 `$tmpdir` 都正好包含附件。暂存时还不知道会话已有文件夹（或会话已经在别的窗口运行，
+  §5 “同一会话只跑一个进程”）时，附件被移进会话自己的文件夹再发过去，空了的暂存文件夹随即删除。
+- **暂存文件夹只属于要它的那个对话**：hub 记下每个 stage 是为哪个会话发的（`_stages[stage] = {kind, at, session, fresh}`）。会话自己的
+  文件夹（`fresh: false`）只接受同一个 `resume_id` 的 `agent_run_open` / `agent_run_send`；新建的（`fresh: true`）可以给新对话，也可以
+  移进它后来变成的会话。别的会话或新对话拿着 A 的 stage 来，stage 作废，附件检查不过（`bad_attachment`），A 的文件夹不动。只有 `fresh`
+  而且没有任何会话认领（索引的 `session`、sessions.json 的 `chat`）的暂存文件夹才会在文件移走后删除。控制台在 `clearAtts()`
+  （换会话、新对话、换设备）里把 `att.stage / stageKey / staging` 一起清掉，不再把上一个对话的 stage 带过去。
+- 属主和会话文件夹一样是执行账户（root 服务时 `fchown`；Windows 继承目录的权限）。整个文件夹都在执行账户的 HOME 里，它能改任何一级，所以
+  服务端对附件的所有读写都从 HOME 起用 `O_NOFOLLOW` 的目录描述符一级级打开（`.agent-nexus`、`chats`、`<key>`、`.anx`、`attachments`，POSIX；
+  审批配置、私有 `anx` 和清理见 §8），
+  只开普通文件：把其中任何一级换成指向别处的链接都不会让核心写到或读到别的地方。
   文件以 `O_NONBLOCK` 打开后立刻 fstat，不是普通文件就拒绝：执行账户把 `.part` 换成 FIFO 也不会让上传线程（以及等同一把锁的所有上传）卡住。
 - 删除会话时连同附件一起删除（§8）。
 
 ### 18.2 上传
-- `agent_attach_put {rid | stage, name, size, offset, data(base64), id?}`：每块最多 512 KiB 原始字节（base64 后仍在网关 1 MiB 的请求上限内）；
+- `agent_attach_put {rid | stage, name, size, offset, data(base64), id?}`（`rid`：写进那个 run 的会话文件夹）：每块最多 512 KiB 原始字节（base64 后仍在网关 1 MiB 的请求上限内）；
   `offset` 0 且没有 `id` 时开始一个上传，返回 `{id, have, size, done}`，最后一块写完后从 `.<id>.part` 改名，返回 `{path, name, display, mime}`。
   块必须连续（`bad_offset`），超过声明大小拒绝；一小时没有新块的上传被丢弃。
 - 文件名：去掉目录、控制字符和 `, % ! ^ & | < > " * ? : ; $ ' `` ` ``（Codex 的 `--image` 按逗号分割；Windows `.cmd` 启动器不能带
@@ -733,5 +812,6 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
   选好后写“将在 Y 续接这个会话（原目录已不存在，原记录保持不变）”，可以“换一个”。dsh、Gemini 只有“在其他目录新开对话”，并说明会话和原目录绑定。
   经网关模式下换的是运行设备上 CLI 自己的目录，工作上下文不变。
 
-新开的对话（不续接）：直连模式的工作目录就是“目录”里选的那个；经网关模式下 CLI 在运行设备上执行账户的主目录里启动（它操作的是另一台设备的目录），
-都**不在**托管的临时目录里——临时目录只放附件和 Agent 自己的临时文件（`$tmpdir`）。
+新开的对话（不续接）：直连模式的工作目录就是“目录”里选的那个；没选目录、或经网关操作另一台设备时，CLI 在会话自己的文件夹里启动（§8）。
+有会话文件夹之前（0.8.34 及更早）经网关开的会话记录的 cwd 是 HOME：续接时 Claude 照 §19 把记录复制进会话文件夹对应的项目目录；
+和目录绑定的 CLI（dsh、Gemini）就留在原来的目录里续接，内部文件和草稿仍然放会话文件夹。

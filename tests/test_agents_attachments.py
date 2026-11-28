@@ -29,7 +29,7 @@ def b64(data: bytes) -> str:
 
 @pytest.fixture
 def store(tmp_path):
-    base = tmp_path / ".anx" / "agents" / "tmp"
+    base = tmp_path / ".agent-nexus" / "chats"
     (base / "r1").mkdir(parents=True)
     (base / "r2").mkdir(parents=True)
     return Attachments(base)
@@ -65,7 +65,7 @@ def test_names_are_safe_for_every_cli_and_launcher():
 def test_chunked_upload_renames_on_the_last_byte_and_dedupes(store, tmp_path):
     data = os.urandom(attachments.CHUNK_MAX * 2 + 17)
     first = upload(store, "r1", "shot.png", data)
-    folder = store.base / "r1" / "attachments"
+    folder = store.base / "r1" / ".anx" / "attachments"
     assert first["path"] == str(folder / "shot.png") and first["mime"] == "image/png"
     assert (folder / "shot.png").read_bytes() == data
     assert not [n for n in os.listdir(folder) if n.endswith(".part")]
@@ -103,8 +103,8 @@ def test_check_accepts_only_regular_files_of_the_given_folders(store, tmp_path):
             store.check(bad, ["r2"])  # another run's upload
     outside = tmp_path / "secret.txt"
     outside.write_text("x")
-    for path in (str(outside), str(store.base / "r1" / "attachments" / ".." / ".." / ".." / ".." / "secret.txt"),
-                 str(store.base / "r1" / "attachments" / "nested" / "x"), "relative.txt", ""):
+    for path in (str(outside), str(store.base / "r1" / ".anx" / "attachments" / ".." / ".." / ".." / ".." / "secret.txt"),
+                 str(store.base / "r1" / ".anx" / "attachments" / "nested" / "x"), "relative.txt", ""):
         with pytest.raises(AttachError):
             store.check([path], ["r1"])
     with pytest.raises(AttachError) as caught:
@@ -121,7 +121,7 @@ def test_check_accepts_only_regular_files_of_the_given_folders(store, tmp_path):
 def test_a_fifo_swapped_in_never_blocks_the_store(store, tmp_path):
     import threading
     started = store.put("r1", {"name": "a.bin", "size": 10, "offset": 0, "data": b64(b"12345")})
-    folder = store.base / "r1" / "attachments"
+    folder = store.base / "r1" / ".anx" / "attachments"
     part = next(n for n in os.listdir(folder) if n.endswith(".part"))
     os.unlink(folder / part)
     os.mkfifo(folder / part)
@@ -144,8 +144,8 @@ def test_a_fifo_swapped_in_never_blocks_the_store(store, tmp_path):
 def test_links_the_run_as_account_planted_are_never_followed(store, tmp_path):
     secret = tmp_path / "secret.png"
     secret.write_bytes(PNG)
-    folder = store.base / "r1" / "attachments"
-    folder.mkdir()
+    folder = store.base / "r1" / ".anx" / "attachments"
+    folder.mkdir(parents=True)
     (folder / "link.png").symlink_to(secret)
     with pytest.raises(AttachError):
         store.check([str(folder / "link.png")], ["r1"])
@@ -153,16 +153,30 @@ def test_links_the_run_as_account_planted_are_never_followed(store, tmp_path):
                                      attachments.CLAUDE_IMAGE_MAX)
     assert "data" not in loaded[0]
     # the attachments folder itself swapped for a link: writes refuse it
-    (store.base / "r2" / "attachments").symlink_to(tmp_path)
+    (store.base / "r2" / ".anx").mkdir()
+    (store.base / "r2" / ".anx" / "attachments").symlink_to(tmp_path)
     with pytest.raises(AttachError):
         store.put("r2", {"name": "x.txt", "size": 1, "offset": 0, "data": b64(b"x")})
     assert not (tmp_path / "x.txt").exists()
+    # every level is the run-as account's (its HOME): a link for the session's .anx, or for the chats folder itself
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "r3" / ".anx" / "attachments").mkdir(parents=True)
+    (store.base / "r3").mkdir()
+    (store.base / "r3" / ".anx").symlink_to(elsewhere / "r3" / ".anx")
+    with pytest.raises(AttachError):
+        store.put("r3", {"name": "y.txt", "size": 1, "offset": 0, "data": b64(b"y")})
+    linked = Attachments(tmp_path / "linkhome" / ".agent-nexus" / "chats")
+    (tmp_path / "linkhome" / ".agent-nexus").mkdir(parents=True)
+    (tmp_path / "linkhome" / ".agent-nexus" / "chats").symlink_to(elsewhere)
+    with pytest.raises(AttachError):
+        linked.put("r3", {"name": "z.txt", "size": 1, "offset": 0, "data": b64(b"z")})
+    assert not list((elsewhere / "r3" / ".anx" / "attachments").iterdir())
 
 
 def test_move_and_load_images(store):
     shot = upload(store, "r1", "shot.png", PNG)
     moved = store.move(store.check([shot["path"]], ["r1"]), "r2")
-    assert moved[0]["path"] == str(store.base / "r2" / "attachments" / "shot.png") and not Path(shot["path"]).exists()
+    assert moved[0]["path"] == str(store.base / "r2" / ".anx" / "attachments" / "shot.png") and not Path(shot["path"]).exists()
     loaded = attachments.load_images(moved, attachments.CLAUDE_IMAGE_MAX)
     assert base64.b64decode(loaded[0]["data"]) == PNG
     assert "data" not in attachments.load_images(moved, 10)[0], "over the limit: named, not inline"
@@ -260,7 +274,7 @@ def runs(tmp_path):
 
 @pytest.fixture
 def staged(tmp_path):
-    """An attachments folder shaped like the hub's: ``<base>/<rid>/attachments`` with an image and a text file."""
+    """An attachments folder shaped like the hub's: ``<base>/<key>/.anx/attachments`` with an image and a text file."""
     base = tmp_path / "anx-tmp"
     (base / "run1").mkdir(parents=True)
     store = Attachments(base)

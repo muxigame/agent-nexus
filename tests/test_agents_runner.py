@@ -267,7 +267,10 @@ async def test_codex_exec_turns_and_resume_argv(runs, work, tmp_path):
     shell = [e["id"] for e in events if e["type"] == "tool" and e["name"] == "shell"]
     assert shell[:2] == ["item_1", "item_1"] and len(set(shell)) == 2 and shell[-1] == "item_1.t2"
     first, second = (entry["argv"] for entry in lines(log))
-    assert first[:5] == ["exec", "--json", "--skip-git-repo-check", "-C", work] and first[-1] == "hi"
+    # a user's AGENTS.md is read whole (codex's 32 KiB default cut it off): for this run only, right after exec
+    assert first[:3] == ["exec", "-c", "project_doc_max_bytes=262144"] and second[:3] == first[:3]
+    assert first[3:7] == ["--json", "--skip-git-repo-check", "-C", work] and first[-1] == "hi"
+    assert sum(1 for a in first if a.startswith("project_doc_max_bytes=")) == 1
     assert "--ask-for-approval" not in first and 'approval_policy="never"' in first
     instructions = next(item for item in first if item.startswith("developer_instructions="))
     assert first[first.index(instructions) - 1] == "-c"
