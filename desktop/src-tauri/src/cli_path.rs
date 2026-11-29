@@ -39,6 +39,16 @@ pub fn path_without(entry: &str, path: &str) -> Option<String> {
     Some(parts.into_iter().filter(|part| !same_entry(part, entry)).collect::<Vec<_>>().join(";"))
 }
 
+/// `anx.cmd` (a runtime without uv's launcher): it reads `runtime\current` each time it runs, so an update that
+/// switches the runtime (and prunes the old one) never leaves it naming a python that is gone. `%` in the root is
+/// doubled (a batch file would expand it); the python's exit code is anx's.
+pub fn cmd_shim(root: &str) -> String {
+    let root = root.trim_end_matches(['\\', '/']).replace('%', "%%");
+    format!("@echo off\r\nsetlocal\r\nset \"ANX_RT=\"\r\nset /p ANX_RT=<\"{root}\\runtime\\current\"\r\n\
+             \"{root}\\runtime\\%ANX_RT%\\.venv\\Scripts\\python.exe\" -P -m agent_nexus.cli --root \"{root}\" %*\r\n\
+             exit /b %ERRORLEVEL%\r\n")
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
     use std::env;
@@ -121,9 +131,7 @@ mod windows {
         // a runtime without uv's launcher: a .cmd with the runtime's python (as the per-run shim does). An older
         // anx.exe would win over it (PATHEXT puts .EXE first) and names a runtime that is pruned later: it goes,
         // with the sh `anx` that starts it.
-        let python = base.join(tag).join(r".venv\Scripts\python.exe");
-        fs::write(bin.join("anx.cmd"), format!("@\"{}\" -P -m agent_nexus.cli --root \"{}\" %*\r\n",
-                                                python.display(), root.display())).map_err(|e| e.to_string())?;
+        fs::write(bin.join("anx.cmd"), super::cmd_shim(&root.display().to_string())).map_err(|e| e.to_string())?;
         retire(bin, "anx.exe");
         let _ = fs::remove_file(bin.join("anx"));
         Ok(false)
@@ -140,14 +148,28 @@ mod windows {
 
     /// At every start once the core answers: see the module doc.
     pub fn refresh() {
-        let Ok(owner) = owner_hive().open_subkey(OWNER_KEY) else { return; };  // never set up by an installer
+        let Ok(owner) = owner_hive().open_subkey_with_flags(OWNER_KEY, KEY_READ | KEY_SET_VALUE) else { return; };  // never set up by an installer
         if owner.get_value::<u32, _>("CliPathPending").unwrap_or(0) == 1 {
             let _ = install();
             return;
         }
         let Ok(entry) = owner.get_value::<String, _>("CliPath") else { return; };
         let (Ok(root), Ok(bin)) = (crate::bootstrap::resolve_root(), bin_dir()) else { return; };
-        if super::same_entry(&entry, &bin.display().to_string()) { let _ = copy_launcher(&root, &bin); }
+        if super::same_entry(&entry, &bin.display().to_string()) { let _ = copy_launcher(&root, &bin); return; }
+        // The install folder moved (仅为我安装 <-> 为所有用户安装, another folder) while the record kept the old
+        // one: every refresh was skipped and the shims kept naming a pruned runtime. Follow the folder that runs
+        // now when the installer put shims there: the old entry goes from PATH when we had added it, the new one
+        // is set up as by --install-cli.
+        if !["anx.exe", "anx.cmd", "anx"].iter().any(|name| bin.join(name).is_file()) { return; }
+        if owner.get_value::<u32, _>("CliPathAdded").unwrap_or(0) == 1 {
+            let (hive, sub) = scope();
+            if let Ok(key) = hive.open_subkey_with_flags(sub, KEY_READ | KEY_SET_VALUE) {
+                let (path, vtype) = read_path(&key);
+                if let Some(next) = path_without(&entry, &path) { let _ = write_path(&key, &next, vtype); }
+            }
+        }
+        let _ = owner.delete_value("CliPathAdded");
+        let _ = add();
     }
 
     fn add() -> Result<String, String> {
@@ -238,5 +260,14 @@ mod tests {
         assert_eq!(path_without(entry, path).as_deref(), Some(r"%USERPROFILE%\bin;;C:\Go\bin"));
         assert_eq!(path_without(entry, r"C:\Go\bin"), None);
         assert_eq!(path_without(entry, entry).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn cmd_shim_resolves_the_runtime_when_it_runs() {
+        let text = cmd_shim(r"C:\ProgramData\Agent%Nexus\");
+        assert!(text.contains(r#"set /p ANX_RT=<"C:\ProgramData\Agent%%Nexus\runtime\current""#), "{text}");
+        assert!(text.contains(r#""C:\ProgramData\Agent%%Nexus\runtime\%ANX_RT%\.venv\Scripts\python.exe" -P -m agent_nexus.cli --root "C:\ProgramData\Agent%%Nexus" %*"#), "{text}");
+        assert!(!text.contains("0.8."), "no runtime tag is pinned: {text}");
+        assert!(text.ends_with("exit /b %ERRORLEVEL%\r\n"));
     }
 }
