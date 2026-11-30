@@ -148,6 +148,14 @@ POSIX 是一个 `#!/bin/sh` 脚本，`exec <这个客户端的 python> -P -m age
 **审批**（Claude `ask` 模式）：run 启动时生成一个 `--mcp-config`，其中有一个 stdio MCP 服务器 `anx agent-approve --run <rid> --port <p>`，
 它把审批请求 POST 到本机 AgentHub 的本地回环端点（带一次性令牌），AgentHub 产生 `approval` 事件并等待回应（默认 10 分钟超时 = 拒绝）。
 
+**一个会话只有一个写入进程**
+
+Codex 用 `~/.codex/thread-writer-locks/<thread>.lock` 上的系统文件锁保证一个 thread 只有一个写入进程，被占用时 `exec resume` 报 `thread-store conflict … already has an active writer`。这里的做法（详见 design.md §21）：
+- 下一轮（发送、附着、重开同一会话）之前先等上一轮的进程真正退出（最多 12 s，之后结束整棵进程树），等待期间会话算“忙”；被结束还没退出的进程按会话记着，续接前先等它们。
+- 同一会话同时被打开两次时，第二个等第一个注册完再附着到同一个 run，不会起第二个 CLI。
+- Windows 上 agent CLI 放进管理器的 kill-on-close 作业对象：管理器崩溃不留下占着锁的 codex.exe。
+- 冲突来自我们自己刚结束的进程时自动重试（最多 3 次）；否则（通常是 Codex 桌面版打开了同一个会话）结束这一轮，错误带 `code: thread_busy` 和「分叉继续」：`agent_run_send {rid, fork: true}` 用 `codex exec fork <id>` 在新 thread 里接着聊（源 thread 被占用时也能分叉），会话随新 id 走（`forked_from`）。从不结束别的程序的进程。
+
 ## 6. 系统提示词：片段 + `$变量`
 
 `agent_nexus/agents/prompts.py`，数据存在 `<root>/.anx/agents/prompts.json`：

@@ -16,9 +16,14 @@ long poll (≤ 20 s, never cancelling anything in flight). Further turns go thro
   server (:mod:`.approve_mcp`), which POSTs each request to a loopback endpoint (:meth:`Runs.approval_url`,
   served here unless the web layer serves it and sets ``approval_url``); :meth:`Runs.approval_request`
   shows the card and waits for the answer, denying after :data:`APPROVAL_TIMEOUT_S`.
+* One writer per thread (docs/design.md §21): a turn's process starts only once the previous one of the run has
+  exited (Codex reports the turn's end before it lets go of the thread's writer lock) and processes we ended for
+  that session are gone; a writer conflict right after our own process is retried, any other is ``thread_busy``
+  with "分叉继续" (``send {fork: true}``, the registry's ``fork_command``).
 * Windows: npm's ``.cmd`` shims are resolved to ``node <script>`` so nothing passes through cmd.exe; a shim
   that cannot be resolved runs through ``cmd.exe /d /s /c`` with every argument checked, and free text moves
-  to stdin or the first message. Processes start with ``CREATE_NO_WINDOW``; stop kills the process tree.
+  to stdin or the first message. Processes start with ``CREATE_NO_WINDOW`` in the manager's kill-on-close job;
+  stop kills the process tree.
 
 Every handler returns ``{"error": "<中文说明>", "code": "..."}`` instead of raising.
 """
@@ -72,6 +77,15 @@ STUCK_FACTOR = 4
 #: How long shutdown waits for the CLIs to exit after SIGTERM before killing them.
 SHUTDOWN_GRACE_S = 2.0
 STDERR_LINES = 60
+#: A new turn's process for a thread waits this long for the previous turn's process to exit (Codex prints
+#: turn.completed before it lets go of the thread's writer lock), then kills its tree and waits KILL_WAIT_S more.
+SETTLE_S = 12.0
+KILL_WAIT_S = 3.0
+#: A writer conflict (§5) right after our own process for the thread ended or was killed is retried this many times,
+#: ``WRITER_RETRY_S`` × the attempt apart; "right after" = within ``OWN_WRITER_S``.
+WRITER_RETRIES = 3
+WRITER_RETRY_S = 1.5
+OWN_WRITER_S = 8.0
 MAX_PROMPT = 200_000
 #: What a CLI started from here must not inherit from the anx process (as for terminals), and markers that
 #: make a nested Claude Code think it runs inside another one.
@@ -171,16 +185,18 @@ class _Proc:
         self.loop, self.on_line, self.on_exit = loop, on_line, on_exit
         self._queue: queue.Queue = queue.Queue()
         self.killed = False
+        #: set once the process has exited and its output is drained (what a resume of its thread waits for)
+        self.exited = threading.Event()
+        #: the session (thread) this process works on, set by the runner: (kind, session id)
+        self.thread: tuple[str, str] = ("", "")
         if WINDOWS and run_as and run_as.get("session") is not None:  # pragma: no cover - Windows service
             self.p = _session_popen(int(run_as["session"]), launch, cwd, env)
+        elif WINDOWS:  # pragma: no cover - Windows
+            self.p = _job_popen(launch, cwd, env)
         else:
-            extra: dict[str, Any] = {}
-            if WINDOWS:
-                extra["creationflags"] = NO_WINDOW | NEW_GROUP
-            else:
-                extra["start_new_session"] = True
-                if run_as and "user" in run_as:
-                    extra.update({key: run_as[key] for key in ("user", "group", "extra_groups") if key in run_as})
+            extra: dict[str, Any] = {"start_new_session": True}
+            if run_as and "user" in run_as:
+                extra.update({key: run_as[key] for key in ("user", "group", "extra_groups") if key in run_as})
             self.p = subprocess.Popen(launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       cwd=cwd, env=env, **extra)
         self.pid = self.p.pid
@@ -214,7 +230,17 @@ class _Proc:
         except Exception:  # noqa: BLE001 - a process handle that cannot be waited on has ended for us
             code = None
         self._queue.put(None)
+        self.exited.set()
         self._post(self.on_exit, code)
+
+    def alive(self) -> bool:
+        return not self.exited.is_set()
+
+    async def wait_exit(self, timeout: float) -> bool:
+        """Wait (off the event loop) up to ``timeout`` s for the process to end; whether it has."""
+        if self.exited.is_set():
+            return True
+        return await asyncio.to_thread(self.exited.wait, max(0.0, timeout))
 
     def _write(self) -> None:
         stdin = self.p.stdin
@@ -255,8 +281,7 @@ class _Proc:
         self.killed = True
         try:
             if WINDOWS:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.p.pid)], check=False, capture_output=True,
-                               creationflags=NO_WINDOW, timeout=5)
+                _kill_tree(self.p, timeout=5)
             else:
                 os.killpg(self.p.pid, signal.SIGTERM)
         except (OSError, ProcessLookupError, subprocess.SubprocessError):
@@ -278,10 +303,7 @@ class _Proc:
     def _kill(self) -> None:
         try:
             if WINDOWS:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.p.pid)], check=False, capture_output=True,
-                               creationflags=NO_WINDOW, timeout=10)
-                if self.p.poll() is None:
-                    self.p.kill()
+                _kill_tree(self.p, timeout=10)
                 return
             os.killpg(self.p.pid, signal.SIGTERM)
             try:
@@ -295,14 +317,85 @@ class _Proc:
                 pass
 
 
+def _kill_tree(p: Any, *, timeout: float) -> None:  # pragma: no cover - Windows
+    """``taskkill /T /F`` for the process and its descendants. Those are listed first: when taskkill fails, or the
+    launcher (node, cmd.exe) is gone and its children are no longer reachable through it, they are killed one by one
+    (a codex.exe left behind would keep holding its thread's writer lock)."""
+    try:
+        import psutil
+        try:
+            family = psutil.Process(p.pid).children(recursive=True)
+        except psutil.Error:
+            family = []
+    except ImportError:
+        psutil, family = None, []
+    try:
+        done = subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], check=False, capture_output=True,
+                              creationflags=NO_WINDOW, timeout=timeout).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        done = False
+    try:
+        if p.poll() is None:
+            p.kill()
+    except OSError:
+        pass
+    if psutil is None:
+        return
+    for child in family:
+        try:
+            if not done or child.is_running():
+                child.kill()
+        except psutil.Error:
+            pass
+
+
+def _job_popen(launch: list[str] | str, cwd: str, env: dict) -> subprocess.Popen:  # pragma: no cover - Windows
+    """``Popen`` with piped stdio, windowless, in the manager's kill-on-close job (:mod:`agent_nexus.winjob`, as the
+    supervisor starts its servers): an agent CLI never outlives a manager that crashed, so no orphaned codex.exe
+    keeps its thread's writer lock. Started suspended so nothing it launches escapes the job before it is in it."""
+    from .. import winjob
+    flags = NO_WINDOW | NEW_GROUP
+    held = winjob.job() is not None
+    if held:
+        flags |= winjob.CREATE_SUSPENDED
+    pipes: dict[str, Any] = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+                             "cwd": cwd, "env": env}
+    if not held:  # no job of ours to put it in: stay in whatever job launched the manager (as before)
+        return subprocess.Popen(launch, creationflags=flags, **pipes)
+    try:
+        # leave whatever job launched the manager (`uv run`, a venv launcher): only the manager's own job counts
+        p = subprocess.Popen(launch, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **pipes)
+    except OSError:
+        p = subprocess.Popen(launch, creationflags=flags, **pipes)
+    if held:
+        winjob.assign(int(p._handle))  # type: ignore[attr-defined]  # Popen's process handle
+        _resume(p)
+    return p
+
+
+def _resume(p: Any) -> None:  # pragma: no cover - Windows
+    """Resume a process started with ``CREATE_SUSPENDED`` (once it is in the job); killed when that fails."""
+    import psutil
+    try:
+        psutil.Process(p.pid).resume()
+    except psutil.Error as exc:
+        try:
+            p.kill()
+        except OSError:
+            pass
+        raise OSError(f"进程没能启动：{exc}") from exc
+
+
 def _session_popen(session: int, launch: list[str] | str, cwd: str, env: dict):  # pragma: no cover - Windows
     """As the Windows service: start ``launch`` as the user at the screen with piped stdio (no window)."""
     import ctypes
     import msvcrt
 
+    from .. import winjob
     from .. import winsession as ws
     from ..winspawn import HeldProcess
 
+    held_job = winjob.job() is not None  # into the kill-on-close job as _job_popen does
     line = launch if isinstance(launch, str) else subprocess.list2cmdline([str(item) for item in launch])
     fds = [os.pipe(), os.pipe(), os.pipe()]  # (read, write) for stdin, stdout, stderr
     child = [fds[0][0], fds[1][1], fds[2][1]]
@@ -327,7 +420,8 @@ def _session_popen(session: int, launch: list[str] | str, cwd: str, env: dict): 
         with ws._Token(session) as token:
             if not ws._adv.CreateProcessAsUserW(token, None, command, None, None, True,
                                                 ws.CREATE_NO_WINDOW | ws.EXTENDED_STARTUPINFO_PRESENT
-                                                | ws.CREATE_UNICODE_ENVIRONMENT, block, cwd or None,
+                                                | ws.CREATE_UNICODE_ENVIRONMENT
+                                                | (winjob.CREATE_SUSPENDED if held_job else 0), block, cwd or None,
                                                 ctypes.byref(startup), ctypes.byref(info)):
                 raise ws._error()
         ws._k32.CloseHandle(info.hThread)
@@ -336,6 +430,14 @@ def _session_popen(session: int, launch: list[str] | str, cwd: str, env: dict): 
         for fd in child:
             os.close(fd)
     held = HeldProcess(int(info.dwProcessId), info.hProcess)
+    if held_job:
+        winjob.assign(int(info.hProcess))
+        try:
+            _resume(held)
+        except OSError:
+            for fd in (fds[0][1], fds[1][0], fds[2][0]):
+                os.close(fd)
+            raise
     held.stdin = os.fdopen(fds[0][1], "wb", buffering=0)
     held.stdout = os.fdopen(fds[1][0], "rb")
     held.stderr = os.fdopen(fds[2][0], "rb")
@@ -388,6 +490,10 @@ class Run:
     closed: bool = False
     timers: list = field(default_factory=list)
     known_session: str = ""  # the session id last reported to Runs.on_session
+    #: the next turn waits for the previous turn's process (or a killed one of this thread) to exit (§5): busy
+    settling: bool = False
+    settle_task: asyncio.Task | None = None
+    writer_retries: int = 0  # writer-conflict retries of the current turn
     context: dict = field(default_factory=dict)  # the hub's notes (kind of context, handle, preset…)
 
     @property
@@ -398,11 +504,15 @@ class Run:
     def session_id(self) -> str | None:
         return self.adapter.session_id
 
+    @property
+    def busy(self) -> bool:
+        return self.adapter.turn_active or self.settling
+
     def view(self) -> dict:
         return {"rid": self.rid, "kind": self.kind, "label": self.d.label, "session_id": self.session_id,
                 "workdir": self.workdir, "state": self.state, "permission": self.permission,
                 "adapter": self.adapter.name, "started_at": self.created, "address": self.address,
-                "title": self.title, "busy": self.adapter.turn_active, "process": self.proc is not None,
+                "title": self.title, "busy": self.busy, "process": self.proc is not None,
                 "pending_approvals": len(self.approvals) + len(self.adapter.pending_approvals()),
                 "tmpdir": self.tmpdir, "model": self.opts.model or None}
 
@@ -487,6 +597,13 @@ class Runs:
         self.on_close: Callable[[Run], None] | None = None
         self._server: asyncio.AbstractServer | None = None
         self._reaper: asyncio.Task | None = None
+        #: Processes ended on purpose (stop, close, idle, a replaced process) that have not exited yet, by
+        #: (kind, session id), and when our last process for a thread ended: a resume of that thread waits for
+        #: the first (§5), a writer conflict soon after the second is retried.
+        self._dying: dict[tuple[str, str], set[_Proc]] = {}
+        self._ended: dict[tuple[str, str], float] = {}
+        self.settle_s, self.kill_wait_s = SETTLE_S, KILL_WAIT_S
+        self.writer_retry_s = WRITER_RETRY_S
 
     def definitions(self) -> dict[str, AgentDef]:
         source = self._definitions
@@ -511,6 +628,8 @@ class Runs:
         run.active = time.monotonic()
         self._wake(run)
         session_id = run.adapter.session_id
+        if session_id and run.proc is not None and not run.proc.thread[1]:
+            run.proc.thread = (run.kind, session_id)  # a new thread: its id arrives with the first output
         if session_id and session_id != run.known_session and self.on_session is not None:
             run.known_session = session_id
             try:
@@ -564,23 +683,33 @@ class Runs:
         if argv and argv[0] == run.opts.binary:
             argv = [*run.prefix, *argv[1:]]
         launch = command_line(argv, run.batch)
+        old = run.proc
+        if old is not None and old.alive():
+            # never a second process beside a live one, nor one nobody tracks any more: it is ended (and a resume
+            # of its thread waits for it). The callers settle first (_settle), so this is a safety net.
+            log.warning("agent run %s: replacing a live process (pid %s)", run.rid, old.pid)
+            old.kill()
+            self._note_dying(old, run.session_id)
         run.gen += 1
         gen = run.gen
         run.stderr.clear()
         loop = asyncio.get_running_loop()
         try:
-            run.proc = _Proc(launch, cwd=run.workdir, env=run.env, run_as=run.run_as, loop=loop,
-                             on_line=lambda stream, line: self._on_line(run, gen, stream, line),
-                             on_exit=lambda code: self._on_exit(run, gen, code),
-                             stdin_data=stdin_data, keep_stdin=keep_stdin)
+            proc = _Proc(launch, cwd=run.workdir, env=run.env, run_as=run.run_as, loop=loop,
+                         on_line=lambda stream, line: self._on_line(run, gen, stream, line),
+                         on_exit=lambda code: self._proc_exit(run, proc, gen, code),
+                         stdin_data=stdin_data, keep_stdin=keep_stdin)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             run.proc = None
             raise RunError(f"无法启动 {run.d.label}：{exc}", "spawn_failed") from exc
+        proc.thread = (run.kind, run.session_id or "")
+        run.proc = proc
 
     def _kill(self, run: Run, *, sync: bool = False) -> _Proc | None:
         """End the process; its exit is no longer reported (the generation moves on), so the adapter forgets
         the process's protocol state here (an ACP client must handshake again with the next process).
-        ``sync``: only signal it now and return it (shutdown waits for every process at once)."""
+        ``sync``: only signal it now and return it (shutdown waits for every process at once). Until it has
+        exited it is listed as dying for its thread: a resume of that thread waits for it (:meth:`_await_dying`)."""
         proc, run.proc = run.proc, None
         run.gen += 1
         if proc is not None:
@@ -589,7 +718,113 @@ class Runs:
                 proc.terminate_now()
             else:
                 proc.kill()
+            if proc.alive():
+                self._note_dying(proc, run.session_id)
         return proc
+
+    # -- one thread, one writer (§5)
+    @staticmethod
+    def _threads(proc: _Proc, session_id: str | None = None) -> set[tuple[str, str]]:
+        kind, spawned = proc.thread
+        return {(kind, sid) for sid in (spawned, session_id or "") if kind and sid}
+
+    def _note_dying(self, proc: _Proc, session_id: str | None = None) -> None:
+        if session_id and not proc.thread[1]:
+            proc.thread = (proc.thread[0], session_id)
+        for key in self._threads(proc, session_id):
+            self._dying.setdefault(key, set()).add(proc)
+
+    def _dying_for(self, kind: str, session_id: str | None) -> list[_Proc]:
+        if not session_id:
+            return []
+        procs = self._dying.get((kind, session_id)) or set()
+        for proc in [proc for proc in procs if not proc.alive()]:
+            procs.discard(proc)
+        if not procs:
+            self._dying.pop((kind, session_id), None)
+        return list(procs)
+
+    async def _await_dying(self, kind: str, session_id: str | None) -> None:
+        """Wait (bounded) until our processes ended on purpose for this thread have exited."""
+        for proc in self._dying_for(kind, session_id):
+            if not await proc.wait_exit(self.settle_s):
+                log.warning("agent %s: a killed process for %s (pid %s) is still running", kind, session_id, proc.pid)
+        self._dying_for(kind, session_id)
+
+    def _own_writer(self, run: Run, proc: _Proc | None) -> bool:
+        """Whether our own process for this thread may still hold its writer lock: one ended on purpose is still
+        dying, or one ended within the last :data:`OWN_WRITER_S` (a launcher can exit before its codex child)."""
+        session_id = run.session_id
+        if not session_id:
+            return False
+        key = (run.kind, session_id)
+        if any(other is not proc for other in self._dying_for(run.kind, session_id)):
+            return True
+        ended = self._ended.get(key)
+        return ended is not None and time.monotonic() - ended < OWN_WRITER_S
+
+    def _proc_exit(self, run: Run, proc: _Proc, gen: int, code: int | None) -> None:
+        own = self._own_writer(run, proc)
+        conflict = adapters.writer_conflict("\n".join(run.stderr)) if gen == run.gen else False
+        now = time.monotonic()
+        for key in self._threads(proc, run.session_id if gen == run.gen else None):
+            procs = self._dying.get(key)
+            if procs is not None:
+                procs.discard(proc)
+                if not procs:
+                    self._dying.pop(key, None)
+            if not conflict:  # a process refused for the lock never held it
+                self._ended[key] = now
+        if len(self._ended) > 256:
+            for key, at in list(self._ended.items()):
+                if now - at > OWN_WRITER_S:
+                    self._ended.pop(key, None)
+        self._on_exit(run, gen, code, own_writer=own)
+
+    def _needs_settle(self, run: Run) -> bool:
+        """The next turn must first wait: the previous per-turn process is still running (it reported the turn's
+        end but has not exited), or a process of this thread that we ended is still dying."""
+        adapter = run.adapter
+        if getattr(adapter, "in_process", False):
+            return False
+        if run.proc is not None and run.proc.alive() and not adapter.persistent:
+            return True
+        return bool(self._dying_for(run.kind, run.session_id))
+
+    async def _settle(self, run: Run) -> None:
+        proc = run.proc
+        if proc is not None and proc.alive() and not run.adapter.persistent:
+            if not await proc.wait_exit(self.settle_s):
+                log.warning("agent run %s: the previous turn's process (pid %s) did not exit; killing it",
+                            run.rid, proc.pid)
+                if run.proc is proc:
+                    self._kill(run)
+                else:
+                    proc.kill()
+                    self._note_dying(proc, run.session_id)
+                await proc.wait_exit(self.kill_wait_s)
+            await asyncio.sleep(0)  # its exit callback first
+        await self._await_dying(run.kind, run.session_id)
+
+    def _settled_turn(self, run: Run, prompt: str, files: list[dict]) -> None:
+        """Begin the turn once :meth:`_settle` is done; the run reports busy meanwhile (``settling``)."""
+        run.settling = True
+        self._push(run, {"type": "status", "state": "running", "session_id": run.session_id})
+
+        async def go() -> None:
+            try:
+                await self._settle(run)
+            finally:
+                run.settling = False
+                run.settle_task = None
+            if run.closed:
+                return
+            try:
+                self._start_turn(run, prompt, files)
+            except RunError:
+                pass  # _start_turn reported it in the run's events
+
+        run.settle_task = asyncio.ensure_future(go())
 
     def _on_line(self, run: Run, gen: int, stream: str, line: str) -> None:
         if gen != run.gen or run.closed:
@@ -605,12 +840,18 @@ class Runs:
         if isinstance(adapter, adapters.Acp) and adapter.failed and not adapter.ready:
             self._fallback(run, adapter.failed)
 
-    def _on_exit(self, run: Run, gen: int, code: int | None) -> None:
+    def _on_exit(self, run: Run, gen: int, code: int | None, *, own_writer: bool = False) -> None:
         if gen != run.gen or run.closed:
             return
         run.proc = None
         tail = "\n".join(run.stderr)
         adapter = run.adapter
+        if not adapter.persistent and adapter.writer_conflict(tail) and not adapter.stopping \
+                and (own_writer or run.writer_retries) and run.writer_retries < WRITER_RETRIES:
+            # our own previous process for this thread has not let go of its writer lock yet: the same turn again
+            run.writer_retries += 1
+            self._retry_turn(run, self.writer_retry_s * run.writer_retries)
+            return
         if adapter.persistent and adapter.retry_without(tail):
             try:
                 self._spawn(run, adapter.argv())
@@ -627,6 +868,23 @@ class Runs:
         if not events and not adapter.persistent:
             return
         self._push_all(run, events)
+
+    def _retry_turn(self, run: Run, delay: float) -> None:
+        adapter, gen, turn = run.adapter, run.gen, run.adapter.turns
+
+        def retry() -> None:
+            if run.closed or run.adapter is not adapter or run.gen != gen or run.proc is not None \
+                    or not adapter.turn_active or adapter.stopping or adapter.turns != turn:
+                return  # stopped or closed meanwhile
+            try:
+                self._spawn(run, adapter.retry_argv(), stdin_data=adapter.turn_stdin(), keep_stdin=False)
+            except RunError as exc:
+                adapter.turn_active = False
+                self._push_all(run, [{"type": "error", "text": str(exc)},
+                                     {"type": "status", "state": "failed", "session_id": adapter.session_id}])
+
+        log.info("agent run %s: thread %s still has our writer, retrying in %.1fs", run.rid, run.session_id, delay)
+        run.timers.append(asyncio.get_running_loop().call_later(delay, retry))
 
     def _fallback(self, run: Run, reason: str) -> None:
         """An ACP agent that did not start: run its ``fallback_command`` as text, a process per turn."""
@@ -656,6 +914,7 @@ class Runs:
 
     def _start_turn(self, run: Run, prompt: str, files: list[dict] | None = None) -> None:
         adapter = run.adapter
+        run.writer_retries = 0
         files = list(files or [])
         if files and not adapter.takes_files:  # this adapter cannot attach them: their paths in the text (§18)
             prompt, files = attachments.name_files(prompt, files), []
@@ -960,6 +1219,15 @@ class Runs:
             self._push(run, {"type": "error", "level": "warn", "text": text})
         try:
             files = list(files or [])
+            if resume_id and self._dying_for(kind, resume_id):
+                # a run of this session just closed (or its stuck turn was ended): its process lets go first (§5)
+                run.settling = True
+                try:
+                    await self._await_dying(kind, resume_id)
+                finally:
+                    run.settling = False
+                if run.closed:
+                    raise RunError("这个对话已经结束或不存在", "not_found")
             if prompt.strip() or files:
                 files = await self._load_files(run, files)
                 self._push(run, self._user_event(prompt, files))
@@ -996,26 +1264,46 @@ class Runs:
         return await asyncio.to_thread(attachments.load_images, files, limit)
 
     async def send(self, params: dict, *, files: list[dict] | None = None) -> dict:
-        """The next message. ``files``: its attachments, already checked by the hub (§18)."""
+        """The next message. ``files``: its attachments, already checked by the hub (§18). ``fork``: continue in
+        a fork of the session (Codex ``exec fork``, "分叉继续" after a writer conflict, §5); without a prompt the
+        last message is sent again there.
+
+        A per-turn CLI's previous process may still be running (Codex reports the turn's end before it exits and
+        lets go of the thread): the turn then starts once it has exited (:meth:`_settle`), the run busy meanwhile."""
         run = self._run(params)
         prompt = params.get("prompt") if isinstance(params.get("prompt"), str) else ""
         files = list(files or [])
+        fork = bool(params.get("fork"))
+        again = False
+        if fork:
+            if not run.d.fork_command or not hasattr(run.adapter, "fork_next") or not run.session_id:
+                raise RunError(f"{run.d.label} 不能分叉这个会话", "fork_unsupported")
+            if not prompt.strip() and not files:
+                if not run.last_prompt:
+                    raise RunError("没有可以重新发送的消息", "empty")
+                prompt, files, again = run.last_prompt, list(run.last_files), True
         if not prompt.strip() and not files:
             raise RunError("消息是空的", "empty")
         if len(prompt) > MAX_PROMPT:
             raise RunError("消息太长了", "too_long")
         model = _model(params)
-        if run.adapter.turn_active:
+        if run.busy:
             raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
         if model is not None and model != (run.opts.model or "") and run.d.adapter != "api":
             self.set_model(run, model)
         files = await self._load_files(run, files)
-        if run.adapter.turn_active or run.closed:  # a turn began while the images were read
+        if run.busy or run.closed:  # a turn began while the images were read
             raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
-        self._push(run, self._user_event(prompt, files))
+        if not again:  # "分叉继续" re-sends the message already shown
+            self._push(run, self._user_event(prompt, files))
         run.last_prompt, run.last_files = (prompt if prompt.strip() else attachments.EMPTY_PROMPT,
                                            attachments.public(files))
-        self._start_turn(run, run.last_prompt, files)
+        if fork:
+            run.adapter.fork_next = True
+        if self._needs_settle(run):
+            self._settled_turn(run, run.last_prompt, files)
+        else:
+            self._start_turn(run, run.last_prompt, files)
         return {"ok": True, "session_id": run.session_id, "state": run.state, "model": run.opts.model or None}
 
     def set_model(self, run: Run, model: str) -> None:
@@ -1049,7 +1337,7 @@ class Runs:
         events = [event for event, _ in run.events if event["seq"] > cursor][:MAX_READ_EVENTS]
         result = {"events": events, "cursor": events[-1]["seq"] if events else max(cursor, first - 1),
                   "state": "closed" if run.closed else run.state, "session_id": run.session_id,
-                  "busy": run.adapter.turn_active}
+                  "busy": run.busy}
         if dropped:
             result["dropped"] = dropped
         return result
@@ -1077,6 +1365,13 @@ class Runs:
         run = self._run(params)
         self._deny_all(run, "已停止")
         adapter = run.adapter
+        if run.settling and run.settle_task is not None:  # the turn had not begun: it never will
+            run.settle_task.cancel()
+            run.settling, run.settle_task = False, None
+            if hasattr(adapter, "fork_next"):
+                adapter.fork_next = False
+            self._push(run, {"type": "status", "state": "stopped", "session_id": adapter.session_id})
+            return {"ok": True}
         if not adapter.turn_active:
             return {"ok": True, "idle": True}
         self._push_all(run, adapter.stop())
@@ -1106,6 +1401,9 @@ class Runs:
         for timer in run.timers:
             timer.cancel()
         run.timers.clear()
+        if run.settle_task is not None:
+            run.settle_task.cancel()
+            run.settling, run.settle_task = False, None
         proc = self._kill(run, sync=sync)
         run.state = "closed"
         self._wake(run)
@@ -1132,7 +1430,7 @@ class Runs:
     def _reap(self) -> None:
         now = time.monotonic()
         for run in list(self.runs.values()):
-            busy = run.adapter.turn_active or run.approvals or run.adapter.pending_approvals()
+            busy = run.busy or run.approvals or run.adapter.pending_approvals()
             if busy:
                 # A turn that has shown nothing for a long time while nobody reads (the tab was closed on
                 # a stuck CLI) gives its process and its run slot back; the session can be resumed.
@@ -1163,6 +1461,12 @@ class Runs:
         after, so daemon threads would die before their SIGKILL / taskkill: SIGTERM every process group, wait
         up to :data:`SHUTDOWN_GRACE_S` for all of them together, then SIGKILL what is left."""
         procs = [proc for proc in (self._close(run, sync=True) for run in list(self.runs.values())) if proc]
+        for dying in list(self._dying.values()):  # ended on purpose earlier but still running: no orphan either
+            for proc in dying:
+                if proc.alive() and proc not in procs:
+                    proc.terminate_now()
+                    procs.append(proc)
+        self._dying.clear()
         deadline = time.monotonic() + SHUTDOWN_GRACE_S
         for proc in procs:
             try:

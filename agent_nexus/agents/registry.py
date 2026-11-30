@@ -77,6 +77,9 @@ class AgentDef:
     #: Extra template pieces: a resumed turn's command (when it differs), arguments carrying the system prompt
     #: (inserted at ``{options...}``; empty = the prompt is prefixed to the first message), a degraded command.
     resume_command: list[str] = field(default_factory=list)
+    #: A turn that continues a copy of the session in a new thread (Codex ``exec fork <id>``): used when the session
+    #: itself cannot be resumed because another process holds its writer lock (the Codex desktop app, §5).
+    fork_command: list[str] = field(default_factory=list)
     system_prompt_args: list[str] = field(default_factory=list)
     fallback_command: list[str] = field(default_factory=list)
     #: The official installer when npm cannot be used: {"windows"|"darwin"|"linux": argv} and a line for people.
@@ -174,6 +177,9 @@ def builtin_definitions() -> dict[str, AgentDef]:
         command=["{bin}", "exec", "--json", "--skip-git-repo-check", "-C", "{workdir}", "{options...}", "{prompt}"],
         resume_command=["{bin}", "exec", "--json", "--skip-git-repo-check", "-C", "{workdir}", "{options...}",
                         "resume", "{resume_id}", "{prompt}"],
+        # `exec fork <id>` works while the source thread is locked by another writer (it starts a new thread id)
+        fork_command=["{bin}", "exec", "--json", "--skip-git-repo-check", "-C", "{workdir}", "{options...}",
+                      "fork", "{resume_id}", "{prompt}"],
         system_prompt_args=["-c", "developer_instructions={system_prompt}"],
         resume=True, relocate=True, approvals=False,  # exec mode cannot ask: the sandbox refuses what is out of bounds
         # `codex exec` has no --ask-for-approval: the same setting as a config override.
@@ -290,8 +296,8 @@ def _apply(base: AgentDef, spec: dict) -> AgentDef:
                         hints.append({k: str(item[k])[:200] for k in ("id", "label", "desc")
                                       if isinstance(item.get(k), str) and item[k]})
                 changes[key] = hints
-        elif key in ("command", "resume_command", "system_prompt_args", "fallback_command", "session_globs",
-                     "login_command", "model_args"):
+        elif key in ("command", "resume_command", "fork_command", "system_prompt_args", "fallback_command",
+                     "session_globs", "login_command", "model_args"):
             items = value if isinstance(value, list) and all(isinstance(v, str) for v in value) else None
             if items is not None:
                 changes[key] = list(items)
@@ -358,7 +364,7 @@ def load_config(root: Path) -> dict:
 
 def command_argv(d: AgentDef, binary: str, *, permission: str = "ask", values: dict[str, Any] | None = None,
                  template: str = "command") -> list[str]:
-    """Fill a template (``command`` / ``resume_command`` / ``fallback_command``). ``{options...}`` becomes the
+    """Fill a template (``command`` / ``resume_command`` / ``fork_command`` / ``fallback_command``). ``{options...}`` becomes the
     permission flags, :attr:`AgentDef.model_args` when ``values["model"]`` is set, and, when ``values["system_prompt"]``
     is not empty, :attr:`AgentDef.system_prompt_args`.
     Placeholders without a value are left for the caller (``{approval_tool}``)."""

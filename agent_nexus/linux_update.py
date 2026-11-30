@@ -3,8 +3,9 @@ core is the system service ("为所有用户安装"; a per-user Windows app upda
 and the Android app's APK.
 
 Windows: the installer (``agent-nexus_<v>_x64-setup.exe``, SHA-256 from the gateway) runs
-silently for all users from a one-time scheduled task as SYSTEM -- outside the service's process
-tree, since the installer stops the service -- and its post-install step restarts the service.
+silently for all users from a scheduled task as SYSTEM, started once with ``/Run`` -- outside the
+service's process tree, since the installer stops the service -- and its post-install step
+restarts the service; the task then runs ``sc start`` in case the installer did not get that far.
 
 * check: the joined gateway's public ``/api/downloads`` names the latest ``.deb`` with its
   SHA-256; the result goes to the same ``.anx/desktop-update.json`` the Windows shell writes,
@@ -248,14 +249,30 @@ def apply(root: Path, *, unattended: bool = False) -> dict:
     return {"installed": True, "version": data.get("version"), "restart": _restart()}
 
 
+#: The Windows service the all-users installer stops and (re)starts (desktop/src-tauri/src/system.rs).
+SERVICE = "AgentNexus"
+
+
+def _windows_task_command(package: Path) -> str:
+    """What the update task runs: the installer, waited for, then ``sc start`` for the service.
+
+    The installer's own post-install step (``--setup-system``) starts the service again; the
+    ``sc start`` after it covers an installer that failed or was killed after it stopped the
+    service (``1056``, already running, is harmless). ``start /wait`` because the installer is a
+    GUI program, which ``cmd`` would not wait for otherwise."""
+    return f'cmd.exe /c "start "" /wait "{package}" /S /AllUsers /UPDATE & sc.exe start {SERVICE}"'
+
+
 def _apply_windows(root: Path, data: dict, package: Path) -> dict:
-    """Run the installer for all users from a one-time SYSTEM task (it stops and restarts this service)."""
+    """Run the installer for all users from a SYSTEM task (it stops and restarts this service).
+
+    The task only runs through ``/Run``: its ONCE trigger is today at 00:00, already past, so it
+    never fires again by itself. (A trigger a minute or two ahead as well as ``/Run`` ran the
+    installer twice: the second run stopped the service again while it was still starting.)"""
     hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    command = f'"{package}" /S /AllUsers /UPDATE'
-    when = time.strftime("%H:%M", time.localtime(time.time() + 120))
-    created = subprocess.run(["schtasks", "/Create", "/TN", TASK, "/TR", command, "/SC", "ONCE", "/ST", when,
-                              "/RU", "SYSTEM", "/RL", "HIGHEST", "/F"], capture_output=True, text=True,
-                             creationflags=hidden)
+    created = subprocess.run(["schtasks", "/Create", "/TN", TASK, "/TR", _windows_task_command(package),
+                              "/SC", "ONCE", "/ST", "00:00", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F"],
+                             capture_output=True, text=True, creationflags=hidden)
     if created.returncode != 0:
         raise UpdateError(f"无法安排安装任务：{(created.stderr or created.stdout).strip()[-200:]}")
     started = subprocess.run(["schtasks", "/Run", "/TN", TASK], capture_output=True, text=True, creationflags=hidden)
