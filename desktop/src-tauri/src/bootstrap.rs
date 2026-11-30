@@ -128,8 +128,8 @@ impl StartupView {
 /// tail) even when nothing looks wrong: for a diagnosis, not as a loading screen.
 const SLOW_START_S: u64 = 15;
 
-/// Whether the startup page shows its full view (steps, elapsed time, log tail) instead of the quiet
-/// "正在启动" line: only the slow or abnormal path -- the runtime being unpacked (stage 1), Python
+/// Whether the startup page shows its full view (steps, elapsed time, log tail) instead of the loading
+/// view (the animated app icon, the name and one "正在启动" line): only the slow or abnormal path -- the runtime being unpacked (stage 1), Python
 /// dependencies being installed (`building`, stage 3), an error, or a start slower than
 /// [`SLOW_START_S`]. A normal start from the environment the installer prepared shows none of it.
 fn startup_detail(stage: usize, error: bool, elapsed: u64, building: bool) -> bool {
@@ -940,7 +940,7 @@ fn tail(log: &Path) -> String {
 }
 
 /// One startup-page update (`building`: a Python environment is being built). The page shows it in
-/// its quiet or full view ([`startup_detail`]); the window opens with it only once this start is
+/// its loading or full view ([`startup_detail`]); the window opens with it only once this start is
 /// known not to answer at once ([`StartupView`]).
 fn progress(app: &AppHandle, stage: usize, message: &str, root: Option<&Path>, logs: &str, error: bool, elapsed: u64,
             building: bool) {
@@ -951,9 +951,9 @@ fn progress(app: &AppHandle, stage: usize, message: &str, root: Option<&Path>, l
 }
 
 /// The core did not answer the first ping: from here on the startup page is what the window shows,
-/// and a window the owner asked for opens on it now (its quiet view: nothing visible for 1.5 s, so a
-/// start that answers within that never shows a loading line), not only after the runtime is
-/// unpacked, autostart set up and the core spawned.
+/// and a window the owner asked for opens on it now, on its animated loading view from the first frame
+/// (never a blank page; the window is painted the page's background before it loads), not only after
+/// the runtime is unpacked, autostart set up and the core spawned.
 fn probed(app: &AppHandle, root: &Path) {
     app.state::<StartupState>().view.lock().unwrap().probed = true;
     progress(app, 0, "正在启动 Agent Nexus…", Some(root), "", false, 0, false);

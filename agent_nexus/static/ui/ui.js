@@ -48,13 +48,15 @@ export function mount(target, ...children) {
 
 // ---------------------------------------------------------------- brand
 
-/** The Agent Nexus mark: a hub with three linked nodes on the accent tile. */
+/** The Agent Nexus mark ("精修枢纽", same drawing as the app icon desktop/src-tauri/icons/source/icon.svg):
+ * a hollow hub ring linked to three device nodes, on the accent tile so it follows the theme. */
 export function logoSVG(size = 28) {
-  return `<svg class="brand-mark" width="${size}" height="${size}" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-<rect width="32" height="32" rx="9" fill="var(--accent)"/>
-<g stroke="var(--text-on-accent)" stroke-width="2.2" stroke-linecap="round" fill="none">
-<path d="M16 16 L16 8.5 M16 16 L9.5 20.5 M16 16 L22.5 20.5" opacity=".75"/></g>
-<g fill="var(--text-on-accent)"><circle cx="16" cy="16" r="3.6"/><circle cx="16" cy="7.6" r="2.4"/><circle cx="8.7" cy="21.2" r="2.4"/><circle cx="23.3" cy="21.2" r="2.4"/></g>
+  return `<svg class="brand-mark" width="${size}" height="${size}" viewBox="0 0 256 256" aria-hidden="true" focusable="false">
+<rect width="256" height="256" rx="56" fill="var(--accent)"/>
+<g stroke="var(--text-on-accent)" stroke-width="18" stroke-linecap="round">
+<path d="M128 136 L128 62 M128 136 L192 173 M128 136 L64 173"/></g>
+<circle cx="128" cy="136" r="34" fill="var(--accent)" stroke="var(--text-on-accent)" stroke-width="18"/>
+<g fill="var(--text-on-accent)"><circle cx="128" cy="58" r="28"/><circle cx="196" cy="175" r="28"/><circle cx="60" cy="175" r="28"/></g>
 </svg>`;
 }
 

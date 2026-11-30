@@ -1,25 +1,109 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Nexus</title>
-<!-- Shown only while the core does not answer yet (bootstrap.rs StartupView; docs/design.md §9.8). A normal start
-     stays in the quiet view: the name, and after 1.5 s one "正在启动" line. The full view (steps, elapsed time, log tail)
-     is for the slow or abnormal path only: runtime being unpacked, dependencies being installed, an error, or a
-     start slower than 15 s (payload.detail, bootstrap.rs startup_detail; a sender without it, the Ubuntu launcher,
-     gets the same rule here). -->
+<!-- Shown only while the core does not answer yet (bootstrap.rs StartupView; docs/design.md §9.8). From the first frame
+     it is the loading view: the app icon (hub ring = gateway, three nodes = devices) with its nodes lighting up in
+     turn, the name and one status line -- never a blank page. The full view (steps, elapsed time, log tail) is for the
+     slow or abnormal path only: runtime being unpacked, dependencies being installed, an error, or a start slower than
+     15 s (payload.detail, bootstrap.rs startup_detail; a sender without it, the Ubuntu launcher, gets the same rule
+     here); the icon and name glide to its header (FLIP) and the panel rises in under them. Self-contained (no network,
+     no fonts): the page is in the installer and also opens before anything else is unpacked. The window behind it is
+     painted --bg before the page loads (console_window.rs STARTUP_BACKGROUND; keep the two in step). -->
 <style>
-:root{color-scheme:light dark;--bg:#f6f7f9;--panel:#fff;--ink:#1d2330;--muted:#657187;--line:#dce3ee;--accent:#2563eb}
-@media(prefers-color-scheme:dark){:root{--bg:#0e1116;--panel:#161b22;--ink:#e6edf3;--muted:#9aa4b2;--line:#2a3341;--accent:#79b8ff}}
-*{box-sizing:border-box}html,body{height:100%}body{margin:0;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink)}
-#quiet{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px}#quiet .name{font-size:22px;font-weight:600;letter-spacing:.02em}
-#quiet .line{color:var(--muted);font-size:13px;display:flex;flex-direction:column;align-items:center;gap:10px;opacity:0;animation:appear .3s ease 1.5s forwards}
-#quiet .bar{width:160px;margin:0}@keyframes appear{to{opacity:1}}
-#full{padding:42px 36px}main{max-width:850px;margin:auto}h1{font-size:26px;margin:0 0 8px}.sub{color:var(--muted);margin-top:0}.card{margin:24px 0;padding:24px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
-body.detail #quiet,body:not(.detail) #full{display:none}
-.steps{display:flex;gap:12px;flex-wrap:wrap;list-style:none;padding:0}.steps li{padding:6px 10px;border-radius:6px;background:var(--bg);color:var(--muted)}.steps .active{background:var(--accent);color:white}.steps .done{color:#16a34a}#message{font-size:18px;font-weight:600}#elapsed,#root{font-size:13px;color:var(--muted);overflow-wrap:anywhere}.bar{height:4px;background:var(--line);overflow:hidden;border-radius:4px;margin:16px 0}.bar:after{content:"";display:block;width:30%;height:100%;background:var(--accent);animation:travel 1.6s infinite}@keyframes travel{from{transform:translateX(-100%)}to{transform:translateX(430%)}}body.failed .bar:after{animation:none;background:#dc2626;width:100%}body.failed #message{color:#dc2626}pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 Consolas,monospace;padding:14px;max-height:260px;overflow:auto}details{margin-top:18px}summary{cursor:pointer}.note{color:var(--muted);font-size:13px}
-@media(prefers-reduced-motion:reduce){#quiet .line{animation:none;opacity:1}.bar:after{animation:none;width:100%}}
+:root{color-scheme:light dark;--bg:#f5f7fb;--panel:#fff;--ink:#1d2330;--muted:#657187;--line:#dce3ee;--accent:#2563eb;--halo:rgba(37,99,235,.28);--glow:rgba(37,99,235,.075);--bad:#dc2626;--ok:#16a34a}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1117;--panel:#161b22;--ink:#e6edf3;--muted:#9aa4b2;--line:#2a3341;--accent:#79b8ff;--halo:rgba(96,150,255,.34);--glow:rgba(59,130,246,.16);--bad:#f87171;--ok:#4ade80}}
+*{box-sizing:border-box}html,body{height:100%}
+body{margin:0;font:15px/1.65 system-ui,-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;background:var(--bg);color:var(--ink);overflow:hidden;-webkit-user-select:none;user-select:none}
+body.detail{overflow:auto}
+/* the soft light behind the icon; it fades when the page turns into the full view */
+body:before{content:"";position:fixed;left:50%;top:44%;width:560px;height:560px;margin:-280px 0 0 -280px;border-radius:50%;background:radial-gradient(closest-side,var(--glow),transparent);pointer-events:none;transition:opacity .5s}
+body.detail:before{opacity:0}
+#stage{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 24px 7vh}
+body.detail #stage{justify-content:flex-start;padding:40px 36px}
+main{width:100%;max-width:850px}
+#brand{display:flex;flex-direction:column;align-items:center;text-align:center;gap:22px}
+body.detail #brand{flex-direction:row;text-align:left;gap:18px}
+#mark{position:relative;width:112px;height:112px;flex:none;border-radius:23.4%;box-shadow:0 14px 34px -12px rgba(37,99,235,.55),0 2px 6px rgba(15,23,42,.12);animation:enter .42s cubic-bezier(.2,.8,.2,1) both}
+body.detail #mark{width:56px;height:56px;box-shadow:0 8px 18px -8px rgba(37,99,235,.55)}
+#mark svg{display:block;width:100%;height:100%;border-radius:inherit}
+/* a ring breathing out of the tile once per cycle, as the hub sends */
+#mark:after{content:"";position:absolute;inset:0;border-radius:inherit;box-shadow:0 0 0 0 var(--halo);animation:halo 2.4s cubic-bezier(.3,.6,.3,1) infinite}
+#name{font-size:24px;font-weight:650;letter-spacing:.01em;line-height:1.25;margin:0}
+body.detail #name{font-size:24px}
+#status{margin:6px 0 0;color:var(--muted);font-size:13.5px;min-height:1.65em;transition:color .3s}
+body.detail #status{font-size:14px}
+body.failed #status{color:var(--bad);font-weight:600}
+.dots{display:inline-flex;gap:3px;margin-left:5px;vertical-align:middle}.dots i{width:3px;height:3px;border-radius:50%;background:currentColor;opacity:.25;animation:dot 1.2s ease-in-out infinite}.dots i+i{animation-delay:.2s}.dots i+i+i{animation-delay:.4s}
+body.detail .dots{display:none}
+/* icon motion: hub pulse, then the three nodes light up in turn with a ripple (gateway reaching its devices) */
+.hub,.node,.ripple{transform-box:fill-box;transform-origin:center}
+.hub{animation:hub 2.4s cubic-bezier(.4,0,.2,1) infinite}
+.node{animation:node 2.4s cubic-bezier(.4,0,.2,1) infinite}
+.ripple{fill:none;stroke:#fff;stroke-width:6;opacity:0;animation:ripple 2.4s cubic-bezier(.2,.6,.3,1) infinite}
+.n1{animation-delay:.28s}.n2{animation-delay:.56s}.n3{animation-delay:.84s}
+body.failed .hub,body.failed .node,body.failed .ripple,body.failed #mark:after{animation:none}
+body.failed #mark svg{filter:saturate(.25) brightness(.95)}body.failed #mark{box-shadow:0 6px 16px -8px rgba(0,0,0,.45)}
+@keyframes enter{from{opacity:.35;transform:scale(.94)}to{opacity:1;transform:none}}
+@keyframes halo{0%{box-shadow:0 0 0 0 var(--halo)}70%,100%{box-shadow:0 0 0 22px rgba(37,99,235,0)}}
+@keyframes hub{0%,100%{transform:scale(1)}9%{transform:scale(.9)}22%{transform:scale(1.04)}34%{transform:scale(1)}}
+@keyframes node{0%,100%{transform:scale(1)}12%{transform:scale(1.16)}30%{transform:scale(1)}}
+@keyframes ripple{0%{opacity:.75;transform:scale(1)}40%{opacity:0;transform:scale(1.75)}100%{opacity:0;transform:scale(1.75)}}
+@keyframes dot{0%,60%,100%{opacity:.25}30%{opacity:1}}
+/* the full view */
+#full{display:none;margin-top:26px}body.detail #full{display:block}
+.card{padding:24px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+.steps{display:flex;gap:10px;flex-wrap:wrap;list-style:none;padding:0;margin:0 0 18px}.steps li{padding:5px 11px;border-radius:999px;background:var(--bg);color:var(--muted);font-size:13.5px;transition:background .3s,color .3s}.steps .active{background:var(--accent);color:#fff}.steps .done{color:var(--ok)}
+@media(prefers-color-scheme:dark){.steps .active{color:#0d1117}}
+#message{font-size:18px;font-weight:600}#elapsed,#root{font-size:13px;color:var(--muted);overflow-wrap:anywhere;-webkit-user-select:text;user-select:text}
+.bar{height:4px;background:var(--line);overflow:hidden;border-radius:4px;margin:14px 0}.bar:after{content:"";display:block;width:30%;height:100%;border-radius:4px;background:var(--accent);animation:travel 1.6s cubic-bezier(.4,0,.2,1) infinite}@keyframes travel{from{transform:translateX(-100%)}to{transform:translateX(340%)}}
+body.failed .bar:after{animation:none;background:var(--bad);width:100%}body.failed #message{color:var(--bad)}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 Consolas,"SF Mono",Menlo,monospace;padding:14px;max-height:260px;overflow:auto;-webkit-user-select:text;user-select:text}
+details{margin-top:18px}summary{cursor:pointer}.note{color:var(--muted);font-size:13px}
+@media(prefers-reduced-motion:reduce){#mark,.hub,.node,.ripple,#mark:after,.dots i{animation:none!important}.dots i{opacity:.6}.ripple{display:none}.bar:after{animation:none;width:100%}}
 </style></head><body>
-<div id="quiet"><div class="name">Agent Nexus</div><div class="line"><span id="quiet-message">正在启动…</span><div class="bar"></div></div></div>
-<div id="full"><main><h1 id="title">正在启动 Agent Nexus</h1><p class="sub" id="sub">这次启动比平时慢（需要补全运行环境或依赖），实际进度与日志会显示在这里。</p>
-<div class="card"><ol class="steps"><li>查找配置</li><li>释放程序</li><li>准备环境</li><li>安装依赖</li><li>启动服务</li></ol><div id="message">正在启动…</div><div class="bar"></div><div id="elapsed">已等待 0 秒</div><div id="root"></div><details id="detail"><summary>查看启动日志与失败原因</summary><pre id="logs">等待启动信息…</pre></details><p id="recovery" class="note" hidden>修正上面的错误后，双击 exe 或从托盘右键“打开 / 重试启动”。</p></div>
-<p class="note">关闭窗口会留在后台和托盘。托盘右键可打开控制台、管理服务，或退出并停止全部受管服务。</p></main></div><script>
-window.updateStartup=function(state){var $=function(s){return document.querySelector(s);};var full=!!(state.error||('detail' in state?state.detail:(state.stage===1||state.stage===3||state.elapsed>=15)));document.body.classList.toggle('detail',full);document.body.classList.toggle('failed',!!state.error);$('#quiet-message').textContent=state.message||'正在启动…';$('#title').textContent=state.error?'Agent Nexus 启动失败':'正在启动 Agent Nexus';$('#sub').hidden=!!state.error;$('#message').textContent=state.message;$('#elapsed').textContent='已等待 '+state.elapsed+' 秒';$('#root').textContent=state.root?'程序目录：'+state.root:'';if(state.logs){$('#logs').textContent=state.logs;$('#logs').scrollTop=1000000;}$('#recovery').hidden=!state.error;if(state.error)$('#detail').open=true;document.querySelectorAll('.steps li').forEach(function(item,index){item.className=!state.error?(index===state.stage?'active':index<state.stage?'done':''):'';});};
+<div id="stage"><main>
+<div id="brand">
+<div id="mark" aria-hidden="true"><svg viewBox="8 8 240 240" xmlns="http://www.w3.org/2000/svg">
+<defs><clipPath id="tile"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+<linearGradient id="fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f6ff0"/><stop offset="1" stop-color="#2157d6"/></linearGradient></defs>
+<rect x="8" y="8" width="240" height="240" rx="56" fill="url(#fill)"/>
+<g clip-path="url(#tile)">
+<circle class="ripple n1" cx="128" cy="58" r="28"/><circle class="ripple n2" cx="196" cy="175" r="28"/><circle class="ripple n3" cx="60" cy="175" r="28"/>
+<g stroke="#fff" stroke-width="18" stroke-linecap="round"><line x1="128" y1="136" x2="128" y2="62"/><line x1="128" y1="136" x2="192" y2="173"/><line x1="128" y1="136" x2="64" y2="173"/></g>
+<circle class="hub" cx="128" cy="136" r="34" fill="#2462e4" stroke="#fff" stroke-width="18"/>
+<g fill="#fff"><circle class="node n1" cx="128" cy="58" r="28"/><circle class="node n2" cx="196" cy="175" r="28"/><circle class="node n3" cx="60" cy="175" r="28"/></g>
+</g></svg></div>
+<div id="head"><h1 id="name">Agent Nexus</h1><p id="status" role="status" aria-live="polite"><span id="status-text">正在启动</span><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span></p></div>
+</div>
+<div id="full"><div class="card"><ol class="steps"><li>查找配置</li><li>释放程序</li><li>准备环境</li><li>安装依赖</li><li>启动服务</li></ol><div id="message">正在启动…</div><div class="bar"></div><div id="elapsed">已等待 0 秒</div><div id="root"></div><details id="detail"><summary>查看启动日志与失败原因</summary><pre id="logs">等待启动信息…</pre></details><p id="recovery" class="note" hidden>修正上面的错误后，双击 exe 或从托盘右键“打开 / 重试启动”。</p></div>
+<p class="note">关闭窗口会留在后台和托盘。托盘右键可打开控制台、管理服务，或退出并停止全部受管服务。</p></div>
+</main></div><script>
+(function(){
+var $=function(s){return document.querySelector(s);};
+var reduced=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
+// Loading view -> full view: the icon and name keep their place on screen and glide to the header (FLIP), the
+// panel rises in under them. Without the Web Animations API (an old WebKitGTK) the views just switch.
+function morph(detail){
+  var body=document.body;if(body.classList.contains('detail')===detail)return;
+  var moving=[$('#mark'),$('#head')],before=moving.map(function(el){return el.getBoundingClientRect();});
+  body.classList.toggle('detail',detail);
+  if(reduced||!moving[0].animate)return;
+  var ease='cubic-bezier(.2,.8,.2,1)';
+  moving.forEach(function(el,i){var a=before[i],b=el.getBoundingClientRect();if(!b.width)return;
+    var scale=i?'':' scale('+(a.width/b.width)+')';  // the text block only moves: its lines change with the view
+    el.animate([{transformOrigin:'0 0',transform:'translate('+(a.left-b.left)+'px,'+(a.top-b.top)+'px)'+scale},
+      {transformOrigin:'0 0',transform:'none'}],{duration:560,easing:ease});});
+  if(detail)$('#full').animate([{opacity:0,transform:'translateY(18px)'},{opacity:1,transform:'none'}],{duration:460,delay:140,easing:ease,fill:'backwards'});
+}
+window.updateStartup=function(state){
+  var full=!!(state.error||('detail' in state?state.detail:(state.stage===1||state.stage===3||state.elapsed>=15)));
+  morph(full);document.body.classList.toggle('failed',!!state.error);
+  var line=state.error?'没能启动，原因见下方日志':full?'这次启动比平时慢（需要补全运行环境或依赖），实际进度与日志显示在下面'
+    :(state.message||'正在启动').replace(/ ?Agent Nexus/,'').replace(/[….]+$/,'');  // the dots after it are animated
+  $('#status-text').textContent=line;
+  $('#message').textContent=state.message;$('#elapsed').textContent='已等待 '+state.elapsed+' 秒';$('#root').textContent=state.root?'程序目录：'+state.root:'';
+  if(state.logs){$('#logs').textContent=state.logs;$('#logs').scrollTop=1000000;}
+  $('#recovery').hidden=!state.error;if(state.error)$('#detail').open=true;
+  document.querySelectorAll('.steps li').forEach(function(item,index){item.className=!state.error?(index===state.stage?'active':index<state.stage?'done':''):'';});
+};
+})();
 </script></body></html>

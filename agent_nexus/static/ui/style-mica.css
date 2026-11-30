@@ -333,7 +333,7 @@ html:where([data-style="mica"]) { background: var(--bg); }
 :where(:root[data-style="mica"]) .brand { font-family: var(--font-display); font-size: 14px; font-weight: 600; letter-spacing: 0; gap: 12px; }
 :where(:root[data-style="mica"]) .brand-sub { font-size: 12px; color: var(--text-3); }
 :where(:root[data-style="mica"]) .brand-mark { width: 28px; height: 28px; }
-:where(:root[data-style="mica"]) .brand-mark rect { rx: 6px; }
+:where(:root[data-style="mica"]) .brand-mark rect { rx: 48px; } /* viewBox 256 的用户单位：48/256 = 原 6/32 的比例 */
 
 :where(:root[data-style="mica"]) .nav { gap: 2px; padding: 0 4px; }
 :where(:root[data-style="mica"]) .nav-section { padding: var(--sp-4) 14px 6px; font-size: 12px; font-weight: 600; color: var(--text-2); letter-spacing: 0; }

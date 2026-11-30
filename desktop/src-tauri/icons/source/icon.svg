@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Agent Nexus 应用图标「精修枢纽」（≥48 px 用）。中心空心环=网关，三个实心节点=设备 -->
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#2563EB"/>
+  <g stroke="#fff" stroke-width="18" stroke-linecap="round">
+    <line x1="128" y1="136" x2="128" y2="62"/>
+    <line x1="128" y1="136" x2="192" y2="173"/>
+    <line x1="128" y1="136" x2="64" y2="173"/>
+  </g>
+  <circle cx="128" cy="136" r="34" fill="#2563EB" stroke="#fff" stroke-width="18"/>
+  <g fill="#fff">
+    <circle cx="128" cy="58" r="28"/>
+    <circle cx="196" cy="175" r="28"/>
+    <circle cx="60" cy="175" r="28"/>
+  </g>
+</svg>

@@ -5,8 +5,9 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
-use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, RunEvent, Url,
+use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, RunEvent, Theme, Url,
     WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::window::Color;
 
 pub const LABEL: &str = "main";
 
@@ -169,6 +170,16 @@ fn display_current(app: &AppHandle, focus: bool) {
     });
 }
 
+/// The startup page's own background (`--bg` in desktop/dist/index.html, light and dark): the window and
+/// WebView are painted with it before the page has loaded, so the loading view never starts on a white
+/// (or, in dark mode, glaring) blank frame (docs/design.md §9.8).
+const STARTUP_BACKGROUND: [(Theme, [u8; 3]); 2] = [(Theme::Light, [0xf5, 0xf7, 0xfb]), (Theme::Dark, [0x0d, 0x11, 0x17])];
+
+fn startup_background(theme: Theme) -> Color {
+    let [r, g, b] = STARTUP_BACKGROUND.iter().find(|(t, _)| *t == theme).map_or(STARTUP_BACKGROUND[0].1, |(_, c)| *c);
+    Color(r, g, b, 255)
+}
+
 fn restore_geometry(window: &WebviewWindow, geometry: &Geometry) {
     let _ = window.set_size(geometry.size);
     if let Some(position) = geometry.position {
@@ -220,6 +231,11 @@ fn create_window(app: AppHandle, generation: u64) {
                 current.created(generation)
             };
             if created {
+                if target == Target::Startup {
+                    // Still hidden: the system theme is known now, and the page paints over this colour.
+                    let theme = window.theme().unwrap_or(Theme::Light);
+                    let _ = window.set_background_color(Some(startup_background(theme)));
+                }
                 restore_geometry(&window, &geometry);
                 // Bootstrap completion or a second tray click may have changed
                 // the target while the WebView was being created.
@@ -366,6 +382,17 @@ mod tests {
         assert!(state.destroyed().is_none());
         assert_eq!(state.phase, Phase::Absent);
         assert_eq!(state.geometry.size.width, 900.0);
+    }
+
+    #[test]
+    fn the_window_behind_the_startup_page_is_painted_with_the_page_background() {
+        let page = include_str!("../../dist/index.html");
+        let hex = |c: Color| format!("--bg:#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
+        let dark = page.find("prefers-color-scheme:dark").unwrap();
+        let (light_at, dark_at) = (page.find(&hex(startup_background(Theme::Light))), page.rfind(&hex(startup_background(Theme::Dark))));
+        assert!(light_at.is_some_and(|at| at < dark), "light --bg of index.html");
+        assert!(dark_at.is_some_and(|at| at > dark), "dark --bg of index.html");
+        assert_eq!(startup_background(Theme::Light).3, 255, "opaque: WebView2 ignores other alphas");
     }
 
     #[test]

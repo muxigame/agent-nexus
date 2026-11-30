@@ -503,10 +503,11 @@ class Console:
         ]
 
 
-#: The Agent Nexus mark (same drawing as ``logoSVG()`` in ui.js), for pages without scripts.
-LOGO_SVG = ('<svg class="brand-mark" width="44" height="44" viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
-            '<rect width="32" height="32" rx="9" fill="var(--accent)"/>'
-            '<g stroke="var(--text-on-accent)" stroke-width="2.2" stroke-linecap="round" fill="none">'
-            '<path d="M16 16 L16 8.5 M16 16 L9.5 20.5 M16 16 L22.5 20.5" opacity=".75"/></g>'
-            '<g fill="var(--text-on-accent)"><circle cx="16" cy="16" r="3.6"/><circle cx="16" cy="7.6" r="2.4"/>'
-            '<circle cx="8.7" cy="21.2" r="2.4"/><circle cx="23.3" cy="21.2" r="2.4"/></g></svg>')
+#: The Agent Nexus mark (same drawing as ``logoSVG()`` in ui.js and the app icon), for pages without scripts.
+LOGO_SVG = ('<svg class="brand-mark" width="44" height="44" viewBox="0 0 256 256" aria-hidden="true" focusable="false">'
+            '<rect width="256" height="256" rx="56" fill="var(--accent)"/>'
+            '<g stroke="var(--text-on-accent)" stroke-width="18" stroke-linecap="round">'
+            '<path d="M128 136 L128 62 M128 136 L192 173 M128 136 L64 173"/></g>'
+            '<circle cx="128" cy="136" r="34" fill="var(--accent)" stroke="var(--text-on-accent)" stroke-width="18"/>'
+            '<g fill="var(--text-on-accent)"><circle cx="128" cy="58" r="28"/><circle cx="196" cy="175" r="28"/>'
+            '<circle cx="60" cy="175" r="28"/></g></svg>')

@@ -65,17 +65,11 @@ def mac_names(version, arch):
 
 
 def mac_icon(target):
-    """``icon.icns`` made from ``icons/icon.png`` (sips and iconutil ship with macOS); not kept in git."""
-    source = ROOT / TAURI_DIR / "icons" / "icon.png"
-    iconset = Path(target) / "icon.iconset"
-    shutil.rmtree(iconset, ignore_errors=True)
-    iconset.mkdir(parents=True)
-    for size in (16, 32, 128, 256, 512):
-        for scale in (1, 2):
-            name = f"icon_{size}x{size}{'@2x' if scale == 2 else ''}.png"
-            pixels = str(size * scale)
-            subprocess.run(["sips", "-z", pixels, pixels, str(source), "--out", str(iconset / name)],
-                           check=True, stdout=subprocess.DEVNULL)
+    """``icon.icns`` packed by iconutil (ships with macOS) from the committed ``icons/icon.iconset``.
+
+    The iconset is rendered per size by ``icons/source/render.cjs`` (16/32 px slots from the small
+    variant, a true 1024 for 512@2x), so nothing is resized here; the icns itself is not kept in git."""
+    iconset = ROOT / TAURI_DIR / "icons" / "icon.iconset"
     icns = Path(target) / "icon.icns"
     subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)], check=True)
     return icns
