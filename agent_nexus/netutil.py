@@ -5,7 +5,7 @@
 attempt starting 250 ms after the previous one (RFC 8305), instead of one after the other until each times out.
 
 Why: a proxy in TUN / fake-IP mode (Clash, mihomo) answers DNS with a fake IPv6 address first (``2001:2::5``)
-that it never routes, then a working fake IPv4 (``198.18.0.5``). Tried in order, every attempt spent its whole
+that it never routes, then a working fake IPv4 address (from the 198.18/15 benchmarking range). Tried in order, every attempt spent its whole
 ``open_timeout`` on the IPv6 black hole and the device never reached the gateway, while curl and browsers (which
 race the families) worked. Seen live: python default family 12 s TimeoutError, IPv4 1.5 s, IPv6 TimeoutError.
 """

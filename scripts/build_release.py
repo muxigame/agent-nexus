@@ -265,8 +265,8 @@ def build(kind, destination, enrollment_file=None, desktop=None, uv=None, offlin
         archive.writestr(name, data)
         manifest[name] = hashlib.sha256(data).hexdigest()
         if kind in ("client", "runtime"):
-            ps = '$ErrorActionPreference = "Stop"\n$clientRoot = $PSScriptRoot\n$clientArgs = @($args)\nif ($clientArgs.Count -eq 0) { $clientArgs = @("serve", "--tray", "--open") }\n$bundledUv = Join-Path $clientRoot "tools\\uv.exe"\n$uv = if (Test-Path -LiteralPath $bundledUv) { $bundledUv } else { (Get-Command uv -ErrorAction Stop).Source }\n& $uv run --project $clientRoot anx --root $clientRoot @clientArgs\nexit $LASTEXITCODE\n'
-            sh = '#!/usr/bin/env sh\nset -e\nclient_root="$(cd "$(dirname "$0")" && pwd)"\n[ "$#" -eq 0 ] && set -- serve --open\nexec uv run --project "$client_root" anx --root "$client_root" "$@"\n'
+            ps = '$ErrorActionPreference = "Stop"\n$clientRoot = $PSScriptRoot\n$clientArgs = @($args)\nif ($clientArgs.Count -eq 0) { $clientArgs = @("serve", "--tray", "--open") }\n$bundledUv = Join-Path $clientRoot "tools\\uv.exe"\n$uv = if (Test-Path -LiteralPath $bundledUv) { $bundledUv } else { (Get-Command uv -ErrorAction Stop).Source }\n& $uv run --frozen --no-dev --project $clientRoot anx --root $clientRoot @clientArgs\nexit $LASTEXITCODE\n'
+            sh = '#!/usr/bin/env sh\nset -e\nclient_root="$(cd "$(dirname "$0")" && pwd)"\n[ "$#" -eq 0 ] && set -- serve --open\nexec uv run --frozen --no-dev --project "$client_root" anx --root "$client_root" "$@"\n'
             archive.writestr("anx.ps1", ps)
             archive.writestr("anx.sh", sh)
             manifest["anx.ps1"] = hashlib.sha256(ps.encode()).hexdigest()

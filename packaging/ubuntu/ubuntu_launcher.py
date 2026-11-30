@@ -219,7 +219,11 @@ def presync():
         env.pop(key, None)
     uv = str(ROOT / "tools/uv")
     for label, project, flags in runtime_projects():
-        result = subprocess.run([uv, "sync", "--frozen", "--python", "3.12", "--project", str(project), *flags],
+        # Without the dev groups (the bundled cache holds none: scripts/offline_runtime.py), and with the
+        # bytecode compiled now, so the first start does not compile every module on import.
+        flags = flags if "--no-dev" in flags else [*flags, "--no-dev"]
+        result = subprocess.run([uv, "sync", "--frozen", "--compile-bytecode", "--python", "3.12", "--project",
+                                 str(project), *flags],
                                 cwd=str(project), env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         if result.returncode:

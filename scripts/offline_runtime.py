@@ -7,7 +7,10 @@ CPython) and ``tools/uv-cache`` (uv's cache, filled by syncing each project
 exactly the way its service starts). agent-nexus and the desktop app point
 ``UV_PYTHON_INSTALL_DIR`` and ``UV_CACHE_DIR`` there, so ``uv run`` installs
 from disk. Optional extras that a service does not start with (the device plugin's
-multi-gigabyte ``vision``) are deliberately left out.
+multi-gigabyte ``vision``) are deliberately left out, and so are the development
+groups (pytest and friends): every sync of a shipped runtime passes ``--no-dev``
+(``no_dev``; the installer, the Ubuntu launcher and a builtin's ``uv run``
+fallback do the same), so the cache holds exactly what a client installs.
 
 On Unix uv links each cached wheel to its unpacked archive with an absolute
 symlink into the build machine's cache. uv needs those links (they are how it
@@ -46,6 +49,11 @@ def sync_flags(command: list[str]) -> list[str] | None:
         elif flag in {"--python", "--project", "--directory", "--with", "--package"} and rest:
             rest.pop(0)
     return flags
+
+
+def no_dev(flags: list[str]) -> list[str]:
+    """The sync flags of a shipped runtime: the service's own selection without the dev groups."""
+    return flags if "--no-dev" in flags else [*flags, "--no-dev"]
 
 
 def projects(stage: Path) -> list[tuple[str, Path, list[str]]]:
@@ -90,7 +98,7 @@ def _sync(uv: str, stage: Path, project: Path, flags: list[str], venv: Path, off
     env.pop("VIRTUAL_ENV", None)
     if offline:
         env["UV_OFFLINE"] = "1"
-    subprocess.run([uv, "sync", "--frozen", "--python", PYTHON, "--project", str(project), *flags],
+    subprocess.run([uv, "sync", "--frozen", "--python", PYTHON, "--project", str(project), *no_dev(flags)],
                    check=True, env=env, stdout=subprocess.DEVNULL)
 
 
