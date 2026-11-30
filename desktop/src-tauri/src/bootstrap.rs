@@ -31,6 +31,15 @@ const IDENTIFIER: &str = "io.github.muxigame.agentnexus";
 /// in use named by `runtime/current`, the one before it by `runtime/previous`.
 const RUNTIME_DIR: &str = "runtime";
 const COMPLETE_MARKER: &str = ".anx-runtime-complete";
+/// `runtime/.untrusted` (and `tools/.untrusted`), one name per line: entries `--setup-system` found in
+/// use when it first took the folder over (system.rs `secure_runtime_dirs`) and could not move away.
+/// A standard user may have written them: never used (no runtime directory, `current` or `previous`
+/// is one of them), removed once nothing holds them any more. Only administrators can write the list
+/// (the folder is locked down before it is written).
+pub(crate) const UNTRUSTED_LIST: &str = ".untrusted";
+/// Other names for this runtime when `<tag>` itself is untrusted or cannot be cleared (a repair
+/// install while something still runs from the old copy of the same version): `<tag>-r2`...
+const RUNTIME_DIR_TRIES: usize = 5;
 /// Written by `--prepare-runtime` once every Python environment of a runtime is built.
 const ENV_READY_MARKER: &str = ".anx-env-ready";
 const PYTHON_VERSION: &str = "3.12";
@@ -81,6 +90,72 @@ pub(crate) struct StartupState {
     target: Mutex<String>,
     bootstrap_pid: Mutex<Option<u32>>,
     restarts: Mutex<Vec<Instant>>,
+    /// When the window opens, and on which page (see [`StartupView`]).
+    view: Mutex<StartupView>,
+}
+
+/// The window opens only once it is known what it shows (docs/design.md §9.8): a core that already
+/// answers opens straight into the console, with no startup page in between; the startup page is
+/// for a core that is not answering yet (`probed`) or a start that failed. `wanted`: the owner asked
+/// for the window (opened the app, tray "打开") while that was not known yet. Login starts
+/// (`--autostart`) never want it.
+#[derive(Debug, Default)]
+struct StartupView { wanted: bool, probed: bool }
+
+impl StartupView {
+    /// The owner asks for the window: true when the startup page opens now (this start is already
+    /// known to be slow), else it opens with the first page that is known.
+    fn want(&mut self) -> bool {
+        if self.probed { return true; }
+        self.wanted = true;
+        false
+    }
+    /// A progress update (`error`: the start failed): true when the startup page opens now.
+    fn progress(&mut self, error: bool) -> bool {
+        if error { self.probed = true; }
+        self.probed && std::mem::take(&mut self.wanted)
+    }
+    /// The core answered: true when the window opens now, on the console; false when it is
+    /// already open (it moves to the console) or nobody asked for it (a login start).
+    fn ready(&mut self) -> bool {
+        self.probed = false;
+        std::mem::take(&mut self.wanted)
+    }
+}
+
+/// Seconds after which a start that is still not answering shows its full progress view (steps, log
+/// tail) even when nothing looks wrong: for a diagnosis, not as a loading screen.
+const SLOW_START_S: u64 = 15;
+
+/// Whether the startup page shows its full view (steps, elapsed time, log tail) instead of the quiet
+/// "正在启动" line: only the slow or abnormal path -- the runtime being unpacked (stage 1), Python
+/// dependencies being installed (`building`, stage 3), an error, or a start slower than
+/// [`SLOW_START_S`]. A normal start from the environment the installer prepared shows none of it.
+fn startup_detail(stage: usize, error: bool, elapsed: u64, building: bool) -> bool {
+    error || building || stage == 1 || stage == 3 || elapsed >= SLOW_START_S
+}
+
+/// How a start uses the runtime's Python environment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CoreEnv {
+    /// Built by `--prepare-runtime` for this very runtime (`.anx-env-ready` names it): its
+    /// interpreter runs the core directly, without the import check (one Python start saved).
+    Prepared,
+    /// The `.venv` passed the import check.
+    Checked,
+    /// No usable `.venv`: `uv run` builds it first (the slow path, shown in full).
+    Build,
+}
+
+/// The `.venv` of a versioned runtime that `--prepare-runtime` finished: `.anx-env-ready` holds the
+/// runtime's own tag (its folder name `runtime/<version>-<hash8>`, or `<tag>-r2`... when that name was
+/// taken) and the interpreter is there.
+fn env_prepared(project: &Path) -> bool {
+    let Some(name) = project.file_name().and_then(|name| name.to_str()) else { return false; };
+    let Ok(text) = fs::read_to_string(project.join(ENV_READY_MARKER)) else { return false; };
+    let tag = text.trim();
+    let ours = !tag.is_empty() && (name == tag || name.strip_prefix(tag).is_some_and(|rest| rest.starts_with("-r")));
+    ours && project.join(VENV_PYTHON).is_file()
 }
 
 /// A manager that stopped answering is resurrected only when its process is
@@ -335,13 +410,19 @@ pub(crate) fn start_core(root: &Path, stopping: &dyn Fn() -> bool) -> Result<Chi
     if stopping() { return Err(STOPPING.into()); }
     let uv = ensure_uv(&project)?;
     if stopping() { return Err(STOPPING.into()); }
-    let child = spawn_manager(root, &project, &uv, &log, true)?;
-    note_startup_log(root, &format!("service: core started (pid {})", child.id()));
+    let (mut child, mut env) = spawn_manager(root, &project, &uv, &log, true, true)?;
+    note_startup_log(root, &format!("service: core started (pid {}, {env:?} environment)", child.id()));
     let started = Instant::now();
     if let Ok(url) = configured_url(root) {
         while started.elapsed() < Duration::from_secs(120) && !stopping() {
             if ping(&url).is_some() { prune_runtimes(root); crate::cli_path::refresh(); break; }
-            thread::sleep(Duration::from_millis(500));
+            if let Ok(Some(exit)) = child.try_wait() {
+                // The prepared interpreter ended before answering: once more through the import check.
+                if env != CoreEnv::Prepared { break; }  // the service notes the exit and restarts it
+                note_startup_log(root, &format!("service: core ended before answering ({exit}); checking its environment"));
+                (child, env) = respawn_checked(root, &project, &uv, &log, true)?;
+            }
+            thread::sleep(Duration::from_millis(250));
         }
     }
     Ok(child)
@@ -466,47 +547,104 @@ fn source_project(root: &Path) -> Option<PathBuf> {
     project(root).ok()
 }
 
+/// The names in `dir/.untrusted` (plain names only: nothing with a path in it).
+pub(crate) fn untrusted_entries(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join(UNTRUSTED_LIST)).map(|text| text.lines().map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "." && *name != ".." && !name.contains(['/', '\\']))
+        .map(String::from).collect()).unwrap_or_default()
+}
+
+/// Replace the list (removed when `names` is empty).
+pub(crate) fn write_untrusted(dir: &Path, names: &[String]) -> std::io::Result<()> {
+    let path = dir.join(UNTRUSTED_LIST);
+    if names.is_empty() {
+        return match fs::remove_file(&path) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e), _ => Ok(()) };
+    }
+    fs::write(path, names.join("\n") + "\n")
+}
+
+/// Directory names this runtime may live in, in order: `<tag>`, then `<tag>-r2`...
+fn runtime_dir_names(tag: &str) -> Vec<String> {
+    std::iter::once(tag.to_string()).chain((2..=RUNTIME_DIR_TRIES).map(|n| format!("{tag}-r{n}"))).collect()
+}
+
+/// Unpack into `staging`, mark it complete and rename it to `dir`. Ok(false), nothing unpacked, when
+/// a left-over `staging` or an incomplete `dir` cannot be removed (in use): never unpacked over or
+/// renamed onto, what is in it is not ours.
+fn place_runtime(tag: &str, dir: &Path, staging: &Path) -> Result<bool, String> {
+    let _ = fs::remove_dir_all(staging);
+    if fs::symlink_metadata(staging).is_ok() { return Ok(false); }
+    if fs::symlink_metadata(dir).is_ok() && fs::remove_dir_all(dir).is_err() {
+        say(&format!("无法替换不完整的运行环境 {}，换一个目录", dir.display()));
+        return Ok(false);
+    }
+    extract_into(staging, false)?;
+    fs::write(staging.join(COMPLETE_MARKER), tag).map_err(|e| e.to_string())?;
+    fs::rename(staging, dir).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 /// Versioned extraction (section 9.5): unpack to `runtime/<tag>.tmp/`, rename it
 /// into place, then point `runtime/current` at it. The root keeps only the
 /// configuration and data; the bundled `agent-nexus.json` is copied there when
-/// the root has no configuration yet.
+/// the root has no configuration yet. Entries in `runtime/.untrusted` are never
+/// reused: this runtime then goes to `<tag>-r2/` (and so on).
 fn install_runtime(root: &Path) -> Result<PathBuf, String> {
     let tag = runtime_tag()?;
     let base = root.join(RUNTIME_DIR);
-    let dir = base.join(&tag);
-    if !dir.join(COMPLETE_MARKER).is_file() {
-        let staging = base.join(format!("{tag}.tmp"));
-        let _ = fs::remove_dir_all(&staging);
-        extract_into(&staging, false)?;
-        fs::write(staging.join(COMPLETE_MARKER), &tag).map_err(|e| e.to_string())?;
-        if dir.exists() { fs::remove_dir_all(&dir).map_err(|e| format!("无法替换不完整的运行环境 {}：{e}", dir.display()))?; }
-        fs::rename(&staging, &dir).map_err(|e| e.to_string())?;
+    let untrusted = untrusted_entries(&base);
+    let mut placed = None;
+    for name in runtime_dir_names(&tag) {
+        let staging = format!("{name}.tmp");
+        if untrusted.contains(&name) || untrusted.contains(&staging) { continue; }
+        let dir = base.join(&name);
+        if dir.join(COMPLETE_MARKER).is_file() || place_runtime(&tag, &dir, &base.join(&staging))? {
+            placed = Some((name, dir));
+            break;
+        }
     }
+    let (name, dir) = placed.ok_or_else(|| format!("{} 里的旧运行环境正被占用，无法释放新的运行环境；请关闭正在使用它的程序后重试",
+                                                   base.display()))?;
     if !has_config(root) {
         let bundled = dir.join(CONFIG_NAMES[0]);
         if bundled.is_file() { fs::copy(&bundled, root.join(CONFIG_NAMES[0])).map_err(|e| e.to_string())?; }
     }
     let current = fs::read_to_string(base.join("current")).ok().map(|t| t.trim().to_string());
-    if current.as_deref() != Some(tag.as_str()) {
-        if let Some(previous) = current.filter(|p| !p.is_empty() && base.join(p).is_dir()) {
+    if current.as_deref() != Some(name.as_str()) {
+        if let Some(previous) = current.filter(|p| !p.is_empty() && !untrusted.contains(p) && base.join(p).is_dir()) {
             fs::write(base.join("previous"), previous).map_err(|e| e.to_string())?;
         }
-        fs::write(base.join("current"), &tag).map_err(|e| e.to_string())?;
+        fs::write(base.join("current"), &name).map_err(|e| e.to_string())?;
     }
     Ok(dir)
 }
 
+/// The embedded runtime is already unpacked (install_runtime then only points `current` at it).
+fn runtime_installed(root: &Path) -> bool {
+    let base = root.join(RUNTIME_DIR);
+    let untrusted = untrusted_entries(&base);
+    runtime_tag().map(|tag| runtime_dir_names(&tag).iter()
+        .any(|name| !untrusted.contains(name) && base.join(name).join(COMPLETE_MARKER).is_file())).unwrap_or(false)
+}
+
 /// After the new runtime answered once: keep `current` and `previous`, remove the
-/// rest (and staging leftovers). Locked files simply stay for the next start.
+/// rest (and staging leftovers, and untrusted entries that are free now). Locked
+/// files simply stay for the next start.
 fn prune_runtimes(root: &Path) {
     let base = root.join(RUNTIME_DIR);
+    let untrusted = untrusted_entries(&base);
     let keep: Vec<String> = ["current", "previous"].iter()
-        .filter_map(|name| fs::read_to_string(base.join(name)).ok()).map(|t| t.trim().to_string()).collect();
+        .filter_map(|name| fs::read_to_string(base.join(name)).ok()).map(|t| t.trim().to_string())
+        .filter(|name| !untrusted.contains(name)).collect();
     let Ok(entries) = fs::read_dir(&base) else { return; };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if entry.path().is_dir() && !keep.contains(&name) { let _ = fs::remove_dir_all(entry.path()); }
+        else if untrusted.contains(&name) { let _ = fs::remove_file(entry.path()); }
     }
+    if untrusted.is_empty() { return; }
+    let left: Vec<String> = untrusted.iter().filter(|name| fs::symlink_metadata(base.join(name)).is_ok()).cloned().collect();
+    if left != untrusted { let _ = write_untrusted(&base, &left); }
 }
 
 fn ensure_uv(root: &Path) -> Result<PathBuf, String> {
@@ -652,22 +790,36 @@ fn entry_point(project: &Path) -> (&'static str, &'static str) {
     else { ("mcpm.cli", "mcpm") }
 }
 
-fn spawn_manager(root: &Path, project: &Path, uv: &Path, log: &Path, service: bool) -> Result<Child, String> {
+/// Start the core from `project`. A start never syncs dependencies when the environment is usable:
+/// with `trust` and an environment `--prepare-runtime` built for this runtime ([`env_prepared`]) its
+/// interpreter starts at once; otherwise one Python start checks that the `.venv` imports the core
+/// (0.5-2 s), and only a missing or broken one goes through `uv run` (which builds it: the "Creating
+/// virtual environment ... Installed N packages" of a start the installer did not prepare).
+fn spawn_manager(root: &Path, project: &Path, uv: &Path, log: &Path, service: bool, trust: bool)
+    -> Result<(Child, CoreEnv), String> {
     let project = project.to_path_buf();
     let (module, script) = entry_point(&project);
     let python = project.join(VENV_PYTHON);
-    let mut check = Command::new(&python);
-    check.args(["-c", &format!("import {module}, mcpkit, pystray, uvicorn")]).current_dir(&project)
-        .env("ANX_ROOT", root).env("MCPM_ROOT", root);
-    quiet(&mut check);
-    let usable = python.is_file() && check.output().map(|result| result.status.success()).unwrap_or(false);
-    let mut command = if usable {
+    let env = if trust && env_prepared(&project) { CoreEnv::Prepared } else {
+        let mut check = Command::new(&python);
+        check.args(["-c", &format!("import {module}, mcpkit, pystray, uvicorn")]).current_dir(&project)
+            .env("ANX_ROOT", root).env("MCPM_ROOT", root);
+        quiet(&mut check);
+        let usable = python.is_file() && check.output().map(|result| result.status.success()).unwrap_or(false);
+        if usable { CoreEnv::Checked } else { CoreEnv::Build }
+    };
+    let mut command = if env != CoreEnv::Build {
         let mut value = Command::new(python);
         value.args(["-m", module]);
         value
     } else {
+        note_startup_log(root, &format!("{} has no usable Python environment; uv builds it now", project.display()));
         let mut value = Command::new(uv);
-        value.args(["run", "--python", "3.12", "--project"]).arg(&project).arg(script);
+        value.args(["run", "--python", PYTHON_VERSION]);
+        // A versioned runtime installs exactly its lock (as --prepare-runtime does); a development
+        // checkout may still re-lock.
+        if project.join(COMPLETE_MARKER).is_file() { value.arg("--frozen"); }
+        value.arg("--project").arg(&project).arg(script);
         value
     };
     command.arg("--root").arg(root).arg("serve");
@@ -692,7 +844,16 @@ fn spawn_manager(root: &Path, project: &Path, uv: &Path, log: &Path, service: bo
     command
         .stdin(Stdio::null()).stdout(Stdio::from(output.try_clone().map_err(|e| e.to_string())?)).stderr(Stdio::from(output));
     quiet(&mut command);
-    command.spawn().map_err(|e| format!("无法启动运行环境：{e}"))
+    command.spawn().map(|child| (child, env)).map_err(|e| format!("无法启动运行环境：{e}"))
+}
+
+/// The prepared interpreter ended before the core answered: start it once more through the import
+/// check. When that check fails too, `.anx-env-ready` is dropped, so later starts check again and the
+/// next `--prepare-runtime` rebuilds the environment instead of trusting it.
+fn respawn_checked(root: &Path, project: &Path, uv: &Path, log: &Path, service: bool) -> Result<(Child, CoreEnv), String> {
+    let (child, env) = spawn_manager(root, project, uv, log, service, false)?;
+    if env == CoreEnv::Build { let _ = fs::remove_file(project.join(ENV_READY_MARKER)); }
+    Ok((child, env))
 }
 
 fn tail(log: &Path) -> String {
@@ -701,26 +862,53 @@ fn tail(log: &Path) -> String {
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
-fn progress(app: &AppHandle, stage: usize, message: &str, root: Option<&Path>, logs: &str, error: bool, elapsed: u64) {
+/// One startup-page update (`building`: a Python environment is being built). The page shows it in
+/// its quiet or full view ([`startup_detail`]); the window opens with it only once this start is
+/// known not to answer at once ([`StartupView`]).
+fn progress(app: &AppHandle, stage: usize, message: &str, root: Option<&Path>, logs: &str, error: bool, elapsed: u64,
+            building: bool) {
     let payload = json!({"stage":stage,"message":message,"root":root.map(|p|p.display().to_string()),
-        "logs":logs,"error":error,"elapsed":elapsed});
+        "logs":logs,"error":error,"elapsed":elapsed,"detail":startup_detail(stage, error, elapsed, building)});
     console_window::startup_payload(app, payload);
+    if app.state::<StartupState>().view.lock().unwrap().progress(error) { console_window::open(app, Target::Startup); }
 }
+
+/// The core did not answer the first ping: from here on the startup page is what the window shows.
+fn probed(app: &AppHandle) {
+    app.state::<StartupState>().view.lock().unwrap().probed = true;
+}
+
+/// How often a starting core is pinged: it is shown the moment it answers, not up to a second later.
+const POLL: Duration = Duration::from_millis(200);
+/// The startup page is updated every this many polls (about once a second), and whenever the stage changes.
+const POLLS_PER_UPDATE: u32 = 5;
 
 fn bootstrap(app: AppHandle, override_url: Option<Url>) {
     if app.state::<StartupState>().connected.load(Ordering::SeqCst) { return; }
     if app.state::<StartupState>().starting.swap(true, Ordering::SeqCst) { return; }
+    app.state::<StartupState>().view.lock().unwrap().probed = false;
     thread::spawn(move || {
         let started = Instant::now();
         let result: Result<(), String> = (|| {
-            progress(&app, 0, "正在查找配置…", None, "", false, 0);
+            progress(&app, 0, "正在查找配置…", None, "", false, 0, false);
             let root = resolve_root()?;
             fs::create_dir_all(&root).map_err(|e| format!("无法创建数据目录 {}：{e}", root.display()))?;
             *app.state::<StartupState>().root.lock().unwrap() = Some(root.clone());
+            // A core that already answers (the service's, or one this user's shell started before) is
+            // shown at once: no startup page, nothing unpacked or checked before it.
+            let mut target = None;
+            if has_config(&root) || crate::system::system_mode() {
+                let url = override_url.clone().map_or_else(|| configured_url(&root), Ok)?;
+                *app.state::<StartupState>().target.lock().unwrap() = url.to_string();
+                target = Some(url);
+            }
+            let answered = target.as_ref().and_then(ping);
+            if answered.is_none() { probed(&app); }
             if crate::system::system_mode() {
                 // Installed for all users: the core is the Windows service; this window only shows it.
-                let target = override_url.clone().unwrap_or(configured_url(&root)?);
-                *app.state::<StartupState>().target.lock().unwrap() = target.to_string();
+                let target = target.expect("system mode always has a target");
+                if let Some(info) = answered { ready(&app, &target, info); return Ok(()); }
+                let mut tick = 0u32;
                 loop {
                     if app.state::<StartupState>().quit.load(Ordering::SeqCst) { return Ok(()); }
                     if let Some(info) = ping(&target) { ready(&app, &target, info); return Ok(()); }
@@ -728,15 +916,21 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
                     if waited > 90 {
                         return Err("Agent Nexus 核心服务没有响应。请在“服务”里启动 Agent Nexus，或重新安装。".into());
                     }
-                    progress(&app, 3, "正在连接 Agent Nexus 核心服务…", Some(&root), "", false, waited);
-                    thread::sleep(Duration::from_secs(1));
+                    let message = if waited >= SLOW_START_S { "正在等待 Agent Nexus 核心服务（服务可能正在准备运行环境）…" }
+                        else { "正在连接 Agent Nexus 核心服务…" };
+                    if tick % POLLS_PER_UPDATE == 0 { progress(&app, 4, message, Some(&root), "", false, waited, false); }
+                    tick = tick.wrapping_add(1);
+                    thread::sleep(POLL);
                 }
             }
+            if let (Some(target), Some(info)) = (&target, answered.clone()) { ready(&app, target, info); }
             record_active_root(&root);
             let (project, versioned) = match source_project(&root) {
                 Some(project) => (project, false),
                 None => {
-                    progress(&app, 1, "正在释放随程序携带的运行环境…", Some(&root), "", false, started.elapsed().as_secs());
+                    if !runtime_installed(&root) {
+                        progress(&app, 1, "正在释放随程序携带的运行环境…", Some(&root), "", false, started.elapsed().as_secs(), false);
+                    }
                     (install_runtime(&root)?, true)
                 }
             };
@@ -747,24 +941,32 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
                     note_startup_log(&root, &format!("autostart could not be set up: {error}"));
                 }
             }
-            let target = override_url.unwrap_or(configured_url(&root)?);
-            *app.state::<StartupState>().target.lock().unwrap() = target.to_string();
-            if let Some(info) = ping(&target) {
+            if answered.is_some() {
                 if versioned { thread::spawn(crate::cli_path::refresh); }  // anx on PATH (cli_path.rs)
+                return Ok(());
+            }
+            // A first start has its configuration only now (install_runtime copies the bundled one).
+            let target = match target { Some(target) => target, None => {
+                let url = override_url.unwrap_or(configured_url(&root)?);
+                *app.state::<StartupState>().target.lock().unwrap() = url.to_string();
+                url
+            } };
+            if let Some(info) = ping(&target) {
                 ready(&app, &target, info);
+                if versioned { thread::spawn(crate::cli_path::refresh); }
                 return Ok(());
             }
             let uv = ensure_uv(&project)?;
-            progress(&app, 2, "正在准备 Python 环境（通常已由安装程序完成）…", Some(&root), "", false, started.elapsed().as_secs());
             let log = root.join(STARTUP_LOG);
             // The previous runs' output is the only record of how they ended.
             rotate_startup_log(&log)?;
             let state = app.state::<StartupState>();
             let mut process_slot = state.bootstrap_pid.lock().unwrap();
             if app.state::<StartupState>().quit.load(Ordering::SeqCst) { return Ok(()); }
-            let mut child = spawn_manager(&root, &project, &uv, &log, false)?;
+            let (mut child, mut env) = spawn_manager(&root, &project, &uv, &log, false, true)?;
             *process_slot = Some(child.id());
             drop(process_slot);
+            let (mut tick, mut shown) = (0u32, usize::MAX);
             loop {
                 if app.state::<StartupState>().quit.load(Ordering::SeqCst) {
                     kill_tree(child.id()); return Ok(());
@@ -778,18 +980,35 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
                 let logs = tail(&log);
                 let stage = if logs.contains("started (pid") || logs.contains("agent-nexus console:") || logs.contains("mcpm console:") { 4 }
                     else if logs.contains("Installing") || logs.contains("Installed") || logs.contains("Building") || logs.contains("Downloading") { 3 } else { 2 };
-                let message = match stage { 4 => "正在启动 MCP 服务和控制台…", 3 => "正在安装所需依赖…", _ => "正在准备 Python 运行环境…" };
-                progress(&app, stage, message, Some(&root), &logs, false, started.elapsed().as_secs());
+                let building = env == CoreEnv::Build;
+                let message = match stage {
+                    4 => "正在启动 MCP 服务和控制台…", 3 => "正在安装所需依赖…",
+                    _ if building => "正在准备 Python 运行环境…", _ => "正在启动 Agent Nexus…",
+                };
+                if tick % POLLS_PER_UPDATE == 0 || stage != shown {
+                    progress(&app, stage, message, Some(&root), &logs, false, started.elapsed().as_secs(), building);
+                    shown = stage;
+                }
+                tick = tick.wrapping_add(1);
                 if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
+                    if env == CoreEnv::Prepared {
+                        // The prepared interpreter ended before answering: once more through the import check.
+                        note_startup_log(&root, &format!("core ended before answering ({exit}); checking its environment"));
+                        let mut process_slot = state.bootstrap_pid.lock().unwrap();
+                        if app.state::<StartupState>().quit.load(Ordering::SeqCst) { return Ok(()); }
+                        (child, env) = respawn_checked(&root, &project, &uv, &log, false)?;
+                        *process_slot = Some(child.id());
+                        continue;
+                    }
                     *app.state::<StartupState>().bootstrap_pid.lock().unwrap() = None;
                     return Err(format!("启动进程已退出（{exit}）。请查看下方启动日志。\n{logs}"));
                 }
-                thread::sleep(Duration::from_secs(1));
+                thread::sleep(POLL);
             }
         })();
         if let Err(error) = result {
             let root = app.state::<StartupState>().root.lock().unwrap().clone();
-            progress(&app, 0, "启动失败", root.as_deref(), &error, true, started.elapsed().as_secs());
+            progress(&app, 0, "启动失败", root.as_deref(), &error, true, started.elapsed().as_secs(), false);
         }
         app.state::<StartupState>().starting.store(false, Ordering::SeqCst);
     });
@@ -883,7 +1102,12 @@ fn with_fragment(target: &Url, fragment: Option<String>) -> Url {
 fn ready(app: &AppHandle, target: &Url, info: Value) {
     app.state::<StartupState>().connected.store(true, Ordering::SeqCst);
     let fragment = app.state::<StartupState>().pending_fragment.lock().unwrap().take();
-    console_window::navigate_if_open(app, with_fragment(target, fragment));
+    // Asked for while starting: the window opens now, on the console (never the startup page first).
+    if app.state::<StartupState>().view.lock().unwrap().ready() {
+        console_window::open(app, Target::Console(with_fragment(target, fragment)));
+    } else {
+        console_window::navigate_if_open(app, with_fragment(target, fragment));
+    }
     if app.state::<StartupState>().monitoring.swap(true, Ordering::SeqCst) { return; }
     let app = app.clone(); let target = target.clone();
     thread::spawn(move || {
@@ -917,7 +1141,7 @@ fn ready(app: &AppHandle, target: &Url, info: Value) {
                         note_startup_log(&root, &format!("manager ended again ({why}); stopped restarting after {RESTART_LIMIT} restarts in 10 minutes"));
                         console_window::open(&app, Target::Startup);
                         progress(&app, 0, "Agent Nexus 反复意外退出，已停止自动重启", Some(&root),
-                                 &format!("{why}\n详见 .anx/logs/anx.log 和 anx-faults.log"), true, 0);
+                                 &format!("{why}\n详见 .anx/logs/anx.log 和 anx-faults.log"), true, 0, false);
                         app.state::<StartupState>().monitoring.store(false, Ordering::SeqCst);
                         app.state::<StartupState>().connected.store(false, Ordering::SeqCst);
                         return;
@@ -966,14 +1190,17 @@ fn launch(app: &AppHandle, args: &[String], primary: bool) {
         return;
     }
     if fragment.is_some() { *app.state::<StartupState>().pending_fragment.lock().unwrap() = fragment; }
-    console_window::open(app, Target::Startup);
-    // A fast bootstrap may complete between the first connected check and
-    // opening the window. Never overwrite its destination with the splash page.
+    // The window opens once bootstrap knows what it shows (StartupView): the console when the core
+    // already answers, the startup page only when it does not yet. This start already known slow
+    // (a login start still bringing the core up): the startup page at once.
+    if app.state::<StartupState>().view.lock().unwrap().want() { console_window::open(app, Target::Startup); }
+    // A fast bootstrap may complete between the first connected check and asking for the window.
     if app.state::<StartupState>().connected.load(Ordering::SeqCst) {
+        app.state::<StartupState>().view.lock().unwrap().wanted = false;
         let configured = app.state::<StartupState>().target.lock().unwrap().parse::<Url>().ok();
         if let Some(target) = override_url.or(configured) {
             let pending = app.state::<StartupState>().pending_fragment.lock().unwrap().take();
-            console_window::navigate_if_open(app, with_fragment(&target, pending));
+            console_window::open(app, Target::Console(with_fragment(&target, pending)));
         }
         return;
     }
@@ -1287,6 +1514,33 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_runtime_entries_are_never_reused_and_pruned_once_free() {
+        let root = env::temp_dir().join(format!("anx-untrusted-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tag = runtime_tag().unwrap();
+        // The first takeover could not move these (in use): a complete-looking copy of this very
+        // version and the old runtime `current` named. Neither may be used or become `previous`.
+        let base = root.join("runtime");
+        fs::create_dir_all(base.join(&tag)).unwrap();
+        fs::write(base.join(&tag).join(COMPLETE_MARKER), &tag).unwrap();
+        fs::create_dir_all(base.join("0.1.9-old")).unwrap();
+        fs::write(base.join("current"), "0.1.9-old").unwrap();
+        write_untrusted(&base, &[tag.clone(), "0.1.9-old".into(), "../evil".into()]).unwrap();
+        assert_eq!(untrusted_entries(&base), vec![tag.clone(), "0.1.9-old".to_string()], "no paths in the list");
+        let dir = install_runtime(&root).unwrap();
+        assert_eq!(dir, base.join(format!("{tag}-r2")));
+        assert!(dir.join("agent_nexus/cli.py").is_file());
+        assert_eq!(fs::read_to_string(base.join("current")).unwrap(), format!("{tag}-r2"));
+        assert!(!base.join("previous").exists(), "an untrusted runtime never becomes previous");
+        assert_eq!(install_runtime(&root).unwrap(), dir);
+        // Free now: removed, and the list goes with them.
+        prune_runtimes(&root);
+        assert!(dir.is_dir() && !base.join(&tag).exists() && !base.join("0.1.9-old").exists());
+        assert!(!base.join(UNTRUSTED_LIST).exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn sync_flags_follow_the_service_command() {
         let command = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
         assert_eq!(sync_flags(&command(&["uv", "run", "python", "-m", "src.server"])), Some(vec![]));
@@ -1325,6 +1579,69 @@ mod tests {
         assert_eq!(configured_url(&client).unwrap(), DEFAULT_URL.parse::<Url>().unwrap());
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn a_core_that_answers_opens_the_console_without_the_startup_page() {
+        // The owner opens the app; the first ping answers: the console is the first page.
+        let mut view = StartupView::default();
+        assert!(!view.want());
+        assert!(!view.progress(false), "nothing is shown before the first ping");
+        assert!(view.ready());
+        assert!(!view.wanted && !view.probed);
+        // A login start (nobody asked) that answers opens nothing.
+        let mut view = StartupView::default();
+        assert!(!view.progress(false));
+        assert!(!view.ready());
+    }
+
+    #[test]
+    fn the_startup_page_opens_only_once_the_core_is_known_not_to_answer() {
+        let mut view = StartupView::default();
+        assert!(!view.want());
+        view.probed = true;  // the first ping failed
+        assert!(view.progress(false), "opens with the next update");
+        assert!(!view.progress(false), "and only once");
+        assert!(!view.ready(), "already open: it moves to the console");
+        // Asked for while a login start is already bringing the core up: at once.
+        let mut view = StartupView { wanted: false, probed: true };
+        assert!(view.want());
+        assert!(!view.wanted);
+        // A start that fails before the first ping (no configuration) still shows its error.
+        let mut view = StartupView::default();
+        view.want();
+        assert!(view.progress(true));
+    }
+
+    #[test]
+    fn only_the_slow_or_abnormal_start_shows_the_full_progress_view() {
+        assert!(!startup_detail(2, false, 3, false), "a prepared environment starting normally");
+        assert!(!startup_detail(4, false, 8, false));
+        assert!(startup_detail(1, false, 0, false), "the runtime is being unpacked");
+        assert!(startup_detail(3, false, 0, false), "dependencies are being installed");
+        assert!(startup_detail(2, false, 0, true), "uv builds the environment");
+        assert!(startup_detail(0, true, 0, false), "an error");
+        assert!(startup_detail(4, false, SLOW_START_S, false), "a start slower than usual");
+    }
+
+    #[test]
+    fn only_an_environment_prepared_for_this_runtime_skips_the_check() {
+        let dir = env::temp_dir().join(format!("anx-prepared-{}", std::process::id())).join("0.8.37-0011aabb");
+        fs::create_dir_all(dir.join(VENV_PYTHON).parent().unwrap()).unwrap();
+        assert!(!env_prepared(&dir), "no marker");
+        fs::write(dir.join(ENV_READY_MARKER), "0.8.36-99887766").unwrap();
+        fs::write(dir.join(VENV_PYTHON), "").unwrap();
+        assert!(!env_prepared(&dir), "a marker of another runtime");
+        fs::write(dir.join(ENV_READY_MARKER), "0.8.37-0011aabb").unwrap();
+        assert!(env_prepared(&dir));
+        let again = dir.with_file_name("0.8.37-0011aabb-r2");  // the tag's own name was taken
+        fs::create_dir_all(again.join(VENV_PYTHON).parent().unwrap()).unwrap();
+        fs::write(again.join(VENV_PYTHON), "").unwrap();
+        fs::write(again.join(ENV_READY_MARKER), "0.8.37-0011aabb\n").unwrap();
+        assert!(env_prepared(&again));
+        fs::remove_file(dir.join(VENV_PYTHON)).unwrap();
+        assert!(!env_prepared(&dir), "the interpreter is gone");
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn only_allows_loopback_console_urls() {
         assert!(local_url(&DEFAULT_URL.parse().unwrap()));

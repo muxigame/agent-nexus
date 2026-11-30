@@ -19,6 +19,8 @@ use crate::bootstrap::{has_config, http, ping, quiet, CONFIG_NAMES};
 
 pub const SERVICE: &str = "AgentNexus";
 const MARKER: &str = ".system";
+/// `<root>/runtime.untrusted-<pid>`: where the untrusted content of `runtime` (`tools`) is moved to be deleted.
+const ASIDE: &str = ".untrusted-";
 /// `--setup-system`'s own record under the system root: the installer runs it silently (`/S`, or as
 /// SYSTEM from the update task), where nobody sees its output.
 const SETUP_LOG: &str = r".anx\logs\setup-system.log";
@@ -249,28 +251,154 @@ fn set_protected(on: bool) {
     { let _ = on; }
 }
 
+/// A new, empty folder `<root>/<name>.untrusted-<pid>[-n]` to move untrusted entries into (created
+/// here, never one that already exists: a standard user could have prepared that path).
+fn new_aside(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let base = format!("{name}{ASIDE}{}", std::process::id());
+    for n in 0..20 {
+        let aside = root.join(if n == 0 { base.clone() } else { format!("{base}-{n}") });
+        if fs::create_dir(&aside).is_ok() { return Ok(aside); }
+    }
+    Err(format!("无法在 {} 里创建临时目录", root.display()))
+}
+
+/// Move each child of `dir` (`names`, or all of them when None) into `aside` with `free`; the names
+/// still in `dir` afterwards -- in use -- come back, sorted. Only moved, never deleted in place: a
+/// half-deleted runtime a process still runs from helps nobody, and the entry is untrusted either way.
+fn move_children(dir: &Path, names: Option<&[String]>, aside: &Path, free: &dyn Fn(&Path, &Path) -> bool) -> Vec<String> {
+    let names: Vec<String> = match names {
+        Some(names) => names.to_vec(),
+        None => fs::read_dir(dir).map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default(),
+    };
+    let mut stuck: Vec<String> = names.into_iter()
+        .filter(|name| fs::symlink_metadata(dir.join(name)).is_ok() && !free(&dir.join(name), &aside.join(name)))
+        .collect();
+    stuck.sort();
+    stuck.dedup();
+    stuck
+}
+
+fn rename_into(from: &Path, to: &Path) -> bool { fs::rename(from, to).is_ok() }
+
+/// Left-over `<name>.untrusted-*` folders of earlier setups (whatever could not be deleted then).
+/// Reparse points are skipped: those were not made by us.
+fn sweep_asides(root: &Path, name: &str) {
+    let prefix = format!("{name}{ASIDE}");
+    let Ok(entries) = fs::read_dir(root) else { return; };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) && !reparse_point(&entry.path()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// `pid name` of the processes running from (or with a command line naming) `dir`: what holds it.
+fn users_of(dir: &Path) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let base = format!("'{}\\'", dir.display().to_string().trim_end_matches('\\').replace('\'', "''"));
+        let script = format!(concat!(
+            "$ErrorActionPreference='SilentlyContinue';$d={base};",
+            "Get-CimInstance Win32_Process | Where-Object {{ ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase)) -or ",
+            "($_.CommandLine -and $_.CommandLine.IndexOf($d, [StringComparison]::OrdinalIgnoreCase) -ge 0) }} | ",
+            "ForEach-Object {{ \"$($_.ProcessId) $($_.Name)\" }}"), base = base);
+        let (_, out) = run("powershell", &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script]);
+        out.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("、")
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = dir; String::new() }
+}
+
+/// `a（被 123 python.exe 占用）、b`: the stuck entries of `dir` for the log and the error.
+fn describe_stuck(dir: &Path, stuck: &[String]) -> String {
+    stuck.iter().map(|name| match users_of(&dir.join(name)) {
+        users if users.is_empty() => name.clone(),
+        users => format!("{name}（被 {users} 占用）"),
+    }).collect::<Vec<_>>().join("、")
+}
+
+/// PowerShell that ends the session helpers (`python -m agent_nexus.session_helper`, started by the
+/// core in each user's session) running from `<root>\runtime\`, printing their pids. Ours alone: the
+/// executable must be in the runtime and the command line must name the helper module, so nothing a
+/// user runs from the runtime (`anx exec`, a plugin) is touched. The new core starts helpers again.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn session_helper_script(root: &Path) -> String {
+    let base = format!("'{}\\runtime\\'", root.display().to_string().trim_end_matches(['\\', '/']).replace('\'', "''"));
+    format!(concat!(
+        "$ErrorActionPreference='SilentlyContinue';$d={base};",
+        "Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) -and ",
+        "$_.CommandLine -and $_.CommandLine.IndexOf('agent_nexus.session_helper', [StringComparison]::OrdinalIgnoreCase) -ge 0 }} | ",
+        "ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force; \"$($_.ProcessId)\" }}"), base = base)
+}
+
+/// The stopped service's session helpers would keep the old runtime in use (the takeover below could
+/// not move it, the prune not remove it).
+fn stop_session_helpers(root: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let (_, out) = run("powershell", &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &session_helper_script(root)]);
+        let pids: Vec<&str> = out.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        if !pids.is_empty() { say(&format!("ended the session helpers {}", pids.join(", "))); }
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = root; }
+}
+
 /// Before anything is extracted into them: `runtime` and `tools` (prepended to PATH as a fallback) exist,
 /// owned by Administrators, readable but not writable by standard users. The first time (a fresh install,
 /// an upgrade from a version without this, or the data root re-created after an uninstall) whatever is
-/// already in them is untrusted -- a standard user could have written it -- and is moved away, so the
-/// runtime is extracted and synced afresh.
+/// already in them is untrusted -- a standard user could have written it. The whole tree is taken over
+/// first (owner Administrators, no user-writable ACE left anywhere in it), then moved away: the folder
+/// at once, or else child by child. A child something still holds (the old runtime a user's `anx exec`
+/// or plugin runs from) stays and is listed in `<dir>/.untrusted`, which the runtime never reuses
+/// (bootstrap.rs `install_runtime` / `prune_runtimes`, which removes it once free; later setups retry
+/// too). The install goes on: what is in use is named in the log. Err only when that list cannot be
+/// written (the mark is then not set, the next setup tries again).
 fn secure_runtime_dirs(root: &Path) -> Result<(), String> {
+    use crate::bootstrap::{untrusted_entries, write_untrusted};
     let fresh = !protected_before();
+    let mut errors = Vec::new();
     for name in ["runtime", "tools"] {
         let dir = root.join(name);
-        if fresh && dir.exists() {
-            let aside = root.join(format!("{name}.untrusted-{}", std::process::id()));
+        sweep_asides(root, name);
+        if fresh && fs::symlink_metadata(&dir).is_ok() {
             // Take it over first: a squatted folder may deny even its own removal to others.
             lock_down(&dir, &["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);
-            if fs::rename(&dir, &aside).is_ok() {
-                let _ = fs::remove_dir_all(&aside);
+            let whole = new_aside(root, name)?;
+            let _ = fs::remove_dir(&whole);  // the name for the folder itself (a rename never replaces)
+            if fs::rename(&dir, &whole).is_ok() {
+                let _ = fs::remove_dir_all(&whole);
             } else {
-                fs::remove_dir_all(&dir).map_err(|e| format!("无法清理 {}（请关闭正在使用它的程序后重试）：{e}", dir.display()))?;
+                let aside = new_aside(root, name)?;
+                let stuck = move_children(&dir, None, &aside, &rename_into);
+                let _ = fs::remove_dir_all(&aside);
+                if !stuck.is_empty() {
+                    let what = describe_stuck(&dir, &stuck);
+                    match write_untrusted(&dir, &stuck) {
+                        Ok(()) => say(&format!("{} 里这些正在使用，无法移走：{what}。已收回其权限并标为不可信，不会再使用，空闲后清理",
+                                               dir.display())),
+                        Err(e) => errors.push(format!("无法清理 {} 里正在使用的 {what}（请关闭正在使用它们的程序后重试）：{e}", dir.display())),
+                    }
+                }
+            }
+        } else if !fresh {
+            // Untrusted entries of the first takeover that were still in use then.
+            let listed = untrusted_entries(&dir);
+            if !listed.is_empty() {
+                let aside = new_aside(root, name)?;
+                let stuck = move_children(&dir, Some(&listed), &aside, &rename_into);
+                let _ = fs::remove_dir_all(&aside);
+                if stuck != listed {
+                    if let Err(e) = write_untrusted(&dir, &stuck) { say(&format!("{}：{e}", dir.join(crate::bootstrap::UNTRUSTED_LIST).display())); }
+                }
+                if !stuck.is_empty() { say(&format!("{} 里不可信的旧内容仍在使用：{}", dir.display(), describe_stuck(&dir, &stuck))); }
             }
         }
         fs::create_dir_all(&dir).map_err(|e| format!("无法创建 {}：{e}", dir.display()))?;
         protect_read_only(&dir);
     }
+    if !errors.is_empty() { return Err(errors.join("；")); }
     set_protected(true);
     Ok(())
 }
@@ -486,9 +614,14 @@ fn configure(root: &Path, exe: &Path) -> Result<(), String> {
     protect(&root.join("secrets"));
     protect(&root.join(".anx"));
     trust_setup_log(&root);
+    // Our own session helpers hold the old runtime: ended (the new core starts them again).
+    stop_session_helpers(&root);
     // Locked down before the runtime is extracted into it (a file planted meanwhile would run as SYSTEM).
-    secure_runtime_dirs(&root)?;
-    crate::bootstrap::prepare_for_service(&root)?;
+    // A failure is reported at the end: the runtime is still prepared (untrusted entries are listed and
+    // avoided), otherwise the service would build it on its first start, for minutes.
+    let secured = secure_runtime_dirs(&root);
+    if let Err(error) = &secured { say(&format!("securing the runtime folders: {error}")); }
+    crate::bootstrap::prepare_for_service(&root).map_err(|e| match &secured { Err(s) => format!("{s}；{e}"), Ok(()) => e })?;
     default_account(&root);
     protect_read_only(&root.join("runtime"));  // what extraction created: owned by Administrators too
     fs::write(root.join(MARKER), "1\n").map_err(|e| e.to_string())?;
@@ -496,7 +629,7 @@ fn configure(root: &Path, exe: &Path) -> Result<(), String> {
     logon_entry(exe, true);
     retire_user_logon_entries();
     retire_user_install();
-    Ok(())
+    secured
 }
 
 /// `--remove-system`: the uninstaller removes the service; the data stays in %ProgramData%.
@@ -526,6 +659,41 @@ mod tests {
             assert!(reparse_point(&dir.join("link")));
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn children_in_use_stay_listed_and_the_rest_moves_aside() {
+        let base = env::temp_dir().join(format!("anx-takeover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (dir, aside) = (base.join("runtime"), base.join("runtime.untrusted-1"));
+        for name in ["0.8.36-aaaa", "0.8.35-bbbb"] { fs::create_dir_all(dir.join(name).join(".venv")).unwrap(); }
+        fs::write(dir.join("current"), "0.8.36-aaaa").unwrap();
+        fs::write(dir.join(".untrusted"), "current\n").unwrap();  // planted: just another child
+        fs::create_dir_all(&aside).unwrap();
+        // 0.8.36-aaaa is in use (a session helper or `anx exec` runs its python): it cannot move.
+        let busy = |from: &Path, to: &Path| from.file_name() != Some("0.8.36-aaaa".as_ref()) && rename_into(from, to);
+        assert_eq!(move_children(&dir, None, &aside, &busy), vec!["0.8.36-aaaa".to_string()]);
+        assert!(dir.join("0.8.36-aaaa/.venv").is_dir(), "never deleted in place");
+        assert!(aside.join("0.8.35-bbbb").is_dir() && aside.join("current").is_file() && aside.join(".untrusted").is_file());
+        // A later setup retries only the listed ones; gone names drop out.
+        let listed = vec!["0.8.36-aaaa".to_string(), "gone".to_string()];
+        assert!(move_children(&dir, Some(&listed), &aside, &rename_into).is_empty());
+        assert!(aside.join("0.8.36-aaaa").is_dir() && fs::read_dir(&dir).unwrap().next().is_none());
+        // Left-over asides are swept, the folder itself is not.
+        sweep_asides(&base, "runtime");
+        assert!(!aside.exists() && dir.is_dir());
+        let fresh = new_aside(&base, "tools").unwrap();
+        assert!(fresh.is_dir() && fresh.file_name().unwrap().to_string_lossy().starts_with("tools.untrusted-"));
+        assert_ne!(new_aside(&base, "tools").unwrap(), fresh, "never an existing folder");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn only_our_session_helpers_in_the_runtime_are_ended() {
+        let script = session_helper_script(Path::new(r"C:\ProgramData\Agent'Nexus\"));
+        assert!(script.contains(r"$d='C:\ProgramData\Agent''Nexus\runtime\'"));
+        assert!(script.contains("'agent_nexus.session_helper'") && script.contains("-and $_.CommandLine"));
+        assert!(script.contains("Stop-Process -Id $_.ProcessId -Force"));
     }
 
     #[test]
