@@ -946,3 +946,184 @@ def test_the_windows_shim_copies_a_launcher_or_falls_back_to_cmd(tmp_path, monke
     assert sorted(os.listdir(folder)) == ["anx", "anx.cmd"]
     assert "%*" in (Path(folder) / "anx.cmd").read_text()
     assert "MSYS_NO_PATHCONV=1" in (Path(folder) / "anx").read_text()
+
+
+# ---------------------------------------------------------------------------------------------- one writer per thread (§5)
+
+def _locks(tmp_path, **extra) -> tuple[Path, dict]:
+    folder = tmp_path / "writer-locks"
+    folder.mkdir(exist_ok=True)
+    _log, env = argv_log(tmp_path)
+    return folder, {**env, "FAKE_CODEX_LOCKS": str(folder), **extra}
+
+
+def _errors(events) -> list[dict]:
+    return [e for e in events if e["type"] == "error" and e.get("level") not in ("notice", "warn")]
+
+
+async def test_codex_fast_follow_up_waits_for_the_previous_process_to_exit(runs, work, tmp_path):
+    # codex prints turn.completed, then still holds the thread's writer lock for a moment: the next message waits
+    _locks_dir, env = _locks(tmp_path, FAKE_CODEX_SLOW_EXIT="1")
+    opened = await runs.open({"kind": "codex", "workdir": work, "prompt": "linger hi"}, binary=CODEX, env=env,
+                             run_as=None)
+    reader = Reader(runs, opened["rid"])
+    await reader.until(ended(1))
+    run = runs.runs[opened["rid"]]
+    first = run.proc
+    assert first is not None and first.alive(), "the fake is still running after turn.completed"
+    sent = await runs.send({"rid": opened["rid"], "prompt": "more"})
+    assert sent["ok"] and sent["state"] == "running"
+    assert run.view()["busy"] and (await runs.read({"rid": opened["rid"]}))["busy"], "busy while it waits"
+    with pytest.raises(RunError) as info:
+        await runs.send({"rid": opened["rid"], "prompt": "a third"})
+    assert info.value.code == "busy"
+    await reader.until(ended(2))
+    assert reader.statuses()[-1] == "done" and reader.text().endswith("codex: more")
+    assert not _errors(reader.events)
+    assert len(lines(tmp_path / "argv.jsonl")) == 2, "no attempt while the old process held the thread"
+    assert not first.alive() and not first.killed, "it was waited for, not killed"
+
+
+async def test_a_process_that_does_not_exit_is_killed_before_the_next_turn(runs, work, tmp_path):
+    _locks_dir, env = _locks(tmp_path)
+    runs.settle_s = 0.3
+    opened = await runs.open({"kind": "codex", "workdir": work, "prompt": "linger hi"}, binary=CODEX, env=env,
+                             run_as=None)
+    reader = Reader(runs, opened["rid"])
+    await reader.until(ended(1))
+    old = runs.runs[opened["rid"]].proc
+    await runs.send({"rid": opened["rid"], "prompt": "next"})
+    await reader.until(ended(2))
+    assert old.killed and not old.alive() and reader.statuses()[-1] == "done"
+
+
+async def test_stop_while_waiting_for_the_previous_process_cancels_the_turn(runs, work, tmp_path):
+    _locks_dir, env = _locks(tmp_path)
+    opened = await runs.open({"kind": "codex", "workdir": work, "prompt": "linger hi"}, binary=CODEX, env=env,
+                             run_as=None)
+    reader = Reader(runs, opened["rid"])
+    await reader.until(ended(1))
+    await runs.send({"rid": opened["rid"], "prompt": "never"})
+    await runs.stop({"rid": opened["rid"]})
+    await reader.until(ended(2))
+    assert reader.statuses()[-1] == "stopped" and not runs.runs[opened["rid"]].busy
+    await asyncio.sleep(2)
+    assert len(lines(tmp_path / "argv.jsonl")) == 1, "the cancelled turn never started"
+
+
+async def test_reopening_a_closed_session_waits_for_its_killed_process(runs, work, tmp_path):
+    # the old process takes a second to die after SIGTERM and holds the writer lock meanwhile
+    _locks_dir, env = _locks(tmp_path, FAKE_CODEX_SLOW_EXIT="1")
+    opened = await runs.open({"kind": "codex", "workdir": work, "prompt": "slow"}, binary=CODEX, env=env,
+                             run_as=None)
+    reader = Reader(runs, opened["rid"])
+    await reader.until(lambda events: any(e["type"] == "tool" and e["title"] == "sleep 30" for e in events))
+    thread = runs.runs[opened["rid"]].session_id
+    old = runs.runs[opened["rid"]].proc
+    await runs.close({"rid": opened["rid"]})
+    assert old.alive() and runs._dying_for("codex", thread)
+    again = await runs.open({"kind": "codex", "workdir": work, "prompt": "back", "resume_id": thread},
+                            binary=CODEX, env=env, run_as=None)
+    assert not old.alive(), "the resume started only once the killed process was gone"
+    reader = Reader(runs, again["rid"])
+    await reader.until(ended(1))
+    assert reader.statuses()[-1] == "done" and not _errors(reader.events)
+    assert len(lines(tmp_path / "argv.jsonl")) == 2, "no conflicting attempt"
+
+
+async def test_writer_conflict_right_after_our_own_process_is_retried(runs, work, tmp_path):
+    # the lock outlives our process by 2 s (a launcher that exits before its codex child): retried, then it works
+    _locks_dir, env = _locks(tmp_path, FAKE_CODEX_LOCK_LINGER="2")
+    runs.writer_retry_s = 0.8
+    opened = await runs.open({"kind": "codex", "workdir": work, "prompt": "hi"}, binary=CODEX, env=env, run_as=None)
+    reader = Reader(runs, opened["rid"])
+    await reader.until(ended(1))
+    run = runs.runs[opened["rid"]]
+    while run.proc is not None:
+        await asyncio.sleep(0.02)
+    await runs.send({"rid": opened["rid"], "prompt": "again"})
+    await reader.until(ended(2))
+    assert reader.statuses()[-1] == "done" and reader.text().endswith("codex: again")
+    assert not _errors(reader.events), "the conflict never showed"
+    attempts = [entry["argv"] for entry in lines(tmp_path / "argv.jsonl")][1:]
+    assert len(attempts) >= 2 and all("resume" in argv for argv in attempts)
+    assert run.adapter.turns == 2, "the retries are the same turn"
+
+
+async def test_external_writer_conflict_is_thread_busy_and_fork_continues(runs, work, tmp_path):
+    locks, env = _locks(tmp_path)
+    (locks / "thread-x.lock").write_text("inf")  # the Codex desktop app has this session open
+    seen: list[str] = []
+    runs.on_session = lambda run: seen.append(run.session_id)
+    opened = await runs.open({"kind": "codex", "workdir": work, "prompt": "hi", "resume_id": "thread-x"},
+                             binary=CODEX, env=env, run_as=None)
+    reader = Reader(runs, opened["rid"])
+    await reader.until(ended(1))
+    error = _errors(reader.events)[-1]
+    assert error["code"] == "thread_busy" and error["action"] == "fork" and "Codex 桌面版" in error["text"]
+    assert "意外退出" not in error["text"]
+    assert reader.events[-1]["state"] == "failed" and reader.events[-1]["code"] == "thread_busy"
+    assert len(lines(tmp_path / "argv.jsonl")) == 1, "nobody of ours held it: no retry"
+    assert (locks / "thread-x.lock").exists(), "the other writer is left alone"
+
+    sent = await runs.send({"rid": opened["rid"], "fork": True})
+    assert sent["ok"]
+    await reader.until(ended(2))
+    argv = lines(tmp_path / "argv.jsonl")[-1]["argv"]
+    assert argv[argv.index("fork") + 1:] == ["thread-x", "hi"] and "resume" not in argv
+    forked = next(e for e in reader.events if e["type"] == "status" and e.get("forked_from"))
+    run = runs.runs[opened["rid"]]
+    assert forked["forked_from"] == "thread-x" and forked["session_id"] == run.session_id != "thread-x"
+    assert "新会话" in forked["note"] and seen[-1] == run.session_id
+    assert run.adapter.forked_from == "thread-x"
+    assert sum(1 for e in reader.events if e["type"] == "user") == 1, "the message is not shown twice"
+    assert reader.text().endswith("codex: hi") and reader.statuses()[-1] == "done"
+
+    await runs.send({"rid": opened["rid"], "prompt": "next"})  # from now on: the fork
+    await reader.until(ended(3))
+    argv = lines(tmp_path / "argv.jsonl")[-1]["argv"]
+    assert argv[argv.index("resume") + 1:] == [run.session_id, "next"] and "fork" not in argv
+
+
+async def test_fork_is_refused_where_the_cli_cannot(runs, work):
+    opened = await runs.open({"kind": "claude", "workdir": work, "prompt": "hi"}, binary=CLAUDE, run_as=None)
+    await Reader(runs, opened["rid"]).until(ended(1))
+    with pytest.raises(RunError) as info:
+        await runs.send({"rid": opened["rid"], "fork": True})
+    assert info.value.code == "fork_unsupported"
+
+
+def test_codex_fork_argv_places_options_and_images_like_resume(tmp_path):
+    d = registry.builtin_definitions()["codex"]
+    opts = adapters.AdapterOptions(binary="codex", workdir="/w", permission="edits", resume_id="t-1", model="gpt-x")
+    adapter = adapters.make(d, opts)
+    resume = adapter.argv("hello")
+    adapter.turn_active = False
+    adapter.fork_next = True
+    adapter.turn_files = [{"path": str(tmp_path / "a.png"), "name": "a.png"}]
+    fork = adapter.argv("hello")
+    assert fork[:fork.index("fork")] == resume[:resume.index("resume")], "the same options, before the subcommand"
+    assert fork[fork.index("fork") + 1:] == [f"--image={tmp_path / 'a.png'}", "t-1", "hello"]
+    assert "-m" in fork and fork[fork.index("-m") + 1] == "gpt-x"
+    assert not adapter.fork_next, "used once"
+    # a retry of a fork forks again
+    adapter.turn_active = True
+    assert "fork" in adapter.retry_argv()
+    # a definition without fork_command never forks
+    plain = adapters.make(registry.AgentDef(**{**d.__dict__, "fork_command": []}), opts)
+    plain.fork_next = True
+    assert "fork" not in plain.argv("x") and "resume" in plain.argv("x")
+
+
+def test_writer_conflict_text_is_recognised():
+    tail = ("ERROR codex_core::session: Failed to create session: thread-store conflict: thread 019a already has an "
+            "active writer\nError: thread/resume: thread/resume failed: thread 019a already has an active writer "
+            "(code -32600)")
+    assert adapters.writer_conflict(tail) and not adapters.writer_conflict("fatal: codex crashed")
+    d = registry.builtin_definitions()["codex"]
+    adapter = adapters.make(d, adapters.AdapterOptions(binary="codex", workdir="/w", resume_id="019a"))
+    adapter.argv("hi")
+    events = adapter.exited(1, tail)
+    assert events[0]["code"] == "thread_busy" and events[-1] == {"type": "status", "state": "failed",
+                                                                "session_id": "019a", "code": "thread_busy"}
+    assert not adapter.turn_active

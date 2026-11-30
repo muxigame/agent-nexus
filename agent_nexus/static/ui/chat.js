@@ -2586,6 +2586,11 @@ export function mountChat(container, api, opts = {}) {
         break;
       }
       case "status": {
+        if (ev.forked_from && ev.session_id && !history && S.session?.id === ev.forked_from && S.session.kind === S.kind) {
+          // "分叉继续" (§5): the run goes on in a new thread; the chat follows it (the old session stays as it was)
+          S.session = { ...S.session, id: ev.session_id };
+          refreshSessions();
+        }
         if (ev.session_id && ev.session_id !== S.sessionId) { S.sessionId = ev.session_id; if (!history) persist(); }
         if (ev.address && ev.address !== S.address) { S.address = ev.address; startConversation(); }
         if (!history) setRunState(ev.state);
@@ -2607,8 +2612,11 @@ export function mountChat(container, api, opts = {}) {
           break;
         }
         const warn = ev.level === "warn";
+        // a Codex session another process writes (code thread_busy, §5): "分叉继续" sends the message again in a fork
+        const action = ev.action === "fork" && !history && S.rid ? forkButton(S.rid) : null;
         put(null, el("div", { class: `chat-error ${warn ? "warn" : ""}`, role: history ? null : warn ? "status" : "alert" },
-          icon(warn ? "triangle-alert" : "circle-alert", { size: 16 }), el("div", {}, text)), ev);
+          icon(warn ? "triangle-alert" : "circle-alert", { size: 16 }), el("div", {}, text,
+            action ? el("div", { style: { marginTop: "8px" } }, action) : null)), ev);
         break;
       }
       default: break;
@@ -2616,6 +2624,22 @@ export function mountChat(container, api, opts = {}) {
     if (ev.type === "approval" || ev.type === "ask") { countWaiting(); setWorking(["starting", "running"].includes(S.runState)); }
     if (!welcome.hidden || stream.hidden) renderWelcome();
     queueScroll();
+  }
+
+  function forkButton(rid) {
+    const button = el("button", { class: "btn btn-sm", type: "button", title: "在这个会话的一个分叉（新会话）里重新发送上一条消息，原会话保持不变",
+      onclick: async () => {
+        if (S.rid !== rid) { toast("这个对话已经结束，重新发消息试试", { type: "info", timeout: 2600 }); return; }
+        if (["starting", "running"].includes(S.runState)) return;
+        button.disabled = true;
+        setRunState("starting");
+        try { await call("agent_run_send", { rid, fork: true }); } catch (error) {
+          button.disabled = false;
+          setRunState("idle");
+          toast(`没能分叉继续：${error.message}`, { type: "warn" });
+        }
+      } }, xicon("git-branch", { size: 14 }), "分叉继续");
+    return button;
   }
 
   function sameEvent(a, b) { try { return JSON.stringify(a) === JSON.stringify(b); } catch { return false; } }

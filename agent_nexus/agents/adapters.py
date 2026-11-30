@@ -274,6 +274,10 @@ class Adapter:
         """Whether the process died for want of an optional flag (then it is started again without it)."""
         return False
 
+    def writer_conflict(self, stderr_tail: str) -> bool:
+        """A per-turn process that ended because another process holds the session's writer lock (Codex)."""
+        return False
+
     def reset_process(self) -> None:
         """The runner ended the process on purpose (idle close, fallback, shutdown): its exit is not fed to
         :meth:`exited`, so forget whatever belonged to that process. The session id stays (it is resumed)."""
@@ -702,6 +706,13 @@ class CodexExec(Adapter):
         self._stdin: bytes | None = None
         self._turn_done = False
         self._items_with_text: set[str] = set()
+        #: the next turn runs ``fork_command`` (``exec fork <id>``): set by the runner for "分叉继续", used once
+        self.fork_next = False
+        self._forking: str | None = None  # the thread the running turn forks (until thread.started names the new one)
+        #: the thread this run's session was forked from (the run follows the new id from then on)
+        self.forked_from: str | None = None
+        self._turn_prompt: str | None = None
+        self._turn_prefixed = False
 
     def _values(self, prompt: str | None = None) -> dict[str, Any]:
         values = super()._values(prompt)
@@ -713,6 +724,7 @@ class CodexExec(Adapter):
     def argv(self, prompt: str | None = None) -> list[str]:
         self.turn_active, self.stopping, self._turn_done = True, False, False
         self.turns += 1
+        self._turn_prompt, self._turn_prefixed = prompt, self._prefix_pending  # for retry_argv
         files = self.turn_files or []
         images = [f for f in files if attachments.is_inline_image(f.get("name") or "")]
         text = attachments.name_files(self._with_prefix(prompt or ""), [f for f in files if f not in images])
@@ -720,10 +732,15 @@ class CodexExec(Adapter):
         if self.opts.batch or len(text) > self.STDIN_PROMPT_OVER or text.startswith("-"):
             self._stdin, text = text.encode("utf-8"), "-"
         template = "resume_command" if self.session_id and self.d.resume_command else "command"
+        fork, self.fork_next = self.fork_next and bool(self.session_id and self.d.fork_command), False
+        if fork:
+            template = "fork_command"
+        self._forking = self.session_id if fork else None
         argv = registry.command_argv(self.d, self.opts.binary, permission=self.opts.permission,
                                      values=self._values(text), template=template)
         if images:
-            argv = _codex_images(argv, [f["path"] for f in images], text, resume=template == "resume_command")
+            argv = _codex_images(argv, [f["path"] for f in images], text, resume=template != "command",
+                                 anchor="fork" if fork else "resume")
         argv = _codex_mcp_attach(_codex_doc_limit(_codex_approval_flag(argv)), self.opts.extra.get("mcp_attach"))
         argv = _codex_writable_roots(argv, self.opts.extra.get("codex_writable_roots"))
         return _codex_mcp_approve(argv, self.opts.extra.get("mcp_approve") or [],
@@ -731,6 +748,20 @@ class CodexExec(Adapter):
 
     def turn_stdin(self) -> bytes | None:
         return self._stdin
+
+    def retry_argv(self) -> list[str]:
+        """The running turn's argv once more (a writer-conflict retry, §5): the same prompt, attachments and item
+        numbering, the system-prompt prefix again when the failed attempt consumed it."""
+        self.turns -= 1
+        self._prefix_pending = self._turn_prefixed
+        self.fork_next = self._forking is not None
+        if self._forking:
+            self.session_id = self._forking
+        return self.argv(self._turn_prompt)
+
+    def writer_conflict(self, stderr_tail: str) -> bool:
+        """The process ended before the turn began because another process holds the thread's writer lock."""
+        return self.turn_active and not self._turn_done and writer_conflict(stderr_tail)
 
     def feed(self, line: str) -> list[dict]:
         """A top-level ``error`` is held for one line: when the next line is ``turn.failed`` with the same message
@@ -754,7 +785,12 @@ class CodexExec(Adapter):
             return self._legacy(obj["msg"])
         kind = obj.get("type")
         if kind == "thread.started" and isinstance(obj.get("thread_id"), str):
+            source, self._forking = self._forking, None
             self.session_id = obj["thread_id"]
+            if source and source != self.session_id:  # ``exec fork``: the run follows the new thread from now on
+                self.forked_from = source
+                return [{"type": "status", "state": "running", "session_id": self.session_id, "forked_from": source,
+                         "note": "已分叉到一个新会话继续（原会话保持不变）；之后的消息都发到这个新会话"}]
             return [{"type": "status", "state": "running", "session_id": self.session_id}]
         if kind == "turn.started":
             self._warned = set()
@@ -935,7 +971,32 @@ class CodexExec(Adapter):
         held, self._held = getattr(self, "_held", None), None
         if self._turn_done:  # turn.completed / turn.failed already closed the turn
             return [held] if held else []
+        if self.writer_conflict(stderr_tail) and not self.stopping:
+            # another process writes this thread (usually the Codex desktop app with the same session open): a
+            # plain explanation and, where the CLI can, "分叉继续" (the same message in a forked thread)
+            self.turn_active, self._forking = False, None
+            error = {"type": "error", "text": THREAD_BUSY_TEXT if self.d.fork_command else THREAD_BUSY_TEXT_NO_FORK,
+                     "code": "thread_busy"}
+            if self.d.fork_command and self.session_id:
+                error["action"] = "fork"
+            return ([held] if held else []) + [error, {"type": "status", "state": "failed",
+                                                       "session_id": self.session_id, "code": "thread_busy"}]
+        self._forking = None
         return ([held] if held else []) + super().exited(code, stderr_tail)
+
+
+#: What ``codex exec resume`` prints when another process holds the thread's writer lock
+#: (``~/.codex/thread-writer-locks/<thread>.lock``): "thread-store conflict: thread X already has an active writer".
+_WRITER_CONFLICT = re.compile(r"thread-store conflict|already has an active writer", re.IGNORECASE)
+THREAD_BUSY_TEXT = ("这个 Codex 会话正被另一个 Codex 进程占用（通常是 Codex 桌面版打开了同一个会话）。"
+                    "在 Codex 桌面版里切到别的会话或退出它后重试，或者点「分叉继续」在新会话里接着聊。")
+THREAD_BUSY_TEXT_NO_FORK = ("这个 Codex 会话正被另一个 Codex 进程占用（通常是 Codex 桌面版打开了同一个会话）。"
+                            "在 Codex 桌面版里切到别的会话或退出它后重试。")
+
+
+def writer_conflict(stderr_tail: str) -> bool:
+    """Whether a Codex process's stderr says the thread already has an active writer."""
+    return bool(_WRITER_CONFLICT.search(stderr_tail or ""))
 
 
 _CODEX_CONFIG_NOTICE = re.compile(r"codex is ignoring|unrecognized configuration|unknown configuration|"
@@ -965,13 +1026,14 @@ def _codex_status(status: Any, exit_code: Any, done: bool) -> str:
     return "running"
 
 
-def _codex_images(argv: list[str], paths: list[str], prompt: str, *, resume: bool) -> list[str]:
+def _codex_images(argv: list[str], paths: list[str], prompt: str, *, resume: bool, anchor: str = "resume") -> list[str]:
     """One ``--image=<absolute path>`` per image (§18): ``-i a.png hello`` would take the prompt for a second image
-    and ``--image=a,b`` splits on commas. ``exec resume``: right after ``resume``; ``exec``: before the prompt."""
+    and ``--image=a,b`` splits on commas. ``exec resume`` / ``exec fork`` (``anchor``): right after the subcommand;
+    ``exec``: before the prompt."""
     flags = [f"--image={os.path.abspath(p)}" for p in paths]
     argv = list(argv)
-    if resume and "resume" in argv:
-        at = argv.index("resume") + 1
+    if resume and anchor in argv:
+        at = argv.index(anchor) + 1
     else:
         at = len(argv) - 1 - argv[::-1].index(prompt) if prompt in argv else len(argv)
     argv[at:at] = flags

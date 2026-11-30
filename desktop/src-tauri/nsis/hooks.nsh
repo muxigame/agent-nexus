@@ -17,6 +17,10 @@
 ; The all-users core updates itself with an explicit /AllUsers (agent_nexus/linux_update.py).
 !define MULTIUSER_INSTALLMODE_DEFAULT_CURRENTUSER
 !include WinMessages.nsh  ; WM_SETTINGCHANGE: open Explorer windows pick up the PATH that --install-cli changed
+!include LogicLib.nsh     ; .onInstFailed below is compiled here, before the template's own includes are used
+
+; 1 once ANX_STOP_SYSTEM stopped the service: a failed install starts it again (.onInstFailed).
+Var AnxServiceStopped
 
 !macro ANX_SHUTDOWN_MANAGER
   IfFileExists "$INSTDIR\agent-nexus.exe" 0 +3
@@ -25,13 +29,47 @@
 !macroend
 
 ; The service (it holds agent-nexus.exe) and every user's window.
+;
+; The service is asked to stop and given a minute (stopping the core and its plugins takes up to
+; ~30 s; one that was still starting takes longer). Only a service that is still not Stopped then has
+; its process (session 0) killed, with the SCM's restart-on-failure turned off first: killing it while
+; it stops by itself made the SCM count a crash and start it again in the middle of the install.
+; (--setup-system, or the POSTINSTALL fallback, puts the failure actions back.) The PowerShell exits
+; 2 for "not stopped", 0 otherwise (also when there is no service).
 !macro ANX_STOP_SYSTEM
   DetailPrint "Stopping the Agent Nexus service..."
-  nsExec::Exec `powershell -NoProfile -ExecutionPolicy Bypass -Command "Stop-Service AgentNexus -Force -ErrorAction SilentlyContinue; $$s = Get-Service AgentNexus -ErrorAction SilentlyContinue; if ($$s) { $$s.WaitForStatus('Stopped', '00:00:40') }"`
+  nsExec::Exec `powershell -NoProfile -ExecutionPolicy Bypass -Command "$$s = Get-Service AgentNexus -ErrorAction SilentlyContinue; if (-not $$s) { exit 0 }; if ($$s.Status -ne 'Stopped') { try { $$s.Stop() } catch {}; try { $$s.WaitForStatus('Stopped', '00:01:00') } catch {} }; $$s.Refresh(); if ($$s.Status -ne 'Stopped') { exit 2 }; exit 0"`
   Pop $0
-  nsExec::Exec 'taskkill /F /IM agent-nexus.exe'
+  ${If} $0 == 2
+    DetailPrint "The Agent Nexus service did not stop; ending its process..."
+    nsExec::Exec 'sc.exe failure AgentNexus reset= 0 actions= ""'
+    Pop $0
+    nsExec::Exec 'taskkill /F /T /FI "SESSION eq 0" /IM agent-nexus.exe'
+    Pop $0
+  ${EndIf}
+  StrCpy $AnxServiceStopped 1
+  ; every user's window (sessions 1 and up): it holds agent-nexus.exe too
+  nsExec::Exec 'taskkill /F /FI "SESSION ne 0" /IM agent-nexus.exe'
   Pop $0
 !macroend
+
+; The service as the pre-install step found it: failure actions back (ANX_STOP_SYSTEM may have
+; cleared them) and started (1056, already running, is fine; no service: nothing happens).
+!macro ANX_START_SYSTEM
+  nsExec::Exec 'sc.exe failure AgentNexus reset= 86400 actions= restart/5000/restart/5000/restart/30000'
+  Pop $0
+  nsExec::Exec 'sc.exe start AgentNexus'
+  Pop $0
+!macroend
+
+; An install that fails after the pre-install step stopped the service (files in use, disk full)
+; leaves the old version in place: start its service again rather than leave the machine without a
+; core. Only when this installer stopped it (never for a per-user install).
+Function .onInstFailed
+  ${If} $AnxServiceStopped == 1
+    !insertmacro ANX_START_SYSTEM
+  ${EndIf}
+FunctionEnd
 
 !macro NSIS_HOOK_PREINSTALL
   ${If} $MultiUser.InstallMode == "AllUsers"
@@ -49,8 +87,11 @@
     nsExec::ExecToLog '"$INSTDIR\agent-nexus.exe" --setup-system'
     Pop $0
     ${If} $0 != 0
-      DetailPrint "系统服务没有设置好（$0）：请以管理员身份运行 agent-nexus.exe --setup-system"
+      DetailPrint "系统服务没有设置好（$0，详见 %ProgramData%\AgentNexus\.anx\logs\setup-system.log）：请以管理员身份运行 agent-nexus.exe --setup-system"
     ${EndIf}
+    ; Whatever --setup-system reported, the service the pre-install step stopped runs again (it
+    ; starts the service itself on success, and even after most failures; this covers the rest).
+    !insertmacro ANX_START_SYSTEM
   ${Else}
     DetailPrint "正在准备运行环境（释放文件并安装 Python 依赖），请稍候..."
     nsExec::ExecToLog '"$INSTDIR\agent-nexus.exe" --prepare-runtime'

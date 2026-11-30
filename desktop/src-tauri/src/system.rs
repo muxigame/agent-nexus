@@ -19,6 +19,9 @@ use crate::bootstrap::{has_config, http, ping, quiet, CONFIG_NAMES};
 
 pub const SERVICE: &str = "AgentNexus";
 const MARKER: &str = ".system";
+/// `--setup-system`'s own record under the system root: the installer runs it silently (`/S`, or as
+/// SYSTEM from the update task), where nobody sees its output.
+const SETUP_LOG: &str = r".anx\logs\setup-system.log";
 /// What moves from a per-user root (the runtime itself is unpacked fresh).
 const MIGRATED: [&str; 6] = ["agent-nexus.json", "mcp-manager.json", "secrets", "plugins", "plugin-data", ".anx"];
 
@@ -54,7 +57,62 @@ fn run(program: &str, args: &[&str]) -> (bool, String) {
     }
 }
 
-fn say(line: &str) { println!("{line}"); }
+/// Setup-log lines not yet written (`.0`: the log is trusted and appended to directly).
+static SETUP_LINES: std::sync::Mutex<(bool, Vec<String>)> = std::sync::Mutex::new((false, Vec::new()));
+
+/// Progress for the installer's details list (stdout) and, with a timestamp, the setup log. Held in
+/// memory until [`trust_setup_log`]: the log lives under ProgramData, where any standard user may
+/// pre-create `AgentNexus\.anx\logs` (as a junction to a privileged folder, or with a planted file)
+/// before `.anx` is locked down -- setup runs elevated and must not write through that.
+fn say(line: &str) {
+    println!("{line}");
+    let stamped = format!("{} {line}", crate::bootstrap::utc_stamp());
+    let mut lines = SETUP_LINES.lock().unwrap_or_else(|e| e.into_inner());
+    if lines.0 { append_setup_log(&[stamped]); } else if lines.1.len() < 2_000 { lines.1.push(stamped); }
+}
+
+/// `.anx` is owner-only now (protected in this run, or by an earlier one: `protected_before()`):
+/// write what [`say`] held back and append from now on -- unless something on the way to the log is a
+/// reparse point (a junction or symlink planted before the lock-down), then it stays stdout only.
+fn trust_setup_log(root: &Path) {
+    let log = root.join(SETUP_LOG);
+    let mut lines = SETUP_LINES.lock().unwrap_or_else(|e| e.into_inner());
+    if lines.0 { return; }
+    if let Some(parent) = log.parent() { let _ = fs::create_dir_all(parent); }
+    let logs = log.parent().unwrap_or(root);
+    if [root, &root.join(".anx"), logs].iter().any(|p| reparse_point(p)) {
+        println!("not writing {}: a reparse point is on its path", log.display());
+        lines.1.clear();
+        return;
+    }
+    lines.0 = true;
+    let held = std::mem::take(&mut lines.1);
+    append_setup_log(&held);
+}
+
+fn append_setup_log(lines: &[String]) {
+    let log = system_root().join(SETUP_LOG);
+    let old = log.with_extension("log.1");
+    if reparse_point(&log) || reparse_point(&old) { return; }
+    // Kept short: one install or update adds a few dozen lines; past 1 MB the older half goes.
+    if fs::metadata(&log).map(|m| m.len() > 1 << 20).unwrap_or(false) { let _ = fs::rename(&log, &old); }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&log) {
+        use std::io::Write;
+        for line in lines { let _ = writeln!(file, "{line}"); }
+    }
+}
+
+/// A junction, symlink or other reparse point (not followed: `symlink_metadata`). Missing: false.
+fn reparse_point(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else { return false; };
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return true; }
+    }
+    meta.file_type().is_symlink()
+}
 
 /// Per-user roots on this machine: `C:\Users\*\AppData\Local\AgentNexus` with a configuration.
 fn user_roots() -> Vec<PathBuf> {
@@ -242,25 +300,87 @@ fn register_service(exe: &Path) -> Result<(), String> {
     };
     if !ok { return Err(format!("sc {}：{out}", if exists { "config" } else { "create" })); }
     run("sc.exe", &["description", SERVICE, "Agent Nexus 核心：网关连接、自动更新、P2P 远程、MCP 插件"]);
-    run("sc.exe", &["failure", SERVICE, "reset=", "86400", "actions=", "restart/5000/restart/5000/restart/30000"]);
+    failure_actions(true);
     Ok(())
 }
+
+/// The service control manager restarts the service when its process dies (not after a clean stop).
+/// Off while stop_service ends a service that would not stop: the SCM would start it again 5 s later,
+/// in the middle of the setup that stopped it.
+fn failure_actions(on: bool) {
+    let actions = if on { "restart/5000/restart/5000/restart/30000" } else { "" };
+    let (ok, out) = run("sc.exe", &["failure", SERVICE, "reset=", if on { "86400" } else { "0" }, "actions=", actions]);
+    if !ok { say(&format!("sc failure：{out}")); }
+}
+
+fn query() -> String { run("sc.exe", &["query", SERVICE]).1 }
 
 fn wait_service(state: &str, seconds: u64) -> bool {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < deadline {
-        let (_, out) = run("sc.exe", &["query", SERVICE]);
-        if out.contains(state) { return true; }
+        if query().contains(state) { return true; }
         thread::sleep(Duration::from_millis(500));
     }
     false
 }
 
-pub fn stop_service() {
-    if service_installed() {
-        run("sc.exe", &["stop", SERVICE]);
-        wait_service("STOPPED", 40);
+/// `PID : 1234` of `sc queryex` (0 when the service has no process).
+fn service_pid(queryex: &str) -> Option<u32> {
+    queryex.lines().find(|line| line.trim_start().starts_with("PID"))
+        .and_then(|line| line.split(':').nth(1)).and_then(|value| value.trim().parse().ok()).filter(|pid| *pid != 0)
+}
+
+/// Stop the service and make sure it is STOPPED before going on: asked twice, then its process
+/// (`sc queryex`) is ended -- the files and runtime it holds are about to be replaced. False only when
+/// even that did not stop it.
+pub fn stop_service() -> bool {
+    if !service_installed() { return true; }
+    for attempt in 1..=2 {
+        if query().contains("STOPPED") { return true; }
+        let (ok, out) = run("sc.exe", &["stop", SERVICE]);
+        // 1062: not started (it may be STOPPED by now); 1061: cannot take a control right now (pending).
+        if !ok && !out.contains("1062") && !out.contains("1061") { say(&format!("sc stop（第 {attempt} 次）：{}", out.trim())); }
+        if wait_service("STOPPED", 45) { say("service stopped"); return true; }
+        say(&format!("the service did not stop within 45 s (attempt {attempt})"));
     }
+    let (_, out) = run("sc.exe", &["queryex", SERVICE]);
+    let Some(pid) = service_pid(&out) else { return wait_service("STOPPED", 10); };
+    say(&format!("ending the service process {pid} (and the core it started)"));
+    failure_actions(false);
+    let mut kill = Command::new("taskkill");
+    kill.args(["/F", "/T", "/PID", &pid.to_string()]);
+    quiet(&mut kill);
+    let _ = kill.output();
+    let stopped = wait_service("STOPPED", 15);
+    failure_actions(true);
+    if !stopped { say("the service is still not stopped"); }
+    stopped
+}
+
+/// Start the service and see it stay up: RUNNING, and still running a little later (a service that
+/// ends right away is started again, three tries in all).
+fn start_service() -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 1..=3 {
+        let (ok, out) = run("sc.exe", &["start", SERVICE]);
+        if !ok && !out.contains("1056") {  // 1056: already running (or still stopping: waited for below)
+            last = format!("sc start：{}", out.trim());
+            say(&format!("{last}（第 {attempt} 次）"));
+            thread::sleep(Duration::from_secs(3));
+            continue;
+        }
+        if wait_service("RUNNING", 60) {
+            thread::sleep(Duration::from_secs(10));
+            let state = query();
+            if state.contains("RUNNING") { return Ok(()); }
+            last = format!("服务启动后又停止了：{}", state.trim());
+        } else {
+            last = format!("服务 60 秒内没有进入 RUNNING：{}", query().trim());
+        }
+        say(&format!("{last}（第 {attempt} 次）"));
+        wait_service("STOPPED", 30);
+    }
+    Err(last)
 }
 
 /// The window at logon, for every user (tray only; it shows the service's console).
@@ -324,10 +444,35 @@ fn retire_user_install() {
 }
 
 /// `--setup-system`: run elevated by the all-users installer (also after each update).
+///
+/// Once the service has been stopped it is always started again, whatever failed in between (the
+/// error is recorded and returned after the start): a failed step must not leave the machine with no
+/// core at all, which nobody notices until the owner opens the services console.
 pub fn setup() -> Result<(), String> {
     let root = system_root();
     let exe = env::current_exe().map_err(|e| e.to_string())?;
-    stop_service();
+    say(&format!("--setup-system {} (pid {})", exe.display(), std::process::id()));
+    // An earlier setup locked `.anx` down (the uninstaller clears the mark): the log can be written now.
+    if protected_before() { trust_setup_log(&root); }
+    if !stop_service() {
+        // Still running: replacing its runtime underneath it is worse than keeping the old setup.
+        return Err(format!("无法停止服务 {SERVICE}，没有更改设置；请稍后以管理员身份重新运行 agent-nexus.exe --setup-system"));
+    }
+    let result = configure(&root, &exe);
+    if let Err(error) = &result { say(&format!("setup failed: {error}")); }
+    if !service_installed() { return result; }  // a first setup that failed before registering it
+    let started = start_service();
+    match (&result, &started) {
+        (Ok(()), Ok(())) => say(&format!("system service {SERVICE} is running (root {})", root.display())),
+        (_, Err(error)) => say(&format!("the service did not start: {error}")),
+        (Err(_), Ok(())) => say(&format!("system service {SERVICE} was started again (root {})", root.display())),
+    }
+    result.and(started)
+}
+
+/// The steps between stopping and starting the service.
+fn configure(root: &Path, exe: &Path) -> Result<(), String> {
+    let root = root.to_path_buf();
     fs::create_dir_all(&root).map_err(|e| format!("无法创建 {}：{e}", root.display()))?;
     let users = user_roots();
     for user_root in &users { stop_user_manager(user_root); }
@@ -335,28 +480,28 @@ pub fn setup() -> Result<(), String> {
         if let Some(from) = pick(&users) { migrate(&from, &root)?; }
     }
     crate::bootstrap::set_root(root.clone());
+    // Owner-only before anything else is written into them (the setup log included); files created
+    // later inherit it. Before secure_runtime_dirs: its registry mark then also vouches for `.anx`.
+    let _ = fs::create_dir_all(root.join(".anx"));  // created by us, then locked: logs below inherit it
+    protect(&root.join("secrets"));
+    protect(&root.join(".anx"));
+    trust_setup_log(&root);
     // Locked down before the runtime is extracted into it (a file planted meanwhile would run as SYSTEM).
     secure_runtime_dirs(&root)?;
     crate::bootstrap::prepare_for_service(&root)?;
     default_account(&root);
-    protect(&root.join("secrets"));
-    protect(&root.join(".anx"));
     protect_read_only(&root.join("runtime"));  // what extraction created: owned by Administrators too
     fs::write(root.join(MARKER), "1\n").map_err(|e| e.to_string())?;
-    register_service(&exe)?;
-    logon_entry(&exe, true);
+    register_service(exe)?;
+    logon_entry(exe, true);
     retire_user_logon_entries();
     retire_user_install();
-    let (ok, out) = run("sc.exe", &["start", SERVICE]);
-    if !ok && !out.contains("1056") { return Err(format!("sc start：{out}")); }  // 1056: already running
-    wait_service("RUNNING", 30);
-    say(&format!("system service {SERVICE} is running (root {})", root.display()));
     Ok(())
 }
 
 /// `--remove-system`: the uninstaller removes the service; the data stays in %ProgramData%.
 pub fn remove() {
-    stop_service();
+    let _ = stop_service();
     run("sc.exe", &["delete", SERVICE]);
     if let Ok(exe) = env::current_exe() { logon_entry(&exe, false); }
     let _ = fs::remove_file(system_root().join(MARKER));
@@ -367,6 +512,30 @@ pub fn remove() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_symlink_on_the_setup_log_path_is_a_reparse_point() {
+        let dir = std::env::temp_dir().join(format!("anx-reparse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("real")).unwrap();
+        assert!(!reparse_point(&dir.join("real")));
+        assert!(!reparse_point(&dir.join("missing")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+            assert!(reparse_point(&dir.join("link")));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_service_pid_comes_from_sc_queryex() {
+        let running = "SERVICE_NAME: AgentNexus\r\n        TYPE               : 10  WIN32_OWN_PROCESS\r\n        \
+                       STATE              : 4  RUNNING\r\n        PID                : 4321\r\n        FLAGS              :\r\n";
+        assert_eq!(service_pid(running), Some(4321));
+        assert_eq!(service_pid("        STATE              : 1  STOPPED\n        PID                : 0\n"), None);
+        assert_eq!(service_pid("[SC] EnumQueryServicesStatus:OpenService FAILED 1060"), None);
+    }
 
     #[test]
     fn pick_prefers_a_joined_root() {

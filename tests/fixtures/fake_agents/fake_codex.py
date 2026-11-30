@@ -7,6 +7,12 @@ FAKE_ARGV_LOG: append argv (and the stdin prompt) as JSON. With CODEX_HOME set, 
 to the thread's rollout (turn_context + token_count) unless the prompt says "norollout".
 FAKE_CODEX_NOTICE=1 (or "notice" in the prompt): every turn opens with the CLI's config notice, sent twice (as an
 ``error`` event and an ``error`` item), the way Codex reports an unrecognized config.toml setting (§16.6).
+``exec ... fork <id> <prompt>`` starts a new thread (a fork of <id>). FAKE_CODEX_LOCKS=<dir>: the thread's writer lock
+``<dir>/<thread>.lock`` (its content: until when it is held, a Unix time), held while the process runs and, with
+FAKE_CODEX_LOCK_LINGER=<s>, that long after it exits; a resume of a locked thread fails the way codex does ("thread-store
+conflict ... already has an active writer", exit 1, no JSON). "linger" in the prompt: the process stays 1.5 s after
+turn.completed (still holding the lock), as the real CLI does for a moment. FAKE_CODEX_SLOW_EXIT=<s>: SIGTERM ends
+the process only after that long.
 """
 import json
 import os
@@ -25,6 +31,39 @@ if os.environ.get("FAKE_ARGV_LOG"):
 # `exec resume [--image=<file>...] <id> <prompt>`: the first argument after "resume" that is not an option
 thread = next(a for a in args[args.index("resume") + 1:] if not a.startswith("-")) if "resume" in args \
     else str(uuid.uuid4())
+locks = os.environ.get("FAKE_CODEX_LOCKS")
+lock = os.path.join(locks, f"{thread}.lock") if locks else None
+if lock and "resume" in args:
+    try:
+        with open(lock, encoding="utf-8") as handle:
+            until = float(handle.read() or "inf")
+    except (OSError, ValueError):
+        until = 0.0
+    if until > time.time():
+        print(f"ERROR codex_core::session: Failed to create session: thread-store conflict: thread {thread} already "
+              "has an active writer", file=sys.stderr, flush=True)
+        print(f"Error: thread/resume: thread/resume failed: thread {thread} already has an active writer "
+              "(code -32600)", file=sys.stderr, flush=True)
+        sys.exit(1)
+if lock:
+    with open(lock, "w", encoding="utf-8") as handle:
+        handle.write("inf")
+
+    def _release():
+        linger = float(os.environ.get("FAKE_CODEX_LOCK_LINGER") or 0)
+        if linger:
+            with open(lock, "w", encoding="utf-8") as handle:
+                handle.write(str(time.time() + linger))
+        else:
+            os.unlink(lock)
+    import atexit
+    import signal
+    atexit.register(_release)
+
+    def _term(*_):  # an OS lock dies with its process; FAKE_CODEX_SLOW_EXIT=<s>: dying takes that long
+        time.sleep(float(os.environ.get("FAKE_CODEX_SLOW_EXIT") or 0))
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, _term)
 
 
 def emit(obj):
@@ -73,3 +112,5 @@ if os.environ.get("CODEX_HOME") and "norollout" not in prompt:
                     "last_token_usage": {"input_tokens": 1200, "cached_input_tokens": 1000, "output_tokens": 30},
                     "model_context_window": 258400}}}))
 emit({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 7}})
+if "linger" in prompt:
+    time.sleep(1.5)

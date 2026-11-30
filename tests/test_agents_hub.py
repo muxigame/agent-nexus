@@ -472,6 +472,49 @@ async def test_opening_a_session_that_already_runs_attaches_to_that_run(hub, box
     await handlers["agent_run_close"]({"rid": first["rid"]})
 
 
+async def test_two_opens_of_one_session_at_once_start_one_cli(hub, box):
+    # two tabs (or the cloud and the local console) resume the same session at the same moment (§5): the second open
+    # waits for the first and attaches to its run instead of starting a second codex on the thread
+    handlers = hub.handlers()
+    work = str(box["home"] / "proj")
+    first, second = await asyncio.gather(*(handlers["agent_run_open"](
+        {"kind": "codex", "workdir": work, "resume_id": "race-thread-1", "prompt": text}) for text in ("one", "two")))
+    assert "error" not in first, first
+    assert len(hub.runs.runs) == 1 and first["rid"] == second["rid"], (first, second)
+    assert second.get("attached") and second.get("code") in (None, "busy"), second
+    assert not hub._open_locks, "the per-session locks are dropped once nobody waits"
+    await read_until(handlers, first["rid"], turns_ended(1))
+    await handlers["agent_run_close"]({"rid": first["rid"]})
+
+
+async def test_a_fork_moves_the_session_metadata_to_the_new_thread(hub, box, monkeypatch):
+    locks = box["tmp"] / "locks"
+    locks.mkdir()
+    (locks / "busy-thread.lock").write_text("inf")  # the Codex desktop app holds this session
+    monkeypatch.setenv("FAKE_CODEX_LOCKS", str(locks))
+    handlers = hub.handlers()
+    work = str(box["home"] / "proj")
+    hub.meta.set("codex", "busy-thread", alias="我的会话")
+    opened = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "resume_id": "busy-thread",
+                                               "prompt": "hi"})
+    events = await read_until(handlers, opened["rid"], turns_ended(1))
+    assert any(e["type"] == "error" and e.get("code") == "thread_busy" for e in events)
+    assert hub.meta.get("codex", "busy-thread")["rid"] == opened["rid"]
+    sent = await handlers["agent_run_send"]({"rid": opened["rid"], "fork": True})
+    assert sent.get("ok"), sent
+    events = await read_until(handlers, opened["rid"], turns_ended(2))
+    new = next(e["session_id"] for e in events if e.get("forked_from") == "busy-thread")
+    assert new != "busy-thread" and hub._live_run("codex", new) is hub.runs.runs[opened["rid"]]
+    assert hub._live_run("codex", "busy-thread") is None
+    meta = hub.meta.get("codex", new)
+    assert meta["rid"] == opened["rid"] and meta.get("managed") and meta.get("alias") == "我的会话"
+    assert not hub.meta.get("codex", "busy-thread").get("rid"), "the old session is no longer this run's"
+    # reopening the new id attaches to the run
+    again = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "resume_id": new})
+    assert again.get("attached") and again["rid"] == opened["rid"]
+    await handlers["agent_run_close"]({"rid": opened["rid"]})
+
+
 async def test_remote_callers_cannot_use_full_unless_allowed(hub, box):
     remote = hub_mod.remote_handlers(hub.handlers(), allow_full=False)
     refused = await remote["agent_run_open"]({"kind": "codex", "workdir": str(box["home"] / "proj"),

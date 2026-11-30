@@ -157,8 +157,41 @@ fn restart_allowed(app: &AppHandle) -> bool {
 pub(crate) fn note_startup_log(root: &Path, line: &str) {
     let _ = fs::create_dir_all(root.join(STARTUP_LOG).parent().unwrap());
     if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(root.join(STARTUP_LOG)) {
-        let _ = writeln!(log, "[desktop] {line}");
+        let _ = writeln!(log, "[desktop {}] {line}", utc_stamp());
     }
+}
+
+/// Now as `YYYY-MM-DDTHH:MM:SSZ` (UTC; no date crate for one log prefix).
+pub(crate) fn utc_stamp() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    stamp_of(secs)
+}
+
+fn stamp_of(secs: u64) -> String {
+    // Civil date from days since 1970-01-01 (Howard Hinnant's days_from_civil, inverted).
+    let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rest / 3_600, rest / 60 % 60, rest % 60)
+}
+
+/// A new startup log, the last two kept (`startup.log.1`, `.2`): the run before the last one is
+/// often the one that explains a failure (an update restarts the core more than once).
+fn rotate_startup_log(log: &Path) -> Result<(), String> {
+    fs::create_dir_all(log.parent().unwrap()).map_err(|e| e.to_string())?;
+    if log.is_file() {
+        let (first, second) = (log.with_extension("log.1"), log.with_extension("log.2"));
+        if first.is_file() { let _ = fs::rename(&first, &second); }
+        let _ = fs::rename(log, &first);
+    }
+    fs::write(log, "").map_err(|e| e.to_string())
 }
 
 fn local_url(url: &Url) -> bool {
@@ -189,6 +222,15 @@ pub(crate) fn http_with(url: &Url, method: &str, path: &str, read_s: u64) -> Opt
         return Some((status, serde_json::from_str(body).unwrap_or(Value::Null)));
     }
     None
+}
+
+/// Something accepts connections on the (local) port of `url`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn listening(url: &Url) -> bool {
+    if !local_url(url) { return false; }
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else { return false; };
+    let Ok(addresses) = (host, port).to_socket_addrs() else { return false; };
+    addresses.into_iter().any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(500)).is_ok())
 }
 
 pub(crate) fn ping(url: &Url) -> Option<Value> {
@@ -275,32 +317,45 @@ pub(crate) fn prepare_for_service(_root: &Path) -> Result<(), String> {
 }
 
 /// The service: start the core (no tray: nobody sees session 0) from the system root.
+///
+/// `stopping` is the service's stop flag: a stop requested while the core is still starting (the
+/// installer's `--setup-system` stops the service it is about to replace) is honoured between the
+/// steps and while waiting for the core to answer, instead of after up to two minutes -- the caller
+/// then stops the child it gets back. `Err` before the core was spawned.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn start_core(root: &Path) -> Result<Child, String> {
+pub(crate) fn start_core(root: &Path, stopping: &dyn Fn() -> bool) -> Result<Child, String> {
+    const STOPPING: &str = "the service is stopping";
+    if stopping() { return Err(STOPPING.into()); }
+    // A new log first: this start's notes (and errors) belong in it, not at the end of the last one.
+    let log = root.join(STARTUP_LOG);
+    rotate_startup_log(&log)?;
+    note_startup_log(root, "service: starting the core");
     let project = match source_project(root) { Some(project) => project, None => install_runtime(root)? };
     note_startup_log(root, &format!("service: runtime {}", project.display()));
+    if stopping() { return Err(STOPPING.into()); }
     let uv = ensure_uv(&project)?;
-    let log = root.join(STARTUP_LOG);
-    fs::create_dir_all(log.parent().unwrap()).map_err(|e| e.to_string())?;
-    if log.is_file() { let _ = fs::rename(&log, log.with_extension("log.1")); }
-    fs::write(&log, "").map_err(|e| e.to_string())?;
+    if stopping() { return Err(STOPPING.into()); }
     let child = spawn_manager(root, &project, &uv, &log, true)?;
     note_startup_log(root, &format!("service: core started (pid {})", child.id()));
     let started = Instant::now();
     if let Ok(url) = configured_url(root) {
-        while started.elapsed() < Duration::from_secs(120) {
+        while started.elapsed() < Duration::from_secs(120) && !stopping() {
             if ping(&url).is_some() { prune_runtimes(root); crate::cli_path::refresh(); break; }
-            thread::sleep(Duration::from_secs(1));
+            thread::sleep(Duration::from_millis(500));
         }
     }
     Ok(child)
 }
 
-/// The service stops: ask the core to stop its plugins and exit, then end what is left.
+/// The service stops: ask the core to stop its plugins and exit (25 s), then end what is left. Only
+/// a core whose port refuses connections (still starting: nothing listens yet) is ended after 1 s;
+/// one that is listening but slow to answer (busy during an update) still gets the full time.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn stop_core(root: &Path, child: &mut Child) {
-    if let Ok(url) = configured_url(root) { let _ = http(&url, "POST", "/api/manager/shutdown"); }
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let url = configured_url(root).ok();
+    let answered = url.as_ref().and_then(|url| http_with(url, "POST", "/api/manager/shutdown", 5)).is_some();
+    let listening = answered || url.as_ref().map(listening).unwrap_or(false);
+    let deadline = Instant::now() + if listening { Duration::from_secs(25) } else { Duration::from_secs(1) };
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() { return; }
         thread::sleep(Duration::from_millis(300));
@@ -702,10 +757,8 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
             let uv = ensure_uv(&project)?;
             progress(&app, 2, "正在准备 Python 环境（通常已由安装程序完成）…", Some(&root), "", false, started.elapsed().as_secs());
             let log = root.join(STARTUP_LOG);
-            fs::create_dir_all(log.parent().unwrap()).map_err(|e| e.to_string())?;
-            // The previous run's output is the only record of how it ended.
-            if log.is_file() { let _ = fs::rename(&log, log.with_extension("log.1")); }
-            fs::write(&log, "").map_err(|e| e.to_string())?;
+            // The previous runs' output is the only record of how they ended.
+            rotate_startup_log(&log)?;
             let state = app.state::<StartupState>();
             let mut process_slot = state.bootstrap_pid.lock().unwrap();
             if app.state::<StartupState>().quit.load(Ordering::SeqCst) { return Ok(()); }
@@ -1085,6 +1138,30 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utc_stamps_are_civil_dates() {
+        assert_eq!(stamp_of(0), "1970-01-01T00:00:00Z");
+        assert_eq!(stamp_of(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(stamp_of(1_796_041_845), "2026-11-30T12:30:45Z");
+    }
+
+    #[test]
+    fn the_startup_log_keeps_two_older_runs() {
+        let base = env::temp_dir().join(format!("anx-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let log = base.join("logs").join("startup.log");
+        for run in ["one", "two", "three"] {
+            rotate_startup_log(&log).unwrap();
+            fs::write(&log, run).unwrap();
+        }
+        rotate_startup_log(&log).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "");
+        assert_eq!(fs::read_to_string(log.with_extension("log.1")).unwrap(), "three");
+        assert_eq!(fs::read_to_string(log.with_extension("log.2")).unwrap(), "two");
+        assert!(!base.join("logs").join("startup.log.3").exists());
+        let _ = fs::remove_dir_all(base);
+    }
 
     fn state_root(name: &str, state: Option<Value>) -> PathBuf {
         let root = env::temp_dir().join(format!("anx-fate-{name}-{}", std::process::id()));

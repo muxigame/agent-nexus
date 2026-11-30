@@ -375,6 +375,9 @@ class AgentHub:
         #: (account, kind) -> (asked at, payload, ok): ok=False is a short negative entry (MODELS_RETRY_S)
         self._models_cache: dict[tuple[str, str], tuple[float, dict, bool]] = {}
         self._models_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        #: (kind, resume id) -> [lock, users]: opens of one session take turns, so a second one (two tabs, the cloud
+        #: and the local console at once) finds the first one's run and attaches instead of starting a second CLI
+        self._open_locks: dict[tuple[str, str], list] = {}
 
     # -- context -------------------------------------------------------------------------------------------
     def definitions(self) -> dict[str, registry.AgentDef]:
@@ -566,6 +569,14 @@ class AgentHub:
                           chat=self._run_key(run) or None,
                           scratch_on=context.get("context_device_id") if context.get("target_scratch") else None,
                           **({"first_prompt": run.last_prompt} if fresh and run.last_prompt else {}))
+            forked = getattr(run.adapter, "forked_from", None)
+            if forked and forked != session_id:
+                # "分叉继续" (§5): the run follows the new thread; the source session is no longer this run's, and the
+                # fork keeps the name the user gave it
+                source = self.meta.get(run.kind, forked)
+                self.meta.set(run.kind, forked, rid=None)
+                if source.get("alias") and not self.meta.get(run.kind, session_id).get("alias"):
+                    self.meta.set(run.kind, session_id, alias=source["alias"])
         except (OSError, ValueError):
             log.warning("agents: could not record session %s", session_id)
         key = self._run_key(run)
@@ -877,6 +888,22 @@ class AgentHub:
         return bound
 
     async def agent_run_open(self, params: dict) -> dict:
+        """Open a run; opens of the same session are serialised (§5), so the second sees the first's run."""
+        resume_id = str(params.get("resume_id") or "").strip()
+        if not resume_id:
+            return await self._open(params)
+        key = (str(params.get("kind") or ""), resume_id)
+        entry = self._open_locks.setdefault(key, [asyncio.Lock(), 0])
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                return await self._open(params)
+        finally:
+            entry[1] -= 1
+            if not entry[1]:
+                self._open_locks.pop(key, None)
+
+    async def _open(self, params: dict) -> dict:
         defs = self.definitions()
         kind = str(params.get("kind") or "")
         d = defs.get(kind)
