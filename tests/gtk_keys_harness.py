@@ -24,11 +24,11 @@ launcher.HERE = SCRATCH
 (SCRATCH / "startup.html").write_text((REPO / "desktop/dist/index.html").read_text(encoding="utf-8"), encoding="utf-8")
 launcher.base_url = lambda: CONSOLE
 
-import gi  # noqa: E402
+import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk
 
 app = launcher.create_desktop_application()
 app.start_bootstrap = lambda: None
