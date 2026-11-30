@@ -42,12 +42,135 @@ def build_desktop(monkeypatch, tmp_path):
         def __init__(self, **kwargs):
             self.holds = 0
             self.quits = 0
+            self.app_actions, self.accels = {}, {}
 
         def hold(self):
             self.holds += 1
 
         def quit(self):
             self.quits += 1
+
+        def add_action(self, action):
+            self.app_actions[action.name] = action
+
+        def set_accels_for_action(self, name, accels):
+            self.accels[name] = list(accels)
+
+        def activate_action(self, name, parameter=None):
+            self.app_actions[name].activate(parameter)
+
+    class Variant:
+        def __init__(self, kind, value):
+            self.kind, self.value = kind, value
+
+        def get_string(self):
+            return self.value
+
+    class SimpleAction:
+        def __init__(self, name, state=None):
+            self.name, self.state, self.enabled, self.handlers = name, state, True, {}
+
+        @classmethod
+        def new(cls, name, _type):
+            return cls(name)
+
+        @classmethod
+        def new_stateful(cls, name, _type, state):
+            return cls(name, state)
+
+        def connect(self, signal, callback):
+            self.handlers[signal] = callback
+
+        def activate(self, parameter=None):
+            if self.state is not None:
+                self.handlers["change-state"](self, parameter)
+            else:
+                self.handlers["activate"](self, parameter)
+
+        def get_name(self):
+            return self.name
+
+        def set_state(self, state):
+            self.state = state
+
+        def get_state(self):
+            return self.state
+
+        def set_enabled(self, enabled):
+            self.enabled = enabled
+
+        def get_enabled(self):
+            return self.enabled
+
+    class GioMenu:
+        def __init__(self):
+            self.items = []
+
+        def append(self, label, action):
+            self.items.append((label, action))
+
+        def append_submenu(self, label, menu):
+            self.items.append((label, menu))
+
+        def append_section(self, label, menu):
+            self.items.append((label, menu))
+
+        def append_item(self, item):
+            self.items.append(item)
+
+        def remove(self, index):
+            self.items.pop(index)
+
+        def insert_item(self, index, item):
+            self.items.insert(index, item)
+
+    class GioMenuItem:
+        def __init__(self, label=None, action=None, section=None):
+            self.label, self.action, self.section, self.attributes = label, action, section, {}
+
+        @classmethod
+        def new(cls, label, action):
+            return cls(label, action)
+
+        @classmethod
+        def new_section(cls, label, section):
+            return cls(label, section=section)
+
+        def set_attribute_value(self, name, value):
+            self.attributes[name] = value.value
+
+    class Widget:
+        """Header bar pieces: they only record what was put where."""
+        def __init__(self, **kwargs):
+            self.props, self.start, self.end, self.children, self.classes = dict(kwargs), [], [], [], []
+
+        @classmethod
+        def new_from_icon_name(cls, icon, _size):
+            return cls(icon=icon)
+
+        def __getattr__(self, name):
+            if name.startswith("set_"):
+                return lambda *args: self.props.__setitem__(name[4:], args[0] if len(args) == 1 else args)
+            raise AttributeError(name)
+
+        def get_title(self):
+            return self.props.get("title")
+
+        def pack_start(self, child):
+            self.start.append(child)
+
+        def pack_end(self, child):
+            self.end.append(child)
+
+        def add(self, child):
+            self.children.append(child)
+
+        def get_style_context(self):
+            return types.SimpleNamespace(add_class=self.classes.append)
+
+    class BackForwardList:
+        def connect(self, *_):
+            pass
 
     class Window:
         def __init__(self, **kwargs):
@@ -150,6 +273,9 @@ def build_desktop(monkeypatch, tmp_path):
             self.scripts = []
             self.uris = []
             self.html = []
+            self.zoom = 1
+            self.history = BackForwardList()
+            self.back = self.forward = False
 
         def connect(self, signal, callback):
             self.handlers[signal] = callback
@@ -172,6 +298,18 @@ def build_desktop(monkeypatch, tmp_path):
 
         def get_uri(self):
             return getattr(self, "uri", None)
+
+        def get_back_forward_list(self):
+            return self.history
+
+        def can_go_back(self):
+            return self.back
+
+        def can_go_forward(self):
+            return self.forward
+
+        def set_zoom_level(self, value):
+            self.zoom = value
 
         def stop_loading(self):
             assert not self.destroyed
@@ -202,12 +340,6 @@ def build_desktop(monkeypatch, tmp_path):
             script = cls()
             script.source = source
             return script
-
-    class Box:
-        visible = False
-
-        def hide(self):
-            self.visible = False
 
     class Menu:
         def __init__(self):
@@ -246,11 +378,17 @@ def build_desktop(monkeypatch, tmp_path):
     gi.require_version = lambda *_: None
     repository = types.ModuleType("gi.repository")
     repository.Gtk = types.SimpleNamespace(Application=Application, ApplicationWindow=Window,
-                                          Menu=Menu, MenuItem=MenuItem, Box=Box)
-    repository.Gdk = types.SimpleNamespace(WindowState=types.SimpleNamespace(ICONIFIED=1, MAXIMIZED=2, FULLSCREEN=4, FOCUSED=8))
-    repository.Gio = types.SimpleNamespace(ApplicationFlags=types.SimpleNamespace(FLAGS_NONE=0))
+                                          Menu=Menu, MenuItem=MenuItem, HeaderBar=Widget, Button=Widget, Box=Widget,
+                                          MenuButton=Widget, Image=Widget, Orientation=types.SimpleNamespace(HORIZONTAL=0),
+                                          IconSize=types.SimpleNamespace(BUTTON=1),
+                                          Settings=types.SimpleNamespace(get_default=lambda: Widget()))
+    repository.Gdk = types.SimpleNamespace(WindowState=types.SimpleNamespace(ICONIFIED=1, MAXIMIZED=2, FULLSCREEN=4, FOCUSED=8),
+                                          KEY_F11=0xffc8)
+    repository.Gio = types.SimpleNamespace(ApplicationFlags=types.SimpleNamespace(FLAGS_NONE=0), SimpleAction=SimpleAction,
+                                          Menu=GioMenu, MenuItem=GioMenuItem)
     repository.GLib = types.SimpleNamespace(idle_add=idle_add, timeout_add_seconds=timeout_add_seconds,
-                                           source_remove=lambda source: timers.pop(source, None))
+                                           source_remove=lambda source: timers.pop(source, None),
+                                           Variant=Variant, VariantType=types.SimpleNamespace(new=lambda kind: kind))
     repository.WebKit2 = types.SimpleNamespace(WebContext=WebContext, WebView=WebView,
                                               LoadEvent=types.SimpleNamespace(FINISHED=3),
                                               UserContentManager=UserContentManager, UserScript=UserScript,
@@ -318,19 +456,74 @@ class UbuntuLifecycleTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.desktop = build_desktop(self.monkeypatch, Path(self.temporary.name))
 
-    def test_the_window_has_the_page_bar_instead_of_the_header_bar(self):
-        """docs/design.md §9.9: a hidden title-bar widget, the bridge script and the message handler on every view."""
-        app = self.desktop.app
+    def test_the_window_has_a_gtk_header_bar_with_the_primary_menu(self):
+        """docs/design.md §9.9: title, 侧边栏 / 后退 / 前进, the primary menu; the page bridge on every view."""
+        app, module = self.desktop.app, self.desktop.module
         app.do_activate()
         for _ in range(2):
             window, view = app.window, app.view
-            assert window.title == "Agent Nexus"
-            assert window.titlebar is app.titlebar and not app.titlebar.visible
+            header = window.titlebar
+            assert window.title == "Agent Nexus" and header is app.header
+            assert header.get_title() == "Agent Nexus" and header.props["show_close_button"] is True
+            assert header.start[0].props["icon"] == "sidebar-show-symbolic"
+            assert header.start[0].props["action_name"] == "app.toggle-sidebar"
+            history = header.start[1]
+            assert history.classes == ["linked"]
+            assert [(b.props["icon"], b.props["action_name"]) for b in history.children] == [
+                ("go-previous-symbolic", "app.back"), ("go-next-symbolic", "app.forward")]
+            menu = header.end[0]
+            assert menu.props["menu_model"] is app.menu_model and menu.props["image"].props["icon"] == "open-menu-symbolic"
             assert view.content.registered == ["anx"] and "script-message-received::anx" in view.content.handlers
-            assert "__ANX_DESKTOP__" in view.content.scripts[0].source
+            assert '"platform": "linux-gtk"' in view.content.scripts[0].source
             assert view.context is app.web_context and view in app.web_context.views
+            assert {"load-changed", "decide-policy", "load-failed"} <= set(view.handlers)
+            assert "key-press-event" in window.handlers
             app.close_window(window)
             app.reopen()
+        # the menu: the sections of GTK_MENU, the zoom row as buttons
+        sections = [item[1] if isinstance(item, tuple) else item.section for item in app.menu_model.items]
+        assert len(sections) == len(module.GTK_MENU)
+        zoom = app.menu_model.items[3]
+        assert zoom.attributes["display-hint"] == "horizontal-buttons"
+        assert [i.label for i in zoom.section.items] == ["缩小", "100%", "放大", "全屏"]
+        assert zoom.section.items[0].attributes["verb-icon"] == "zoom-out-symbolic"
+        # accelerators
+        assert app.accels["app.new-chat"] == ["<Primary>n"] and app.accels["app.toggle-sidebar"] == ["<Primary>b"]
+        assert app.accels["app.back"] == ["<Alt>Left"] and app.accels["app.fullscreen"] == ["F11"]
+        assert app.accels["app.zoom-in"][:2] == ["<Primary>equal", "<Primary>plus"]
+
+    def test_header_bar_commands_reach_the_page_or_the_launcher(self):
+        desktop = self.desktop
+        app, module = desktop.app, desktop.module
+        app.do_activate()
+        view = app.view
+        # on the startup page nothing runs in the page
+        app.activate_action("new-chat")
+        assert not [s for s in view.scripts if "__ANX_RUN__" in s]
+        finish_start(desktop)
+        assert view.get_uri() == "http://127.0.0.1:8399"
+        for name in ("new-chat", "find", "toggle-sidebar", "reload", "check-update"):
+            app.activate_action(name)
+            assert view.scripts[-1] == 'window.__ANX_RUN__ && window.__ANX_RUN__("%s");' % name
+        app.activate_action("theme", sys.modules["gi.repository"].GLib.Variant("s", "dark"))
+        assert view.scripts[-1].endswith('("theme:dark");') and app.theme == "dark"
+        # zoom is the view's own
+        app.activate_action("zoom-in")
+        assert view.zoom == 1.1 and app.zoom_section.items[1].label == "110%"
+        app.activate_action("zoom-reset")
+        assert view.zoom == 1
+        # back / forward follow the WebView history
+        assert not app.actions["back"].get_enabled()
+        view.back = True
+        app.history_changed()
+        assert app.actions["back"].get_enabled() and not app.actions["forward"].get_enabled()
+        # the page reports its 外观 / 风格 (menu_state, token-checked)
+        message = lambda body: types.SimpleNamespace(get_js_value=lambda: types.SimpleNamespace(to_string=lambda: json.dumps(body)))  # noqa: E731
+        app.page_message(None, message({"token": module.BRIDGE_TOKEN, "action": "menu_state", "value": 1 + 3 * 3}))
+        assert (app.theme, app.style) == ("light", "adwaita")
+        assert app.actions["style"].get_state().get_string() == "adwaita"
+        app.page_message(None, message({"token": "forged", "action": "menu_state", "value": 2}))
+        assert app.theme == "light"
 
     def test_close_and_reopen_releases_view_without_restarting_manager(self):
         desktop, monkeypatch = self.desktop, self.monkeypatch

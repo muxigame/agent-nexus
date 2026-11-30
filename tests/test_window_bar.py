@@ -1,9 +1,10 @@
 """The desktop window bar (docs/ui-spec.md §1.8, docs/design.md §9.9).
 
 * who may act on the window: the Tauri capability files and the Ubuntu launcher's message checks;
-* the Ubuntu launcher's bridge script and messages (no GTK needed);
-* the bar in a real browser (Playwright): absent without the shell's bridge; with a simulated bridge it drags,
-  maximises, takes its accelerators and opens its menus from the keyboard. Playwright is not a dev dependency,
+* the Ubuntu launcher's header bar (its menu table, accelerators, keys) and its one page message (no GTK needed);
+* the bar in a real browser (Playwright): absent without the shell's bridge; with a simulated Windows bridge it
+  drags, maximises, takes its accelerators and opens its menus from the keyboard; with a macOS bridge it is only a
+  drag strip that takes no keys; with the GTK bridge the page draws nothing. Playwright is not a dev dependency,
   so a plain ``uv run pytest`` SKIPS that test; run it as the other browser tests are run:
   ``xvfb-run -a uv run --with playwright pytest tests/test_window_bar.py`` (after ``playwright install chromium``,
   or with ``ANX_PW_CHROMIUM`` naming a Chromium executable).
@@ -51,28 +52,56 @@ def test_only_the_startup_page_has_a_static_capability_and_it_grants_only_the_wi
     assert 'format!("http://{host}:{port}/*")' in shell
 
 
-def test_the_ubuntu_window_is_named_agent_nexus_and_hides_only_its_header_bar(launcher):
+def test_the_ubuntu_window_has_a_gtk_header_bar(launcher):
     source = LAUNCHER.read_text(encoding="utf-8")
     assert 'title="Agent Nexus"' in source and "MCP 管理器" not in source
-    assert "self.window.set_titlebar(self.titlebar)" in source
-    assert "keeping the native header bar" in source  # anything failing keeps GNOME's own bar
+    assert 'Gtk.HeaderBar(title="Agent Nexus", show_close_button=True)' in source
+    assert "self.window.set_titlebar(self.header)" in source
+    for icon in ("sidebar-show-symbolic", "go-previous-symbolic", "go-next-symbolic", "open-menu-symbolic"):
+        assert '"%s"' % icon in source, icon
+    # the page draws no bar: the web bar's machinery is gone
+    for gone in ("anx-fallback-bar", "begin_move_drag", "start_dragging", "set_decorated", "sync_window_bar"):
+        assert gone not in source, gone
+    # the primary menu: GNOME's sections, every command once, the page's commands through its own API
+    ids = [name for section in launcher.GTK_MENU for (name, _label, _accel) in section] + [k[0] for k in launcher.GTK_KEYS]
+    assert len(ids) == len(set(ids))
+    assert [name for (name, _l, _a) in launcher.GTK_MENU[-1]] == ["quit"]
+    assert set(launcher.PAGE_COMMANDS) <= set(ids)
+    assert launcher.page_script("new-chat") == 'window.__ANX_RUN__ && window.__ANX_RUN__("new-chat");'
+    assert launcher.accelerators("zoom-in") == ["<Primary>equal", "<Primary>plus", "<Primary>KP_Add"]
+    assert launcher.accelerators("new-terminal") == []
+    assert launcher.next_zoom(1, 1) == 1.1 and launcher.next_zoom(0.5, -1) == 0.5 and launcher.next_zoom(1.75, 0) == 1
+    ui = launcher.shortcuts_ui()
+    assert 'class="GtkShortcutsWindow" id="shortcuts"' in ui and "&lt;Primary&gt;question" in ui and "显示/隐藏侧边栏" in ui
+
+
+def test_ubuntu_keys_go_to_the_page_first():
+    """GTK runs accelerators before the focused widget; the launcher reverses that for the WebView, so text fields and
+    the terminal keep their keys (WebKit hands back what the page did not use)."""
+    source = LAUNCHER.read_text(encoding="utf-8")
+    assert 'self.window.connect("key-press-event", self.key_press)' in source
+    body = source[source.index("        def key_press(self, window, event):"):source.index("        def page_bridge(self):")]
+    assert "window.get_focus() is not view" in body and "Gdk.KEY_F11" in body
+    assert body.index("window.propagate_key_event(event)") < body.index("window.activate_key(event)")
+    assert body.rstrip().endswith("return True  # never the default handler: it would hand the same key to the page again")
 
 
 def test_ubuntu_bridge_messages_are_checked(launcher):
     token = launcher.BRIDGE_TOKEN
     msg = lambda body: json.dumps({"token": token, **body})  # noqa: E731
     assert len(token) >= 32
-    assert launcher.window_message(msg({"action": "minimize"})) == ("minimize", None)
-    assert launcher.window_message(msg({"action": "zoom", "value": 9})) == ("zoom", 2.0)
-    assert launcher.window_message(msg({"action": "zoom", "value": 0.1})) == ("zoom", 0.5)
-    for bad in (msg({"action": "zoom"}), msg({"action": "zoom", "value": True}), msg({"action": "eval", "value": 1}),
-                msg({"action": "open", "value": "file:///etc"}), "[]", "nonsense", None, '"minimize"'):
+    assert launcher.WINDOW_ACTIONS == ("menu_state",)
+    assert launcher.window_message(msg({"action": "menu_state", "value": 23})) == ("dark", "adwaita", True, False)
+    assert launcher.window_message(msg({"action": "menu_state", "value": 0})) == ("system", "auto", False, False)
+    for bad in (msg({"action": "menu_state"}), msg({"action": "menu_state", "value": 48}), msg({"action": "menu_state", "value": True}),
+                msg({"action": "menu_state", "value": 1.5}), msg({"action": "zoom", "value": 1}), msg({"action": "quit"}),
+                msg({"action": "open", "value": "file:///etc"}), "[]", "nonsense", None, '"menu_state"'):
         assert launcher.window_message(bad) is None, bad
     # the message handler is visible to every frame and page: without this launch's token nothing happens
-    for bad in ('{"action": "quit"}', json.dumps({"token": "", "action": "quit"}), json.dumps({"token": token[:-1] + "x", "action": "quit"}),
-                json.dumps({"token": 1, "action": "quit"})):
+    for bad in ('{"action": "menu_state", "value": 1}', json.dumps({"token": "", "action": "menu_state", "value": 1}),
+                json.dumps({"token": token[:-1] + "x", "action": "menu_state", "value": 1}), json.dumps({"token": 1, "action": "menu_state", "value": 1})):
         assert launcher.window_message(bad) is None, bad
-    assert launcher.window_message(json.dumps({"token": "t", "action": "quit"}), token="t") == ("quit", None)
+    assert launcher.window_message(json.dumps({"token": "t", "action": "menu_state", "value": 2}), token="t") == ("dark", "auto", False, False)
     console = "http://127.0.0.1:8399"
     for ok in ("http://127.0.0.1:8399/#/settings", "http://localhost:8399/", launcher.STARTUP_BASE):
         assert launcher.bridge_allowed(ok, console), ok
@@ -80,12 +109,12 @@ def test_ubuntu_bridge_messages_are_checked(launcher):
                 "file:///home/me/page.html", "about:blank", "", None):
         assert not launcher.bridge_allowed(bad, console), bad
     script = launcher.bridge_script("user")
-    assert '"shell": "gtk"' in script and '"install": "user"' in script and "window.webkit.messageHandlers.anx" in script
+    assert '"shell": "gtk"' in script and '"platform": "linux-gtk"' in script and '"controls": false' in script
+    assert '"install": "user"' in script and "window.webkit.messageHandlers.anx" in script
     assert "window.top !== window" in script and 'l.hostname === "127.0.0.1"' in script
     # the token is written after the page check, kept in the closure (not on __ANX_DESKTOP__) and sent each time
     assert script.index(json.dumps(token)) > script.index("if (!startup && !loopback) return;")
     assert "token: token, action:" in script and "info.token" not in script
-    assert launcher.FALLBACK_BAR in script and "anx-fallback-bar" in script
     # the window follows only the startup page and its console; links elsewhere open in the browser
     for ok in ("http://127.0.0.1:8399/#/x", launcher.STARTUP_BASE, "about:blank"):
         assert launcher.may_show(ok, console), ok
@@ -105,10 +134,8 @@ def test_ubuntu_core_probe(launcher):
 
 def test_ubuntu_window_never_strands_the_window(launcher):
     source = LAUNCHER.read_text(encoding="utf-8")
-    # the drag starts from the press that asked for it (Wayland needs it), the console replaces the startup page,
-    # navigation is limited, and a console that fails to load because the core is gone shows the startup page
-    assert 'self.view.connect("button-press-event", self.remember_press)' in source
-    assert "begin_move_drag_for_device(device, 1, int(x), int(y), stamp)" in source
+    # the console replaces the startup page, navigation is limited, and a console that fails to load because the
+    # core is gone shows the startup page
     assert 'self.view.connect("decide-policy", self.decide_policy)' in source
     assert 'self.view.connect("load-failed", self.console_load_failed)' in source
     assert 'view.run_javascript("location.replace(%s);" % json.dumps(console), None, replaced, None)' in source
@@ -253,6 +280,56 @@ async def _browser_checks(base: str, executable: str | None) -> list[str]:
         check(await page.locator(".winbar-find").count() == 0, "Escape does not close the find bar")
         width = await page.evaluate("document.documentElement.scrollWidth")
         check(width <= 1100, f"horizontal overflow {width}")
+        await context.close()
+        # macOS: the menus are the system's; the page keeps a drag strip with 侧边栏 / 后退 / 前进 and takes no keys
+        context = await browser.new_context(viewport={"width": 1100, "height": 720})
+        await context.add_init_script(BRIDGE.replace('platform: "windows", controls: true', 'platform: "macos", controls: false'))
+        page = await context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        await page.goto(base + "/#/settings")
+        await page.wait_for_selector(".winbar")
+        check(await page.locator(".winbar-menu, .winbar-cap").count() == 0, "macOS got in-app menus or caption buttons")
+        check(await page.locator(".winbar-nav .winbar-btn").count() == 3, "macOS lost the navigation buttons")
+        check(await page.evaluate("getComputedStyle(document.querySelector('.winbar')).paddingLeft") == "78px", "no room for the traffic lights")
+        check(not await page.locator(".sidebar-brand").is_visible(), "macOS shows the brand")
+        drag = await page.locator(".winbar-drag").bounding_box()
+        await page.mouse.move(drag["x"] + drag["width"] / 2, 20)
+        await page.mouse.down(); await page.mouse.up()
+        check((await calls())[-1] == "start_dragging", "the macOS strip does not drag")
+        for k in ("Meta+b", "Control+Meta+s", "Meta+Equal", "F10", "Control+F2"):  # the native menu has these
+            await page.keyboard.press(k)
+        await page.wait_for_timeout(100)
+        check(await page.evaluate("document.documentElement.dataset.sidebar") is None, "the page acted on a menu key")
+        check(not any(c.startswith("zoom") for c in await calls()), "the page zoomed on a menu key")
+        check(await page.evaluate("document.activeElement === document.body"), "a menu key moved the focus")
+        # the native menu's way in: a command id
+        await page.evaluate("window.__ANX_RUN__('toggle-sidebar')")
+        check(await page.evaluate("document.documentElement.dataset.sidebar") == "hidden", "__ANX_RUN__ toggle-sidebar")
+        await page.evaluate("window.__ANX_RUN__('toggle-sidebar'); window.__ANX_RUN__('nope'); window.__ANX_RUN__({})")
+        await page.evaluate("window.__ANX_RUN__('theme:dark')")
+        check(await page.evaluate("document.documentElement.dataset.theme") == "dark", "__ANX_RUN__ theme:dark")
+        states = [c for c in await calls() if c.startswith("menu_state:")]
+        check(states and states[-1] == "menu_state:2", f"menu_state after 深色: {states}")
+        await page.evaluate("import('/ui/ui.js').then((m) => m.setStyle('mica'))")
+        await page.wait_for_timeout(100)
+        check((await calls())[-1] == "menu_state:5", "the page's own 风格 control does not reach the native menu")
+        await page.evaluate("window.__ANX_RUN__('zoom-in')")
+        check((await calls())[-1].startswith("zoom:1.1"), "__ANX_RUN__ zoom-in")
+        await context.close()
+        # the Ubuntu launcher's GTK window: a native header bar, the page draws nothing and takes no keys
+        context = await browser.new_context(viewport={"width": 1100, "height": 720})
+        await context.add_init_script(BRIDGE.replace('shell: "tauri", platform: "windows", controls: true', 'shell: "gtk", platform: "linux-gtk", controls: false'))
+        page = await context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        await page.goto(base + "/#/settings")
+        await page.wait_for_selector(".sidebar")
+        await page.wait_for_timeout(200)
+        check(await page.locator(".winbar").count() == 0, "a web bar under the GTK header bar")
+        check((await page.locator(".sidebar").bounding_box())["y"] == 0 and not await page.locator(".sidebar-brand").is_visible(), "GTK layout")
+        await page.keyboard.press("Control+b")
+        check(await page.evaluate("document.documentElement.dataset.sidebar") is None, "the page took Ctrl+B from GTK")
+        check(all(c.startswith("menu_state:") for c in await calls()), f"the GTK page asked for window actions: {await calls()}")
+        await context.close()
         check(not errors, f"page errors {errors}")
         await browser.close()
     return problems
