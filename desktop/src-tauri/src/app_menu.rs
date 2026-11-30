@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 use tauri::menu::{AboutMetadata, CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::{AppHandle, Manager, Wry};
+use tauri::{AppHandle, Manager, WebviewWindow, Wry};
 
 use crate::console_window::{console_target, same_origin, LABEL};
 use crate::window_shell::{perform, Action, HOMEPAGE};
@@ -162,7 +162,12 @@ pub struct Live {
 }
 
 #[derive(Default)]
-pub struct MenuState(Mutex<Option<Live>>);
+pub struct MenuState {
+    live: Mutex<Option<Live>>,
+    /// A page command chosen while no console was showing (⌘N with the window closed to the tray): it runs once
+    /// the console reports in ([`page_ready`]).
+    pending: Mutex<Option<&'static str>>,
+}
 
 fn native(app: &AppHandle, kind: Native, label: &str) -> tauri::Result<PredefinedMenuItem<Wry>> {
     let text = Some(label);
@@ -170,9 +175,8 @@ fn native(app: &AppHandle, kind: Native, label: &str) -> tauri::Result<Predefine
         Native::About => PredefinedMenuItem::about(app, text, Some(AboutMetadata {
             name: Some("Agent Nexus".into()),
             version: Some(env!("CARGO_PKG_VERSION").into()),
-            website: Some(HOMEPAGE.into()),
-            website_label: Some("项目主页".into()),
-            comments: Some("在你自己的设备之间连接 Agent、终端和工具。".into()),
+            // AppKit's about panel shows name, version and credits only (muda: website / comments are not on macOS)
+            credits: Some(format!("在你自己的设备之间连接 Agent、终端和工具。\n{HOMEPAGE}")),
             ..Default::default()
         })),
         Native::Services => PredefinedMenuItem::services(app, text),
@@ -233,7 +237,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         menu.append(&submenu)?;
     }
     app.manage(MenuState::default());
-    *app.state::<MenuState>().0.lock().unwrap() = Some(live);
+    *app.state::<MenuState>().live.lock().unwrap() = Some(live);
     // until the console says otherwise: 跟随系统 · 自动, nothing to go back to
     sync(app, 0);
     Ok(menu)
@@ -243,7 +247,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 pub fn sync(app: &AppHandle, code: u8) {
     let Some((theme, style, back, forward)) = decode_state(code) else { return; };
     let Some(state) = app.try_state::<MenuState>() else { return; };
-    let guard = state.0.lock().unwrap();
+    let guard = state.live.lock().unwrap();
     let Some(live) = guard.as_ref() else { return; };
     let (theme, style) = (format!("theme:{theme}"), format!("style:{style}"));
     for (id, item) in &live.checks { let _ = item.set_checked(*id == theme || *id == style); }
@@ -254,12 +258,21 @@ pub fn sync(app: &AppHandle, code: u8) {
 /// A 外观 / 风格 item toggles its own check when clicked; tick its group right away (the page confirms).
 fn select(app: &AppHandle, id: &str) {
     let Some(state) = app.try_state::<MenuState>() else { return; };
-    let guard = state.0.lock().unwrap();
+    let guard = state.live.lock().unwrap();
     let Some(live) = guard.as_ref() else { return; };
     let Some((group, _)) = id.split_once(':') else { return; };
     for (own, item) in &live.checks {
         if own.starts_with(group) && own.as_bytes().get(group.len()) == Some(&b':') { let _ = item.set_checked(*own == id); }
     }
+}
+
+/// The console reported in (`menu_state`, sent when its page starts): run the command chosen while it was not there.
+pub fn page_ready(app: &AppHandle, window: Option<&WebviewWindow>) {
+    let Some(state) = app.try_state::<MenuState>() else { return; };
+    let Some(window) = window else { return; };
+    let Some(command) = state.pending.lock().unwrap().take() else { return; };
+    if command.contains(':') { select(app, command); }
+    let _ = window.eval(page_script(command));
 }
 
 /// A click in the menu bar (bootstrap.rs `on_menu_event`).
@@ -273,10 +286,21 @@ pub fn on_event(app: &AppHandle, id: &str) {
     });
     match dispatch {
         Dispatch::Shell(action) => { let _ = perform(app, window.as_ref(), action); }
-        Dispatch::Page(command) => {
-            if command.contains(':') { select(app, command); }
-            if let Some(window) = console { let _ = window.eval(page_script(command)); }
-        }
+        Dispatch::Page(command) => match console {
+            Some(window) => {
+                // a hidden or minimised console comes forward: the command is for what the user is about to see
+                if !window.is_visible().unwrap_or(true) { let _ = window.show(); }
+                if window.is_minimized().unwrap_or(false) { let _ = window.unminimize(); }
+                if command.contains(':') { select(app, command); }
+                let _ = window.eval(page_script(command));
+            }
+            // no console (closed to the tray, or the startup page): open the window as the tray does; the command
+            // waits for the console's first menu_state. The checks move only when the page applies the choice.
+            None => {
+                if let Some(state) = app.try_state::<MenuState>() { *state.pending.lock().unwrap() = Some(command); }
+                crate::bootstrap::open_console(app);
+            }
+        },
         Dispatch::Quit => match console {
             Some(window) => { let _ = window.eval(page_script("quit")); }
             None => crate::bootstrap::quit(app),

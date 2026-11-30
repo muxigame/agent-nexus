@@ -175,21 +175,21 @@
 
 - 页面顶部只有一条 40px 的拖动区（同样能拖动窗口、双击按系统习惯在松开时缩放），左边留 78px 给系统的红黄绿按钮，紧挨着放显示/隐藏侧边栏、后退、前进；**没有**页面里的菜单栏和窗口按钮。原生全屏时系统藏起红黄绿按钮，拖动区也不再留这段空（`data-window-fullscreen="true"`）。
 - 菜单在系统菜单栏，命令与 Windows 的相同，排法按 Mac 习惯：
-  - **Agent Nexus**：关于 Agent Nexus（系统的关于面板：版本、项目主页）、检查更新、服务、隐藏 Agent Nexus ⌘H、隐藏其他 ⌥⌘H、全部显示、退出 Agent Nexus ⌘Q（控制台显示时由页面先确认，同 Windows 的退出）。
+  - **Agent Nexus**：关于 Agent Nexus（系统的关于面板：名称、版本，说明文字和项目主页放在 credits 里——AppKit 的关于面板不显示网址和 comments）、检查更新、服务、隐藏 Agent Nexus ⌘H、隐藏其他 ⌥⌘H、全部显示、退出 Agent Nexus ⌘Q（控制台显示时由页面先确认，同 Windows 的退出）。
   - **文件**：新对话 ⌘N、新终端、打开数据目录、关闭窗口 ⌘W。
   - **编辑**：撤销、重做、剪切、复制、粘贴、全选都是系统自带的项（AppKit 处理，⌘Z ⇧⌘Z ⌘X ⌘C ⌘V ⌘A 在任何输入框里原生可用），再加查找 ⌘F。
   - **视图**：显示/隐藏侧边栏 ⌃⌘S、后退 ⌘[、前进 ⌘]（不能后退 / 前进时变灰）、重新加载 ⌘R、放大 ⌘= / 缩小 ⌘- / 实际大小 ⌘0、外观 / 风格（勾选当前项）、全屏 ⌃⌘F。
   - **窗口**：最小化 ⌘M、缩放、前置全部窗口（系统再加窗口列表）。**帮助**：打开日志目录、复制诊断信息、项目主页（系统再加搜索框）。
 - 快捷键只由系统菜单处理，页面在 macOS 上不监听任何快捷键（不会重复执行一次）。
-- 菜单项怎么执行：窗口操作（打开数据 / 日志目录、项目主页、关闭窗口、全屏、退出）走外壳固定的动作；页面的命令（新对话、查找、外观……）由外壳在控制台里执行 `window.__ANX_RUN__("<命令 id>")`——页面自己的接口，只认 `MENUS` 里的 id；窗口显示启动页时这些命令不做事。页面反过来用 `menu_state` 动作告诉菜单当前的外观 / 风格（勾选）和能否后退 / 前进（一个 0–47 的数，`menuStateCode()`）。
+- 菜单项怎么执行：窗口操作（打开数据 / 日志目录、项目主页、关闭窗口、全屏、退出）走外壳固定的动作；页面的命令（新对话、查找、外观……）由外壳在控制台里执行 `window.__ANX_RUN__("<命令 id>")`——页面自己的接口，只认 `MENUS` 里的 id；控制台没在显示时（窗口关到托盘或还在启动页）先像托盘的“打开”一样打开窗口，命令等控制台第一次报告 `menu_state` 时再执行（⌘N 在没有窗口时也能用）；隐藏或最小化的控制台先回到前面再执行。外观 / 风格的勾选只在页面真的应用了才移动。页面反过来用 `menu_state` 动作告诉菜单当前的外观 / 风格（勾选）和能否后退 / 前进（一个 0–47 的数，`menuStateCode()`）。
 
 **Ubuntu：GTK 标题栏 + 主菜单**（`packaging/ubuntu/ubuntu_launcher.py`）
 
 - 窗口用 `Gtk.HeaderBar`（`set_titlebar`）：标题“Agent Nexus”；左边是显示/隐藏侧边栏（`sidebar-show-symbolic`）和连在一起的后退 / 前进（`go-previous-symbolic` / `go-next-symbolic`，可用与否跟随 WebView 的历史）；右边是主菜单按钮（`open-menu-symbolic`）；最小化 / 最大化 / 关闭由 GTK 按系统的按钮布局（`gtk-decoration-layout`，Ubuntu 默认在右，也可能在左）画。页面**不画**任何栏（`platform: "linux-gtk"`，`--winbar-h` 为 0），启动页也不画拖动条。
 - 主菜单（GNOME 的 primary menu，分组用分隔线，没有 文件 / 编辑 / 视图 / 帮助 菜单栏）：新对话、新终端 ｜ 打开数据目录 ｜ 外观 ▸、风格 ▸（单选） ｜ 一排按钮：缩小、当前缩放（如“100%”，点了回到实际大小）、放大、全屏 ｜ 检查更新、打开日志目录、复制诊断信息 ｜ 项目主页、键盘快捷键（`Gtk.ShortcutsWindow`）、关于 Agent Nexus（`Gtk.AboutDialog`） ｜ 退出 Agent Nexus（先确认）。编辑类命令（撤销、复制……）在 WebView 自己的右键菜单和快捷键里。
-- 快捷键是 GTK 的应用快捷键：Ctrl+N 新对话、Ctrl+F 查找、Ctrl+B 侧边栏、Alt+← / Alt+→ 后退 / 前进、Ctrl+R / F5 重新加载、Ctrl+= / Ctrl+- / Ctrl+0 缩放、F11 全屏、Ctrl+W 关闭窗口、Ctrl+Q 退出、Ctrl+? 键盘快捷键。按键**先给页面**：输入框、文本框、终端（tmux 的 Ctrl+B、shell 的 Ctrl+R）用掉的键不会再触发菜单命令，只有页面没用的键才交给这些快捷键；F11 始终是全屏。
-- 标题栏的深浅跟随应用的外观：选“深色”时 GTK 用深色变体，“浅色”时用浅色，“跟随系统”时看 GNOME 的深色偏好（`org.gnome.desktop.interface color-scheme`）；系统主题本身就是深色主题（如 Yaru-dark）时 GTK 不会把它变浅。
-- 页面命令同样经 `window.__ANX_RUN__(id)` 执行（`run_javascript`），缩放、全屏、后退 / 前进、目录、关于、退出由启动器自己做；页面用 `menu_state` 告诉标题栏当前的外观 / 风格。
+- 快捷键是 GTK 的应用快捷键：Ctrl+N 新对话、Ctrl+F 查找、Ctrl+B 侧边栏、Alt+← / Alt+→ 后退 / 前进、Ctrl+R / F5 重新加载、Ctrl+= / Ctrl+- / Ctrl+0 缩放、F11 全屏、Ctrl+W 关闭窗口、Ctrl+Q 退出、Ctrl+? 键盘快捷键。按键**先给页面**：输入框、文本框、终端（tmux 的 Ctrl+B、shell 的 Ctrl+R）用掉的键不会再触发菜单命令，只有页面没用的键才交给这些快捷键；F11 始终是全屏。Alt+← / Alt+→ 例外：WebKitGTK 自己留下方向键、从不交回窗口，所以这两个键由页面处理（焦点不在文本框和终端里时 `history.back()` / `forward()`，并 `preventDefault`，GTK 的快捷键不会再执行一次）。
+- 标题栏的深浅跟随应用的外观：选“深色”时 GTK 用深色变体，“浅色”时用浅色，“跟随系统”时看 GNOME 的深色偏好（`org.gnome.desktop.interface color-scheme`，并监听它的变化，运行中切换系统深浅标题栏和页面一起变）；窗口创建前就先设好，启动页第一帧就是对的深浅；系统主题本身就是深色主题（如 Yaru-dark）时 GTK 不会把它变浅。
+- 页面命令同样经 `window.__ANX_RUN__(id)` 执行（`run_javascript`），缩放、全屏、后退 / 前进、目录、关于、退出由启动器自己做；缩放记在 `$XDG_CONFIG_HOME/agent-nexus/desktop.json`（不在数据目录里：系统安装时数据目录属于服务用户），下次启动沿用，页面不再用 `anx-zoom`（GTK 下挂载时把旧值删掉）；页面用 `menu_state` 告诉标题栏当前的外观 / 风格。
 
 **共同的部分**
 
@@ -197,7 +197,7 @@
 - **窗口操作**：页面调用 `__ANX_DESKTOP__.call(action, value)`，Tauri 外壳认的动作只有 `state minimize toggle_maximize close start_dragging toggle_fullscreen zoom open_data_dir open_log_dir open_homepage quit menu_state`，Ubuntu 启动器只认 `menu_state`；Tauri 外壳把窗口状态推回来：`window.__ANX_WINDOW__` 和 `anx:window` 事件（`{maximized, fullscreen, focused}`），最大化按钮据此换成“向下还原”。谁能调用见 design.md §9.9。
 - **启动页**（`desktop/dist/index.html`）也在这个窗口里显示：Windows 上有一条透明的拖动条和三个窗口按钮，macOS 上只有拖动条，Ubuntu 上什么都没有（标题栏是原生的）。
 - **兜底条**（只在 Tauri 窗口）：窗口只跟随启动页和当前控制台（别的链接交给默认浏览器）；控制台的来源上却没有窗口栏的页面（核心返回的错误而不是控制台）加载 2.5 秒后仍没有 `.winbar` / `#winbar` 时，外壳的脚本在顶部放一条 32px 的灰条：可拖动、双击最大化，有“重新加载”“最小化”“关闭”；页面自己的栏出现后它就移除。核心不在时控制台加载失败，窗口回到启动页显示“正在重新连接…”，核心一应答就回到控制台（design.md §9.9）。
-- 测试：`tests/test_winbar_ui.cjs`（菜单项与快捷键、终端里不抢键、F10、文本框里 Alt+← 不后退、缩放档位、诊断信息不含密钥和路径、`appearance.js` 只认外壳的对象、`chromeMode()` 与 `menu_state` 的编码、**macOS 菜单栏（app_menu.rs）和 Ubuntu 主菜单（GTK_MENU / GTK_KEYS）与 `MENUS` 的 id、文字、快捷键一致**、样式只在桌面应用里占位）、`tests/test_window_bar.py`（能力文件、Ubuntu 标题栏与它的一条消息；Playwright 在浏览器里模拟外壳：Windows 的拖动、双击最大化、标题按钮、快捷键、键盘操作菜单、终端和文本框不被抢键；macOS 只有拖动区、不接任何快捷键、`__ANX_RUN__` 与 `menu_state`；GTK 下页面什么都不画）、`tests/test_ubuntu_lifecycle.py`（标题栏的组成、主菜单分组、快捷键、命令去向、`menu_state`）。Playwright 不在 dev 依赖里，普通的 `uv run pytest` 会**跳过**浏览器那一项；要跑它：`xvfb-run -a uv run --with playwright pytest tests/test_window_bar.py`（没有 Playwright 自己下载的浏览器时用 `ANX_PW_CHROMIUM` 指定 Chromium）。
+- 测试：`tests/test_winbar_ui.cjs`（菜单项与快捷键、终端里不抢键、F10、文本框里 Alt+← 不后退、缩放档位、诊断信息不含密钥和路径、`appearance.js` 只认外壳的对象、`chromeMode()` 与 `menu_state` 的编码、**macOS 菜单栏（app_menu.rs）和 Ubuntu 主菜单（GTK_MENU / GTK_KEYS）与 `MENUS` 的 id、文字、快捷键一致**、样式只在桌面应用里占位）、`tests/test_window_bar.py`（能力文件、Ubuntu 标题栏与它的一条消息；Playwright 在浏览器里模拟外壳：Windows 的拖动、双击最大化、标题按钮、快捷键、键盘操作菜单、终端和文本框不被抢键；macOS 只有拖动区、不接任何快捷键、`__ANX_RUN__` 与 `menu_state`；GTK 下页面什么都不画）、`tests/test_ubuntu_lifecycle.py`（标题栏的组成、主菜单分组、快捷键、命令去向、`menu_state`、缩放记住、深浅跟随系统、外观 / 风格只认菜单里的值）。`tests/test_window_bar.py::test_ubuntu_keys_in_the_real_window` 在有显示（`xvfb-run`）且系统 Python 有 GTK 3 + WebKitGTK 4.1 时启动真实的 GTK 窗口（`tests/gtk_keys_harness.py`），用合成的按键事件走启动器的 `key_press`：文本框里 Ctrl+B 到侧栏开关、终端留住 Ctrl+B、文本框里 Alt+← 不后退、焦点在页面上时 Alt+← / Alt+→ 后退 / 前进且快捷键不重复执行；没有这些条件时跳过。Playwright 不在 dev 依赖里，普通的 `uv run pytest` 会**跳过**浏览器那一项；要跑它：`xvfb-run -a uv run --with playwright pytest tests/test_window_bar.py`（没有 Playwright 自己下载的浏览器时用 `ANX_PW_CHROMIUM` 指定 Chromium）。
 
 ## 2. 认证相关页面
 

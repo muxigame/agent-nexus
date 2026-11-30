@@ -7,7 +7,8 @@
 //     the window keeps its traffic lights over the page, which draws only a slim drag strip with 侧边栏 / 后退 / 前进
 //     right of them, and takes no accelerators (the native menu has them).
 //   linux-gtk (the Ubuntu launcher): a real GTK header bar with a primary menu (packaging/ubuntu/ubuntu_launcher.py);
-//     the page draws nothing and takes no accelerators.
+//     the page draws nothing and takes only Alt+← / Alt+→ (WebKitGTK keeps arrow keys it gets for itself and never
+//     hands them back to GTK's accelerators; text fields and the terminal keep them).
 // Where the menus are native the shell runs page commands through window.__ANX_RUN__(id) and the page reports what
 // the native menu shows (外观 / 风格 checks, 后退 / 前进 enabled) with the "menu_state" action.
 //
@@ -208,6 +209,10 @@ export function isMenubarKey(event, { mac = false } = {}) {
   if (event.altKey || event.metaKey || event.shiftKey) return false;
   return mac ? event.key === "F2" && Boolean(event.ctrlKey) : event.key === "F10" && !event.ctrlKey;
 }
+
+/** The keys the page itself handles under the GTK header bar: WebKitGTK uses Alt+arrow for itself and never hands
+ *  it back to the window, so the launcher's accelerators cannot see it (docs/design.md §9.9). */
+export const NATIVE_PAGE_KEYS = ["back", "forward"];
 
 /** Zoom steps (Chromium's); ``direction`` 1 / -1 / 0 (reset). */
 export const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
@@ -613,6 +618,18 @@ export function mountWindowBar(shell, { bridge = desktopBridge(), win = globalTh
     }));
   }
 
+  // GTK: back / forward from the keyboard (NATIVE_PAGE_KEYS). Bubble phase, so the terminal or an editor that took
+  // the key (preventDefault) keeps it; handled keys are prevented, so WebKit does not hand them to GTK as well.
+  const onNativeKey = (event) => {
+    if (event.defaultPrevented || event.isComposing) return;
+    const command = commandForKey(event);
+    if (NATIVE_PAGE_KEYS.includes(command)) { event.preventDefault(); run(command); }
+  };
+  if (mode === "native") {
+    win.addEventListener("keydown", onNativeKey);
+    try { localStorage.removeItem("anx-zoom"); } catch { /* the launcher keeps the zoom (ubuntu_launcher.py) */ }
+  }
+
   // ---- commands
   const editTarget = () => {
     const target = restoreFocus?.isConnected ? restoreFocus : doc.activeElement;
@@ -783,6 +800,7 @@ export function mountWindowBar(shell, { bridge = desktopBridge(), win = globalTh
       closeMenus(false);
       win.removeEventListener("keydown", onKey, true);
       win.removeEventListener("keyup", onKeyUp, true);
+      win.removeEventListener("keydown", onNativeKey);
       win.removeEventListener("blur", onBlur);
       win.removeEventListener("resize", onResize);
       win.removeEventListener("anx:window", onWindow);

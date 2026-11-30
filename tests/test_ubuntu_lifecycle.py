@@ -374,6 +374,25 @@ def build_desktop(monkeypatch, tmp_path):
         def set_menu(self, menu):
             self.menu = menu
 
+    gtk_settings = Widget()
+
+    class Interface:
+        """org.gnome.desktop.interface: color-scheme, and who listens to it."""
+        def __init__(self):
+            self.scheme, self.handlers = "default", {}
+
+        def get_string(self, key):
+            assert key == "color-scheme"
+            return self.scheme
+
+        def connect(self, signal, callback):
+            self.handlers[signal] = callback
+
+        def change(self, scheme):
+            self.scheme = scheme
+            self.handlers["changed::color-scheme"](self, "color-scheme")
+
+    interface = Interface()
     gi = types.ModuleType("gi")
     gi.require_version = lambda *_: None
     repository = types.ModuleType("gi.repository")
@@ -381,7 +400,7 @@ def build_desktop(monkeypatch, tmp_path):
                                           Menu=Menu, MenuItem=MenuItem, HeaderBar=Widget, Button=Widget, Box=Widget,
                                           MenuButton=Widget, Image=Widget, Orientation=types.SimpleNamespace(HORIZONTAL=0),
                                           IconSize=types.SimpleNamespace(BUTTON=1),
-                                          Settings=types.SimpleNamespace(get_default=lambda: Widget()))
+                                          Settings=types.SimpleNamespace(get_default=lambda: gtk_settings))
     repository.Gdk = types.SimpleNamespace(WindowState=types.SimpleNamespace(ICONIFIED=1, MAXIMIZED=2, FULLSCREEN=4, FOCUSED=8),
                                           KEY_F11=0xffc8)
     repository.Gio = types.SimpleNamespace(ApplicationFlags=types.SimpleNamespace(FLAGS_NONE=0), SimpleAction=SimpleAction,
@@ -409,6 +428,8 @@ def build_desktop(monkeypatch, tmp_path):
     (tmp_path / "startup.html").write_text("<html>startup</html>", encoding="utf-8")
     monkeypatch.setattr(module, "base_url", lambda: "http://127.0.0.1:8399")
     monkeypatch.setattr(module, "prepare", lambda: None)
+    monkeypatch.setattr(module, "prefs_path", lambda: tmp_path / "config" / "desktop.json")
+    monkeypatch.setattr(module, "interface_settings", lambda: interface)
     calls = []
 
     def api(path, method="GET"):
@@ -424,7 +445,8 @@ def build_desktop(monkeypatch, tmp_path):
     app = module.create_desktop_application()
     return types.SimpleNamespace(app=app, module=module, workers=workers, queue=queue, drain=drain,
                                  timers=timers, views=views, contexts=contexts, indicators=indicators,
-                                 default_context=default_context, calls=calls, webview=WebView)
+                                 default_context=default_context, calls=calls, webview=WebView,
+                                 gtk_settings=gtk_settings, interface=interface)
 
 
 def finish_start(desktop):
@@ -524,6 +546,39 @@ class UbuntuLifecycleTests(unittest.TestCase):
         assert app.actions["style"].get_state().get_string() == "adwaita"
         app.page_message(None, message({"token": "forged", "action": "menu_state", "value": 2}))
         assert app.theme == "light"
+
+    def test_zoom_is_remembered_and_the_header_bar_follows_the_dark_setting(self):
+        desktop = self.desktop
+        app, module = desktop.app, desktop.module
+        dark = lambda: desktop.gtk_settings.props["property"] == ("gtk-application-prefer-dark-theme", True)  # noqa: E731
+        app.do_activate()
+        # before the first frame: the system's style (跟随系统), and it is followed while the app runs
+        assert "property" in desktop.gtk_settings.props and not dark()
+        desktop.interface.change("prefer-dark")
+        assert dark()
+        app.activate_action("theme", sys.modules["gi.repository"].GLib.Variant("s", "light"))
+        assert not dark() and app.theme == "light"
+        desktop.interface.change("prefer-dark")
+        assert not dark(), "浅色 is the app's choice, not the system's"
+        # a value the menu never offers (the actions are on the session bus) changes nothing
+        for name, bad in (("theme", "evil"), ("style", "x\"); alert(1)//"), ("theme", "")):
+            scripts = len(app.view.scripts)
+            app.activate_action(name, sys.modules["gi.repository"].GLib.Variant("s", bad))
+            assert (app.theme, app.style) == ("light", "auto") and len(app.view.scripts) == scripts
+            assert app.actions[name].get_state().get_string() == ("light" if name == "theme" else "auto")
+        assert module.appearance_value("style", "adwaita") == "adwaita" and module.appearance_value("theme", "adwaita") is None
+        # the zoom outlives the launcher (the page no longer keeps it under the header bar)
+        finish_start(desktop)
+        app.activate_action("zoom-in")
+        app.activate_action("zoom-in")
+        assert app.view.zoom == 1.25
+        assert json.loads(module.prefs_path().read_text(encoding="utf-8")) == {"zoom": 1.25}
+        assert module.load_zoom() == 1.25 and module.create_desktop_application().zoom == 1.25
+        for stored in ('{"zoom": 3}', '{"zoom": true}', "[]", "nonsense"):
+            module.prefs_path().write_text(stored, encoding="utf-8")
+            assert module.load_zoom() == 1, stored
+        module.save_zoom(0.9)
+        assert module.load_zoom() == 0.9
 
     def test_close_and_reopen_releases_view_without_restarting_manager(self):
         desktop, monkeypatch = self.desktop, self.monkeypatch

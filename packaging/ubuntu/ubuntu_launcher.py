@@ -872,6 +872,56 @@ def next_zoom(current, direction):
     return next((step for step in reversed(ZOOM_STEPS) if step < current - 0.001), ZOOM_STEPS[0])
 
 
+def prefs_path():
+    """The launcher's own small settings (the window zoom): $XDG_CONFIG_HOME/agent-nexus/desktop.json. Not under the
+    data directory, which in system mode belongs to the service user."""
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "agent-nexus" / "desktop.json"
+
+
+def load_zoom(path=None):
+    """The remembered zoom (one of ZOOM_STEPS), else 1."""
+    try:
+        value = json.loads((path or prefs_path()).read_text(encoding="utf-8")).get("zoom")
+    except (OSError, ValueError, AttributeError):
+        return 1
+    return value if not isinstance(value, bool) and value in ZOOM_STEPS else 1
+
+
+def save_zoom(value, path=None):
+    path = path or prefs_path()
+    try:
+        prefs = json.loads(path.read_text(encoding="utf-8"))
+        prefs = prefs if isinstance(prefs, dict) else {}
+    except (OSError, ValueError):
+        prefs = {}
+    prefs["zoom"] = value
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(prefs), encoding="utf-8")
+        temporary.replace(path)
+    except OSError as exc:
+        LOG.warning("Could not remember the zoom: %s", type(exc).__name__)
+
+
+def appearance_value(name, value):
+    """A 外观 / 风格 choice from the action's parameter (the session bus can send any string): the value, or None."""
+    return value if value in {"theme": dict(THEMES), "style": dict(STYLES)}.get(name, {}) else None
+
+
+def interface_settings():
+    """GNOME's org.gnome.desktop.interface (color-scheme), where the desktop has it; else None."""
+    try:
+        from gi.repository import Gio
+        source = Gio.SettingsSchemaSource.get_default()
+        schema = source.lookup("org.gnome.desktop.interface", True) if source is not None else None
+        if schema is None or not schema.has_key("color-scheme"):
+            return None
+        return Gio.Settings.new("org.gnome.desktop.interface")
+    except Exception:
+        return None
+
+
 def shortcuts_ui():
     """键盘快捷键 (Gtk.ShortcutsWindow) as GtkBuilder XML, from GTK_MENU and GTK_KEYS."""
     from xml.sax.saxutils import quoteattr
@@ -893,15 +943,11 @@ def shortcuts_ui():
             '<property name="section-name">main</property>%s</object></child></object></interface>' % body)
 
 
-def system_prefers_dark():
+def system_prefers_dark(settings=None):
     """GNOME's dark style preference (org.gnome.desktop.interface color-scheme), where the desktop has one."""
+    settings = settings if settings is not None else interface_settings()
     try:
-        from gi.repository import Gio
-        source = Gio.SettingsSchemaSource.get_default()
-        schema = source.lookup("org.gnome.desktop.interface", True) if source is not None else None
-        if schema is None or not schema.has_key("color-scheme"):
-            return False
-        return Gio.Settings.new("org.gnome.desktop.interface").get_string("color-scheme") == "prefer-dark"
+        return settings is not None and settings.get_string("color-scheme") == "prefer-dark"
     except Exception:
         return False
 
@@ -978,7 +1024,8 @@ def create_desktop_application():
             self.fullscreen = False
             self.theme = "system"
             self.style = "auto"
-            self.zoom = 1
+            self.zoom = load_zoom()
+            self.interface = None  # org.gnome.desktop.interface, kept alive for its changed signal
             self.header = None
             self.menu_model = None
             self.zoom_section = None
@@ -996,6 +1043,10 @@ def create_desktop_application():
                 self.indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.ACTIVE)
                 self.update_menu()
                 self.install_actions()
+                # 跟随系统: the header bar (and WebKit's prefers-color-scheme) follow GNOME's style while the app runs
+                self.interface = interface_settings()
+                if self.interface is not None:
+                    self.interface.connect("changed::color-scheme", lambda *_: self.apply_dark())
             self.open_window()
             self.start_bootstrap()
 
@@ -1006,6 +1057,7 @@ def create_desktop_application():
                 self.window.present()
                 return
             restore_maximized = self.maximized
+            self.apply_dark()  # before the first frame: the startup page's prefers-color-scheme follows it too
             self.window = Gtk.ApplicationWindow(application=self, title="Agent Nexus")
             self.window.set_default_size(*self.window_size)
             self.window.connect("delete-event", self.close_window)
@@ -1162,12 +1214,17 @@ def create_desktop_application():
         def appearance_chosen(self, action, value):
             """外观 / 风格 from the menu: the page applies it (and reports back, menu_state)."""
             name = action.get_name()
+            choice = appearance_value(name, value.get_string())
+            if choice is None:
+                return
             action.set_state(value)
-            setattr(self, name, value.get_string())
+            setattr(self, name, choice)
             self.apply_dark()
-            self.run_in_page("%s:%s" % (name, value.get_string()))
+            self.run_in_page("%s:%s" % (name, choice))
 
         def set_zoom(self, value):
+            if value != self.zoom:
+                save_zoom(value)
             self.zoom = value
             if self.view is not None:
                 self.view.set_zoom_level(value)
@@ -1232,7 +1289,7 @@ def create_desktop_application():
 
         def apply_dark(self):
             """The header bar follows the app's 外观 (深色 / 浅色), or the system's dark preference when 跟随系统."""
-            dark = self.theme == "dark" or (self.theme == "system" and system_prefers_dark())
+            dark = self.theme == "dark" or (self.theme == "system" and system_prefers_dark(self.interface))
             try:
                 Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", dark)
             except Exception as exc:

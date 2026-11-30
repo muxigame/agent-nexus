@@ -223,6 +223,14 @@ test("the Ubuntu header bar holds the same commands, labels and accelerators (ub
   assert.deepEqual(menu.map((r) => r.id), ["new-chat", "new-terminal", "open-data-dir", "theme", "style", "zoom-out", "zoom-reset",
     "zoom-in", "fullscreen", "check-update", "open-log-dir", "copy-diagnostics", "homepage", "shortcuts", "about", "quit"]);
   assert.ok(!/"文件"|"编辑"/.test(block("GTK_MENU")));
+  // WebKitGTK never hands Alt+arrow back to GTK: the page handles back / forward itself under the header bar, and only
+  // keys a text field keeps (notInText) are left to it, so the launcher's accelerator never runs as well
+  const { NATIVE_PAGE_KEYS } = await load();
+  assert.deepEqual(NATIVE_PAGE_KEYS, ["back", "forward"]);
+  for (const id of NATIVE_PAGE_KEYS) assert.ok(menuItems().find((i) => i.id === id).notInText, id);
+  const winbar = fs.readFileSync(path.join(STATIC, "ui/winbar.js"), "utf8");
+  assert.match(winbar, /if \(mode === "native"\) \{\n\s+win\.addEventListener\("keydown", onNativeKey\);/);
+  assert.match(winbar, /if \(event\.defaultPrevented \|\| event\.isComposing\) return;\n\s+const command = commandForKey\(event\);\n\s+if \(NATIVE_PAGE_KEYS\.includes\(command\)\) \{ event\.preventDefault\(\); run\(command\); \}/);
   // the zoom steps are the page's
   const { ZOOM_STEPS } = await load();
   assert.deepEqual(launcher.match(/ZOOM_STEPS = \(([^)]*)\)/)[1].split(",").map(Number), ZOOM_STEPS);

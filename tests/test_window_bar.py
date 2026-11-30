@@ -86,6 +86,64 @@ def test_ubuntu_keys_go_to_the_page_first():
     assert body.rstrip().endswith("return True  # never the default handler: it would hand the same key to the page again")
 
 
+def _gtk_python():
+    """A Python with gi, GTK 3 and WebKitGTK 4.1 (the system's: the project's virtualenv has no gi), or None."""
+    import shutil
+    import subprocess
+    probe = "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('WebKit2', '4.1'); from gi.repository import Gtk, WebKit2"
+    for candidate in (os.environ.get("ANX_GTK_PYTHON"), "/usr/bin/python3", "/usr/bin/python3.12", "/usr/bin/python3.11"):
+        if candidate and shutil.which(candidate) and subprocess.run([candidate, "-c", probe], capture_output=True, timeout=60).returncode == 0:
+            return candidate
+    return None
+
+
+def test_ubuntu_keys_in_the_real_window(tmp_path):
+    """The real GTK window under a display (xvfb-run): synthetic key events through the launcher's key_press.
+    Ctrl+B in a text field reaches the accelerator, a terminal keeps it; Alt+← / Alt+→ go back / forward from the page
+    (WebKitGTK never hands Alt+arrow back to GTK) but not in a text field (tests/gtk_keys_harness.py)."""
+    import subprocess
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        pytest.skip("no display (run under xvfb-run)")
+    python = _gtk_python()
+    if python is None:
+        pytest.skip("no Python with GTK 3 and WebKitGTK 4.1")
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen()
+    port = sock.getsockname()[1]
+    (tmp_path / "agent-nexus.json").write_text(json.dumps({"manager": {"host": "127.0.0.1", "port": port}, "builtins": False,
+                                                           "scan": [], "cloud": {"enabled": False}}), encoding="utf-8")
+
+    async def run():
+        import uvicorn
+        server = uvicorn.Server(uvicorn.Config(build_app(Supervisor(tmp_path)), log_level="error", lifespan="on"))
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+        while not server.started:
+            await asyncio.sleep(0.05)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                python, str(REPO / "tests" / "gtk_keys_harness.py"), f"http://127.0.0.1:{port}", str(tmp_path / "gtk"),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            output, _ = await asyncio.wait_for(process.communicate(), timeout=120)
+            return output.decode("utf-8", "replace")
+        finally:
+            server.should_exit = True
+            await task
+
+    output = asyncio.run(run())
+    lines = [line for line in output.splitlines() if line.startswith("RESULT ")]
+    assert lines, output[-3000:]
+    result = json.loads(lines[-1][len("RESULT "):])
+    assert result["sidebar_after_ctrl_b_in_text_field"] != result["sidebar_before"], result
+    assert result["after_ctrl_b_in_terminal"] == result["sidebar_after_ctrl_b_in_text_field"] + " b", result
+    assert result["hash_after_alt_left_in_text_field"] == "#/plugins", result
+    assert result["focus_for_alt_left"] == "BODY", result
+    assert result["hash_after_alt_left_in_body"] == "#/settings", result
+    assert result["hash_after_alt_right_in_body"] == "#/plugins", result
+    # the page went back itself: the accelerators did not run as well (no double handling)
+    assert result["commands"] == ["toggle-sidebar"], result
+
+
 def test_ubuntu_bridge_messages_are_checked(launcher):
     token = launcher.BRIDGE_TOKEN
     msg = lambda body: json.dumps({"token": token, **body})  # noqa: E731

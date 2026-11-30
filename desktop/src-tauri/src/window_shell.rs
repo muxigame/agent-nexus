@@ -230,7 +230,8 @@ pub fn window_shell(app: AppHandle, webview: Webview, action: String, value: Opt
     let action = Action::parse(&action, value)?;
     let window = app.get_webview_window(LABEL).ok_or("no console window")?;
     perform(&app, Some(&window), action)?;
-    if action == Action::Quit { return Ok(Value::Null); }
+    // quit and menu_state are fire-and-forget (menu_state comes only from macOS / GTK, which ignore the answer)
+    if matches!(action, Action::Quit | Action::MenuState(_)) { return Ok(Value::Null); }
     Ok(state_of(&window))
 }
 
@@ -243,7 +244,11 @@ pub fn perform(app: &AppHandle, window: Option<&WebviewWindow>, action: Action) 
         (Action::OpenLogDir, _) => return open_dir(crate::bootstrap::data_root(app).map(|root| log_dir(&root))),
         (Action::OpenHomepage, _) => return open_external(HOMEPAGE).map_err(|error| error.to_string()),
         (Action::Quit, _) => { crate::bootstrap::quit(app); return Ok(()); }
-        (Action::MenuState(code), _) => { crate::app_menu::sync(app, code); return Ok(()); }
+        (Action::MenuState(code), _) => {
+            crate::app_menu::sync(app, code);
+            crate::app_menu::page_ready(app, window);
+            return Ok(());
+        }
         (_, None) => return Ok(()),
         (Action::State, Some(_)) => {}
         (Action::Minimize, Some(window)) => result(window.minimize())?,

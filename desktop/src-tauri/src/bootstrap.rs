@@ -1305,6 +1305,9 @@ fn ready(app: &AppHandle, target: &Url, info: Value) {
     });
 }
 
+/// Open (or bring forward) the console window, as the tray's 打开 does (the macOS menu bar, app_menu.rs).
+pub fn open_console(app: &AppHandle) { launch(app, &[], false); }
+
 /// One argv, from this process (`primary`) or forwarded by the single-instance
 /// plugin from a second `agent-nexus.exe` (section 9.2).
 fn launch(app: &AppHandle, args: &[String], primary: bool) {
