@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import pwd
 import shutil
 import subprocess
 import sys
@@ -154,6 +153,8 @@ def test_the_terminal_chips_version_of_an_npm_cli_off_the_path(tmp_path, monkeyp
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() != 0, reason="switching users needs a root core")
 def test_the_version_probe_runs_as_the_account_not_root():
     try:
+        import pwd  # POSIX only: Windows has no pwd module (the test is skipped there)
+
         nobody = pwd.getpwnam("nobody")
     except KeyError:
         pytest.skip("no nobody user")
