@@ -305,7 +305,8 @@ fn create_window(app: AppHandle, generation: u64) {
         // resize border and the shadow (and Windows 11's rounded corners) of an undecorated window with a shadow.
         #[cfg(not(target_os = "macos"))]
         { builder = builder.decorations(false).shadow(true); }
-        // macOS keeps its traffic lights over the page (the bar leaves room for them) and loses only the title.
+        // macOS keeps its traffic lights over the page (its slim drag strip leaves room for them) and loses only the
+        // title; the menus are in the system menu bar (app_menu.rs).
         #[cfg(target_os = "macos")]
         {
             builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true)
