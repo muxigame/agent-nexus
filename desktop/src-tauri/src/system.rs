@@ -251,6 +251,51 @@ fn set_protected(on: bool) {
     { let _ = on; }
 }
 
+/// `HKLM\Software\AgentNexus` value listing the untrusted entries of `<system root>\<name>` (REG_MULTI_SZ):
+/// next to the mark, where only administrators can write -- a list file in the folder itself could be
+/// one a standard user opened before the lock-down and rewrites through that handle.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn untrusted_value(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let parent = dir.parent()?.display().to_string().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let system = system_root().display().to_string().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    (parent == system && (name == "runtime" || name == "tools")).then(|| format!("Untrusted_{name}"))
+}
+
+/// The untrusted entries of a system-root `runtime` / `tools` folder ([`untrusted_value`]); None for any
+/// other folder (and off Windows): bootstrap.rs then reads its `.untrusted` file.
+pub(crate) fn machine_untrusted(dir: &Path) -> Option<Vec<String>> {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+        let value = untrusted_value(dir)?;
+        Some(RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(PROTECTED_KEY)
+            .and_then(|key| key.get_value::<Vec<String>, _>(&value)).unwrap_or_default())
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = dir; None }
+}
+
+/// Replace that list (the value removed when `names` is empty); None as in [`machine_untrusted`].
+pub(crate) fn set_machine_untrusted(dir: &Path, names: &[String]) -> Option<std::io::Result<()>> {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+        let value = untrusted_value(dir)?;
+        let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+        Some(if names.is_empty() {
+            match machine.open_subkey_with_flags(PROTECTED_KEY, winreg::enums::KEY_SET_VALUE).and_then(|key| key.delete_value(&value)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            machine.create_subkey(PROTECTED_KEY).and_then(|(key, _)| key.set_value(&value, &names.to_vec()))
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = (dir, names); None }
+}
+
 /// A new, empty folder `<root>/<name>.untrusted-<pid>[-n]` to move untrusted entries into (created
 /// here, never one that already exists: a standard user could have prepared that path).
 fn new_aside(root: &Path, name: &str) -> Result<PathBuf, String> {
@@ -345,60 +390,105 @@ fn stop_session_helpers(root: &Path) {
     { let _ = root; }
 }
 
+/// The pointers `runtime/current` and `runtime/previous`: what they say is used (anx on PATH, the next
+/// `previous`), so one still held open by someone else -- who may rewrite it through that handle after
+/// the lock-down, which does not revoke open handles -- fails the takeover (listed all the same).
+const POINTERS: [&str; 2] = ["current", "previous"];
+
+/// The children of `dir`, sorted (none when it cannot be read).
+fn children(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The first takeover of `<root>/<name>` (`fresh`) or, later, the retry of its listed entries, with
+/// `free` moving an entry away. Never fails because something is in use: every untrusted entry that
+/// stays is listed (`untrusted_entries`) before this returns. Err `(why, listed)`: the takeover is not
+/// done (the mark must not be set); `listed` false when something untrusted may be left unlisted --
+/// nothing in the folder may then be used (the runtime is not prepared from it).
+fn take_over(root: &Path, name: &str, fresh: bool, free: &dyn Fn(&Path, &Path) -> bool) -> Result<(), (String, bool)> {
+    use crate::bootstrap::{untrusted_entries, write_untrusted};
+    let dir = root.join(name);
+    sweep_asides(root, name);
+    let mut problem = None;
+    if fresh {
+        let mut stuck = Vec::new();
+        if fs::symlink_metadata(&dir).is_ok() {
+            // The folder at once (into a name made for it: a rename never replaces), else child by child.
+            let whole = new_aside(root, name).ok().filter(|whole| fs::remove_dir(whole).is_ok());
+            if whole.as_ref().is_some_and(|whole| free(&dir, whole)) {
+                let _ = fs::remove_dir_all(whole.unwrap());
+            } else {
+                stuck = match new_aside(root, name) {
+                    Ok(aside) => { let stuck = move_children(&dir, None, &aside, free); let _ = fs::remove_dir_all(&aside); stuck }
+                    // No folder to move them into (a user may have squatted every name): all of them stay, listed.
+                    Err(error) => { say(&format!("{error}：{} 里的内容全部标为不可信", dir.display())); children(&dir) }
+                };
+            }
+        }
+        // Replaces a list of an earlier, unfinished takeover (removed when nothing is stuck).
+        let what = describe_stuck(&dir, &stuck);
+        if let Err(e) = write_untrusted(&dir, &stuck) {
+            if !stuck.is_empty() {
+                return Err((format!("无法记录 {} 里正在使用的 {what}（请关闭正在使用它们的程序后重试）：{e}", dir.display()), false));
+            }
+        }
+        let pointers: Vec<&str> = stuck.iter().map(String::as_str).filter(|n| POINTERS.contains(n)).collect();
+        if !pointers.is_empty() {
+            problem = Some(format!("{} 里的 {} 正被占用，无法收回（请关闭正在使用它的程序后重新安装）；正在使用的：{what}",
+                                   dir.display(), pointers.join("、")));
+        } else if !stuck.is_empty() {
+            say(&format!("{} 里这些正在使用，无法移走：{what}。已收回其权限并标为不可信，不会再使用，空闲后清理", dir.display()));
+        }
+    } else {
+        // Untrusted entries of the first takeover that were still in use then.
+        let listed = untrusted_entries(&dir);
+        if !listed.is_empty() {
+            match new_aside(root, name) {
+                Ok(aside) => {
+                    let stuck = move_children(&dir, Some(&listed), &aside, free);
+                    let _ = fs::remove_dir_all(&aside);
+                    if stuck != listed {
+                        if let Err(e) = write_untrusted(&dir, &stuck) { say(&format!("{} 的不可信列表：{e}", dir.display())); }
+                    }
+                    if !stuck.is_empty() { say(&format!("{} 里不可信的旧内容仍在使用：{}", dir.display(), describe_stuck(&dir, &stuck))); }
+                }
+                // The list stays as it is: they are still never used, the next setup tries again.
+                Err(error) => say(&format!("{error}：{} 里不可信的旧内容留到下次清理", dir.display())),
+            }
+        }
+    }
+    if let Err(e) = fs::create_dir_all(&dir) { return Err((format!("无法创建 {}：{e}", dir.display()), true)); }
+    problem.map_or(Ok(()), |why| Err((why, true)))
+}
+
 /// Before anything is extracted into them: `runtime` and `tools` (prepended to PATH as a fallback) exist,
 /// owned by Administrators, readable but not writable by standard users. The first time (a fresh install,
 /// an upgrade from a version without this, or the data root re-created after an uninstall) whatever is
 /// already in them is untrusted -- a standard user could have written it. The whole tree is taken over
 /// first (owner Administrators, no user-writable ACE left anywhere in it), then moved away: the folder
-/// at once, or else child by child. A child something still holds (the old runtime a user's `anx exec`
-/// or plugin runs from) stays and is listed in `<dir>/.untrusted`, which the runtime never reuses
-/// (bootstrap.rs `install_runtime` / `prune_runtimes`, which removes it once free; later setups retry
-/// too). The install goes on: what is in use is named in the log. Err only when that list cannot be
-/// written (the mark is then not set, the next setup tries again).
-fn secure_runtime_dirs(root: &Path) -> Result<(), String> {
-    use crate::bootstrap::{untrusted_entries, write_untrusted};
+/// at once, or else child by child ([`take_over`]). A child something still holds (the old runtime a
+/// user's `anx exec` or plugin runs from) stays and is listed as untrusted -- in HKLM next to the mark
+/// (bootstrap.rs `untrusted_entries`), where a handle a user opened before the lock-down cannot reach --
+/// and the runtime never reuses it (`install_runtime` / `prune_runtimes`, which removes it once free;
+/// later setups retry too). The install goes on: what is in use is named in the log. Err: the mark is
+/// not set (the next setup takes over again), `.1` as in [`take_over`].
+fn secure_runtime_dirs(root: &Path) -> Result<(), (String, bool)> {
     let fresh = !protected_before();
-    let mut errors = Vec::new();
+    let (mut errors, mut listed) = (Vec::new(), true);
     for name in ["runtime", "tools"] {
         let dir = root.join(name);
-        sweep_asides(root, name);
-        if fresh && fs::symlink_metadata(&dir).is_ok() {
-            // Take it over first: a squatted folder may deny even its own removal to others.
-            lock_down(&dir, &["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);
-            let whole = new_aside(root, name)?;
-            let _ = fs::remove_dir(&whole);  // the name for the folder itself (a rename never replaces)
-            if fs::rename(&dir, &whole).is_ok() {
-                let _ = fs::remove_dir_all(&whole);
-            } else {
-                let aside = new_aside(root, name)?;
-                let stuck = move_children(&dir, None, &aside, &rename_into);
-                let _ = fs::remove_dir_all(&aside);
-                if !stuck.is_empty() {
-                    let what = describe_stuck(&dir, &stuck);
-                    match write_untrusted(&dir, &stuck) {
-                        Ok(()) => say(&format!("{} 里这些正在使用，无法移走：{what}。已收回其权限并标为不可信，不会再使用，空闲后清理",
-                                               dir.display())),
-                        Err(e) => errors.push(format!("无法清理 {} 里正在使用的 {what}（请关闭正在使用它们的程序后重试）：{e}", dir.display())),
-                    }
-                }
-            }
-        } else if !fresh {
-            // Untrusted entries of the first takeover that were still in use then.
-            let listed = untrusted_entries(&dir);
-            if !listed.is_empty() {
-                let aside = new_aside(root, name)?;
-                let stuck = move_children(&dir, Some(&listed), &aside, &rename_into);
-                let _ = fs::remove_dir_all(&aside);
-                if stuck != listed {
-                    if let Err(e) = write_untrusted(&dir, &stuck) { say(&format!("{}：{e}", dir.join(crate::bootstrap::UNTRUSTED_LIST).display())); }
-                }
-                if !stuck.is_empty() { say(&format!("{} 里不可信的旧内容仍在使用：{}", dir.display(), describe_stuck(&dir, &stuck))); }
-            }
+        // Take it over first: a squatted folder may deny even its own removal to others.
+        if fresh && fs::symlink_metadata(&dir).is_ok() { lock_down(&dir, &["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]); }
+        if let Err((why, all_listed)) = take_over(root, name, fresh, &rename_into) {
+            errors.push(why);
+            listed &= all_listed;
         }
-        fs::create_dir_all(&dir).map_err(|e| format!("无法创建 {}：{e}", dir.display()))?;
         protect_read_only(&dir);
     }
-    if !errors.is_empty() { return Err(errors.join("；")); }
+    if !errors.is_empty() { return Err((errors.join("；"), listed)); }
     set_protected(true);
     Ok(())
 }
@@ -618,10 +708,18 @@ fn configure(root: &Path, exe: &Path) -> Result<(), String> {
     stop_session_helpers(&root);
     // Locked down before the runtime is extracted into it (a file planted meanwhile would run as SYSTEM).
     // A failure is reported at the end: the runtime is still prepared (untrusted entries are listed and
-    // avoided), otherwise the service would build it on its first start, for minutes.
+    // avoided), otherwise the service would build it on its first start, for minutes -- but not when
+    // something untrusted may be left unlisted in them (the list could not be written).
     let secured = secure_runtime_dirs(&root);
-    if let Err(error) = &secured { say(&format!("securing the runtime folders: {error}")); }
-    crate::bootstrap::prepare_for_service(&root).map_err(|e| match &secured { Err(s) => format!("{s}；{e}"), Ok(()) => e })?;
+    if let Err((error, _)) = &secured { say(&format!("securing the runtime folders: {error}")); }
+    let secured = match secured {
+        Err((error, false)) => { say("not preparing the runtime: the service builds it on its first start"); Err(error) }
+        secured => {
+            let secured = secured.map_err(|(error, _)| error);
+            crate::bootstrap::prepare_for_service(&root).map_err(|e| match &secured { Err(s) => format!("{s}；{e}"), Ok(()) => e })?;
+            secured
+        }
+    };
     default_account(&root);
     protect_read_only(&root.join("runtime"));  // what extraction created: owned by Administrators too
     fs::write(root.join(MARKER), "1\n").map_err(|e| e.to_string())?;
@@ -640,6 +738,8 @@ pub fn remove() {
     let _ = fs::remove_file(system_root().join(MARKER));
     // The data root may be deleted after this and re-created by anyone: the next install trusts nothing in it.
     set_protected(false);
+    let root = system_root();
+    for name in ["runtime", "tools"] { let _ = set_machine_untrusted(&root.join(name), &[]); }
 }
 
 #[cfg(test)]
