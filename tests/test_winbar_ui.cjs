@@ -1,6 +1,7 @@
 "use strict";
-// The desktop window bar (docs/ui-spec.md §1.8, docs/design.md §9.9): the menu model and its accelerators, the
-// desktop detection (only the shell's bridge turns it on), and static checks on the pages that carry it.
+// The desktop window's controls (docs/ui-spec.md §1.8, docs/design.md §9.9): the menu model and its accelerators, the
+// same commands in the macOS menu bar (app_menu.rs) and the Ubuntu header bar (ubuntu_launcher.py), the desktop
+// detection (only the shell's bridge turns it on), and static checks on the pages that carry it.
 // The bar in a browser (drag, caption buttons, accelerators, keyboard menus) is driven by tests/test_window_bar.py.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -128,12 +129,103 @@ test("the bridge is the shell's object with a call function, nothing else", asyn
   assert.equal(desktopBridge({ __ANX_DESKTOP__: "yes" }), null);
   const bridge = { platform: "windows", call() {} };
   assert.equal(desktopBridge({ __ANX_DESKTOP__: bridge }), bridge);
-  // both shells accept exactly the actions the page sends
+  // the Tauri shell accepts exactly the actions the page sends; the GTK launcher (native header bar) only menu_state
   const launcher = fs.readFileSync(path.join(REPO, "packaging/ubuntu/ubuntu_launcher.py"), "utf8");
   const python = launcher.match(/WINDOW_ACTIONS = \(([^)]*)\)/)[1].match(/"([a-z_]+)"/g).map((s) => s.slice(1, -1));
-  assert.deepEqual(python, WINDOW_ACTIONS);
+  assert.deepEqual(python, ["menu_state"]);
+  for (const action of python) assert.ok(WINDOW_ACTIONS.includes(action), action);
   const rust = fs.readFileSync(path.join(REPO, "desktop/src-tauri/src/window_shell.rs"), "utf8");
   for (const action of WINDOW_ACTIONS) assert.ok(rust.includes(`"${action}" =>`), action);
+});
+
+test("each platform draws its own chrome: in-app bar, macOS strip, GTK header bar", async () => {
+  const { chromeMode, menuStateCode, decodeMenuState, MENU_THEMES, MENU_STYLES, PAGE_API } = await load();
+  assert.equal(chromeMode({ platform: "windows" }), "app");
+  assert.equal(chromeMode({ platform: "linux" }), "app");  // the Tauri window on Linux keeps the in-app bar
+  assert.equal(chromeMode({ platform: "macos" }), "mac");
+  assert.equal(chromeMode({ platform: "linux-gtk" }), "native");
+  assert.equal(PAGE_API, "__ANX_RUN__");
+  // menu_state: one number for the native menus, decoded the same way by app_menu.rs and the launcher
+  assert.equal(menuStateCode({ theme: "dark", style: "adwaita", back: true }), 23);
+  for (let code = 0; code <= 47; code += 1) assert.equal(menuStateCode(decodeMenuState(code)), code);
+  for (const bad of [-1, 48, 1.5, "x", null]) assert.equal(decodeMenuState(bad), null);
+  const ui = fs.readFileSync(path.join(STATIC, "ui/ui.js"), "utf8");
+  assert.deepEqual(MENU_THEMES, [...ui.matchAll(/\["(system|light|dark)", "/g)].map((m) => m[1]));
+  assert.equal(new Set(MENU_STYLES).size, 4);
+  assert.match(ui, /window\.dispatchEvent\(new Event\("anx:appearance"\)\)/);
+});
+
+/** JS accelerator ("Mod+Shift+Z", macOS form) -> the Tauri menu's ("CmdOrCtrl+Shift+Z"). */
+const tauriAccel = (accel) => accel.split("+").map((part) => (part === "Mod" ? "CmdOrCtrl" : part)).join("+");
+
+test("the macOS menu bar holds the same commands, labels and macOS accelerators (app_menu.rs)", async () => {
+  const { menuItems, itemAccels } = await load();
+  const rust = fs.readFileSync(path.join(REPO, "desktop/src-tauri/src/app_menu.rs"), "utf8");
+  const table = rust.slice(rust.indexOf("pub const MENUS"), rust.indexOf("/// Where a menu command goes."));
+  const commands = Object.fromEntries([...table.matchAll(/Cmd\("([^"]+)", "([^"]+)", (?:None|Some\("([^"]+)"\))\)/g)]
+    .map((m) => [m[1], { label: m[2], accel: m[3] || null }]));
+  const checks = Object.fromEntries([...table.matchAll(/Check\("([^"]+)", "([^"]+)"\)/g)].map((m) => [m[1], m[2]]));
+  const natives = Object.fromEntries([...table.matchAll(/Entry::Native\(Native::(\w+), "([^"]+)"\)/g)].map((m) => [m[1], m[2]]));
+  const NATIVE = { undo: "Undo", redo: "Redo", cut: "Cut", copy: "Copy", paste: "Paste", "select-all": "SelectAll", about: "About" };
+  const seen = new Set();
+  for (const item of menuItems()) {
+    seen.add(item.id);
+    if (NATIVE[item.id]) { assert.equal(natives[NATIVE[item.id]], item.label, item.id); continue; }
+    if (item.radio) { assert.equal(checks[item.id], item.label, item.id); continue; }
+    assert.ok(commands[item.id], `${item.id} is missing from the macOS menu`);
+    assert.equal(commands[item.id].label, item.label, item.id);
+    const accel = itemAccels(item, { mac: true })[0];
+    assert.equal(commands[item.id].accel, accel ? tauriAccel(accel) : null, item.id);
+  }
+  for (const id of [...Object.keys(commands), ...Object.keys(checks)]) assert.ok(seen.has(id), `${id} is not a winbar.js command`);
+  // macOS's own items around them
+  assert.deepEqual(Object.keys(natives), ["About", "Services", "Hide", "HideOthers", "ShowAll", "Undo", "Redo", "Cut", "Copy", "Paste",
+    "SelectAll", "Minimize", "Zoom", "BringAllToFront"]);
+  assert.deepEqual([...table.matchAll(/^    \("([^"]+)", &\[/gm)].map((m) => m[1]), ["Agent Nexus", "文件", "编辑", "视图", "窗口", "帮助"]);
+});
+
+/** JS accelerator -> GTK's ("<Primary>n", "<Alt>Left", "F11"). */
+const gtkAccel = (accel) => {
+  const parts = accel.split("+");
+  const key = parts.at(-1);
+  const name = { "=": "equal", "-": "minus", Left: "Left", Right: "Right" }[key] || (key.length === 1 ? key.toLowerCase() : key);
+  return parts.slice(0, -1).map((m) => ({ Mod: "<Primary>", Ctrl: "<Primary>", Alt: "<Alt>", Shift: "<Shift>" })[m]).join("") + name;
+};
+
+test("the Ubuntu header bar holds the same commands, labels and accelerators (ubuntu_launcher.py)", async () => {
+  const { menuItems, MENUS } = await load();
+  const launcher = fs.readFileSync(path.join(REPO, "packaging/ubuntu/ubuntu_launcher.py"), "utf8");
+  // a top-level tuple: from "NAME = (" to the line that closes it (")" alone, or the line ending in "))")
+  const block = (name) => {
+    const start = launcher.indexOf(`${name} = (`);
+    const end = launcher.slice(start).search(/\)\n(?!\s)/);
+    return launcher.slice(start, start + end + 1);
+  };
+  const rows = (text) => [...text.matchAll(/\("([a-z-]+)", "([^"]+)", (?:None|"([^"]*)")\)/g)].map((m) => ({ id: m[1], label: m[2], accel: m[3] || null }));
+  const menu = rows(block("GTK_MENU")), keys = rows(block("GTK_KEYS"));
+  const gtk = Object.fromEntries([...menu, ...keys].map((row) => [row.id, row]));
+  const pairs = (name) => [...launcher.match(new RegExp(`^${name} = (.*)$`, "m"))[1].matchAll(/\("([a-z]+)", "([^"]+)"\)/g)].map((m) => [m[1], m[2]]);
+  const view = MENUS.find((m) => m.id === "view").items;
+  assert.deepEqual(pairs("THEMES"), view.find((i) => i.id === "theme").submenu.map((i) => [i.value, i.label]));
+  assert.deepEqual(pairs("STYLES"), view.find((i) => i.id === "style").submenu.map((i) => [i.value, i.label]));
+  // GNOME's own keys where Windows has none (Alt+F4 there)
+  const GNOME = { "close-window": "<Primary>w", quit: "<Primary>q" };
+  // every command but the WebView's own edit keys (its context menu has them) is in the menu or on a key
+  for (const item of menuItems()) {
+    if (item.native || item.radio) continue;
+    assert.ok(gtk[item.id], `${item.id} is missing from the GTK header bar`);
+    assert.equal(gtk[item.id].label, item.label, item.id);
+    assert.equal(gtk[item.id].accel, item.accel ? gtkAccel(item.accel) : GNOME[item.id] || null, item.id);
+  }
+  const known = new Set([...menuItems().map((i) => i.id), "theme", "style", "shortcuts"]);
+  for (const id of Object.keys(gtk)) assert.ok(known.has(id), `${id} is not a winbar.js command`);
+  // GNOME's primary menu: sections, 退出 last; no 文件 / 编辑 / 视图 / 帮助 bar
+  assert.deepEqual(menu.map((r) => r.id), ["new-chat", "new-terminal", "open-data-dir", "theme", "style", "zoom-out", "zoom-reset",
+    "zoom-in", "fullscreen", "check-update", "open-log-dir", "copy-diagnostics", "homepage", "shortcuts", "about", "quit"]);
+  assert.ok(!/"文件"|"编辑"/.test(block("GTK_MENU")));
+  // the zoom steps are the page's
+  const { ZOOM_STEPS } = await load();
+  assert.deepEqual(launcher.match(/ZOOM_STEPS = \(([^)]*)\)/)[1].split(",").map(Number), ZOOM_STEPS);
 });
 
 test("diagnostics carry versions, platform, install mode and the core URL, never a secret", async () => {
@@ -170,6 +262,7 @@ test("only the shell's bridge marks the page as the desktop app, before first pa
   assert.equal(mac["data-desktop-controls"], "none");
   const hidden = runAppearance({ __ANX_DESKTOP__: { platform: "linux", call() {} }, storage: { "anx-sidebar": "hidden" } });
   assert.equal(hidden["data-sidebar"], "hidden");
+  assert.equal(runAppearance({ __ANX_DESKTOP__: { platform: "linux-gtk", controls: false, call() {} } })["data-desktop"], "linux-gtk");
   assert.equal(runAppearance({ storage: { "anx-sidebar": "hidden" } })["data-sidebar"], undefined);
 });
 
@@ -181,6 +274,7 @@ test("the local console mounts the bar, the styles reserve its height only in th
   assert.match(tokens, /--winbar-h: 0px;/);
   const css = fs.readFileSync(path.join(STATIC, "ui/ui.css"), "utf8");
   assert.match(css, /:root\[data-desktop\] \{\n  --winbar-h: 40px;/);
+  assert.match(css, /:root\[data-desktop="linux-gtk"\] \{ --winbar-h: 0px; \}/);
   assert.match(css, /\.winbar, \.winbar-popup, \.winbar-find \{ display: none; \}/);
   assert.match(css, /:root\[data-desktop\] \.sidebar-brand, :root\[data-desktop\] \.topbar > \.brand \{ display: none; \}/);
   assert.match(css, /\.sidebar \{\n  position: fixed; top: var\(--winbar-h\);/);
@@ -200,6 +294,7 @@ test("the startup page has a drag strip and the window buttons, shown only with 
   assert.match(page, /id="w-close"[^>]*aria-label="关闭"/);
   assert.match(page, /#winbar\{position:fixed;[^}]*display:none/);
   assert.match(page, /\.desktop #winbar\{display:flex\}/);
-  assert.match(page, /var bridge=window\.__ANX_DESKTOP__;if\(!bridge\|\|typeof bridge\.call!=='function'\)return;/);
+  // not under the Ubuntu launcher's GTK header bar
+  assert.match(page, /var bridge=window\.__ANX_DESKTOP__;if\(!bridge\|\|typeof bridge\.call!=='function'\|\|bridge\.platform==='linux-gtk'\)return;/);
   assert.match(page, /call\(e\.detail===2\?'toggle_maximize':'start_dragging'\)/);
 });

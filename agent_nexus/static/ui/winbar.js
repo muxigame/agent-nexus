@@ -51,8 +51,8 @@ export function menuStateCode({ theme = "system", style = "auto", back = false, 
   return Math.max(0, MENU_THEMES.indexOf(theme)) + 3 * Math.max(0, MENU_STYLES.indexOf(style)) + (back ? 12 : 0) + (forward ? 24 : 0);
 }
 export function decodeMenuState(code) {
-  const value = Number(code);
-  if (!Number.isInteger(value) || value < 0 || value > 47) return null;
+  const value = code;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 47) return null;
   return { theme: MENU_THEMES[value % 3], style: MENU_STYLES[Math.floor(value / 3) % 4], back: Math.floor(value / 12) % 2 === 1, forward: value >= 24 };
 }
 
@@ -70,8 +70,8 @@ export const MENUS = [
     "-",
     { id: "open-data-dir", label: "打开数据目录" },
     "-",
-    { id: "close-window", label: "关闭窗口", hint: "核心继续在托盘运行" },
-    { id: "quit", label: "退出 Agent Nexus" },
+    { id: "close-window", label: "关闭窗口", hint: "核心继续在托盘运行", mac: { accel: "Mod+W" } },
+    { id: "quit", label: "退出 Agent Nexus", mac: { accel: "Mod+Q" } },
   ] },
   { id: "edit", label: "编辑", key: "e", items: [
     { id: "undo", label: "撤销", accel: "Mod+Z", native: true },
