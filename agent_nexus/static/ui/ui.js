@@ -552,6 +552,12 @@ export function setTheme(mode) {
   const root = document.documentElement;
   if (mode === "light" || mode === "dark") root.dataset.theme = mode; else delete root.dataset.theme;
   try { localStorage.setItem("anx-theme", mode); } catch { /* storage may be unavailable */ }
+  appearanceChanged();
+}
+
+/** Tell the desktop window's native menu (winbar.js, docs/ui-spec.md §1.8) that 外观 or 风格 changed. */
+function appearanceChanged() {
+  try { window.dispatchEvent(new Event("anx:appearance")); } catch { /* no window (tests) */ }
 }
 
 /** The remembered light/dark choice: "system" | "light" | "dark". */
@@ -594,6 +600,7 @@ export function setStyle(mode) {
   const value = STYLE_NAMES.includes(mode) ? mode : "auto";
   document.documentElement.dataset.style = value === "auto" ? autoStyle() : value;
   try { localStorage.setItem("anx-style", value); } catch { /* storage may be unavailable */ }
+  appearanceChanged();
 }
 
 export function restoreTheme() {

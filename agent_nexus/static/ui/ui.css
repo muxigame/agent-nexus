@@ -124,8 +124,10 @@ code, kbd, pre, .mono { font-family: var(--font-mono); font-size: .92em; }
   background: var(--winbar-bg); color: var(--winbar-fg); font-size: 13px; line-height: 1;
   -webkit-user-select: none; user-select: none; cursor: default;
 }
-:root[data-desktop="macos"] .winbar { padding-left: 78px; } /* the native traffic lights */
+:root[data-desktop="macos"] .winbar { padding-left: 78px; } /* the native traffic lights; the menus are in the system menu bar */
 :root[data-desktop="macos"][data-window-fullscreen="true"] .winbar { padding-left: 6px; } /* macOS hides them in fullscreen */
+/* the Ubuntu launcher's window has a GTK header bar (title, navigation, primary menu, window buttons): no web bar */
+:root[data-desktop="linux-gtk"] { --winbar-h: 0px; }
 .winbar-nav { display: flex; align-items: center; gap: 2px; }
 .winbar-btn, .winbar-menu {
   height: 28px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; cursor: default;

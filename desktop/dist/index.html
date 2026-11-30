@@ -58,8 +58,9 @@ body.failed #mark svg{filter:saturate(.25) brightness(.95)}body.failed #mark{box
 body.failed .bar:after{animation:none;background:var(--bad);width:100%}body.failed #message{color:var(--bad)}
 pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 Consolas,"SF Mono",Menlo,monospace;padding:14px;max-height:260px;overflow:auto;-webkit-user-select:text;user-select:text}
 details{margin-top:18px}summary{cursor:pointer}.note{color:var(--muted);font-size:13px}
-/* the window bar (docs/design.md §9.9): the desktop window has no native title bar, so this page has a drag strip and
-   the window buttons too -- only when the shell's bridge (window.__ANX_DESKTOP__) is there; a browser sees nothing */
+/* the window bar (docs/design.md §9.9): the Tauri window has no native title bar, so this page has a drag strip and
+   the window buttons too (macOS: the strip only, beside the traffic lights) -- only when the shell's bridge
+   (window.__ANX_DESKTOP__) is there; a browser, and the Ubuntu window with its GTK header bar, see nothing */
 #winbar{position:fixed;z-index:10;top:0;left:0;right:0;height:40px;display:none;justify-content:flex-end}
 .desktop #winbar{display:flex}.desktop #stage{padding-top:40px}
 #winbar button{width:46px;border:0;background:none;color:var(--ink);display:grid;place-items:center;padding:0;cursor:default}
@@ -107,9 +108,10 @@ function morph(detail){
       {transformOrigin:'0 0',transform:'none'}],{duration:560,easing:ease});});
   if(detail)$('#full').animate([{opacity:0,transform:'translateY(18px)'},{opacity:1,transform:'none'}],{duration:460,delay:140,easing:ease,fill:'backwards'});
 }
-// The window bar: the whole top strip drags the window (double-click maximises), the buttons act on it.
+// The window bar: the whole top strip drags the window (double-click maximises), the buttons act on it. The Ubuntu
+// launcher's window has a native GTK header bar (platform linux-gtk): no strip there.
 (function(){
-  var bridge=window.__ANX_DESKTOP__;if(!bridge||typeof bridge.call!=='function')return;
+  var bridge=window.__ANX_DESKTOP__;if(!bridge||typeof bridge.call!=='function'||bridge.platform==='linux-gtk')return;
   var call=function(action){try{Promise.resolve(bridge.call(action)).catch(function(){});}catch(e){}};
   document.body.classList.add('desktop',String(bridge.platform||''));
   var bar=$('#winbar'),max=$('#w-max');

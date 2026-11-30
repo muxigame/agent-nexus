@@ -1,7 +1,9 @@
 //! The window bar's side of the shell (docs/design.md §9.9). The console window has no native title bar
 //! (Windows / Linux: undecorated; macOS: an overlay title bar that keeps the traffic lights): the page draws its
 //! own bar (agent_nexus/static/ui/winbar.js) and asks the shell for the window actions through one command,
-//! [`window_shell`].
+//! [`window_shell`]. On macOS the page's bar is only a drag strip with the navigation buttons; the menus are in
+//! the system menu bar (app_menu.rs), which runs the same actions through [`perform`] and the page's commands
+//! through the page's own API, and the page reports what that menu shows with `menu_state`.
 //!
 //! Who may call it: the app declares an ACL manifest for its commands (build.rs), so no page reaches the
 //! command without a capability. `capabilities/startup.json` grants it to the bundled startup page (local); the
@@ -40,6 +42,8 @@ pub enum Action {
     OpenLogDir,
     OpenHomepage,
     Quit,
+    /// What a native menu shows (winbar.js `menuStateCode`, 0..=47): the 外观 / 风格 checks, 后退 / 前进 enabled.
+    MenuState(u8),
 }
 
 impl Action {
@@ -60,6 +64,10 @@ impl Action {
             "open_log_dir" => Self::OpenLogDir,
             "open_homepage" => Self::OpenHomepage,
             "quit" => Self::Quit,
+            "menu_state" => {
+                let value = value.filter(|v| v.fract() == 0.0 && (0.0..=47.0).contains(v)).ok_or("menu_state needs 0..=47")?;
+                Self::MenuState(value as u8)
+            }
             other => return Err(format!("unknown window action {other:?}")),
         })
     }
@@ -134,7 +142,7 @@ pub fn bridge_script(install: &str) -> String {
 /// A page of the console's origin that has no bar of its own (an error the core answered with instead of the
 /// console) still gets a thin strip that moves, reloads and closes the window, which has no native title bar.
 /// It leaves as soon as the console's own bar (`.winbar`) or the startup page's (`#winbar`) is there.
-/// Shared with the Ubuntu launcher (packaging/ubuntu/ubuntu_launcher.py FALLBACK_BAR, same text).
+/// (The Ubuntu launcher's window has a GTK header bar and needs none.)
 pub const FALLBACK_BAR: &str = r#"  window.addEventListener("load", function () { setTimeout(function () {
     var has = function () { return document.querySelector(".winbar, #winbar"); };
     if (has() || !document.body) return;
@@ -221,27 +229,37 @@ pub fn window_shell(app: AppHandle, webview: Webview, action: String, value: Opt
     if !may_call(&page, crate::console_window::console_target(&app).as_ref()) { return Err("not the current console".into()); }
     let action = Action::parse(&action, value)?;
     let window = app.get_webview_window(LABEL).ok_or("no console window")?;
+    perform(&app, Some(&window), action)?;
+    if action == Action::Quit { return Ok(Value::Null); }
+    Ok(state_of(&window))
+}
+
+/// Run one window action (the page's command, or the macOS menu bar's, app_menu.rs). Without a window only the
+/// directory, homepage and quit actions do anything.
+pub fn perform(app: &AppHandle, window: Option<&WebviewWindow>, action: Action) -> Result<(), String> {
     let result = |r: tauri::Result<()>| r.map_err(|error| error.to_string());
-    match action {
-        Action::State => {}
-        Action::Minimize => result(window.minimize())?,
-        Action::ToggleMaximize => {
+    match (action, window) {
+        (Action::OpenDataDir, _) => return open_dir(crate::bootstrap::data_root(app)),
+        (Action::OpenLogDir, _) => return open_dir(crate::bootstrap::data_root(app).map(|root| log_dir(&root))),
+        (Action::OpenHomepage, _) => return open_external(HOMEPAGE).map_err(|error| error.to_string()),
+        (Action::Quit, _) => { crate::bootstrap::quit(app); return Ok(()); }
+        (Action::MenuState(code), _) => { crate::app_menu::sync(app, code); return Ok(()); }
+        (_, None) => return Ok(()),
+        (Action::State, Some(_)) => {}
+        (Action::Minimize, Some(window)) => result(window.minimize())?,
+        (Action::ToggleMaximize, Some(window)) => {
             if window.is_fullscreen().unwrap_or(false) { result(window.set_fullscreen(false))?; }
             else if window.is_maximized().unwrap_or(false) { result(window.unmaximize())?; }
             else { result(window.maximize())?; }
         }
-        Action::Close => result(window.close())?,
-        Action::StartDragging => result(window.start_dragging())?,
-        Action::ToggleFullscreen => result(window.set_fullscreen(!window.is_fullscreen().unwrap_or(false)))?,
-        Action::Zoom(scale) => result(webview.set_zoom(scale))?,
-        Action::OpenDataDir => open_dir(crate::bootstrap::data_root(&app))?,
-        Action::OpenLogDir => open_dir(crate::bootstrap::data_root(&app).map(|root| log_dir(&root)))?,
-        Action::OpenHomepage => open_external(HOMEPAGE).map_err(|error| error.to_string())?,
-        Action::Quit => { crate::bootstrap::quit(&app); return Ok(Value::Null); }
+        (Action::Close, Some(window)) => result(window.close())?,
+        (Action::StartDragging, Some(window)) => result(window.start_dragging())?,
+        (Action::ToggleFullscreen, Some(window)) => result(window.set_fullscreen(!window.is_fullscreen().unwrap_or(false)))?,
+        (Action::Zoom(scale), Some(window)) => result(window.set_zoom(scale))?,
     }
     // Maximise and fullscreen finish later; their Resized event syncs the bar again (console_window.rs).
-    sync_state(&window);
-    Ok(state_of(&window))
+    if let Some(window) = window { sync_state(window); }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -304,7 +322,7 @@ mod tests {
         let start = page.find("export const WINDOW_ACTIONS = [").unwrap();
         let list = &page[start..start + page[start..].find("];").unwrap()];
         let actions: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
-        assert_eq!(actions.len(), 11);
+        assert_eq!(actions.len(), 12);
         for action in actions { assert!(Action::parse(action, Some(1.0)).is_ok(), "{action}"); }
         assert!(Action::parse("eval", None).is_err());
         assert!(Action::parse("open", None).is_err());
@@ -312,6 +330,8 @@ mod tests {
         assert_eq!(Action::parse("zoom", Some(9.0)).unwrap(), Action::Zoom(2.0));
         assert_eq!(Action::parse("zoom", Some(0.1)).unwrap(), Action::Zoom(0.5));
         assert!(Action::parse("zoom", Some(f64::NAN)).is_err());
+        assert_eq!(Action::parse("menu_state", Some(23.0)).unwrap(), Action::MenuState(23));
+        for bad in [None, Some(48.0), Some(-1.0), Some(1.5), Some(f64::NAN)] { assert!(Action::parse("menu_state", bad).is_err(), "{bad:?}"); }
     }
 
     #[test]
@@ -325,9 +345,9 @@ mod tests {
         assert!(script.contains(r#""install":"user""#));
         assert!(script.contains(&format!(r#""controls":{}"#, !cfg!(target_os = "macos"))));
         assert!(script.contains(r#"document.querySelector(".winbar, #winbar")"#) && script.contains("anx-fallback-bar"));
-        // the Ubuntu launcher carries the same fallback strip
+        // the Ubuntu launcher's window has a native header bar: no fallback strip there
         let launcher = include_str!("../../../packaging/ubuntu/ubuntu_launcher.py");
-        assert!(launcher.contains(FALLBACK_BAR), "ubuntu_launcher.py FALLBACK_BAR differs");
+        assert!(!launcher.contains("anx-fallback-bar"));
     }
 
     #[test]

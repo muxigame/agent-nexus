@@ -1,12 +1,20 @@
-// The desktop window bar (docs/ui-spec.md §1.8, docs/design.md §9.9): inside the desktop app the window has no
-// native title bar; this 40px bar replaces it. Left: 侧边栏 / 后退 / 前进 and the menu bar (文件 编辑 视图 帮助);
-// the empty middle drags the window (double-click maximises); right: minimise / maximise / close drawn in-app
-// (Windows 11 look, or GNOME's under the Ubuntu style). macOS keeps its own traffic lights (no in-app controls).
+// The desktop window's own controls (docs/ui-spec.md §1.8, docs/design.md §9.9). Each platform keeps its own
+// conventions, so what the page draws depends on the shell's platform:
+//   windows (and the Tauri window on Linux): no native title bar; this 40px bar replaces it. Left: 侧边栏 / 后退 /
+//     前进 and the menu bar (文件 编辑 视图 帮助); the empty middle drags the window (double-click maximises); right:
+//     minimise / maximise / close drawn in-app (Windows 11 look, or GNOME's under the Ubuntu style).
+//   macos: the menus live in the system menu bar (desktop/src-tauri/src/app_menu.rs, built from the same commands);
+//     the window keeps its traffic lights over the page, which draws only a slim drag strip with 侧边栏 / 后退 / 前进
+//     right of them, and takes no accelerators (the native menu has them).
+//   linux-gtk (the Ubuntu launcher): a real GTK header bar with a primary menu (packaging/ubuntu/ubuntu_launcher.py);
+//     the page draws nothing and takes no accelerators.
+// Where the menus are native the shell runs page commands through window.__ANX_RUN__(id) and the page reports what
+// the native menu shows (外观 / 风格 checks, 后退 / 前进 enabled) with the "menu_state" action.
 //
 // The shell, not the page, says it is the desktop app: its initialization script (desktop/src-tauri
-// console_window.rs DESKTOP_BRIDGE, or the Ubuntu launcher's user script) defines
-//   window.__ANX_DESKTOP__ = {shell, platform: "windows"|"macos"|"linux", controls: bool, version, install, call(action, value)}
-// and pushes the window state as window.__ANX_WINDOW__ + the "anx:window" event ({maximized, fullscreen, focused}).
+// window_shell.rs bridge_script, or the Ubuntu launcher's user script) defines
+//   window.__ANX_DESKTOP__ = {shell, platform: "windows"|"macos"|"linux"|"linux-gtk", controls: bool, version, install, call(action, value)}
+// and (Tauri) pushes the window state as window.__ANX_WINDOW__ + the "anx:window" event ({maximized, fullscreen, focused}).
 // In a normal browser there is no bridge and nothing here runs. The shell only accepts these actions from the
 // local console's own origin (a remote capability for exactly that origin, docs/design.md §9.9).
 import { el, icon, toast, modal, copy, fetchJSON, confirmDialog, setTheme, setStyle, themeMode, styleMode, logoSVG, $, $$ } from "./ui.js";
@@ -19,13 +27,40 @@ export function desktopBridge(win = globalThis) {
 
 export const HOMEPAGE = "https://github.com/muxigame/agent-nexus";
 
-/** Window actions the page may ask the shell for (both shells accept exactly these). */
+/** Window actions the page may ask the shell for (the Tauri shell accepts exactly these; the Ubuntu launcher, whose
+ *  header bar is native, only "menu_state"). */
 export const WINDOW_ACTIONS = ["state", "minimize", "toggle_maximize", "close", "start_dragging", "toggle_fullscreen",
-  "zoom", "open_data_dir", "open_log_dir", "open_homepage", "quit"];
+  "zoom", "open_data_dir", "open_log_dir", "open_homepage", "quit", "menu_state"];
+
+/** How the window's controls are drawn: "app" (the in-app bar with menus and caption buttons), "mac" (system menu
+ *  bar, traffic lights, a slim drag strip), "native" (the GTK header bar; the page draws nothing). */
+export function chromeMode(bridge) {
+  const platform = bridge?.platform;
+  return platform === "macos" ? "mac" : platform === "linux-gtk" ? "native" : "app";
+}
+
+/** The page's command API for a native menu: the shell evaluates window.__ANX_RUN__("new-chat"). */
+export const PAGE_API = "__ANX_RUN__";
+
+/** "menu_state": what a native menu shows, as one small number (the action takes only a number):
+ *  theme index + 3 × style index + 12 × can go back + 24 × can go forward (0..47). Decoded by app_menu.rs and the
+ *  Ubuntu launcher. */
+export const MENU_THEMES = ["system", "light", "dark"];
+export const MENU_STYLES = ["auto", "mica", "pure", "adwaita"];
+export function menuStateCode({ theme = "system", style = "auto", back = false, forward = false } = {}) {
+  return Math.max(0, MENU_THEMES.indexOf(theme)) + 3 * Math.max(0, MENU_STYLES.indexOf(style)) + (back ? 12 : 0) + (forward ? 24 : 0);
+}
+export function decodeMenuState(code) {
+  const value = Number(code);
+  if (!Number.isInteger(value) || value < 0 || value > 47) return null;
+  return { theme: MENU_THEMES[value % 3], style: MENU_STYLES[Math.floor(value / 3) % 4], back: Math.floor(value / 12) % 2 === 1, forward: value >= 24 };
+}
 
 // ---------------------------------------------------------------- menu model
 
-/** "Mod" is Ctrl (Cmd on macOS). ``native``: the webview already does it from the keyboard; only the menu shows it.
+/** The commands of every platform's menus: the in-app menu bar draws these; the macOS menu bar (app_menu.rs) and the
+ *  Ubuntu header bar's primary menu (ubuntu_launcher.py GTK_MENU) hold the same ids and labels (tests compare them).
+ *  "Mod" is Ctrl (Cmd on macOS). ``native``: the webview already does it from the keyboard; only the menu shows it.
  *  ``mac``: macOS's own accelerators where they differ ({accel, alias}). ``notInText``: left to a focused text field
  *  (Alt+← / Alt+→ move by word there, Option+← / Option+→ on macOS). */
 export const MENUS = [
@@ -50,7 +85,7 @@ export const MENUS = [
     { id: "find", label: "查找", accel: "Mod+F" },
   ] },
   { id: "view", label: "视图", key: "v", items: [
-    { id: "toggle-sidebar", label: "显示/隐藏侧边栏", accel: "Mod+B" },
+    { id: "toggle-sidebar", label: "显示/隐藏侧边栏", accel: "Mod+B", mac: { accel: "Ctrl+Mod+S" } },
     "-",
     { id: "back", label: "后退", accel: "Alt+Left", mac: { accel: "Mod+[" }, notInText: true },
     { id: "forward", label: "前进", accel: "Alt+Right", mac: { accel: "Mod+]" }, notInText: true },
@@ -72,7 +107,7 @@ export const MENUS = [
       { id: "style:adwaita", label: "Ubuntu", radio: "style", value: "adwaita" },
     ] },
     "-",
-    { id: "fullscreen", label: "全屏", accel: "F11" },
+    { id: "fullscreen", label: "全屏", accel: "F11", mac: { accel: "Ctrl+Mod+F" } },
   ] },
   { id: "help", label: "帮助", key: "h", items: [
     { id: "check-update", label: "检查更新" },
@@ -220,44 +255,46 @@ const CAPTION = {
 
 /**
  * mountWindowBar(shell) inside the desktop app (no-op in a browser). ``shell`` is renderShell()'s result.
- * Returns {bar, run(commandId), destroy()} or null.
+ * Returns {bar, run(commandId), destroy()} or null; ``bar`` is null where the shell's own header bar is native.
  */
 export function mountWindowBar(shell, { bridge = desktopBridge(), win = globalThis } = {}) {
   if (!bridge) return null;
   const doc = win.document, root = doc.documentElement;
-  const mac = bridge.platform === "macos";
+  const mode = chromeMode(bridge), mac = mode === "mac";
   const call = (action, value) => { try { return Promise.resolve(bridge.call(action, value)).catch(() => null); } catch { return Promise.resolve(null); } };
   root.dataset.desktop = bridge.platform || "desktop";
   if (bridge.controls === false) root.dataset.desktopControls = "none"; else delete root.dataset.desktopControls;
 
-  // ---- left: navigation buttons
+  // ---- left: navigation buttons (the in-app bar and macOS's strip; the GTK header bar has its own)
   const button = (glyph, label, command, accel) => el("button", { class: "winbar-btn", type: "button", "aria-label": label,
     title: accel ? `${label}（${accelLabel(accel, { mac })}）` : label, tabindex: "-1", onclick: () => run(command) }, icon(glyph, { size: 16 }));
   const accelOf = (id) => itemAccels(menuItems().find((item) => item.id === id), { mac })[0];
-  const backButton = button("arrow-left", "后退", "back", accelOf("back"));
-  const forwardButton = button("arrow-right", "前进", "forward", accelOf("forward"));
-  const nav = el("div", { class: "winbar-nav" }, button("panel-left", "显示/隐藏侧边栏", "toggle-sidebar", "Mod+B"), backButton, forwardButton);
+  const backButton = mode === "native" ? null : button("arrow-left", "后退", "back", accelOf("back"));
+  const forwardButton = mode === "native" ? null : button("arrow-right", "前进", "forward", accelOf("forward"));
+  const nav = mode === "native" ? null
+    : el("div", { class: "winbar-nav" }, button("panel-left", "显示/隐藏侧边栏", "toggle-sidebar", accelOf("toggle-sidebar")), backButton, forwardButton);
 
-  // ---- the menu bar
-  const tops = MENUS.map((menu) => el("button", { class: "winbar-menu", type: "button", role: "menuitem", "aria-haspopup": "menu",
+  // ---- the menu bar (only the in-app bar: macOS and GTK menus are native)
+  const tops = mode !== "app" ? [] : MENUS.map((menu) => el("button", { class: "winbar-menu", type: "button", role: "menuitem", "aria-haspopup": "menu",
     "aria-expanded": "false", tabindex: "-1", dataset: { menu: menu.id } }, menu.label));
-  const menubar = el("div", { class: "winbar-menus", role: "menubar", "aria-label": "菜单栏" }, tops);
+  const menubar = mode !== "app" ? null : el("div", { class: "winbar-menus", role: "menubar", "aria-label": "菜单栏" }, tops);
 
   // ---- right: caption buttons
   const maxButton = el("button", { class: "winbar-cap max", type: "button", tabindex: "-1", "aria-label": "最大化", title: "最大化",
     onclick: () => call("toggle_maximize"), html: CAPTION.maximize });
-  const controls = bridge.controls === false ? null : el("div", { class: "winbar-caps" },
+  const controls = mode !== "app" || bridge.controls === false ? null : el("div", { class: "winbar-caps" },
     el("button", { class: "winbar-cap min", type: "button", tabindex: "-1", "aria-label": "最小化", title: "最小化", onclick: () => call("minimize"), html: CAPTION.minimize }),
     maxButton,
     el("button", { class: "winbar-cap close", type: "button", tabindex: "-1", "aria-label": "关闭", title: "关闭（Agent Nexus 继续在托盘运行）", onclick: () => call("close"), html: CAPTION.close }));
 
   const drag = el("div", { class: "winbar-drag", "aria-hidden": "true" });
-  const bar = el("header", { class: "winbar", role: "banner", dataset: { platform: bridge.platform || "" } }, nav, menubar, drag, controls);
-  doc.body.prepend(bar);
+  const bar = mode === "native" ? null
+    : el("header", { class: "winbar", role: "banner", dataset: { platform: bridge.platform || "" } }, nav, menubar, drag, controls);
+  if (bar) doc.body.prepend(bar);
 
   // ---- dragging: the bar's empty space (the middle, and the gaps between buttons)
   let downAt = null;
-  bar.addEventListener("mousedown", (event) => {
+  bar?.addEventListener("mousedown", (event) => {
     if (event.button !== 0 || event.target.closest("button, a, input, [role=menuitem]")) return;
     event.preventDefault();
     if (event.detail === 2) {
@@ -267,7 +304,7 @@ export function mountWindowBar(shell, { bridge = desktopBridge(), win = globalTh
     }
     if (event.detail === 1) call("start_dragging");
   });
-  bar.addEventListener("mouseup", (event) => {
+  bar?.addEventListener("mouseup", (event) => {
     if (mac && downAt && event.detail === 2 && event.clientX === downAt[0] && event.clientY === downAt[1]) call("toggle_maximize");
     downAt = null;
   });
@@ -287,20 +324,37 @@ export function mountWindowBar(shell, { bridge = desktopBridge(), win = globalTh
   const onWindow = (event) => applyState(event.detail);
   win.addEventListener("anx:window", onWindow);
   applyState(win.__ANX_WINDOW__);
-  call("state");
+  if (mode !== "native") call("state");
 
-  // ---- history buttons (Navigation API where the webview has it)
-  const syncHistory = () => {
+  // ---- history (Navigation API where the webview has it)
+  const history = () => {
     const navigation = win.navigation;
-    backButton.disabled = navigation && "canGoBack" in navigation ? !navigation.canGoBack : false;
-    forwardButton.disabled = navigation && "canGoForward" in navigation ? !navigation.canGoForward : false;
+    return { back: navigation && "canGoBack" in navigation ? navigation.canGoBack : true,
+      forward: navigation && "canGoForward" in navigation ? navigation.canGoForward : true };
   };
-  win.addEventListener("hashchange", () => setTimeout(syncHistory));
+  // ---- what a native menu shows (macOS, GTK): the 外观 / 风格 checks and whether 后退 / 前进 can act
+  let reported = null;
+  const reportMenuState = () => {
+    if (mode === "app") return;
+    const code = menuStateCode({ theme: themeMode(), style: styleMode(), ...history() });
+    if (code === reported) return;
+    reported = code;
+    call("menu_state", code);
+  };
+  const syncHistory = () => {
+    const { back, forward } = history();
+    if (backButton) backButton.disabled = !back;
+    if (forwardButton) forwardButton.disabled = !forward;
+    reportMenuState();
+  };
+  const onHash = () => setTimeout(syncHistory);
+  win.addEventListener("hashchange", onHash);
+  win.addEventListener("anx:appearance", reportMenuState);
   syncHistory();
 
-  // ---- zoom, remembered for this console
+  // ---- zoom, remembered for this console (the GTK launcher zooms the view itself)
   let zoom = storedZoom();
-  if (zoom !== 1) call("zoom", zoom);
+  if (zoom !== 1 && mode !== "native") call("zoom", zoom);
   const setZoom = (value) => {
     zoom = value;
     try { if (value === 1) localStorage.removeItem("anx-zoom"); else localStorage.setItem("anx-zoom", String(value)); } catch { /* ignore */ }
@@ -546,19 +600,23 @@ export function mountWindowBar(shell, { bridge = desktopBridge(), win = globalTh
   };
   const onBlur = () => { altAlone = false; closeMenus(false); if (keyboardMode) leaveMenubar(); };
   const onResize = () => closeMenus(false);
-  win.addEventListener("keydown", onKey, true);
-  win.addEventListener("keyup", onKeyUp, true);
-  win.addEventListener("blur", onBlur);
-  win.addEventListener("resize", onResize);
-  bar.addEventListener("focusout", () => setTimeout(() => {
-    const inside = bar.contains(doc.activeElement) || doc.activeElement?.closest?.(".winbar-popup");
-    if (!inside && keyboardMode) { keyboardMode = false; bar.classList.remove("keyboard"); closeMenus(false); }
-  }));
+  // Only the in-app bar takes keys: macOS's menu bar and GTK's accelerators already have them (no double handling;
+  // GTK gives the page the first chance, so text fields and the terminal keep theirs).
+  if (mode === "app") {
+    win.addEventListener("keydown", onKey, true);
+    win.addEventListener("keyup", onKeyUp, true);
+    win.addEventListener("blur", onBlur);
+    win.addEventListener("resize", onResize);
+    bar.addEventListener("focusout", () => setTimeout(() => {
+      const inside = bar.contains(doc.activeElement) || doc.activeElement?.closest?.(".winbar-popup");
+      if (!inside && keyboardMode) { keyboardMode = false; bar.classList.remove("keyboard"); closeMenus(false); }
+    }));
+  }
 
   // ---- commands
   const editTarget = () => {
     const target = restoreFocus?.isConnected ? restoreFocus : doc.activeElement;
-    if (target && target !== doc.body && !bar.contains(target)) target.focus?.({ preventScroll: true });
+    if (target && target !== doc.body && !bar?.contains(target)) target.focus?.({ preventScroll: true });
     return target;
   };
   const exec = (name) => { editTarget(); try { return doc.execCommand(name); } catch { return false; } };
@@ -579,8 +637,8 @@ export function mountWindowBar(shell, { bridge = desktopBridge(), win = globalTh
     "toggle-sidebar": () => shell?.toggleSidebar?.(),
     // never back out of the console: the window's previous page can be the startup page (both shells replace it
     // now, but a webview with the Navigation API says so for certain)
-    back: () => { if (!backButton.disabled) win.history.back(); },
-    forward: () => { if (!forwardButton.disabled) win.history.forward(); },
+    back: () => { if (history().back) win.history.back(); },
+    forward: () => { if (history().forward) win.history.forward(); },
     reload: () => reload(),
     "zoom-in": () => setZoom(nextZoom(zoom, 1)),
     "zoom-out": () => setZoom(nextZoom(zoom, -1)),
@@ -592,14 +650,16 @@ export function mountWindowBar(shell, { bridge = desktopBridge(), win = globalTh
     homepage: () => call("open_homepage"),
     about: () => about(),
   };
-  for (const value of ["system", "light", "dark"]) commands[`theme:${value}`] = () => setTheme(value);
-  for (const value of ["auto", "mica", "pure", "adwaita"]) commands[`style:${value}`] = () => setStyle(value);
+  for (const value of MENU_THEMES) commands[`theme:${value}`] = () => setTheme(value);
+  for (const value of MENU_STYLES) commands[`style:${value}`] = () => setStyle(value);
 
   function run(id) {
-    const command = commands[id];
-    if (!command) return;
-    try { const result = command(); if (result?.catch) result.catch(() => {}); } catch { /* a command never breaks the bar */ }
+    if (typeof id !== "string" || !Object.hasOwn(commands, id)) return;
+    try { const result = commands[id](); if (result?.catch) result.catch(() => {}); } catch { /* a command never breaks the bar */ }
+    reportMenuState();
   }
+  // the native menus' way in (macOS menu bar, GTK header bar): a command id, nothing else
+  Object.defineProperty(win, PAGE_API, { value: (id) => { run(id); }, configurable: true });
 
   async function newTerminal() {
     let devices = [];
@@ -726,7 +786,10 @@ export function mountWindowBar(shell, { bridge = desktopBridge(), win = globalTh
       win.removeEventListener("blur", onBlur);
       win.removeEventListener("resize", onResize);
       win.removeEventListener("anx:window", onWindow);
-      bar.remove();
+      win.removeEventListener("hashchange", onHash);
+      win.removeEventListener("anx:appearance", reportMenuState);
+      delete win[PAGE_API];
+      bar?.remove();
     },
   };
 }

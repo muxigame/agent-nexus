@@ -1491,7 +1491,13 @@ pub fn run() {
     }
     // Plugin order (section 9.1): single instance first, so a second process
     // forwards its argv before any other plugin acts on it.
-    let app = tauri::Builder::default().manage(StartupState::default()).manage(ConsoleWindowState::with_chrome(crate::window_shell::chrome()))
+    let builder = tauri::Builder::default();
+    // macOS: the console's menus in the system menu bar (app_menu.rs, docs/design.md §9.9). Windows and Linux draw
+    // them in the page and keep no native menu.
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(crate::app_menu::build)
+        .on_menu_event(|app, event| crate::app_menu::on_event(app, event.id().as_ref()));
+    let app = builder.manage(StartupState::default()).manage(ConsoleWindowState::with_chrome(crate::window_shell::chrome()))
         .manage(crate::window_shell::ConsoleAcl::default())
         .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell])
         .plugin(tauri_plugin_single_instance::init(|app, args, _| launch(app, &args, false)))
