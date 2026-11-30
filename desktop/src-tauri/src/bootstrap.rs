@@ -1655,6 +1655,20 @@ mod tests {
         assert!(!base.join(&tag).exists(), "nothing unpacked again");
         assert_eq!(fs::read_to_string(base.join("current")).unwrap(), format!("{tag}-r2"));
         assert!(dir.join(ENV_READY_MARKER).is_file());
+        // `current` itself was held open at the takeover (listed): what it says is ignored, nothing is
+        // pruned by it, and it is replaced by a new file (not written through) once that works.
+        fs::write(base.join("current"), "0.1.9-planted").unwrap();
+        fs::create_dir_all(base.join("0.1.9-planted")).unwrap();
+        write_untrusted(&base, &["current".into(), "previous".into()]).unwrap();
+        fs::write(base.join("previous"), "0.1.9-planted").unwrap();
+        prune_runtimes(&root);
+        assert!(dir.is_dir() && base.join("0.1.9-planted").is_dir(), "nothing pruned while `current` is listed");
+        assert_eq!(install_runtime(&root).unwrap(), dir);
+        assert_eq!(fs::read_to_string(base.join("current")).unwrap(), format!("{tag}-r2"));
+        assert!(!base.join("previous").exists(), "a listed previous goes, never one a listed current named");
+        assert!(untrusted_entries(&base).is_empty());
+        prune_runtimes(&root);
+        assert!(dir.is_dir() && !base.join("0.1.9-planted").exists() && base.join("current").is_file());
         fs::remove_dir_all(&root).unwrap();
     }
 

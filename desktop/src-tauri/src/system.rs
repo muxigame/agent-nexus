@@ -789,6 +789,52 @@ mod tests {
     }
 
     #[test]
+    fn a_takeover_lists_whatever_stays_and_fails_only_on_held_pointers() {
+        use crate::bootstrap::untrusted_entries;
+        let base = env::temp_dir().join(format!("anx-take-over-{}", std::process::id()));
+        let plant = |pointer: bool| {
+            let _ = fs::remove_dir_all(&base);
+            let dir = base.join("runtime");
+            for name in ["0.8.36-aaaa", "0.8.35-bbbb"] { fs::create_dir_all(dir.join(name)).unwrap(); }
+            if pointer { fs::write(dir.join("current"), "0.8.36-aaaa").unwrap(); }
+            dir
+        };
+        // The folder itself never moves (something in it is in use); `held` children do not either.
+        let busy = |held: &'static [&'static str]| move |from: &Path, to: &Path| from.file_name() != Some("runtime".as_ref())
+            && !held.iter().any(|h| from.file_name() == Some(h.as_ref())) && rename_into(from, to);
+        // An old runtime in use: listed, the takeover is done.
+        let dir = plant(true);
+        assert_eq!(take_over(&base, "runtime", true, &busy(&["0.8.36-aaaa"])), Ok(()));
+        assert_eq!(untrusted_entries(&dir), vec!["0.8.36-aaaa".to_string()]);
+        assert!(!dir.join("current").exists() && !dir.join("0.8.35-bbbb").exists());
+        // A later setup retries the list and drops what moved.
+        assert_eq!(take_over(&base, "runtime", false, &rename_into), Ok(()));
+        assert!(untrusted_entries(&dir).is_empty() && fs::read_dir(&dir).unwrap().next().is_none());
+        // `current` held open: listed too, but the takeover is not done (the mark stays unset).
+        let dir = plant(true);
+        let (why, listed) = take_over(&base, "runtime", true, &busy(&["0.8.36-aaaa", "current"])).unwrap_err();
+        assert!(listed && why.contains("current"), "{why}");
+        assert_eq!(untrusted_entries(&dir), vec!["0.8.36-aaaa".to_string(), "current".to_string()]);
+        // No aside folder can be made (a user squatted every name, here with symlinks the sweep skips):
+        // everything stays, and all of it is listed.
+        #[cfg(unix)]
+        {
+            let dir = plant(false);
+            let name = format!("runtime{ASIDE}{}", std::process::id());
+            for n in 0..20 {
+                let squat = base.join(if n == 0 { name.clone() } else { format!("{name}-{n}") });
+                std::os::unix::fs::symlink(base.join("elsewhere"), squat).unwrap();
+            }
+            assert_eq!(take_over(&base, "runtime", true, &rename_into), Ok(()));
+            assert_eq!(untrusted_entries(&dir), vec!["0.8.35-bbbb".to_string(), "0.8.36-aaaa".to_string()]);
+            // The retry cannot move them either: the list stays, setup goes on.
+            assert_eq!(take_over(&base, "runtime", false, &rename_into), Ok(()));
+            assert_eq!(untrusted_entries(&dir).len(), 2);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn only_our_session_helpers_in_the_runtime_are_ended() {
         let script = session_helper_script(Path::new(r"C:\ProgramData\Agent'Nexus\"));
         assert!(script.contains(r"$d='C:\ProgramData\Agent''Nexus\runtime\'"));
