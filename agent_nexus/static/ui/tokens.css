@@ -91,6 +91,7 @@
   --sidebar-w: 232px;
   --rail-w: 64px;
   --topbar-h: 56px;
+  --winbar-h: 0px; /* the desktop window bar; 40px inside the desktop app (ui.css, docs/ui-spec.md §1.8) */
   --tabbar-h: 60px;
   --page-max: 1120px;
 

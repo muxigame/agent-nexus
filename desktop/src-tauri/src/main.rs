@@ -9,4 +9,5 @@ mod service;
 mod system;
 mod updates;
 mod verbs;
+mod window_shell;
 fn main() { bootstrap::run(); }

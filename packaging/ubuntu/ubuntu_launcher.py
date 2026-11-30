@@ -23,10 +23,13 @@ root there once and retires the old user unit. Plugins and remote terminals then
 """
 import argparse
 import hashlib
+import hmac
 import json
 import logging
 import os
+import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -774,6 +777,120 @@ def main(argv):
         return 1
 
 
+# -- the window bar (docs/design.md §9.9): the console window has no GNOME header bar; the page draws its own bar
+# (agent_nexus/static/ui/winbar.js) and asks for the window actions through a WebKit script message handler. A
+# user script tells the page it is in the desktop app; the handler acts only for the startup page and the console's
+# own loopback origin, and only on the actions below (never a path or URL from the page). The message handler is
+# visible to every frame and page the WebView loads, so each message also carries a token made for this launch, which
+# only the user script holds, and the user script runs only in the top frame of those two pages. --
+
+STARTUP_BASE = "file:///usr/lib/agent-nexus/"
+HOMEPAGE = "https://github.com/muxigame/agent-nexus"
+WINDOW_ACTIONS = ("state", "minimize", "toggle_maximize", "close", "start_dragging", "toggle_fullscreen",
+                  "zoom", "open_data_dir", "open_log_dir", "open_homepage", "quit")
+BRIDGE_HANDLER = "anx"
+BRIDGE_TOKEN = secrets.token_urlsafe(24)
+# A page of the console's origin without a bar of its own still gets a strip that moves, reloads and closes the
+# window (the same text as desktop/src-tauri/src/window_shell.rs FALLBACK_BAR; a Rust test compares them).
+FALLBACK_BAR = r"""  window.addEventListener("load", function () { setTimeout(function () {
+    var has = function () { return document.querySelector(".winbar, #winbar"); };
+    if (has() || !document.body) return;
+    var act = function (action) { try { Promise.resolve(info.call(action)).catch(function () {}); } catch (e) {} };
+    var strip = document.createElement("div");
+    strip.id = "anx-fallback-bar";
+    strip.setAttribute("style", "position:fixed;z-index:2147483647;top:0;left:0;right:0;height:32px;display:flex;justify-content:flex-end;background:rgba(127,127,127,.14);font:13px system-ui,sans-serif");
+    var button = function (label, run) {
+      var b = document.createElement("button");
+      b.type = "button"; b.textContent = label; b.onclick = run;
+      b.setAttribute("style", "border:0;background:none;color:inherit;padding:0 14px;cursor:default");
+      strip.appendChild(b);
+    };
+    button("重新加载", function () { location.reload(); });
+    if (info.controls) { button("最小化", function () { act("minimize"); }); button("关闭", function () { act("close"); }); }
+    strip.addEventListener("mousedown", function (e) {
+      if (e.button !== 0 || e.target !== strip) return;
+      e.preventDefault(); act(e.detail === 2 ? "toggle_maximize" : "start_dragging");
+    });
+    document.body.appendChild(strip);
+    new MutationObserver(function (_, observer) { if (has()) { strip.remove(); observer.disconnect(); } })
+      .observe(document.body, { childList: true, subtree: true });
+  }, 2500); });"""
+
+
+def bridge_script(install, token=None):
+    """The page's bridge (window.__ANX_DESKTOP__, the same shape as the Tauri shell's), top frame only. ``token``
+    (this launch's) is kept inside the script's closure and sent with every message."""
+    info = json.dumps({"shell": "gtk", "platform": "linux", "controls": True, "version": "", "install": install})
+    return """(function () {
+  if (window.top !== window) return;
+  var l = window.location;
+  var startup = l.href.indexOf(%(base)s) === 0;
+  var loopback = l.protocol === "http:" && (l.hostname === "127.0.0.1" || l.hostname === "localhost");
+  if (!startup && !loopback) return;
+  var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.%(handler)s;
+  if (!handler) return;
+  var info = %(info)s;
+  var token = %(token)s;
+  info.call = function (action, value) {
+    handler.postMessage(JSON.stringify({ token: token, action: String(action), value: typeof value === "number" ? value : null }));
+    return Promise.resolve(null);
+  };
+  Object.defineProperty(window, "__ANX_DESKTOP__", { value: Object.freeze(info), writable: false, configurable: false });
+%(fallback)s
+})();""" % {"base": json.dumps(STARTUP_BASE), "handler": BRIDGE_HANDLER, "info": info,
+           "token": json.dumps(BRIDGE_TOKEN if token is None else token), "fallback": FALLBACK_BAR}
+
+
+def bridge_allowed(uri, console):
+    """Whether the page at ``uri`` may act on the window: the startup page, or the console at ``console`` itself."""
+    from urllib.parse import urlsplit
+    if not uri:
+        return False
+    if uri.startswith(STARTUP_BASE):
+        return True
+    try:
+        page, own = urlsplit(uri), urlsplit(console)
+        return (page.scheme == "http" and page.hostname in ("127.0.0.1", "localhost") and own.port is not None
+                and page.port == own.port and not page.username and not page.password)
+    except ValueError:
+        return False
+
+
+def window_message(text, token=None):
+    """``{"token": ..., "action": ..., "value": ...}`` from the page -> (action, value), or None for anything else
+    (a wrong or missing token included: the message did not come from the bridge script)."""
+    try:
+        message = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(message, dict) or message.get("action") not in WINDOW_ACTIONS:
+        return None
+    sent = message.get("token")
+    if not isinstance(sent, str) or not hmac.compare_digest(sent.encode(), (BRIDGE_TOKEN if token is None else token).encode()):
+        return None
+    action, value = message["action"], message.get("value")
+    if action == "zoom":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+            return None
+        return action, min(2.0, max(0.5, float(value)))
+    return action, None
+
+
+def may_show(uri, console):
+    """What the window without a header bar follows: the startup page and the console (both draw the bar)."""
+    return uri == "about:blank" or bridge_allowed(uri, console)
+
+
+def core_listens(console):
+    """Is anything listening at the console's address? (A refused connection is the core being gone.)"""
+    from urllib.parse import urlsplit
+    try:
+        with socket.create_connection(("127.0.0.1", urlsplit(console).port or 80), timeout=0.8):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def create_desktop_application():
     import gi
     gi.require_version("Gtk", "3.0")
@@ -798,6 +915,11 @@ def create_desktop_application():
             self.window_size = (1100, 760)
             self.minimized = False
             self.maximized = False
+            self.fullscreen = False
+            self.focused = True
+            self.titlebar = None
+            self.press = None
+            self.fell_back = False
             self.start_lock = threading.Lock()
 
         def do_activate(self):
@@ -815,11 +937,13 @@ def create_desktop_application():
         def open_window(self):
             if self.window is not None:
                 self.window.show_all()
+                if self.titlebar is not None:
+                    self.titlebar.hide()
                 self.window.deiconify()
                 self.window.present()
                 return
             restore_maximized = self.maximized
-            self.window = Gtk.ApplicationWindow(application=self, title="MCP 管理器")
+            self.window = Gtk.ApplicationWindow(application=self, title="Agent Nexus")
             self.window.set_default_size(*self.window_size)
             self.window.connect("delete-event", self.close_window)
             self.window.connect("destroy", self.window_destroyed)
@@ -831,18 +955,185 @@ def create_desktop_application():
             # cannot affect another window. Preserve the existing website data.
             manager = WebKit2.WebContext.get_default().get_website_data_manager()
             self.web_context = WebKit2.WebContext.new_with_website_data_manager(manager)
-            self.view = WebKit2.WebView.new_with_context(self.web_context)
+            content = self.window_bar()
+            if content is not None:
+                self.view = WebKit2.WebView(web_context=self.web_context, user_content_manager=content)
+            else:
+                self.view = WebKit2.WebView.new_with_context(self.web_context)
             self.view.connect("load-changed", self.page_loaded)
+            if self.titlebar is not None:
+                self.view.connect("button-press-event", self.remember_press)
+                self.view.connect("decide-policy", self.decide_policy)
+                self.view.connect("load-failed", self.console_load_failed)
             self.window.add(self.view)
             if self.connected:
                 self.view.load_uri(base_url())
             else:
-                self.view.load_html((HERE / "startup.html").read_text(encoding="utf-8"), "file:///usr/lib/agent-nexus/")
+                self.view.load_html((HERE / "startup.html").read_text(encoding="utf-8"), STARTUP_BASE)
             self.minimized = False
             self.window.show_all()
+            if self.titlebar is not None:
+                self.titlebar.hide()
             if restore_maximized:
                 self.window.maximize()
             self.window.present()
+
+        def window_bar(self):
+            """The page's window bar instead of GNOME's header bar, when WebKit can carry its messages. A hidden
+            title-bar widget keeps the client-side frame (shadow, resize edges) without a title bar. Anything
+            failing here leaves the native header bar, so the window can always be moved and closed."""
+            self.titlebar = None
+            try:
+                content = WebKit2.UserContentManager()
+                if not content.register_script_message_handler(BRIDGE_HANDLER):
+                    return None
+                content.connect("script-message-received::" + BRIDGE_HANDLER, self.window_message)
+                content.add_script(WebKit2.UserScript.new(
+                    bridge_script("system" if system_mode() else "user"), WebKit2.UserContentInjectedFrames.TOP_FRAME,
+                    WebKit2.UserScriptInjectionTime.START, None, None))
+                self.titlebar = Gtk.Box()
+                self.window.set_titlebar(self.titlebar)
+                return content
+            except Exception as exc:
+                LOG.warning("Window bar unavailable, keeping the native header bar: %s", type(exc).__name__)
+                self.titlebar = None
+                return None
+
+        def window_message(self, _content, result):
+            view, window = self.view, self.window
+            if view is None or window is None or self.closing:
+                return
+            try:
+                text = result.get_js_value().to_string()
+                console = base_url()
+            except Exception:
+                return
+            parsed = window_message(text)
+            if parsed is None or not bridge_allowed(view.get_uri(), console):
+                return
+            action, value = parsed
+            if action == "minimize":
+                window.iconify()
+            elif action == "toggle_maximize":
+                if self.fullscreen:
+                    window.unfullscreen()
+                elif self.maximized:
+                    window.unmaximize()
+                else:
+                    window.maximize()
+            elif action == "close":
+                self.close_window(window)
+                return
+            elif action == "start_dragging":
+                self.start_dragging(window)
+            elif action == "toggle_fullscreen":
+                window.unfullscreen() if self.fullscreen else window.fullscreen()
+            elif action == "zoom":
+                view.set_zoom_level(value)
+            elif action in ("open_data_dir", "open_log_dir", "open_homepage"):
+                logs = ROOT / ".anx" / "logs"
+                target = {"open_data_dir": ROOT.as_uri(), "open_log_dir": (logs if logs.is_dir() else ROOT).as_uri(),
+                          "open_homepage": HOMEPAGE}[action]
+                try:
+                    Gio.AppInfo.launch_default_for_uri(target, None)
+                except Exception as exc:
+                    GLib.idle_add(self.show_error, "无法打开：%s" % exc)
+            elif action == "quit":
+                self.stop()
+                return
+            self.sync_window_bar()
+
+        def remember_press(self, _view, event):
+            """The bar's drag starts from the button press that asked for it: its device, position and time
+            (Wayland moves a window only from a press it knows; X11 without one would use the seat's pointer)."""
+            if event.type == Gdk.EventType.BUTTON_PRESS and event.button == 1:
+                self.press = (event.get_device(), event.x_root, event.y_root, event.time, time.monotonic())
+            return False
+
+        def start_dragging(self, window):
+            press, self.press = self.press, None
+            if press is not None and time.monotonic() - press[4] < 2:
+                device, x, y, stamp, _ = press
+                gdk_window = window.get_window()
+                if device is not None and gdk_window is not None:
+                    gdk_window.begin_move_drag_for_device(device, 1, int(x), int(y), stamp)
+                    return
+                window.begin_move_drag(1, int(x), int(y), stamp)
+                return
+            pointer = Gdk.Display.get_default().get_default_seat().get_pointer()
+            _screen, x, y = pointer.get_position()
+            window.begin_move_drag(1, x, y, Gtk.get_current_event_time())
+
+        def decide_policy(self, _view, decision, kind):
+            """The window follows only the startup page and the console; links elsewhere open in the browser."""
+            if kind != WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+                return False
+            try:
+                uri = decision.get_navigation_action().get_request().get_uri()
+                console = base_url()
+            except Exception:
+                return False
+            if may_show(uri, console):
+                return False
+            decision.ignore()
+            if uri.startswith(("http://", "https://")):
+                try:
+                    Gio.AppInfo.launch_default_for_uri(uri, None)
+                except Exception as exc:
+                    LOG.warning("Could not open a link: %s", type(exc).__name__)
+            return True
+
+        def console_load_failed(self, view, _event, uri, _error):
+            """The console did not load because the core is gone (it died, or restarts for an update): WebKit's
+            error page has no window bar, so the startup page shows instead until the core answers again."""
+            if view is not self.view or self.closing or not self.connected or self.fell_back:
+                return False
+            try:
+                console = base_url()
+            except Exception:
+                return False
+            if not uri or uri.startswith(STARTUP_BASE) or not bridge_allowed(uri, console) or core_listens(console):
+                return False
+            self.fell_back = True
+            view.load_html((HERE / "startup.html").read_text(encoding="utf-8"), STARTUP_BASE)
+            GLib.timeout_add_seconds(2, self.reconnect)
+            return True
+
+        def reconnect(self):
+            if self.closing or not self.fell_back:
+                return False
+            try:
+                console = base_url()
+            except Exception:
+                return True
+            if not core_listens(console):
+                return True
+            self.fell_back = False
+            if self.view is not None:
+                self.show_console(console)
+            return False
+
+        def show_console(self, console):
+            """The console, replacing the startup page in the history (后退 never goes back to it)."""
+            view = self.view
+            if self.titlebar is None or not (view.get_uri() or "").startswith(STARTUP_BASE):
+                view.load_uri(console)
+                return
+            def replaced(source, result, *_):
+                try:
+                    source.run_javascript_finish(result)
+                except Exception:
+                    if view is self.view:
+                        view.load_uri(console)
+            view.run_javascript("location.replace(%s);" % json.dumps(console), None, replaced, None)
+
+        def sync_window_bar(self):
+            if self.view is None or self.window is None:
+                return
+            state = json.dumps({"maximized": self.maximized, "fullscreen": self.fullscreen, "focused": self.focused})
+            self.view.run_javascript(
+                "window.__ANX_WINDOW__=%s;window.dispatchEvent(new CustomEvent('anx:window',{detail:window.__ANX_WINDOW__}));"
+                % state, None, None, None)
 
         def remember_size(self, window, *_):
             if window is self.window and not self.minimized and not self.maximized:
@@ -855,6 +1146,9 @@ def create_desktop_application():
             if window is self.window:
                 self.minimized = bool(event.new_window_state & Gdk.WindowState.ICONIFIED)
                 self.maximized = bool(event.new_window_state & Gdk.WindowState.MAXIMIZED)
+                self.fullscreen = bool(event.new_window_state & Gdk.WindowState.FULLSCREEN)
+                self.focused = bool(event.new_window_state & Gdk.WindowState.FOCUSED)
+                self.sync_window_bar()
                 self.sync_visibility()
             return False
 
@@ -910,9 +1204,14 @@ def create_desktop_application():
         def page_loaded(self, view, event):
             if view is not self.view or self.closing or event != WebKit2.LoadEvent.FINISHED:
                 return
+            self.sync_window_bar()
             self.sync_visibility()
             if not self.connected and self.startup_payload is not None:
                 self.apply_progress(self.startup_payload)
+            elif self.fell_back and (view.get_uri() or "").startswith(STARTUP_BASE):
+                payload = json.dumps({"message": "正在重新连接 Agent Nexus 核心服务…", "stage": 4, "logs": "",
+                                      "error": False, "elapsed": 0, "detail": False, "root": str(ROOT)})
+                view.run_javascript("window.updateStartup && window.updateStartup(%s);" % payload, None, None, None)
 
         def start_bootstrap(self):
             if self.closing or self.connected or self.starting:
@@ -1014,7 +1313,7 @@ def create_desktop_application():
             self.connected = True
             self.startup_payload = None
             if self.view is not None:
-                self.view.load_uri(base_url())
+                self.show_console(base_url())
             if self.refresh_source is None:
                 self.refresh_source = GLib.timeout_add_seconds(3, self.refresh)
             return False

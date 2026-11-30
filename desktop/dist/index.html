@@ -58,8 +58,21 @@ body.failed #mark svg{filter:saturate(.25) brightness(.95)}body.failed #mark{box
 body.failed .bar:after{animation:none;background:var(--bad);width:100%}body.failed #message{color:var(--bad)}
 pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 Consolas,"SF Mono",Menlo,monospace;padding:14px;max-height:260px;overflow:auto;-webkit-user-select:text;user-select:text}
 details{margin-top:18px}summary{cursor:pointer}.note{color:var(--muted);font-size:13px}
+/* the window bar (docs/design.md §9.9): the desktop window has no native title bar, so this page has a drag strip and
+   the window buttons too -- only when the shell's bridge (window.__ANX_DESKTOP__) is there; a browser sees nothing */
+#winbar{position:fixed;z-index:10;top:0;left:0;right:0;height:40px;display:none;justify-content:flex-end}
+.desktop #winbar{display:flex}.desktop #stage{padding-top:40px}
+#winbar button{width:46px;border:0;background:none;color:var(--ink);display:grid;place-items:center;padding:0;cursor:default}
+#winbar button:hover{background:rgba(127,127,127,.16)}#winbar #w-close:hover{background:#c42b1c;color:#fff}
+#winbar svg{display:block;shape-rendering:crispEdges}
+.linux #winbar{gap:12px;padding-right:12px;align-items:center}
+.linux #winbar button{width:24px;height:24px;border-radius:50%;background:rgba(127,127,127,.18)}
+.linux #winbar button:hover,.linux #winbar #w-close:hover{background:rgba(127,127,127,.28);color:var(--ink)}
+.linux #winbar svg{width:8px;height:8px;shape-rendering:geometricPrecision}.linux #winbar svg *{stroke-width:1.7px}
+.macos #winbar button{display:none}
 @media(prefers-reduced-motion:reduce){#mark,.hub,.node,.ripple,#mark:after,.dots i{animation:none!important}.dots i{opacity:.6}.ripple{display:none}.bar:after{animation:none;width:100%}}
 </style></head><body>
+<div id="winbar"><button id="w-min" type="button" aria-label="最小化" title="最小化"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M0 5.5h10" stroke="currentColor" fill="none"/></svg></button><button id="w-max" type="button" aria-label="最大化" title="最大化"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><rect x=".5" y=".5" width="9" height="9" rx="1" stroke="currentColor" fill="none"/></svg></button><button id="w-close" type="button" aria-label="关闭" title="关闭（Agent Nexus 继续在托盘运行）"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9" stroke="currentColor" fill="none"/></svg></button></div>
 <div id="stage"><main>
 <div id="brand">
 <div id="mark" aria-hidden="true"><svg viewBox="8 8 240 240" xmlns="http://www.w3.org/2000/svg">
@@ -94,6 +107,20 @@ function morph(detail){
       {transformOrigin:'0 0',transform:'none'}],{duration:560,easing:ease});});
   if(detail)$('#full').animate([{opacity:0,transform:'translateY(18px)'},{opacity:1,transform:'none'}],{duration:460,delay:140,easing:ease,fill:'backwards'});
 }
+// The window bar: the whole top strip drags the window (double-click maximises), the buttons act on it.
+(function(){
+  var bridge=window.__ANX_DESKTOP__;if(!bridge||typeof bridge.call!=='function')return;
+  var call=function(action){try{Promise.resolve(bridge.call(action)).catch(function(){});}catch(e){}};
+  document.body.classList.add('desktop',String(bridge.platform||''));
+  var bar=$('#winbar'),max=$('#w-max');
+  $('#w-min').onclick=function(){call('minimize');};max.onclick=function(){call('toggle_maximize');};$('#w-close').onclick=function(){call('close');};
+  bar.addEventListener('mousedown',function(e){if(e.button!==0||e.target.closest('button'))return;e.preventDefault();call(e.detail===2?'toggle_maximize':'start_dragging');});
+  window.addEventListener('anx:window',function(e){var m=e.detail&&(e.detail.maximized||e.detail.fullscreen);
+    max.innerHTML=m?'<svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><rect x=".5" y="2.5" width="7" height="7" rx="1" stroke="currentColor" fill="none"/><path d="M2.5 2.5V1.5a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1" stroke="currentColor" fill="none"/></svg>'
+      :'<svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><rect x=".5" y=".5" width="9" height="9" rx="1" stroke="currentColor" fill="none"/></svg>';
+    max.title=max.ariaLabel=m?'向下还原':'最大化';});
+  call('state');
+})();
 window.updateStartup=function(state){
   var full=!!(state.error||('detail' in state?state.detail:(state.stage===1||state.stage===3||state.elapsed>=15)));
   morph(full);document.body.classList.toggle('failed',!!state.error);

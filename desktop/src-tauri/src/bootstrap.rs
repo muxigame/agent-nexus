@@ -1263,7 +1263,11 @@ fn ready(app: &AppHandle, target: &Url, info: Value) {
             if system && tick % 3 == 0 { show_system_status(&app, &target, &mut shown); }
             tick = tick.wrapping_add(1);
             thread::sleep(Duration::from_secs(1));
-            if let Some(info) = ping(&target) { current = info; misses = 0; continue; }
+            if let Some(info) = ping(&target) {
+                current = info; misses = 0;
+                console_window::recover(&app);  // a window that fell back to the startup page (console_window.rs)
+                continue;
+            }
             if system && shown.as_ref().map(|s| s.0) != Some(DOT_OFFLINE) {
                 show_system_status(&app, &target, &mut shown);  // the core is restarting (an update)
             }
@@ -1365,7 +1369,13 @@ pub(crate) fn resume_watchdog(app: &AppHandle) {
     bootstrap(app.clone(), None);
 }
 
-fn quit(app: &AppHandle) {
+/// The data directory (the root bootstrap found, or would find): 文件 → 打开数据目录, 帮助 → 打开日志目录.
+pub(crate) fn data_root(app: &AppHandle) -> Option<PathBuf> {
+    app.state::<StartupState>().root.lock().unwrap().clone().or_else(|| resolve_root().ok())
+}
+
+/// The tray's quit, also 文件 → 退出 Agent Nexus in the window bar (window_shell.rs).
+pub(crate) fn quit(app: &AppHandle) {
     app.state::<StartupState>().quit.store(true, Ordering::SeqCst);
     if crate::system::system_mode() { app.exit(0); return; }  // the window only; the service keeps the core
     let text = app.state::<StartupState>().target.lock().unwrap().clone();
@@ -1481,7 +1491,9 @@ pub fn run() {
     }
     // Plugin order (section 9.1): single instance first, so a second process
     // forwards its argv before any other plugin acts on it.
-    let app = tauri::Builder::default().manage(StartupState::default()).manage(ConsoleWindowState::default())
+    let app = tauri::Builder::default().manage(StartupState::default()).manage(ConsoleWindowState::with_chrome(crate::window_shell::chrome()))
+        .manage(crate::window_shell::ConsoleAcl::default())
+        .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell])
         .plugin(tauri_plugin_single_instance::init(|app, args, _| launch(app, &args, false)))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))

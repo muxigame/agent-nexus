@@ -1,12 +1,15 @@
 //! The console is disposable UI. Closing it must never stop the manager.
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, RunEvent, Theme, Url,
     WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::webview::PageLoadEvent;
 use tauri::window::Color;
 
 pub const LABEL: &str = "main";
@@ -103,13 +106,65 @@ impl Lifecycle {
     }
 }
 
+/// The in-app window bar (window_shell.rs, docs/design.md §9.9): the window has no native title bar, the page
+/// draws one and calls the shell through a command. `script` tells the page it is in the desktop app, `allow`
+/// grants the console origin that command, `sync` pushes the window state to the bar, `external` opens a link
+/// the window will not follow in the default browser. The isolated lifecycle example has none and keeps the
+/// native title bar.
+#[derive(Clone)]
+pub struct Chrome {
+    pub script: String,
+    pub allow: fn(&AppHandle, &Url),
+    pub sync: fn(&WebviewWindow),
+    pub external: fn(&Url),
+}
+
 #[derive(Default)]
 pub struct ConsoleWindowState {
     inner: Mutex<Lifecycle>,
     profile: Option<PathBuf>,
+    chrome: Option<Chrome>,
+    /// The console failed to load (the core was gone) and the window went back to the startup page; the
+    /// next answer from the core brings it back ([`recover`]).
+    fell_back: AtomicBool,
+}
+
+/// The bundled startup page (`WebviewUrl::App`): tauri://localhost, http://tauri.localhost on Windows.
+pub fn is_startup_url(url: &Url) -> bool {
+    url.scheme() == "tauri" || (matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost"))
+}
+
+fn startup_url() -> Url {
+    let url = if cfg!(target_os = "windows") { "http://tauri.localhost/index.html" } else { "tauri://localhost/index.html" };
+    url.parse().expect("the startup page's URL")
+}
+
+pub fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// The console the window is meant to show now (the core's current address), once bootstrap knows it.
+pub fn console_target(app: &AppHandle) -> Option<Url> {
+    match &app.state::<ConsoleWindowState>().inner.lock().unwrap().target {
+        Target::Console(url) => Some(url.clone()),
+        Target::Startup => None,
+    }
+}
+
+/// What the window without a native title bar may show (docs/design.md §9.9): the startup page and the current
+/// console, which both draw the window's bar. Anything else would leave it with no way to move or close it.
+pub fn may_show(url: &Url, console: Option<&Url>) -> bool {
+    is_startup_url(url) || url.as_str() == "about:blank" || console.is_some_and(|console| same_origin(url, console))
 }
 
 impl ConsoleWindowState {
+    /// The application's window: drawn without a native title bar, with the page's own bar.
+    #[allow(dead_code)]
+    pub fn with_chrome(chrome: Chrome) -> Self {
+        Self { chrome: Some(chrome), ..Self::default() }
+    }
+
+
     /// A separate WebView profile for the standalone lifecycle verification example.
     #[allow(dead_code)]
     pub fn isolated(profile: PathBuf) -> Self {
@@ -127,6 +182,7 @@ pub fn startup_payload(app: &AppHandle, payload: Value) {
 /// Bootstrap may finish before the first WebView exists, or after the user
 /// closed it. Update the pending destination without opening/focusing a window.
 pub fn navigate_if_open(app: &AppHandle, target: Url) {
+    allow_target(app, &Target::Console(target.clone()));
     let is_open = {
         let state = app.state::<ConsoleWindowState>();
         let mut current = state.inner.lock().unwrap();
@@ -158,7 +214,17 @@ fn display_current(app: &AppHandle, focus: bool) {
         };
         if let Some(window) = handle.get_webview_window(LABEL) {
             if let Target::Console(url) = target {
-                if window.url().ok().as_ref() != Some(&url) { let _ = window.navigate(url); }
+                let now = window.url().ok();
+                if now.as_ref() != Some(&url) {
+                    // From the startup page the console replaces it in the history: 后退 never returns to a
+                    // startup page nothing updates any more (docs/design.md §9.9).
+                    let chrome = handle.state::<ConsoleWindowState>().chrome.is_some();
+                    if chrome && now.as_ref().is_some_and(is_startup_url) {
+                        replace_startup(&handle, &window, url);
+                    } else {
+                        let _ = window.navigate(url);
+                    }
+                }
             }
             if focus {
                 let _ = window.unminimize();
@@ -204,18 +270,20 @@ fn create_window(app: AppHandle, generation: u64) {
         if app.get_webview_window(LABEL).is_none() { break; }
         thread::sleep(Duration::from_millis(10));
     }
-    let (target, geometry, profile) = {
+    let (target, geometry, profile, chrome) = {
         let state = app.state::<ConsoleWindowState>();
         let current = state.inner.lock().unwrap();
         if current.phase != Phase::Creating || current.generation != generation { return; }
-        (current.target.clone(), current.geometry.clone(), state.profile.clone())
+        (current.target.clone(), current.geometry.clone(), state.profile.clone(), state.chrome.clone())
     };
     let mut builder = WebviewWindowBuilder::new(&app, LABEL, target.webview_url())
         .title(if profile.is_some() { "Agent Nexus · 隔离验证" } else { "Agent Nexus" })
         .inner_size(geometry.size.width, geometry.size.height)
         .min_inner_size(720.0, 520.0).visible(false)
-        .on_page_load(|window, _| {
+        .on_page_load(|window, load| {
             sync_visibility(&window);
+            sync_chrome(&window);
+            if load.event() == PageLoadEvent::Finished { check_console_load(&window, load.url()); }
             let payload = window.app_handle().state::<ConsoleWindowState>()
                 .inner.lock().unwrap().startup.clone();
             if !payload.is_null() {
@@ -223,6 +291,27 @@ fn create_window(app: AppHandle, generation: u64) {
             }
         });
     if let Some(profile) = profile { builder = builder.data_directory(profile); }
+    if let Some(chrome) = chrome {
+        // Only the startup page and the console (they draw the bar); a link elsewhere opens in the browser.
+        let handle = app.clone();
+        let external = chrome.external;
+        builder = builder.on_navigation(move |url| {
+            if may_show(url, console_target(&handle).as_ref()) { return true; }
+            if matches!(url.scheme(), "http" | "https") { external(url); }
+            false
+        });
+        builder = builder.initialization_script(chrome.script);
+        // No native title bar: the page's bar has the window buttons (docs/design.md §9.9). Windows keeps the
+        // resize border and the shadow (and Windows 11's rounded corners) of an undecorated window with a shadow.
+        #[cfg(not(target_os = "macos"))]
+        { builder = builder.decorations(false).shadow(true); }
+        // macOS keeps its traffic lights over the page (the bar leaves room for them) and loses only the title.
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true)
+                .traffic_light_position(tauri::LogicalPosition::new(16.0, 13.0));
+        }
+    }
     match builder.build() {
         Ok(window) => {
             let created = {
@@ -255,7 +344,80 @@ fn create_window(app: AppHandle, generation: u64) {
     }
 }
 
+fn replace_startup(app: &AppHandle, window: &WebviewWindow, url: Url) {
+    let replace = format!("location.replace({});", Value::String(url.to_string()));
+    if window.eval(replace).is_err() { let _ = window.navigate(url); return; }
+    // A script that did not run (the page between documents) must not leave the window on the startup page.
+    let app = app.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(3));
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(window) = handle.get_webview_window(LABEL) else { return; };
+            let still = window.url().ok().is_some_and(|now| is_startup_url(&now));
+            if still && console_target(&handle).as_ref() == Some(&url) { let _ = window.navigate(url); }
+        });
+    });
+}
+
+/// Is anything listening at the console's address? (A refused connection is the core being gone.)
+fn core_listens(url: &Url) -> bool {
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else { return true; };
+    let Ok(addresses) = (host, port).to_socket_addrs() else { return true; };
+    addresses.into_iter().any(|address| TcpStream::connect_timeout(&address, Duration::from_millis(800)).is_ok())
+}
+
+/// A console load that found no core (it died, or restarts for an update) ends on the webview's own error page,
+/// which has no window bar: the window goes back to the startup page, and returns once the core answers.
+fn check_console_load(window: &WebviewWindow, url: &Url) {
+    let app = window.app_handle().clone();
+    if app.state::<ConsoleWindowState>().chrome.is_none() || is_startup_url(url) { return; }
+    let Some(console) = console_target(&app).filter(|console| same_origin(url, console)) else { return; };
+    thread::spawn(move || {
+        if core_listens(&console) { return; }
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(window) = handle.get_webview_window(LABEL) else { return; };
+            if !window.url().ok().is_some_and(|now| same_origin(&now, &console)) { return; }
+            let state = handle.state::<ConsoleWindowState>();
+            {
+                let mut inner = state.inner.lock().unwrap();
+                let message = json!("正在重新连接 Agent Nexus 核心服务…");
+                match &mut inner.startup {
+                    Value::Object(payload) => {
+                        payload.insert("message".into(), message);
+                        payload.insert("error".into(), json!(false));
+                        payload.insert("detail".into(), json!(false));
+                    }
+                    other => *other = json!({"stage": 4, "message": message, "root": null, "logs": "", "error": false,
+                        "elapsed": 0, "detail": false}),
+                }
+            }
+            state.fell_back.store(true, Ordering::SeqCst);
+            let _ = window.navigate(startup_url());
+        });
+    });
+}
+
+/// The core answers again (bootstrap.rs's monitor): a window that fell back to the startup page returns to the console.
+#[allow(dead_code)]  // not in the isolated lifecycle example
+pub fn recover(app: &AppHandle) {
+    if app.state::<ConsoleWindowState>().fell_back.swap(false, Ordering::SeqCst) { display_current(app, false); }
+}
+
+/// The console origin may use the window bar's command before the window shows it.
+fn allow_target(app: &AppHandle, target: &Target) {
+    let chrome = app.state::<ConsoleWindowState>().chrome.clone();
+    if let (Some(chrome), Target::Console(url)) = (chrome, target) { (chrome.allow)(app, url); }
+}
+
+fn sync_chrome(window: &WebviewWindow) {
+    let sync = window.app_handle().state::<ConsoleWindowState>().chrome.as_ref().map(|chrome| chrome.sync);
+    if let Some(sync) = sync { sync(window); }
+}
+
 pub fn open(app: &AppHandle, target: Target) {
+    allow_target(app, &target);
     let action = app.state::<ConsoleWindowState>().inner.lock().unwrap().request_open(target.clone());
     match action {
         OpenAction::Create(generation) => {
@@ -328,7 +490,10 @@ pub fn handle_event(app: &AppHandle, event: &RunEvent, quitting: bool) {
         }
         RunEvent::WindowEvent { label, event: WindowEvent::Resized(_), .. } if label == LABEL => {
             remember_geometry(app);
-            if let Some(window) = app.get_webview_window(LABEL) { sync_visibility(&window); }
+            if let Some(window) = app.get_webview_window(LABEL) { sync_visibility(&window); sync_chrome(&window); }
+        }
+        RunEvent::WindowEvent { label, event: WindowEvent::Focused(_), .. } if label == LABEL => {
+            if let Some(window) = app.get_webview_window(LABEL) { sync_chrome(&window); }
         }
         RunEvent::WindowEvent { label, event: WindowEvent::Moved(_), .. }
             if label == LABEL => remember_geometry(app),

@@ -1,5 +1,6 @@
 """Run the real Ubuntu application lifecycle with deterministic GTK callbacks."""
 import importlib.util
+import json
 import os
 import sys
 import types
@@ -50,6 +51,8 @@ def build_desktop(monkeypatch, tmp_path):
 
     class Window:
         def __init__(self, **kwargs):
+            self.title = kwargs.get("title")
+            self.titlebar = None
             self.handlers = {}
             self.visible = False
             self.mapped = False
@@ -74,6 +77,9 @@ def build_desktop(monkeypatch, tmp_path):
 
         def add(self, child):
             self.child = child
+
+        def set_titlebar(self, widget):
+            self.titlebar = widget
 
         def get_visible(self):
             return self.visible
@@ -131,7 +137,12 @@ def build_desktop(monkeypatch, tmp_path):
             views.append(view)
             return view
 
-        def __init__(self):
+        def __init__(self, web_context=None, user_content_manager=None):
+            if web_context is not None:  # WebKit2.WebView(web_context=..., user_content_manager=...)
+                self.context = web_context
+                web_context.views.append(self)
+                views.append(self)
+            self.content = user_content_manager
             self.handlers = {}
             self.destroyed = False
             self.terminated = 0
@@ -146,14 +157,21 @@ def build_desktop(monkeypatch, tmp_path):
         def run_javascript(self, script, *_):
             assert not self.destroyed, "callback touched an already destroyed view"
             self.scripts.append(script)
+            if script.startswith("location.replace("):  # the console replacing the startup page
+                self.load_uri(json.loads(script[len("location.replace("):-2]))
 
         def load_html(self, *args):
             assert not self.destroyed
             self.html.append(args)
+            self.uri = args[1]
 
         def load_uri(self, uri):
             assert not self.destroyed
             self.uris.append(uri)
+            self.uri = uri
+
+        def get_uri(self):
+            return getattr(self, "uri", None)
 
         def stop_loading(self):
             assert not self.destroyed
@@ -163,6 +181,33 @@ def build_desktop(monkeypatch, tmp_path):
             assert not self.destroyed
             for view in self.context.views:
                 view.terminated += 1
+
+    class UserContentManager:
+        def __init__(self):
+            self.handlers, self.scripts, self.registered = {}, [], []
+
+        def register_script_message_handler(self, name):
+            self.registered.append(name)
+            return True
+
+        def connect(self, signal, callback):
+            self.handlers[signal] = callback
+
+        def add_script(self, script):
+            self.scripts.append(script)
+
+    class UserScript:
+        @classmethod
+        def new(cls, source, *_):
+            script = cls()
+            script.source = source
+            return script
+
+    class Box:
+        visible = False
+
+        def hide(self):
+            self.visible = False
 
     class Menu:
         def __init__(self):
@@ -201,13 +246,16 @@ def build_desktop(monkeypatch, tmp_path):
     gi.require_version = lambda *_: None
     repository = types.ModuleType("gi.repository")
     repository.Gtk = types.SimpleNamespace(Application=Application, ApplicationWindow=Window,
-                                          Menu=Menu, MenuItem=MenuItem)
-    repository.Gdk = types.SimpleNamespace(WindowState=types.SimpleNamespace(ICONIFIED=1, MAXIMIZED=2))
+                                          Menu=Menu, MenuItem=MenuItem, Box=Box)
+    repository.Gdk = types.SimpleNamespace(WindowState=types.SimpleNamespace(ICONIFIED=1, MAXIMIZED=2, FULLSCREEN=4, FOCUSED=8))
     repository.Gio = types.SimpleNamespace(ApplicationFlags=types.SimpleNamespace(FLAGS_NONE=0))
     repository.GLib = types.SimpleNamespace(idle_add=idle_add, timeout_add_seconds=timeout_add_seconds,
                                            source_remove=lambda source: timers.pop(source, None))
     repository.WebKit2 = types.SimpleNamespace(WebContext=WebContext, WebView=WebView,
-                                              LoadEvent=types.SimpleNamespace(FINISHED=3))
+                                              LoadEvent=types.SimpleNamespace(FINISHED=3),
+                                              UserContentManager=UserContentManager, UserScript=UserScript,
+                                              UserContentInjectedFrames=types.SimpleNamespace(TOP_FRAME=1),
+                                              UserScriptInjectionTime=types.SimpleNamespace(START=0))
     repository.AyatanaAppIndicator3 = types.SimpleNamespace(
         Indicator=Indicator, IndicatorCategory=types.SimpleNamespace(APPLICATION_STATUS=1),
         IndicatorStatus=types.SimpleNamespace(ACTIVE=1))
@@ -269,6 +317,20 @@ class UbuntuLifecycleTests(unittest.TestCase):
         self.temporary = TemporaryDirectory(prefix="mcpm-ubuntu-lifecycle-")
         self.addCleanup(self.temporary.cleanup)
         self.desktop = build_desktop(self.monkeypatch, Path(self.temporary.name))
+
+    def test_the_window_has_the_page_bar_instead_of_the_header_bar(self):
+        """docs/design.md §9.9: a hidden title-bar widget, the bridge script and the message handler on every view."""
+        app = self.desktop.app
+        app.do_activate()
+        for _ in range(2):
+            window, view = app.window, app.view
+            assert window.title == "Agent Nexus"
+            assert window.titlebar is app.titlebar and not app.titlebar.visible
+            assert view.content.registered == ["anx"] and "script-message-received::anx" in view.content.handlers
+            assert "__ANX_DESKTOP__" in view.content.scripts[0].source
+            assert view.context is app.web_context and view in app.web_context.views
+            app.close_window(window)
+            app.reopen()
 
     def test_close_and_reopen_releases_view_without_restarting_manager(self):
         desktop, monkeypatch = self.desktop, self.monkeypatch

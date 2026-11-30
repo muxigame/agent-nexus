@@ -1295,6 +1295,30 @@ for job in due(state=queued, next_at<=now):
 
 ---
 
+### 9.9 窗口栏：没有系统标题栏，菜单和窗口按钮画在页面里
+
+控制台窗口不用系统标题栏，像 ChatGPT 的 Windows 桌面版那样由页面画一条 40px 的窗口栏（侧栏开关、后退 / 前进、文件 编辑 视图 帮助 菜单、拖动区、窗口按钮；界面细节见 ui-spec.md §1.8）。
+
+- **窗口**（`console_window.rs` 的 `Chrome`，`window_shell.rs`）：Windows / Linux 上 `decorations(false)` + `shadow(true)`。tao 对无边框窗口自己做命中测试：带阴影时左右下三边用系统的不可见边框缩放、顶边由 `WM_NCHITTEST` 返回 `HTTOP`，所以仍能拖边缩放；Windows 11 上还有圆角和系统阴影（Windows 10 上是 1px 边线）。macOS 用 `TitleBarStyle::Overlay` + `hidden_title`，保留系统的红黄绿按钮（`traffic_light_position(16, 13)` 让它们在 40px 的栏里居中），页面不画窗口按钮。Windows 11 悬停最大化按钮弹出的贴靠布局（Snap Layouts）需要原生标题按钮，这里没有；Win+方向键、拖到屏幕边缘贴靠照常可用。孤立的生命周期验证示例（`examples/console_lifecycle.rs`）没有 `Chrome`，仍是系统标题栏。
+- **页面怎么知道在桌面应用里**：窗口的初始化脚本（`window_shell::bridge_script`）在页面脚本之前定义 `window.__ANX_DESKTOP__`，只在顶层框架、只对启动页（`tauri://localhost` / `http(s)://tauri.localhost`）和本机回环的 http 控制台定义；它只是告诉页面“在桌面应用里”，本身不授予任何权力。
+- **谁能调用窗口操作**：页面只能调一个应用命令 `window_shell(action, value)`，动作是固定的枚举（`state`、`minimize`、`toggle_maximize`、`close`、`start_dragging`、`toggle_fullscreen`、`zoom`（钳到 0.5–2）、`open_data_dir`、`open_log_dir`、`open_homepage`、`quit`），不接受页面给的路径、URL 或脚本：数据目录取 bootstrap 找到的根目录，日志目录是其中的 `.anx/logs`，主页是常量 `https://github.com/muxigame/agent-nexus`，退出走托盘同一个 `quit`。访问控制交给 Tauri 2 的 ACL：
+  - `build.rs` 给应用命令声明了 ACL 清单（`AppManifest::new().commands(&["window_shell"])`），于是没有能力（capability）的页面一律调不到它（Tauri 2.11 对远程来源本来也要求能力，这里本地页面也一样）。
+  - `capabilities/startup.json`：只给本地的启动页、只给 `main` 窗口、只有 `allow-window-shell` 一项。插件（updater、process、autostart……）的命令没有授予任何页面，和以前一样。
+  - 控制台由核心在 `http://127.0.0.1:<端口>` 提供，对 Tauri 是远程来源。打开或导航到控制台时（`console_window::open` / `navigate_if_open`）运行时加一条能力：`remote` 只有 `http://<host>:<port>/*`（`window_shell::console_pattern`：只认 http、`127.0.0.1` 或 `localhost`、端口照实际配置，IPv6 回环不加——URL 模式表达不了带方括号的主机），`local: false`，只在 `main` 窗口，只有 `allow-window-shell`。窗口跟着链接去了别的网站、或者本机别的端口上的页面（插件自己的网页），都没有这条能力，Tauri 在命令执行前就拒绝。
+  - 命令自己再核对一次调用它的是控制台窗口（标签 `main`），而且窗口当前的页面是启动页或控制台**现在的**地址（`window_shell::may_call`）。Tauri 不能撤销已加的能力，所以运行中控制台换了端口（改了配置、命令行给了另一个回环地址）后，旧端口的模式仍在；这一步让旧端口上后来出现的别的程序拿不到窗口操作。
+  - 已在 Linux（WebKitGTK）上端到端验证过：同一个窗口导航到本机另一个端口后直接 `invoke` 被拒绝，回到控制台的端口后通过 `__ANX_DESKTOP__` 调用被执行。单元测试核对模式只匹配那个来源、静态能力只有本地页面、页面会发的动作都认得而其他的不认。
+- **窗口状态推给页面**：页面加载完、窗口大小变化（含最大化、全屏）、获得 / 失去焦点时，外壳 `eval` 设 `window.__ANX_WINDOW__ = {maximized, fullscreen, focused}` 并派发 `anx:window` 事件；页面据此切换最大化 / 还原图标、失焦时变淡。
+- **拖动**：栏上空白处 `mousedown` 时调 `start_dragging`（和 Tauri 自带的 `data-tauri-drag-region` 同一个做法，系统接管拖动、贴靠），`detail === 2` 时调 `toggle_maximize`；macOS 在双击松开且没移动时才最大化。
+- **启动页**也在这个窗口里，所以它有自己的拖动条和三个窗口按钮（`desktop/dist/index.html`，同样只在有 `__ANX_DESKTOP__` 时显示）。从启动页进入控制台时用 `location.replace`（`console_window::replace_startup`，3 秒后仍在启动页就改用 `navigate`），启动页不留在历史里，后退回不到它；页面的后退在 Navigation API 说不能后退时也不动作。
+- **窗口永远不会停在没有栏的页面上**：
+  - 导航只跟随启动页、`about:blank` 和当前控制台的来源（`console_window::may_show`，`on_navigation`）；别的 http(s) 链接用默认浏览器打开，窗口不动。
+  - 控制台加载完成时（`on_page_load` 的 `Finished`）如果核心的端口连不上（核心死了或正在为更新重启，WebView 显示的是自己的错误页），窗口回到启动页并显示“正在重新连接 Agent Nexus 核心服务…”；bootstrap 的监视线程下一次 ping 成功时（`console_window::recover`）回到控制台。核心被看门狗重启时 `ready` 本来也会导航回去。
+  - 控制台来源上没有窗口栏的页面（核心回了错误而不是控制台）：初始化脚本里的兜底条（`window_shell::FALLBACK_BAR`，Ubuntu 启动器用同一段文字，测试比对）在加载 2.5 秒后仍没有 `.winbar` / `#winbar` 时放一条 32px 的灰条，可拖动、双击最大化，有重新加载 / 最小化 / 关闭；页面的栏出现就移除。
+  - 核心没在应答时“重新加载”会先 ping。万一仍停在别处，Alt+F4、任务栏和托盘仍能关闭窗口。
+  - Windows 上无边框窗口拖边缩放是读 tao 的实现得出的，还没在真实的 Windows 10 / 11 上跑过。
+- **Ubuntu**（`packaging/ubuntu/ubuntu_launcher.py`，GTK 3 + WebKitGTK 4.1）：同样的栏。窗口标题从“MCP 管理器”改成“Agent Nexus”。窗口用一个隐藏的标题栏部件（`set_titlebar` 一个空的 `Gtk.Box` 再隐藏）：GTK 保留客户端装饰的阴影和可缩放的边，但不画 GNOME 的标题栏。WebView 用自己的 `UserContentManager`：user script 定义同样形状的 `__ANX_DESKTOP__`（`shell: "gtk"`），`call` 发 `window.webkit.messageHandlers.anx.postMessage(JSON)`。消息处理器对 WebView 加载的每个页面、每个框架都可见，WebView 的当前 URI 在导航一开始就变，所以只看 URI 不够：每次启动生成一个随机令牌（`secrets.token_urlsafe`），只写进 user script（只注入启动页和控制台的顶层框架，在网址检查之后），留在闭包里不挂到 `__ANX_DESKTOP__` 上，每条消息带着它；Python 端用 `hmac.compare_digest` 核对令牌，并且页面是启动页（`file:///usr/lib/agent-nexus/`）或控制台自己的回环端口时才执行，动作同上（`window_message` 校验并把缩放钳到 0.5–2）。窗口用 `decide-policy` 只跟随启动页和控制台，别的链接交给默认浏览器；控制台因核心不在而 `load-failed` 时显示启动页，每 2 秒探一次端口，通了就回到控制台；从启动页进入控制台用 `location.replace`。拖动从触发它的那次按键开始：WebView 的 `button-press-event` 记下设备、根坐标和时间，`start_dragging` 用 `Gdk.Window.begin_move_drag_for_device`（Wayland 只认它知道的按键；没有记录时退回当前指针位置的 `begin_move_drag`），缩放用 `set_zoom_level`，打开目录 / 主页用 `Gio.AppInfo.launch_default_for_uri`，退出走托盘的 `stop`。注册消息处理器或建 user script 失败时不隐藏 GNOME 的标题栏，窗口始终能移动和关闭。在 Xvfb（X11）下用真实的 GTK 窗口验证过：没有标题栏、WebView 占满窗口、启动页和控制台都有栏，别的来源（包括本机别的端口）发来的消息不执行。**还没在 GNOME 的 Wayland 会话（Ubuntu 默认）里验证**拖动和拖边缩放；如果那里拖不动，就在 Wayland 上保留 GNOME 的标题栏直到验证。
+- 测试：`window_shell.rs` 的单元测试、`tests/test_window_bar.py`、`tests/test_winbar_ui.cjs`。
+
 ## 10. 版本管理
 
 - **唯一版本源**：`agent_nexus/__init__.py` 中的 `__version__`。

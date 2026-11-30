@@ -612,3 +612,25 @@ html:where([data-style="adwaita"]) { background: var(--window-bg); scrollbar-col
   :where(:root[data-style="adwaita"]) .modal, :where(:root[data-style="adwaita"]) .modal.sm, :where(:root[data-style="adwaita"]) .modal.lg, :where(:root[data-style="adwaita"]) .drawer, :where(:root[data-style="adwaita"]) .drawer.lg { border-radius: 12px 12px 0 0; }
   :where(:root[data-style="adwaita"]) .toast-stack { bottom: calc(var(--tabbar-h) + 12px); }
 }
+
+/* ---------- desktop window bar (docs/ui-spec.md §1.8): a GNOME header bar with round window buttons ---------- */
+:where(:root[data-style="adwaita"][data-desktop]) {
+  --winbar-bg: var(--headerbar-bg); --winbar-fg: var(--headerbar-fg); --winbar-hover: var(--flat-hover); --winbar-press: var(--fill-active);
+}
+:where(:root[data-style="adwaita"][data-desktop]) .winbar { box-shadow: inset 0 -1px var(--headerbar-shade); }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-menu { font-weight: 400; }
+:where(:root[data-style="adwaita"][data-desktop]) .sidebar { padding-top: 8px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-caps { align-self: center; gap: 12px; padding: 0 12px 0 8px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap {
+  width: 24px; height: 24px; border-radius: 50%;
+  background: color-mix(in srgb, var(--headerbar-fg) 10%, transparent);
+}
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap:hover, :where(:root[data-style="adwaita"][data-desktop]) .winbar-cap.close:hover { background: color-mix(in srgb, var(--headerbar-fg) 15%, transparent); color: inherit; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap:active, :where(:root[data-style="adwaita"][data-desktop]) .winbar-cap.close:active { background: color-mix(in srgb, var(--headerbar-fg) 25%, transparent); color: inherit; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap svg { width: 8px; height: 8px; shape-rendering: geometricPrecision; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap svg * { stroke-width: 1.7px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap.min svg { transform: translateY(2px); }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-popup { background: var(--popover-bg); border: 0; border-radius: 12px; box-shadow: var(--popover-shadow); padding: 6px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-item { height: 32px; border-radius: 6px; padding: 0 12px 0 6px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-sep { background: var(--separator); margin: 6px 4px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-find { background: var(--popover-bg); border: 0; border-radius: 12px; box-shadow: var(--popover-shadow); }

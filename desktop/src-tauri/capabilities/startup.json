@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "startup-page",
+  "description": "The bundled startup page (local) may ask for the window actions of its own bar (docs/design.md §9.9). The console, a remote origin, gets the same permission at runtime for exactly its loopback origin (window_shell.rs allow_console).",
+  "local": true,
+  "windows": ["main"],
+  "permissions": ["allow-window-shell"]
+}

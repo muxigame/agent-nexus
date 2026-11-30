@@ -520,6 +520,14 @@ export function renderShell(target, { sub = "", nav = [], status = null, footer 
   if (active) setActiveNav(active);
   return {
     main, topbar, page,
+    /** 显示/隐藏侧边栏 (the desktop window bar, docs/ui-spec.md §1.8): wide windows hide the sidebar (remembered);
+     *  narrow ones, where it is already a drawer, open the drawer. */
+    toggleSidebar() {
+      if (matchMedia("(max-width: 768px)").matches) { toggleMore(!sidebar.classList.contains("open")); return; }
+      const root = document.documentElement, hidden = root.dataset.sidebar !== "hidden";
+      if (hidden) root.dataset.sidebar = "hidden"; else delete root.dataset.sidebar;
+      try { localStorage.setItem("anx-sidebar", hidden ? "hidden" : "shown"); } catch { /* storage may be unavailable */ }
+    },
     setTitle(text, crumbs = []) {
       mount(title, crumbs.flatMap((crumb) => [el("a", { href: crumb.href }, crumb.label), icon("chevron-right", { size: 14, cls: "faint" })]), el("span", { class: "current" }, text));
       document.title = `${text} · Agent Nexus`;

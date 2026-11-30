@@ -13,6 +13,7 @@ import { terminalPage, loadVendor } from "/ui/terminal.js";
 import { CLIENT_TERMINAL_API } from "/ui/terminal-config.js";
 import { agentPage, localAgentApi, loginHandler } from "/ui/agent-wire.js";
 import { chatPage } from "/ui/chat-page.js";
+import { mountWindowBar } from "/ui/winbar.js";
 
 restoreTheme();
 // What the gateway answers (devices, inbox, 插件库): pages show the last answer at once.
@@ -42,6 +43,8 @@ const NAV = [
 
 const shell = renderShell(document.body, { sub: "本机", nav: NAV, status: { state: "connecting", label: "正在读取…" } });
 shell.setActions(lockButton(), appearanceButton());
+// Inside the desktop app: the window bar replaces the native title bar (no-op in a browser; docs/ui-spec.md §1.8).
+mountWindowBar(shell);
 
 /** The Tauri shell hides the window without making the document hidden (WebView2); it tells us instead. */
 export function visible() {
