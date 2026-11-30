@@ -179,6 +179,8 @@ def _size() -> tuple[int, int]:
 async def run_session(origin: str, auth: dict, device_id: str, shell: str, base: str = "/api/devices") -> int:
     from websockets.asyncio.client import connect
 
+    from .netutil import HAPPY_EYEBALLS
+
     cols, rows = _size()
     scheme = "wss" if origin.startswith("https") else "ws"
     url = f"{scheme}://{urlsplit(origin).netloc}{base}/{quote(device_id, safe='')}/terminal/ws?shell={quote(shell)}&cols={cols}&rows={rows}"
@@ -199,7 +201,7 @@ async def run_session(origin: str, auth: dict, device_id: str, shell: str, base:
 
     exit_code = 0
     async with connect(url, additional_headers=auth, max_size=8 * 1024 * 1024,
-                       proxy=None, open_timeout=20) as socket:
+                       proxy=None, open_timeout=20, **HAPPY_EYEBALLS) as socket:
         out = sys.stdout.buffer
 
         async def downstream():
