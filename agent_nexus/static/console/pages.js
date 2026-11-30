@@ -462,7 +462,7 @@ export async function settingsPage(ctx) {
       el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", {}, "外观")),
         el("div", { class: "card-body stack" },
           el("div", { class: "field" }, el("span", { class: "field-label" }, "外观风格"), el("div", {}, looks.style),
-            el("span", { class: "hint" }, "自动：Windows 上用 Win11 云母，其他系统用纯净白。")),
+            el("span", { class: "hint" }, "自动：Windows 上用 Win11 云母，Ubuntu / Linux 上用 Ubuntu（Adwaita），其他系统用纯净白。")),
           el("div", { class: "field" }, el("span", { class: "field-label" }, "明暗"), el("div", {}, looks.theme),
             el("span", { class: "hint" }, "只影响这个浏览器。"))))));
 }

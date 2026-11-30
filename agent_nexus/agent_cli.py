@@ -12,6 +12,11 @@ Looking only in this process's PATH missed them:
 * macOS apps started from the Dock do not get the shell's PATH (Homebrew, nvm, ~/.local/bin).
 * OpenAI's standalone installer (the 终端 page's 安装 Codex) puts it in the user's own folder:
   ``%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin`` on Windows, ``~/.local/bin`` elsewhere.
+* On Ubuntu the core is the root system service: its environment is root's (HOME=/root, systemd's
+  PATH), while chats and terminals run as the 执行账户 (agent_nexus/accounts.py). Looking there
+  reported Claude Code / Codex as missing on every Ubuntu desktop; the account's own HOME is used.
+* npm's global folder may be moved with ``prefix=`` in ``~/.npmrc`` (no sudo for ``npm i -g``), and
+  pnpm keeps its global bin in ``~/.local/share/pnpm``.
 
 Results are cached for ten minutes: the manager asks on every catalog refresh.
 """
@@ -27,11 +32,20 @@ import time
 NAMES = ("claude", "codex")
 CACHE_S = 600.0
 WINDOWS = sys.platform == "win32"
-_cache: tuple[float, dict[str, dict]] | None = None
+_cache: tuple[float, object, dict[str, dict]] | None = None  # (when, whose view, result)
 
 
-def user_env() -> dict[str, str]:
-    """This process's environment, or (as the Windows system service) the screen user's."""
+def user_env(root=None) -> dict[str, str]:
+    """This process's environment, or (as a system service) the environment of the user chats run as:
+    on Windows the screen user's; on Linux, only when ``root`` is given, the 执行账户 of that root (a root core).
+
+    Without ``root`` Linux keeps this process's environment: the hub and the MCP link fall back to this for a
+    process that runs as the core itself, and must never get another user's HOME (root would write root-owned
+    files into their ~/.claude). Read-only lookups (the device block, the 终端 chips) pass the root or an env."""
+    if root is not None and not WINDOWS and sys.platform.startswith("linux"):
+        account = _linux_account(root)
+        if account is not None:
+            return account.env()
     if WINDOWS:
         try:
             from . import winsession
@@ -42,6 +56,30 @@ def user_env() -> dict[str, str]:
         except Exception:
             pass
     return dict(os.environ)
+
+
+def _linux_account(root):
+    """The account a root core runs chats and terminals as (``accounts.terminal``), or None."""
+    try:
+        from . import accounts
+        if not accounts.switching_supported():
+            return None
+        return accounts.effective(root, "terminal")
+    except Exception:
+        return None
+
+
+def npmrc_prefix(home: str) -> str | None:
+    """``prefix=`` of ``~/.npmrc``: where ``npm i -g`` puts commands when the user moved it."""
+    try:
+        with open(os.path.join(home, ".npmrc"), encoding="utf-8", errors="replace") as handle:
+            match = re.search(r"^\s*prefix\s*=\s*(.+?)\s*$", handle.read(), re.MULTILINE)
+    except OSError:
+        return None
+    if not match:
+        return None
+    value = match.group(1).strip("\"'").replace("${HOME}", home)
+    return home + value[1:] if value.startswith("~") else value
 
 
 def _path_of(env: dict[str, str]) -> str:
@@ -81,7 +119,10 @@ def candidates(name: str, env: dict[str, str]) -> list[tuple[str, str]]:
         return found
     home = env.get("HOME") or os.path.expanduser("~")
     folders = ["/opt/homebrew/bin", "/usr/local/bin", f"{home}/.local/bin", f"{home}/.npm-global/bin",
-               f"{home}/.bun/bin", f"{home}/.volta/bin", f"{home}/bin"]
+               f"{home}/.bun/bin", f"{home}/.volta/bin", f"{home}/bin", f"{home}/.local/share/pnpm"]
+    prefix = npmrc_prefix(home)
+    if prefix and f"{prefix}/bin" not in folders:
+        folders.insert(3, f"{prefix}/bin")
     nvm = sorted(glob.glob(f"{home}/.nvm/versions/node/*/bin"),
                  key=lambda p: tuple(int(x) for x in re.findall(r"\d+", p.split("/node/")[-1])[:3]), reverse=True)
     found += [(f"{folder}/{name}", "npm" if ".nvm" in folder or "npm" in folder else "path") for folder in folders + nvm]
@@ -126,14 +167,19 @@ def codex_signed_in(env: dict[str, str] | None = None) -> bool | None:
     return False
 
 
-def runtimes(*, fresh: bool = False) -> dict[str, dict]:
-    """``find`` for Claude Code and Codex, cached for ten minutes."""
+def runtimes(*, fresh: bool = False, root=None, env: dict[str, str] | None = None) -> dict[str, dict]:
+    """``find`` for Claude Code and Codex as the chat's user would run them (``env``: that user's
+    environment, default :func:`user_env`), cached for ten minutes."""
     global _cache
-    if not fresh and _cache is not None and time.monotonic() - _cache[0] < CACHE_S:
-        return _cache[1]
-    env = user_env()
+    # each view (this process / a root's 执行账户 / a given env) is cached on its own: one never answers for another
+    key: object = ("env", env.get("HOME"), _path_of(env)) if env is not None else ("root", str(root)) \
+        if root is not None else None
+    if not fresh and _cache is not None and _cache[1] == key and time.monotonic() - _cache[0] < CACHE_S:
+        return _cache[2]
+    if env is None:
+        env = user_env(root) if root is not None else user_env()
     result = {name: find(name, env) for name in NAMES}
     if result["codex"].get("available"):
         result["codex"]["signed_in"] = codex_signed_in(env)
-    _cache = (time.monotonic(), result)
+    _cache = (time.monotonic(), key, result)
     return result

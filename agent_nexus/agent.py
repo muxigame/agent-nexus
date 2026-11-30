@@ -358,7 +358,7 @@ class LocalGateway:
         # only, which as the Windows system service misses npm installs and the desktop app's codex.
         try:
             from .agent_cli import runtimes as cli_runtimes
-            found = cli_runtimes()
+            found = cli_runtimes(root=self.root)
         except Exception:
             found = {}
         if any(item.get("available") for item in found.values()):

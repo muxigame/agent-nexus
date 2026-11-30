@@ -121,7 +121,7 @@ class Console:
 <link rel="icon" href="/console/favicon.svg" type="image/svg+xml">
 <script src="/ui/appearance.js"></script>
 <link rel="stylesheet" href="/ui/tokens.css"><link rel="stylesheet" href="/ui/ui.css">
-<link rel="stylesheet" href="/ui/style-pure.css"><link rel="stylesheet" href="/ui/style-mica.css">
+<link rel="stylesheet" href="/ui/style-pure.css"><link rel="stylesheet" href="/ui/style-mica.css"><link rel="stylesheet" href="/ui/style-adwaita.css">
 </head><body>
 <main class="auth">
   <form class="auth-card" method="post" action="/auth/login">

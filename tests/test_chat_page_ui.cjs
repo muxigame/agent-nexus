@@ -188,7 +188,7 @@ test("the chat is not a card: messages on the page background, the composer is t
   const composer = css.slice(css.indexOf(".chat-composer {"), css.indexOf("}", css.indexOf(".chat-composer {")));
   assert.ok(composer.includes("border:") && composer.includes("box-shadow:"));
   // the skins do not give the chat back a card surface
-  for (const skin of ["ui/style-pure.css", "ui/style-mica.css"]) assert.ok(!/\.chat[\s.{,]/.test(read(skin)), skin);
+  for (const skin of ["ui/style-pure.css", "ui/style-mica.css", "ui/style-adwaita.css"]) assert.ok(!/\.chat[\s.{,]/.test(read(skin)), skin);
 });
 
 test("the session list is open by default; only this version's collapse keeps it closed", () => {

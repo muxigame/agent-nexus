@@ -25,6 +25,7 @@
 |---|---|
 | `agent_nexus/static/ui/tokens.css` | 设计令牌（颜色、字体、间距、圆角、阴影、层级、动效），浅色 + 深色 |
 | `agent_nexus/static/ui/ui.css` | 组件样式（§1.4 的全部组件） |
+| `agent_nexus/static/ui/appearance.js`、`style-pure.css`、`style-mica.css`、`style-adwaita.css` | 外观风格：首帧前选定风格与明暗，三套限定在 `<html data-style>` 下的皮肤（§1.7） |
 | `agent_nexus/static/ui/icons.js` | 内联 SVG 图标（Lucide 子集，ISC，见 `LICENSE-lucide.txt`）：`ICONS`、`iconHTML()`、`icon()`、`hydrateIcons()` |
 | `agent_nexus/static/ui/ui.js` | 小工具：`el()`、`toast()`、`modal()`、`drawer()`、`confirmDialog()`、`copy()`、`fetchJSON()`、`createRouter()`、`renderShell()`、`pill()`、`tokenField()`、`emptyState()`、`skeletonRows()`、`relTime()`、`bytes()`、`logoSVG()`、`setTheme()` |
 | `agent_nexus/ui_assets.py` | `ui_route()`：把上面的目录以 `/ui/<name>` 提供出去（只认目录里的直接文件和已知后缀，`Cache-Control: no-cache`、`nosniff`） |
@@ -120,6 +121,30 @@
 - **写请求**：都带 `X-ANX: 1`（`fetchJSON` 自动加）；成功 toast 用动词过去式（“已保存”“已吊销”）。
 - **无障碍**：所有交互元素可 Tab 到达并有可见焦点环；图标按钮有 `aria-label`；颜色不是唯一的状态信号（胶囊都有文字）；`prefers-reduced-motion` 时动画降为 1ms。
 - **文案**：中文，句末不加句号的短标签；技术名词（MCP、OAuth、agent_id）保留英文。
+
+### 1.7 外观风格（皮肤）
+
+令牌和组件（`tokens.css` + `ui.css`）之上叠一层“风格”样式表，三套并存，每条规则都限定在 `<html data-style="…">` 下（变量写在 `:root:where([data-style=…])`，规则写在 `:where(:root[data-style=…]) .x`，选择器权重与 `ui.css` 相同），互不干扰；明暗是另一条独立的轴（`data-theme` / `prefers-color-scheme`），三套风格都各有浅色和深色。
+
+| 值 | 选择器里的名字 | 文件 | 方向 |
+|---|---|---|---|
+| `pure` | 纯净白 | `style-pure.css` | macOS 系统设置式的白玻璃，Nexus teal |
+| `mica` | Win11 云母 | `style-mica.css` | Windows 11 / Fluent 2：云母底、层叠内容区、4/8px 圆角 |
+| `adwaita` | Ubuntu（Adwaita） | `style-adwaita.css` | GNOME / libadwaita（Ubuntu 24.04）＋ Yaru 橙 `#E95420`，见下 |
+
+- **怎么选**：`/ui/appearance.js`（`<head>` 里同步执行，首帧之前）读 `localStorage["anx-style"]`；值为 `auto`（默认、或没存过、或无效值）时按平台取：**Windows → `mica`，Linux 桌面（Ubuntu、Tauri 的 WebKitGTK 窗口，UA 含 Linux/X11 且不是 Android、ChromeOS）→ `adwaita`，其他（macOS、手机）→ `pure`**。用户在“外观”里明确选过的风格永远优先，任何平台都不被覆盖。`ui.js` 的 `STYLES`、`autoStyle()`、`styleMode()`、`setStyle()` 用同一条规则（`isWindows()` / `isLinuxDesktop()`），顶栏太阳按钮弹出的“外观”面板和设置页都列出四项：自动、纯净白、Win11 云母、Ubuntu（Adwaita）。两个分段组带 `.appearance-seg`，窄屏（手机 375px）时自动换行而不是横向滚动藏掉第四项；顶栏面板左右都留 8px，不贴屏幕边。
+- **每个页面**（`console.html`、`index.html`、`pwa.html`、`downloads.html`、网关登录页 `console.py`、`docs/mockups/*.html`）在 `ui.css` 之后依次加载三张风格表；样稿可用 `?style=adwaita` 切换。
+- **Ubuntu（Adwaita）的要点**（`style-adwaita.css` 文件头有完整说明）：
+  - 调色板取 libadwaita 1.4+：窗口 `#fafafa` / `#242424`，卡片（view）`#ffffff` / `#363636`，侧栏 `#ebebeb` / `#303030`，内容区标题栏 `#ffffff` / `#303030` 带 1px 阴影线；不用任何半透明、模糊或云母。
+  - 强调色 Ubuntu 橙 `#E95420`（白字）：主按钮（suggested-action）、开关、当前步骤、角标、焦点环（橙 50%）；链接与强调文字用 `#c34113`（浅）/ `#ff8a5c`（深）以保证可读。
+  - 有意的例外：橙底白字（主按钮、角标、横幅里的“去登录”）对比度约 3.6:1，低于 WCAG AA 正文 4.5:1，但这是 Ubuntu / Yaru 原生的配色，为了“像原生”保留；这些文字都是 13–14px 粗体短标签。正文、链接和提示文字不用橙色，仍满足 4.5:1。
+  - 标题栏：按钮扁平，页面标题居中加粗（AdwWindowTitle），上一级面包屑变成下面一行灰色小字副标题（只用 CSS，不改 DOM；手机宽度维持原样）；侧栏有与标题栏等高的品牌行。
+  - 侧栏行像 GNOME 设置 / 文件：38px 高、6px 圆角，选中是中性灰 10% 填充；卡片、列表、表格、收件箱都是 12px 圆角的 boxed list（libadwaita 三层阴影，行间细分隔线，无描边）。
+  - 控件：按钮是 10% 文字色填充 + 粗体 + 6px 圆角，大按钮是药丸形；输入框无边框填充、聚焦时内嵌橙色环；开关 48×26 轨道、20px 白色圆钮；分段控件是 AdwToggleGroup，标签页是 AdwViewSwitcher（选中项填充，无下划线）。
+  - 弹出菜单和对话框 12px 圆角；toast 是 AdwToast 式的深色 OSD 胶囊，底部居中。
+  - 字体：`"Ubuntu Sans", "Ubuntu", "Cantarell", "Adwaita Sans", "Noto Sans"`，再接 Noto Sans CJK SC / 思源黑体 / 文泉驿等中文字体；等宽 `"Ubuntu Sans Mono", "Ubuntu Mono"`。页面标题 26px/800（title-1），卡片和分组标题 15px/700（heading），正文 14px。
+  - 和另两套一样不给 `.chat` 本身加卡片面（只改 `.chat-*` 部件：会话列表用侧栏色、输入框是卡片、用户气泡淡橙）。
+- 测试：`tests/test_ui_assets.py`（三张表都按名字限定作用域、每个页面都加载、`adwaita` 已登记、在 node 里跑 `appearance.js` 与 `ui.js` 验证各平台默认值和“明确选择优先”）。
 
 ## 2. 认证相关页面
 
@@ -300,7 +325,7 @@
 - 卡片“已授权的客户端”：DCR 注册的客户端列表（名称、类型、注册时间、最后使用），每行“撤销授权”（confirm）。
 - 卡片“邮箱”：保留天数、未读升级阈值（1h 再唤醒 / 24h 提醒 me / 30 天过期），开关 + 数字输入，“保存”。
 - 卡片“邀请”：默认有效期、最长有效期。
-- 卡片“外观”：主题 分段（跟随系统/浅色/深色，仅本浏览器）。
+- 卡片“外观”：风格分段（自动/纯净白/Win11 云母/Ubuntu（Adwaita），§1.7）与主题分段（跟随系统/浅色/深色），仅本浏览器。
 
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
@@ -410,7 +435,7 @@
 - “启动”：开机自启开关（`GET/PUT /api/app/autostart`，已存在）。
 - “更新”：当前版本、最新版本、上次检查时间；“检查更新”（`POST /api/app/update/check`），有更新时主按钮“更新到 vX.Y.Z”（`POST /api/app/update/apply`；决策 D7：只有点击才安装）。数据 `GET /api/app/update`（已存在）。
 - “本机”：根目录、配置文件、控制台端口（只读，等宽 + 复制）；“打开数据目录”“打开日志目录”（`POST /api/app/reveal {"what":"root|logs"}`，新增，经桌面壳 `--reveal` 动词；无桌面壳时 409 并显示路径）。
-- “外观”：主题分段（跟随系统/浅色/深色）。
+- “外观”：风格分段（自动/纯净白/Win11 云母/Ubuntu（Adwaita）；自动在 Ubuntu 上是 Adwaita，§1.7）与主题分段（跟随系统/浅色/深色）。
 - “高级”：退出 Agent Nexus（`POST /api/manager/shutdown`，已存在，danger confirm）。
 
 ## 5. 页面与样稿对照

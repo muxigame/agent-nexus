@@ -552,9 +552,10 @@ export function themeMode() {
 }
 
 // Appearance style (skin), independent of light/dark. /ui/appearance.js applies it before first paint;
-// the stylesheets /ui/style-pure.css and /ui/style-mica.css are scoped under <html data-style>.
-export const STYLES = [["auto", "自动"], ["pure", "纯净白"], ["mica", "Win11 云母"]];
+// the stylesheets /ui/style-pure.css, /ui/style-mica.css and /ui/style-adwaita.css are scoped under <html data-style>.
+export const STYLES = [["auto", "自动"], ["pure", "纯净白"], ["mica", "Win11 云母"], ["adwaita", "Ubuntu（Adwaita）"]];
 export const THEMES = [["system", "跟随系统"], ["light", "亮"], ["dark", "暗"]];
+const STYLE_NAMES = ["pure", "mica", "adwaita"];
 
 /** True on Windows (User-Agent Client Hints first, then the UA string). */
 export function isWindows() {
@@ -562,15 +563,28 @@ export function isWindows() {
   return /windows/i.test(navigator.userAgent || "") || /^win/i.test(navigator.platform || "");
 }
 
-/** The remembered style choice: "auto" | "pure" | "mica". */
-export function styleMode() {
-  try { const mode = localStorage.getItem("anx-style"); return mode === "pure" || mode === "mica" ? mode : "auto"; } catch { return "auto"; }
+/** True on a Linux desktop (Ubuntu, the Tauri/WebKitGTK window); Android and ChromeOS are not. Same rule as appearance.js. */
+export function isLinuxDesktop() {
+  const ua = navigator.userAgent || "";
+  if (/android|cros/i.test(ua)) return false;
+  try { const platform = navigator.userAgentData?.platform; if (platform) return /linux/i.test(platform); } catch { /* ignore */ }
+  return /linux|x11|ubuntu/i.test(ua) || /linux/i.test(navigator.platform || "");
 }
 
-/** setStyle("auto" | "pure" | "mica"); auto is mica on Windows and pure elsewhere. Remembered per browser. */
+/** The style "auto" resolves to: mica on Windows, adwaita on Linux desktops, pure elsewhere (macOS, phones). */
+export function autoStyle() {
+  return isWindows() ? "mica" : isLinuxDesktop() ? "adwaita" : "pure";
+}
+
+/** The remembered style choice: "auto" | "pure" | "mica" | "adwaita". */
+export function styleMode() {
+  try { const mode = localStorage.getItem("anx-style"); return STYLE_NAMES.includes(mode) ? mode : "auto"; } catch { return "auto"; }
+}
+
+/** setStyle("auto" | "pure" | "mica" | "adwaita"); auto follows autoStyle(). Remembered per browser; an explicit choice always wins. */
 export function setStyle(mode) {
-  const value = mode === "pure" || mode === "mica" ? mode : "auto";
-  document.documentElement.dataset.style = value === "auto" ? (isWindows() ? "mica" : "pure") : value;
+  const value = STYLE_NAMES.includes(mode) ? mode : "auto";
+  document.documentElement.dataset.style = value === "auto" ? autoStyle() : value;
   try { localStorage.setItem("anx-style", value); } catch { /* storage may be unavailable */ }
 }
 
@@ -589,7 +603,7 @@ export function toggleTheme() {
 /** The 外观 settings: two segmented groups (风格 and 明暗), each applied and remembered at once. */
 export function appearanceControls() {
   const group = (label, options, current, apply) => {
-    const node = el("div", { class: "segmented", role: "group", "aria-label": label },
+    const node = el("div", { class: "segmented appearance-seg", role: "group", "aria-label": label },
       options.map(([value, text]) => el("button", { type: "button", "data-value": value, "aria-pressed": String(current === value),
         onclick: (event) => {
           apply(value);
@@ -623,7 +637,9 @@ export function appearanceButton() {
     const rect = button.getBoundingClientRect();
     panel.style.position = "fixed";
     panel.style.top = `${Math.round(rect.bottom + 6)}px`;
-    panel.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+    const right = Math.max(8, Math.round(window.innerWidth - rect.right));
+    panel.style.right = `${right}px`;
+    panel.style.maxWidth = `${window.innerWidth - right - 8}px`; // keep an 8px gutter on the left too; the groups wrap
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("keydown", onKey, true);
     button.setAttribute("aria-expanded", "true");
