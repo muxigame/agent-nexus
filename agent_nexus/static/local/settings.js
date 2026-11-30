@@ -380,7 +380,7 @@ export async function settingsPage(ctx) {
     cliPath,
     accounts,
     lockPasswordCard(),
-    card("外观", setting("外观风格", "自动：Windows 上用 Win11 云母，其他系统用纯净白", looks.style), setting("明暗", "只影响这个浏览器", looks.theme)),
+    card("外观", setting("外观风格", "自动：Windows 上用 Win11 云母，Ubuntu / Linux 上用 Ubuntu（Adwaita），其他系统用纯净白", looks.style), setting("明暗", "只影响这个浏览器", looks.theme)),
     card("高级",
       system ? setting("重启核心服务", "停止所有插件后由系统服务立即重新启动", quit) : setting("退出", "停止所有插件并退出", quit))));
   renderUpdate(update);

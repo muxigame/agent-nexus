@@ -123,6 +123,23 @@ def legacy_installed_root(environ: Mapping[str, str] | None = None) -> Path | No
 RUNTIME_MARKER = ".anx-runtime-complete"
 
 
+#: Written by the installer's ``--prepare-runtime`` (bootstrap.rs) once it built every Python environment of a versioned
+#: runtime: holds the runtime's tag (its folder name, or the folder is ``<tag>-r2``...).
+ENV_READY_MARKER = ".anx-env-ready"
+
+
+def env_prepared(runtime: Path) -> bool:
+    """Whether ``runtime`` is a versioned runtime whose environments the installer built for it (bootstrap.rs
+    ``env_prepared``): its builtins' ``.venv`` are complete, so they start without a syncing ``uv run``."""
+    if not (runtime / RUNTIME_MARKER).is_file():
+        return False
+    try:
+        tag = (runtime / ENV_READY_MARKER).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return False
+    return bool(tag) and (runtime.name == tag or runtime.name.startswith(tag + "-r"))
+
+
 def runtime_root(path: Path) -> Path | None:
     """The data root when ``path`` lies inside an installed versioned runtime (``<root>/runtime/<tag>/...`` with the
     completion marker), else None. Such a runtime also holds the bundled ``agent-nexus.json``, which must not be

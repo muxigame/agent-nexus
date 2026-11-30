@@ -105,6 +105,25 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 
 进程一律以执行账户启动（`accounts.effective(root, "terminal")` 的 `popen_args` / env），工作目录必须存在且在允许范围内（§7）。
 
+**Ubuntu 系统服务（root 核心）里找 CLI**：和 Windows「为所有用户安装」（SYSTEM 服务按当前登录用户运行）是同一个模型——对话、终端都以执行账户
+（`accounts.default`，安装时写成桌面用户）运行，env 是执行账户的（`HOME`、`USER`、`/run/user/<uid>`），PATH 仍是 systemd 给核心的 PATH，
+不含用户 `~/.profile` 里加的目录。所以：
+- `registry.locate` / `agent_cli.find` 先查这个 PATH，再查安装器常放、但不在 PATH 上的位置（`agent_cli.candidates`）：`~/.local/bin`
+  （Codex、Claude 的官方安装脚本）、`~/.npm-global/bin`、`~/.npmrc` 里 `prefix=` 指的 `<prefix>/bin`、`~/.local/share/pnpm`、
+  `~/.bun/bin`、`~/.volta/bin`、`~/bin`、`~/.nvm/versions/node/*/bin`（新版本在前）、`~/.claude/local/claude`。
+- npm 装的 CLI 是 `#!/usr/bin/env node` 脚本，node 就在同一个 nvm 目录里；以前 systemd 的 PATH 里没有 node，启动报
+  `env: 'node': No such file or directory`。现在运行对话（`Runs.start`）、探测（`registry.run_capture`）和终端页的 `--version`
+  （`terminal._version_of`）都调 `registry.cli_folder_on_path`：只有当脚本是 `#!/usr/bin/env <解释器>`、这个解释器不在当前 PATH 上、
+  而 CLI 旁边正好有它时，才把 CLI 所在目录插进 PATH，位置在私有 `anx` 之后、系统 PATH 之前。原生二进制（如 macOS 上 Codex.app 的
+  Resources 目录）、PATH 上已有解释器的脚本都不改 PATH，免得 App 自带的 node、rg 等盖住系统的。
+- 设备列表的 `agent_runtimes`（网关控制台、`mail_who`）按执行账户找（`agent_cli.user_env(root)`：只有显式传 `root` 时 Linux 才换成执行账户的
+  env；不传仍是本进程的 env——hub、MCP 链接在自己没有执行账户时用它兜底，那时进程以 root 运行，绝不能拿到桌面用户的 HOME，否则 root 会往用户的
+  `~/.claude` 里写 root 所有的文件）。终端页的工具按钮（`terminal.detect_clis(account)`）用终端账户的 env 找，`--version` 以终端账户运行：
+  用户 HOME 里的程序不会被 root 执行。以前它们按 root 的 HOME 找，Ubuntu 上一律显示 Claude / Codex 未安装。`agent_cli.runtimes` 的
+  十分钟缓存按「谁的视角」（本进程 / 某个 root 的执行账户 / 某个 env 的 HOME+PATH）分开存，一个视角的结果不会顶替另一个。
+- Windows「为所有用户安装」不变：终端按钮仍用 `winsession.environment`（屏幕用户的 env）查找，`--version` 仍以 SYSTEM 带用户 env 运行
+  （原有行为，没有改成以用户运行）。
+
 **运行环境里的 `anx`**（`agents/anx_shim.py`，`Runs._env(..., path_first)`）：安装包从不把 `anx` 放进 PATH（Windows、macOS 直接用运行时
 venv 的 python 启动核心，deb 只装 `/usr/bin/agent-nexus`），而 venv 自己的 bin 目录也不能放进去（里面的 `python` 和依赖脚本会盖住用户的
 工具）。所以 hub 在会话文件夹的内部目录（`~/.agent-nexus/chats/<key>/.anx/`，§8）里建一个只有 `anx` 的 `.bin`，放在 PATH 最前面（PATH 的键名不分大小写，Windows 上是 `Path`）：

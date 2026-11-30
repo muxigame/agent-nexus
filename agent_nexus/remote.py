@@ -133,13 +133,15 @@ async def proxy_terminal(local, root: Path, device_id: str, query: dict, relay_n
     from websockets.asyncio.client import connect
     from websockets.exceptions import ConnectionClosed, InvalidStatus
 
+    from .netutil import HAPPY_EYEBALLS
+
     origin, agent_id, token = credentials(root)
     url = terminal_socket_url(origin, device_id, {k: v for k, v in query.items() if k in ("shell", "cols", "rows")})
     try:
         upstream_cm = connect(url, additional_headers=headers(agent_id, token), max_size=8 * 1024 * 1024,
-                              proxy=None, open_timeout=20, ping_interval=20)
+                              proxy=None, open_timeout=20, ping_interval=20, **HAPPY_EYEBALLS)
         upstream = await upstream_cm.__aenter__()
-    except (OSError, InvalidStatus, asyncio.TimeoutError) as exc:
+    except (TimeoutError, OSError, InvalidStatus) as exc:
         await local.send_text(json.dumps({"type": "error", "error": f"无法连接网关的终端通道（{type(exc).__name__}）"},
                                          ensure_ascii=False))
         await local.close(code=4404)
@@ -287,7 +289,7 @@ async def p2p_desktop(local, port: int, ticket: str) -> None:
             for task in tasks:
                 with contextlib.suppress(BaseException):
                     await task
-    except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError):
+    except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
         pass
     finally:
         with contextlib.suppress(Exception):

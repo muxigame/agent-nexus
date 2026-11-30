@@ -181,13 +181,26 @@ CLI_CATALOG: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
 _VERSION = re.compile(r"\d+\.\d+(?:\.\d+)?(?:[-+._][0-9A-Za-z.]+)?")
 
 
-def _version_of(path: str, args: tuple[str, ...]) -> str | None:
+def _version_of(path: str, args: tuple[str, ...], account=None) -> str | None:
+    """``<path> --version``. A root core (the Ubuntu system service) runs it as the terminal's account:
+    a CLI in that user's home is theirs to replace, so root never executes it. An npm CLI found off the PATH
+    (``#!/usr/bin/env node`` in ``~/.nvm/...``) gets the node next to it (registry.cli_folder_on_path).
+    The Windows system service still runs it as SYSTEM with the user's environment (as before)."""
     argv = [path, *args]
     if WINDOWS and path.lower().endswith((".cmd", ".bat")):
         argv = [os.environ.get("ComSpec") or "cmd.exe", "/d", "/c", *argv]
+    extra: dict = {}
+    if not WINDOWS:
+        from .agents import registry
+        switch = account is not None and getattr(account, "session", None) is None
+        env = account.env() if switch else dict(os.environ)
+        registry.cli_folder_on_path(env, path)
+        extra = {"env": env}
+        if switch:
+            extra.update(user=account.uid, group=account.gid, extra_groups=account.groups)
     try:
         done = subprocess.run(argv, capture_output=True, timeout=6, stdin=subprocess.DEVNULL,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **extra)
     except (OSError, subprocess.SubprocessError):
         return None
     text = (done.stdout + b"\n" + done.stderr).decode("utf-8", "replace")
@@ -198,9 +211,14 @@ def _version_of(path: str, args: tuple[str, ...]) -> str | None:
     return None
 
 
-def detect_clis() -> list[dict]:
+def detect_clis(account=None) -> list[dict]:
+    """The tool chips of the 终端 page. ``account``: whom the terminal runs as (a root core's 执行账户):
+    Claude Code / Codex are looked for in that user's folders and every ``--version`` runs as them."""
     from . import agent_cli
-    agents = agent_cli.runtimes(fresh=True)  # Claude Code / Codex also outside this process's PATH
+    # Claude Code / Codex also outside this process's PATH, as the terminal's user has them
+    # (on Windows the screen user's environment, agent_cli.user_env, as before: not the run-as env with core tools first)
+    look_env = account.env() if account is not None and getattr(account, "session", None) is None else None
+    agents = agent_cli.runtimes(fresh=True, env=look_env)
     found = []
     for cli_id, label, names, args in CLI_CATALOG:
         agent = agents.get(cli_id) or {}
@@ -218,7 +236,7 @@ def detect_clis() -> list[dict]:
     def probe(index: int) -> None:
         cli_id, label, path, args, command, signed_in = found[index]
         results[index] = {"id": cli_id, "name": label, "path": path, "command": command,
-                          "version": _version_of(path, args)}
+                          "version": _version_of(path, args, account)}
         if signed_in != "":  # codex: True / False / None (cannot tell)
             results[index]["signed_in"] = signed_in
 
@@ -431,7 +449,9 @@ class Terminals:
     def _scan_clis(self) -> asyncio.Task:
         if self._clis_task is None or self._clis_task.done():
             async def scan() -> None:
-                self._clis = (time.monotonic(), await asyncio.to_thread(detect_clis))
+                account = self.account()
+                scan_args = (account,) if account is not None else ()
+                self._clis = (time.monotonic(), await asyncio.to_thread(detect_clis, *scan_args))
             self._clis_task = asyncio.ensure_future(scan())
         return self._clis_task
 

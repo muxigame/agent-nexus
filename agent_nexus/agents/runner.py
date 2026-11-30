@@ -1170,6 +1170,8 @@ class Runs:
             binary = await asyncio.to_thread(registry.locate, d, run_env)
         if not binary:
             raise RunError(f"这台设备上没有找到 {d.label}，可以先在 Agent 菜单里安装", "not_installed")
+        if d.adapter != "api":
+            registry.cli_folder_on_path(run_env, binary, after=len([f for f in (path_first or []) if f]))
         prefix, batch = launcher(binary, run_env)
         if system_prompt is None:
             system_prompt = params.get("system_prompt") if isinstance(params.get("system_prompt"), str) else ""

@@ -29,6 +29,7 @@ from . import env as anx_env
 from . import device_contract
 from . import features as anx_features
 from . import paths, sections
+from .netutil import HAPPY_EYEBALLS
 from .cloud import env_secret
 from .federation import MAX_MESSAGE_BYTES, MCP_ALIASES, RoutingError, valid_id, valid_media_token
 from .registry import discover, load_manager_config
@@ -357,7 +358,7 @@ class LocalGateway:
         # only, which as the Windows system service misses npm installs and the desktop app's codex.
         try:
             from .agent_cli import runtimes as cli_runtimes
-            found = cli_runtimes()
+            found = cli_runtimes(root=self.root)
         except Exception:
             found = {}
         if any(item.get("available") for item in found.values()):
@@ -845,7 +846,7 @@ async def _run_connections(agent_id: str, url: str, token: str, cloud: dict, gat
                 catalog = gateway.catalog
             async with connect(f"{url}/ingress/{agent_id}", additional_headers={"Authorization": f"Bearer {token}"},
                                max_size=MAX_MESSAGE_BYTES, ping_interval=10, ping_timeout=15,
-                               open_timeout=15, close_timeout=5, proxy=None) as socket:
+                               open_timeout=15, close_timeout=5, proxy=None, **HAPPY_EYEBALLS) as socket:
                 send_lock = asyncio.Lock()
 
                 async def send(message, socket=socket, send_lock=send_lock, gateway=gateway):

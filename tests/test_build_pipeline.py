@@ -100,6 +100,9 @@ class BuildPipelineTests(unittest.TestCase):
         self.assertIn("mcpm/cli.py", files)  # the compatibility shim ships until 1.0
         self.assertIn("agent-nexus.json", files)
         self.assertIn(b" anx --root ", files["anx.ps1"])
+        # The shipped .venv and offline cache hold no dev groups: the scripts must not re-sync them in.
+        self.assertIn(b"run --frozen --no-dev --project", files["anx.ps1"])
+        self.assertIn(b"run --frozen --no-dev --project", files["anx.sh"])
         self.assertEqual(files["tools/uv.exe"], self.uv.read_bytes())
         self.assertEqual(self.old.read_bytes(), b"MZold-default-executable")
         self.assertFalse((self.root / "artifacts/agent-nexus-client.zip").exists())

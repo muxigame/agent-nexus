@@ -401,10 +401,55 @@ def runnable(path: str, args: list[str] | tuple[str, ...] = ()) -> list[str]:
     return argv
 
 
+def _env_interpreter(binary: str) -> str | None:
+    """``node`` of a ``#!/usr/bin/env node`` script (``-S`` and ``VAR=x`` skipped); None for anything else."""
+    try:
+        with open(binary, "rb") as handle:
+            line = handle.read(256).split(b"\n", 1)[0].decode("utf-8", "replace")
+    except OSError:
+        return None
+    if not line.startswith("#!"):
+        return None
+    words = line[2:].split()
+    if not words or os.path.basename(words[0]) != "env":
+        return None
+    rest = [word for word in words[1:] if not word.startswith("-") and "=" not in word]
+    return rest[0] if rest and "/" not in rest[0] else None
+
+
+def cli_folder_on_path(env: dict, binary: str, *, after: int = 0, windows: bool | None = None) -> None:
+    """POSIX: an npm-installed CLI found off the PATH (``~/.nvm/versions/node/*/bin``, a ``prefix=`` npm folder) is
+    a ``#!/usr/bin/env node`` script whose node sits next to it. The user's shell has that folder on PATH; a root core
+    (the Ubuntu system service) running it as the 执行账户 has systemd's PATH and the CLI failed with
+    ``env: 'node': No such file or directory``. So when, and only when, the script's interpreter is not on ``env``'s
+    PATH but is next to the script, its folder goes on that PATH (in place) after the first ``after`` entries (the
+    hub's private ``anx``). Anything else (a native binary, an interpreter the PATH has, an app's resource folder)
+    leaves the PATH as it is. Windows resolves npm shims itself (launcher)."""
+    if (WINDOWS if windows is None else windows) or not binary or not os.path.isabs(binary):
+        return
+    interpreter = _env_interpreter(binary)
+    if not interpreter:
+        return
+    folder = os.path.dirname(binary)
+    key = next((k for k in env if k.upper() == "PATH"), "PATH")
+    current = str(env.get(key) or "")
+    if shutil.which(interpreter, path=current or os.defpath):
+        return
+    beside = os.path.join(folder, interpreter)
+    if not (os.path.isfile(beside) and os.access(beside, os.X_OK)):
+        return
+    parts = [part for part in current.split(":") if part]
+    at = min(max(after, 0), len(parts))
+    env[key] = ":".join([*parts[:at], folder, *parts[at:]])
+
+
 def run_capture(argv: list[str], env: dict, *, timeout: float = 6.0, run_as: dict | None = None,
                 cwd: str | None = None) -> tuple[int | None, str]:
     """(exit code, stdout + stderr) of a short command; (None, reason) when it could not run or timed out.
     ``run_as`` (``Account.popen_args()``) applies on POSIX; on Windows the user's env is enough for a probe."""
+    if argv and not WINDOWS:
+        env = dict(env)
+        cli_folder_on_path(env, argv[0])  # an npm CLI's `#!/usr/bin/env node` finds the node next to it
     extra: dict[str, Any] = {}
     if not WINDOWS and run_as and "user" in run_as:
         extra = {key: run_as[key] for key in ("user", "group", "extra_groups") if key in run_as}

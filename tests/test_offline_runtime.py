@@ -32,3 +32,12 @@ def test_every_packaged_python_builtin_is_cached(tmp_path):
              for label, path, flags in offline_runtime.projects(tmp_path.resolve())}
     assert found == {"agent-nexus": (".", []), "plain": ("builtins/plain", []),
                      "nested": ("builtins/nested/Server", ["--extra", "mcp"])}
+
+
+def test_shipped_syncs_never_install_dev_groups(monkeypatch, tmp_path):
+    assert offline_runtime.no_dev([]) == ["--no-dev"]
+    assert offline_runtime.no_dev(["--extra", "mcp", "--no-dev"]) == ["--extra", "mcp", "--no-dev"]
+    calls = []
+    monkeypatch.setattr(offline_runtime.subprocess, "run", lambda command, **kwargs: calls.append(command))
+    offline_runtime._sync("uv", tmp_path, tmp_path, ["--extra", "mcp"], tmp_path / "venv", offline=True)
+    assert calls[0][-3:] == ["--extra", "mcp", "--no-dev"]

@@ -315,7 +315,7 @@ html:where([data-style="mica"]) { background: var(--bg); }
 /* ---------- shell: nav pane + bar on Mica, content on a layer sheet ---------- */
 :where(:root[data-style="mica"]) .app { position: relative; }
 :where(:root[data-style="mica"]) .app::before {
-  content: ""; position: fixed; z-index: 0; top: 48px; right: 0; bottom: 0; left: var(--sidebar-w);
+  content: ""; position: fixed; z-index: 0; top: calc(var(--winbar-h) + 48px); right: 0; bottom: 0; left: var(--sidebar-w);
   background: var(--layer);
   border-top: 1px solid var(--layer-stroke);
   border-left: 1px solid var(--layer-stroke);
@@ -333,7 +333,7 @@ html:where([data-style="mica"]) { background: var(--bg); }
 :where(:root[data-style="mica"]) .brand { font-family: var(--font-display); font-size: 14px; font-weight: 600; letter-spacing: 0; gap: 12px; }
 :where(:root[data-style="mica"]) .brand-sub { font-size: 12px; color: var(--text-3); }
 :where(:root[data-style="mica"]) .brand-mark { width: 28px; height: 28px; }
-:where(:root[data-style="mica"]) .brand-mark rect { rx: 6px; }
+:where(:root[data-style="mica"]) .brand-mark rect { rx: 48px; } /* viewBox 256 的用户单位：48/256 = 原 6/32 的比例 */
 
 :where(:root[data-style="mica"]) .nav { gap: 2px; padding: 0 4px; }
 :where(:root[data-style="mica"]) .nav-section { padding: var(--sp-4) 14px 6px; font-size: 12px; font-weight: 600; color: var(--text-2); letter-spacing: 0; }
@@ -634,3 +634,19 @@ html:where([data-style="mica"]) { background: var(--bg); }
   :where(:root[data-style="mica"]) .tabbar .active { color: var(--accent-text); }
   :where(:root[data-style="mica"]) .modal, :where(:root[data-style="mica"]) .modal.sm, :where(:root[data-style="mica"]) .modal.lg, :where(:root[data-style="mica"]) .drawer, :where(:root[data-style="mica"]) .drawer.lg { border-radius: 8px 8px 0 0; }
 }
+
+/* ---------- desktop window bar (docs/ui-spec.md §1.8): part of the Mica frame, Windows 11 caption buttons ---------- */
+:where(:root[data-style="mica"][data-desktop]) {
+  --winbar-hover: var(--fill-subtle-hover); --winbar-press: var(--fill-subtle-press);
+}
+:where(:root[data-style="mica"][data-desktop]) .winbar { background: var(--mica), var(--bg); background-attachment: fixed; }
+@media (min-width: 769px) {
+  :where(:root[data-style="mica"][data-sidebar="hidden"]) .app::before { left: 0; border-left: 0; border-top-left-radius: 0; }
+}
+:where(:root[data-style="mica"][data-desktop]) .winbar-btn, :where(:root[data-style="mica"][data-desktop]) .winbar-menu { border-radius: 4px; }
+:where(:root[data-style="mica"][data-desktop]) .winbar-popup {
+  background: var(--acrylic); border: 1px solid var(--layer-stroke); border-radius: 8px; box-shadow: var(--shadow-flyout);
+  -webkit-backdrop-filter: blur(30px) saturate(1.25); backdrop-filter: blur(30px) saturate(1.25);
+}
+:where(:root[data-style="mica"][data-desktop]) .winbar-item { border-radius: 4px; height: 30px; }
+:where(:root[data-style="mica"][data-desktop]) .winbar-find { background: var(--acrylic); border: 1px solid var(--layer-stroke); box-shadow: var(--shadow-flyout); -webkit-backdrop-filter: blur(30px); backdrop-filter: blur(30px); }

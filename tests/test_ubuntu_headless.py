@@ -130,3 +130,20 @@ def test_usr_bin_anx_is_agent_nexus_anx(launcher, monkeypatch):
     monkeypatch.setattr(launcher, "device_cli", lambda rest: seen.append(rest) or 0)
     assert launcher.main(["anx", "exec", "nas", "--", "uname", "-a"]) == 0
     assert seen == [["exec", "nas", "--", "uname", "-a"]]
+
+
+def test_presync_installs_without_dev_groups_and_compiles_bytecode(launcher):
+    root = launcher.ROOT
+    (root / "tools/uv-cache").mkdir(parents=True)
+    (root / "pyproject.toml").write_text("[project]\nname='x'\n")
+    (root / "uv.lock").write_text("")
+    device = root / "builtins/device"
+    device.mkdir(parents=True)
+    (device / "pyproject.toml").write_text("[project]\nname='device'\n")
+    (device / "uv.lock").write_text("")
+    (device / "mcp-service.json").write_text('{"command": ["uv", "run", "python", "-m", "src.server"]}')
+    launcher.presync()
+    syncs = [call for call in launcher.calls if call[1:2] == ["sync"]]
+    assert len(syncs) == 2
+    for call in syncs:
+        assert "--compile-bytecode" in call and call.count("--no-dev") == 1, call

@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod app_menu;
 mod autostart;
 mod bootstrap;
 mod cli_path;
@@ -9,4 +10,5 @@ mod service;
 mod system;
 mod updates;
 mod verbs;
+mod window_shell;
 fn main() { bootstrap::run(); }

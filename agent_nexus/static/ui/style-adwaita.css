@@ -1,0 +1,636 @@
+/* 外观风格：Ubuntu（Adwaita） (adwaita) — a GNOME / libadwaita look with Ubuntu's Yaru orange, scoped under
+ * <html data-style="adwaita"> exactly like style-pure.css and style-mica.css (variables on
+ * :root:where([data-style="adwaita"]), rules under :where(:root[data-style="adwaita"]) so selector specificity
+ * matches ui.css). ui.js / appearance.js pick it by default on Linux desktops (Ubuntu); docs/ui-spec.md §1.7.
+ *
+ * Direction: should sit next to GNOME Settings, Files and Text Editor on Ubuntu 24.04 without looking foreign.
+ *
+ * Key decisions
+ * - libadwaita 1.4+ palette (what Ubuntu 24.04 ships): window #fafafa / #242424, view and cards #ffffff /
+ *   #363636 (white at 8% over the dark window), the sidebar pane #ebebeb / #303030 with its own header row,
+ *   the content header bar #ffffff / #303030 with a 1px shade under it. No translucency, no Mica, no blur.
+ * - Accent: Ubuntu orange #E95420 (Yaru) with white text, used for the suggested action, switches, the
+ *   current step, badges and the focus ring (orange at 50%). Links and accent text use a darker / lighter
+ *   orange so they stay readable (#c34113 on white, #ff8a5c on dark).
+ * - Header bar: flat buttons; the page title is centred and bold like AdwWindowTitle, and the parent crumb
+ *   becomes its dim subtitle (column-reverse on the existing crumbs, no markup change).
+ * - Sidebar rows like GNOME Settings / Files: 38px, 6px radius, the selection a neutral 10% fill.
+ * - Boxed lists: cards and lists are 12px rounded "card" surfaces with libadwaita's three-layer shadow
+ *   and hairline separators between rows; no outlines.
+ * - Controls: buttons are filled at 10% of the text colour with bold labels and 6px corners; the
+ *   primary button is the orange suggested-action; large buttons are pills. Entries are filled, borderless,
+ *   with an inset accent ring on focus. GtkSwitch is a 48×26 track with a 20px white knob.
+ *   Segmented groups are AdwToggleGroup; tabs are AdwViewSwitcher toggles (no underline).
+ * - Popovers and dialogs: 12px corners, popover shadow with a hairline; toasts are AdwToast (dark OSD pill,
+ *   bottom centre).
+ * - Type: Ubuntu Sans / Ubuntu first, then Cantarell / Adwaita Sans / Noto Sans and the usual CJK fallbacks;
+ *   title-1 (800) for page titles, "heading" (700, 15px) for card and group titles, 14px body.
+ */
+
+:root:where([data-style="adwaita"]) {
+  color-scheme: light;
+
+  /* libadwaita light (window / view / header bar / sidebar) */
+  --window-bg: #fafafa;
+  --headerbar-bg: #ffffff;
+  --headerbar-fg: #323236;
+  --headerbar-shade: rgba(0, 0, 6, .07);
+  --sidebar-bg: #ebebeb;
+  --sidebar-fg: #323236;
+  --sidebar-border: rgba(0, 0, 6, .07);
+  --card-bg: #ffffff;
+  --card-hover: #f6f6f7;
+  --card-shadow: 0 0 0 1px rgba(0, 0, 6, .03), 0 1px 3px 1px rgba(0, 0, 6, .07), 0 2px 6px 2px rgba(0, 0, 6, .03);
+  --popover-bg: #ffffff;
+  --popover-shadow: 0 0 0 1px rgba(0, 0, 6, .14), 0 1px 5px 1px rgba(0, 0, 6, .09), 0 2px 14px 3px rgba(0, 0, 6, .05);
+  --dialog-bg: #ffffff;
+  --dialog-shadow: 0 0 0 1px rgba(0, 0, 6, .06), 0 4px 12px rgba(0, 0, 6, .12), 0 16px 48px rgba(0, 0, 6, .18);
+  --toast-bg: rgba(38, 38, 40, .95);
+  --separator: rgba(0, 0, 6, .08);
+  --separator-strong: rgba(0, 0, 6, .15);
+  --scrollbar: rgba(0, 0, 6, .28);
+
+  /* fills: alpha(currentColor) like libadwaita buttons, entries and rows */
+  --fill: rgba(0, 0, 6, .07);
+  --fill-hover: rgba(0, 0, 6, .11);
+  --fill-active: rgba(0, 0, 6, .2);
+  --flat-hover: rgba(0, 0, 6, .06);
+  --row-hover: rgba(0, 0, 6, .04);
+  --row-active: rgba(0, 0, 6, .12);
+  --row-selected: rgba(0, 0, 6, .08);
+  --row-selected-hover: rgba(0, 0, 6, .11);
+  --toggle-checked: #ffffff;
+  --switch-off: rgba(0, 0, 6, .15);
+  --switch-off-hover: rgba(0, 0, 6, .2);
+  --switch-knob: #ffffff;
+
+  /* Ubuntu orange (Yaru) */
+  --accent-bg: #E95420;
+  --accent-fg: #ffffff;
+  --accent-hover: #ec6a3e;
+  --accent-active: #c7461a;
+  --destructive-bg: #e01b24;
+
+  /* the shared token names (tokens.css), mapped onto the palette above */
+  --bg: var(--window-bg);
+  --surface: #ffffff;
+  --surface-2: rgba(0, 0, 6, .045);
+  --surface-3: rgba(0, 0, 6, .08);
+  --overlay: rgba(0, 0, 6, .28);
+  --border: rgba(0, 0, 6, .1);
+  --border-strong: rgba(0, 0, 6, .18);
+
+  --text: #323236;
+  --text-2: #5e5e64;
+  --text-3: #6e6e74;
+  --text-on-accent: #ffffff;
+
+  --accent: #E95420;
+  --accent-subtle: rgba(233, 84, 32, .1);
+  --accent-text: #c34113;
+  --focus: rgba(233, 84, 32, .5);
+
+  --ok: #1b8553;      --ok-bg: rgba(38, 162, 105, .12);   --ok-border: rgba(38, 162, 105, .3);
+  --warn: #9c6e03;    --warn-bg: rgba(229, 165, 10, .14); --warn-border: rgba(229, 165, 10, .34);
+  --bad: #c01c28;     --bad-bg: rgba(224, 27, 36, .1);    --bad-border: rgba(224, 27, 36, .28);
+  --info: #1c71d8;    --info-bg: rgba(53, 132, 228, .11); --info-border: rgba(53, 132, 228, .3);
+  --neutral: #6e6e74; --neutral-bg: rgba(0, 0, 6, .07);   --neutral-border: rgba(0, 0, 6, .1);
+
+  --code-bg: rgba(0, 0, 6, .05);
+  --log-bg: #1e1e1e;
+  --log-text: #deddda;
+
+  --font: "Ubuntu Sans", "Ubuntu", "Cantarell", "Adwaita Sans", "Noto Sans", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "Ubuntu Sans Mono", "Ubuntu Mono", "Adwaita Mono", "Source Code Pro", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", monospace;
+  --fs-2xl: 26px;
+  --fs-3xl: 28px;
+  --lh: 1.5;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 6px;
+  --radius-lg: 12px;
+  --radius-card: 12px;
+  --control-h: 34px;
+  --control-h-sm: 28px;
+  --topbar-h: 47px;
+  --sidebar-w: 240px;
+
+  --shadow-xs: none;
+  --shadow-pop: var(--popover-shadow);
+  --shadow-modal: var(--dialog-shadow);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:where([data-style="adwaita"]):not([data-theme="light"]) {
+    color-scheme: dark;
+
+    /* libadwaita dark */
+    --window-bg: #242424;
+    --headerbar-bg: #303030;
+    --headerbar-fg: #ffffff;
+    --headerbar-shade: rgba(0, 0, 6, .36);
+    --sidebar-bg: #303030;
+    --sidebar-fg: #ffffff;
+    --sidebar-border: rgba(0, 0, 6, .36);
+    --card-bg: #363636;
+    --card-hover: #3c3c3c;
+    --card-shadow: 0 0 0 1px rgba(0, 0, 6, .09), 0 1px 3px 1px rgba(0, 0, 6, .09), 0 2px 6px 2px rgba(0, 0, 6, .06);
+    --popover-bg: #383838;
+    --popover-shadow: 0 0 0 1px rgba(0, 0, 6, .5), inset 0 0 0 1px rgba(255, 255, 255, .07), 0 1px 5px 1px rgba(0, 0, 6, .3), 0 2px 14px 3px rgba(0, 0, 6, .2);
+    --dialog-bg: #383838;
+    --dialog-shadow: 0 0 0 1px rgba(0, 0, 6, .5), inset 0 0 0 1px rgba(255, 255, 255, .07), 0 4px 12px rgba(0, 0, 6, .3), 0 16px 48px rgba(0, 0, 6, .4);
+    --toast-bg: rgba(74, 74, 76, .97);
+    --separator: rgba(0, 0, 6, .36);
+    --separator-strong: rgba(255, 255, 255, .15);
+    --scrollbar: rgba(255, 255, 255, .28);
+
+    --fill: rgba(255, 255, 255, .1);
+    --fill-hover: rgba(255, 255, 255, .15);
+    --fill-active: rgba(255, 255, 255, .28);
+    --flat-hover: rgba(255, 255, 255, .07);
+    --row-hover: rgba(255, 255, 255, .04);
+    --row-active: rgba(255, 255, 255, .12);
+    --row-selected: rgba(255, 255, 255, .1);
+    --row-selected-hover: rgba(255, 255, 255, .13);
+    --toggle-checked: rgba(255, 255, 255, .2);
+    --switch-off: rgba(255, 255, 255, .15);
+    --switch-off-hover: rgba(255, 255, 255, .2);
+    --switch-knob: #f6f5f4;
+
+    --accent-bg: #E95420;
+    --accent-fg: #ffffff;
+    --accent-hover: #ec6a3e;
+    --accent-active: #c7461a;
+    --destructive-bg: #c01c28;
+
+    --bg: var(--window-bg);
+    --surface: #363636;
+    --surface-2: rgba(255, 255, 255, .06);
+    --surface-3: rgba(255, 255, 255, .1);
+    --overlay: rgba(0, 0, 6, .5);
+    --border: rgba(255, 255, 255, .1);
+    --border-strong: rgba(255, 255, 255, .17);
+
+    --text: #ffffff;
+    --text-2: #c6c6c8;
+    --text-3: #a2a2a6;
+    --text-on-accent: #ffffff;
+
+    --accent: #E95420;
+    --accent-subtle: rgba(233, 84, 32, .16);
+    --accent-text: #ff8a5c;
+    --focus: rgba(233, 84, 32, .6);
+
+    --ok: #78e9ab;      --ok-bg: rgba(38, 162, 105, .18);   --ok-border: rgba(120, 233, 171, .3);
+    --warn: #f8e45c;    --warn-bg: rgba(229, 165, 10, .16); --warn-border: rgba(248, 228, 92, .3);
+    --bad: #ff7b63;     --bad-bg: rgba(224, 27, 36, .2);    --bad-border: rgba(255, 123, 99, .32);
+    --info: #78aeed;    --info-bg: rgba(53, 132, 228, .18); --info-border: rgba(120, 174, 237, .3);
+    --neutral: #c0bfbc; --neutral-bg: rgba(255, 255, 255, .1); --neutral-border: rgba(255, 255, 255, .12);
+
+    --code-bg: rgba(0, 0, 0, .2);
+    --log-bg: #1e1e1e;
+    --log-text: #deddda;
+
+    --shadow-xs: none;
+    --shadow-pop: var(--popover-shadow);
+    --shadow-modal: var(--dialog-shadow);
+  }
+}
+
+:root:where([data-style="adwaita"])[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* libadwaita dark */
+  --window-bg: #242424;
+  --headerbar-bg: #303030;
+  --headerbar-fg: #ffffff;
+  --headerbar-shade: rgba(0, 0, 6, .36);
+  --sidebar-bg: #303030;
+  --sidebar-fg: #ffffff;
+  --sidebar-border: rgba(0, 0, 6, .36);
+  --card-bg: #363636;
+  --card-hover: #3c3c3c;
+  --card-shadow: 0 0 0 1px rgba(0, 0, 6, .09), 0 1px 3px 1px rgba(0, 0, 6, .09), 0 2px 6px 2px rgba(0, 0, 6, .06);
+  --popover-bg: #383838;
+  --popover-shadow: 0 0 0 1px rgba(0, 0, 6, .5), inset 0 0 0 1px rgba(255, 255, 255, .07), 0 1px 5px 1px rgba(0, 0, 6, .3), 0 2px 14px 3px rgba(0, 0, 6, .2);
+  --dialog-bg: #383838;
+  --dialog-shadow: 0 0 0 1px rgba(0, 0, 6, .5), inset 0 0 0 1px rgba(255, 255, 255, .07), 0 4px 12px rgba(0, 0, 6, .3), 0 16px 48px rgba(0, 0, 6, .4);
+  --toast-bg: rgba(74, 74, 76, .97);
+  --separator: rgba(0, 0, 6, .36);
+  --separator-strong: rgba(255, 255, 255, .15);
+  --scrollbar: rgba(255, 255, 255, .28);
+
+  --fill: rgba(255, 255, 255, .1);
+  --fill-hover: rgba(255, 255, 255, .15);
+  --fill-active: rgba(255, 255, 255, .28);
+  --flat-hover: rgba(255, 255, 255, .07);
+  --row-hover: rgba(255, 255, 255, .04);
+  --row-active: rgba(255, 255, 255, .12);
+  --row-selected: rgba(255, 255, 255, .1);
+  --row-selected-hover: rgba(255, 255, 255, .13);
+  --toggle-checked: rgba(255, 255, 255, .2);
+  --switch-off: rgba(255, 255, 255, .15);
+  --switch-off-hover: rgba(255, 255, 255, .2);
+  --switch-knob: #f6f5f4;
+
+  --accent-bg: #E95420;
+  --accent-fg: #ffffff;
+  --accent-hover: #ec6a3e;
+  --accent-active: #c7461a;
+  --destructive-bg: #c01c28;
+
+  --bg: var(--window-bg);
+  --surface: #363636;
+  --surface-2: rgba(255, 255, 255, .06);
+  --surface-3: rgba(255, 255, 255, .1);
+  --overlay: rgba(0, 0, 6, .5);
+  --border: rgba(255, 255, 255, .1);
+  --border-strong: rgba(255, 255, 255, .17);
+
+  --text: #ffffff;
+  --text-2: #c6c6c8;
+  --text-3: #a2a2a6;
+  --text-on-accent: #ffffff;
+
+  --accent: #E95420;
+  --accent-subtle: rgba(233, 84, 32, .16);
+  --accent-text: #ff8a5c;
+  --focus: rgba(233, 84, 32, .6);
+
+  --ok: #78e9ab;      --ok-bg: rgba(38, 162, 105, .18);   --ok-border: rgba(120, 233, 171, .3);
+  --warn: #f8e45c;    --warn-bg: rgba(229, 165, 10, .16); --warn-border: rgba(248, 228, 92, .3);
+  --bad: #ff7b63;     --bad-bg: rgba(224, 27, 36, .2);    --bad-border: rgba(255, 123, 99, .32);
+  --info: #78aeed;    --info-bg: rgba(53, 132, 228, .18); --info-border: rgba(120, 174, 237, .3);
+  --neutral: #c0bfbc; --neutral-bg: rgba(255, 255, 255, .1); --neutral-border: rgba(255, 255, 255, .12);
+
+  --code-bg: rgba(0, 0, 0, .2);
+  --log-bg: #1e1e1e;
+  --log-text: #deddda;
+
+  --shadow-xs: none;
+  --shadow-pop: var(--popover-shadow);
+  --shadow-modal: var(--dialog-shadow);
+}
+
+/* ---------- base ---------- */
+html:where([data-style="adwaita"]) { background: var(--window-bg); scrollbar-color: var(--scrollbar) transparent; }
+:where(:root[data-style="adwaita"]) body { background: var(--window-bg); color: var(--text); font-feature-settings: "kern"; -webkit-font-smoothing: antialiased; }
+:where(:root[data-style="adwaita"]) h1, :where(:root[data-style="adwaita"]) h2, :where(:root[data-style="adwaita"]) h3 { letter-spacing: 0; }
+:where(:root[data-style="adwaita"]) h1 { font-weight: 800; line-height: 1.25; }
+:where(:root[data-style="adwaita"]) a { color: var(--accent-text); }
+:where(:root[data-style="adwaita"]) ::selection { background: color-mix(in srgb, var(--accent-bg) 30%, transparent); }
+:where(:root[data-style="adwaita"]) :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; border-radius: 6px; }
+
+/* ---------- shell: GNOME split view (sidebar pane + content pane with a header bar) ---------- */
+:where(:root[data-style="adwaita"]) .sidebar {
+  background: var(--sidebar-bg); color: var(--sidebar-fg);
+  border-right: 1px solid var(--sidebar-border);
+  padding: 0 0 var(--sp-3); gap: 0;
+}
+/* the sidebar's own header bar: same height as the content header bar */
+:where(:root[data-style="adwaita"]) .sidebar-brand { display: flex; align-items: center; height: var(--topbar-h); padding: 0 14px; margin-bottom: 6px; flex: none; }
+:where(:root[data-style="adwaita"]) .brand { font-size: 14px; font-weight: 700; letter-spacing: 0; gap: 10px; }
+:where(:root[data-style="adwaita"]) .brand-sub { font-size: 12px; font-weight: 400; color: var(--text-3); }
+:where(:root[data-style="adwaita"]) .brand-mark { width: 26px; height: 26px; }
+:where(:root[data-style="adwaita"]) .brand-mark rect { rx: 56px; } /* viewBox 256 用户单位 */
+
+/* navigation-sidebar rows */
+:where(:root[data-style="adwaita"]) .nav { gap: 2px; padding: 0 6px; }
+:where(:root[data-style="adwaita"]) .nav-section { padding: 14px 12px 6px; font-size: 12px; font-weight: 700; color: var(--text-3); letter-spacing: 0; }
+:where(:root[data-style="adwaita"]) .nav-item {
+  height: 38px; padding: 0 10px 0 12px; gap: 12px;
+  border-radius: 6px; color: var(--sidebar-fg); font-weight: 400; font-size: 14px;
+}
+:where(:root[data-style="adwaita"]) .nav-item .icon { opacity: 1; color: var(--sidebar-fg); }
+:where(:root[data-style="adwaita"]) .nav-item:hover { background: var(--row-hover); color: var(--sidebar-fg); }
+:where(:root[data-style="adwaita"]) .nav-item:active { background: var(--row-active); }
+:where(:root[data-style="adwaita"]) .nav-item.active, :where(:root[data-style="adwaita"]) .nav-item[aria-current="page"] { background: var(--row-selected); color: var(--sidebar-fg); }
+:where(:root[data-style="adwaita"]) .nav-item.active:hover, :where(:root[data-style="adwaita"]) .nav-item[aria-current="page"]:hover { background: var(--row-selected-hover); }
+:where(:root[data-style="adwaita"]) .nav-badge {
+  min-width: 20px; height: 20px; padding: 0 6px; font-size: 11px; font-weight: 700; line-height: 20px;
+  background: var(--accent-bg); color: var(--accent-fg);
+}
+:where(:root[data-style="adwaita"]) .nav-item.active .nav-badge { background: var(--accent-bg); }
+:where(:root[data-style="adwaita"]) .sidebar-foot { border-top: 1px solid var(--sidebar-border); margin: 0 12px; padding-top: var(--sp-2); }
+:where(:root[data-style="adwaita"]) .sidebar-foot .nav-item { margin: 0 -6px; }
+:where(:root[data-style="adwaita"]) .sidebar-status { padding: var(--sp-2) 4px; gap: 10px; color: var(--text-2); font-size: 12px; }
+
+/* header bar: flat, the title (AdwWindowTitle) centred; the parent crumb becomes the dim subtitle */
+:where(:root[data-style="adwaita"]) .topbar {
+  height: var(--topbar-h); padding: 0 6px 0 var(--sp-4);
+  background: var(--headerbar-bg); color: var(--headerbar-fg);
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+  border-bottom: 1px solid var(--headerbar-shade);
+}
+:where(:root[data-style="adwaita"]) .topbar.scrolled { border-bottom-color: var(--headerbar-shade); box-shadow: 0 1px 3px var(--headerbar-shade); }
+:where(:root[data-style="adwaita"]) .topbar .crumbs { font-size: 12px; color: var(--text-3); gap: 4px; }
+:where(:root[data-style="adwaita"]) .topbar .crumbs a { color: var(--text-3); }
+:where(:root[data-style="adwaita"]) .topbar .crumbs .current { font-weight: 700; font-size: 14px; color: var(--headerbar-fg); }
+:where(:root[data-style="adwaita"]) .topbar-actions { gap: 6px; }
+:where(:root[data-style="adwaita"]) .topbar .btn-ghost { color: var(--headerbar-fg); }
+@media (min-width: 769px) {
+  :where(:root[data-style="adwaita"]) .topbar .crumbs {
+    position: absolute; left: 50%; top: 0; bottom: 0; transform: translateX(-50%);
+    flex-direction: column-reverse; justify-content: center; align-items: center; gap: 0;
+    max-width: calc(100% - 280px); line-height: 1.25; text-align: center;
+  }
+  :where(:root[data-style="adwaita"]) .topbar .crumbs > svg, :where(:root[data-style="adwaita"]) .topbar .crumbs > .icon { display: none; }
+  :where(:root[data-style="adwaita"]) .topbar .crumbs > a:not(:nth-last-child(3)) { display: none; }
+  :where(:root[data-style="adwaita"]) .topbar .crumbs > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+
+:where(:root[data-style="adwaita"]) .page { gap: 24px; padding-top: 28px; }
+:where(:root[data-style="adwaita"]) .page-head { align-items: center; }
+:where(:root[data-style="adwaita"]) .page-head .titles { gap: 6px; }
+:where(:root[data-style="adwaita"]) .page-head h1 { font-size: 26px; line-height: 34px; font-weight: 800; }
+:where(:root[data-style="adwaita"]) .page-head p { color: var(--text-2); }
+:where(:root[data-style="adwaita"]) .section-head { margin-top: 0; margin-bottom: 10px; }
+:where(:root[data-style="adwaita"]) .section-head h2 { font-size: 15px; font-weight: 700; }
+
+/* ---------- cards: boxed list / .card ---------- */
+:where(:root[data-style="adwaita"]) .card, :where(:root[data-style="adwaita"]) .list, :where(:root[data-style="adwaita"]) .table-wrap, :where(:root[data-style="adwaita"]) .inbox {
+  background: var(--card-bg);
+  border: 0;
+  border-radius: 12px;
+  box-shadow: var(--card-shadow);
+}
+:where(:root[data-style="adwaita"]) .card .list, :where(:root[data-style="adwaita"]) .card .table-wrap, :where(:root[data-style="adwaita"]) .modal .list, :where(:root[data-style="adwaita"]) .drawer .list { box-shadow: none; }
+:where(:root[data-style="adwaita"]) .modal .list, :where(:root[data-style="adwaita"]) .drawer .list { background: var(--card-bg); box-shadow: var(--card-shadow); }
+:where(:root[data-style="adwaita"]) .card .list, :where(:root[data-style="adwaita"]) .card .table-wrap { background: transparent; border: 0; }
+:where(:root[data-style="adwaita"]) .card-head { padding: var(--sp-4) var(--sp-5) 0; min-height: 52px; }
+:where(:root[data-style="adwaita"]) .card-head h2, :where(:root[data-style="adwaita"]) .card-title { font-size: 15px; font-weight: 700; letter-spacing: 0; }
+:where(:root[data-style="adwaita"]) .card-foot { border-top-color: var(--separator); }
+:where(:root[data-style="adwaita"]) .card.interactive { transition: background var(--dur-fast); }
+:where(:root[data-style="adwaita"]) .card.interactive:hover { background: var(--card-hover); border-color: transparent; }
+:where(:root[data-style="adwaita"]) .card > .list.inset { border-top: 1px solid var(--separator); border-radius: 0 0 12px 12px; }
+:where(:root[data-style="adwaita"]) .card.flush > .table-wrap, :where(:root[data-style="adwaita"]) .card.flush > .list { border-radius: 0 0 12px 12px; }
+:where(:root[data-style="adwaita"]) .card.accent { background: var(--card-bg); border: 0; box-shadow: var(--card-shadow), inset 0 0 0 1px color-mix(in srgb, var(--accent-bg) 35%, transparent); }
+
+:where(:root[data-style="adwaita"]) .stat { padding: 18px var(--sp-5); gap: 4px; }
+:where(:root[data-style="adwaita"]) .stat-label { color: var(--text-2); font-size: 13px; gap: 8px; }
+:where(:root[data-style="adwaita"]) .stat-label .icon { color: var(--text-3); }
+:where(:root[data-style="adwaita"]) .stat-value { font-size: 28px; font-weight: 800; letter-spacing: 0; line-height: 1.25; margin-top: 4px; }
+:where(:root[data-style="adwaita"]) .stat-value .unit { font-size: 14px; font-weight: 400; color: var(--text-3); }
+:where(:root[data-style="adwaita"]) .stat-meta { font-size: 12px; color: var(--text-3); }
+:where(:root[data-style="adwaita"]) .kv { font-size: 13px; }
+
+/* ---------- list rows (AdwActionRow) ---------- */
+:where(:root[data-style="adwaita"]) .list-item { border-top-color: var(--separator); min-height: 50px; }
+:where(:root[data-style="adwaita"]) .list-item .title { font-weight: 400; }
+:where(:root[data-style="adwaita"]) .list-item .sub { font-size: 12px; color: var(--text-3); }
+:where(:root[data-style="adwaita"]) .list-item.clickable:hover, :where(:root[data-style="adwaita"]) .table tbody tr:hover, :where(:root[data-style="adwaita"]) .thread-item:hover { background: var(--row-hover); }
+:where(:root[data-style="adwaita"]) .list-item.clickable:active { background: var(--row-active); }
+:where(:root[data-style="adwaita"]) .list > .list-item:first-child { border-top-left-radius: 12px; border-top-right-radius: 12px; }
+:where(:root[data-style="adwaita"]) .list > .list-item:last-child { border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; }
+:where(:root[data-style="adwaita"]) .setting { border-top-color: var(--separator); }
+:where(:root[data-style="adwaita"]) .setting .setting-title { font-weight: 400; }
+:where(:root[data-style="adwaita"]) .setting .setting-desc { color: var(--text-3); }
+
+/* ---------- avatars: AdwAvatar (circle); devices/plugins keep a rounded square ---------- */
+:where(:root[data-style="adwaita"]) .avatar { border-radius: 50%; border: 0; background: var(--neutral-bg); color: var(--text); font-weight: 700; font-size: 13px; }
+:where(:root[data-style="adwaita"]) .avatar.sm { border-radius: 50%; }
+:where(:root[data-style="adwaita"]) .avatar.lg { border-radius: 12px; }
+:where(:root[data-style="adwaita"]) .avatar.accent { background: color-mix(in srgb, var(--accent-bg) 18%, var(--card-bg)); color: var(--accent-text); }
+:where(:root[data-style="adwaita"]) .avatar.avatar:has(svg), :where(:root[data-style="adwaita"]) .avatar.avatar:has(img) { border-radius: 8px; background: var(--neutral-bg); color: var(--text-2); }
+:where(:root[data-style="adwaita"]) .avatar.icon-avatar, :where(:root[data-style="adwaita"]) .avatar.os-mark { border-radius: 8px; border: 0; }
+
+/* ---------- table (GtkColumnView in a card) ---------- */
+:where(:root[data-style="adwaita"]) .table th, :where(:root[data-style="adwaita"]) .table td { border-top-color: var(--separator); }
+:where(:root[data-style="adwaita"]) .table thead th { background: transparent; color: var(--text-3); font-size: 12px; font-weight: 700; height: 40px; }
+:where(:root[data-style="adwaita"]) .table td { padding-top: 12px; padding-bottom: 12px; }
+:where(:root[data-style="adwaita"]) .table .cell-main .title { font-weight: 400; }
+
+/* ---------- pills / tags ---------- */
+:where(:root[data-style="adwaita"]) .pill { height: 22px; padding: 0 9px 0 8px; gap: 6px; border-color: transparent; border-radius: 999px; font-weight: 700; font-size: 12px; line-height: 1; }
+:where(:root[data-style="adwaita"]) .pill::before { width: 6px; height: 6px; }
+:where(:root[data-style="adwaita"]) .pill.plain { padding: 0 9px; }
+:where(:root[data-style="adwaita"]) .pill.neutral, :where(:root[data-style="adwaita"]) .pill:not(.ok):not(.warn):not(.bad):not(.info):not(.accent) { border-color: transparent; }
+:where(:root[data-style="adwaita"]) .pill.accent { --tone: var(--accent-text); --tone-bg: color-mix(in srgb, var(--accent-bg) 14%, transparent); --tone-border: transparent; }
+:where(:root[data-style="adwaita"]) .tag { height: 22px; padding: 0 8px; border-radius: 6px; border-color: transparent; background: var(--fill); color: var(--text-2); font-size: 12px; }
+:where(:root[data-style="adwaita"]) .tag.mono { font-size: 11.5px; }
+:where(:root[data-style="adwaita"]) .tag.accent { background: color-mix(in srgb, var(--accent-bg) 14%, transparent); border-color: transparent; color: var(--accent-text); }
+
+/* ---------- buttons: libadwaita (filled at 10%, bold label, 6px; suggested / destructive / flat / pill) ---------- */
+:where(:root[data-style="adwaita"]) .btn {
+  --btn-bg: var(--fill); --btn-fg: var(--text); --btn-hover: var(--fill-hover);
+  height: var(--control-h); padding: 0 14px; gap: 8px; border-radius: 6px;
+  border: 0; font-weight: 700; font-size: 14px;
+}
+:where(:root[data-style="adwaita"]) .btn:active:not(:disabled) { transform: none; background: var(--fill-active); }
+:where(:root[data-style="adwaita"]) .btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; box-shadow: none; }
+:where(:root[data-style="adwaita"]) .btn-primary { --btn-bg: var(--accent-bg); --btn-fg: var(--accent-fg); --btn-hover: var(--accent-hover); }
+:where(:root[data-style="adwaita"]) .btn-primary:hover:not(:disabled) { border-color: transparent; }
+:where(:root[data-style="adwaita"]) .btn-primary:active:not(:disabled) { background: var(--accent-active); color: var(--accent-fg); }
+:where(:root[data-style="adwaita"]) .btn-ghost { --btn-bg: transparent; --btn-hover: var(--flat-hover); --btn-fg: var(--text); }
+:where(:root[data-style="adwaita"]) .btn-ghost:hover:not(:disabled) { color: var(--text); }
+:where(:root[data-style="adwaita"]) .btn-ghost:active:not(:disabled) { background: var(--fill-active); }
+:where(:root[data-style="adwaita"]) .btn-danger { --btn-fg: var(--bad); --btn-hover: var(--fill-hover); }
+:where(:root[data-style="adwaita"]) .btn-danger.solid { --btn-bg: var(--destructive-bg); --btn-fg: #ffffff; --btn-hover: color-mix(in srgb, var(--destructive-bg) 88%, #ffffff); }
+:where(:root[data-style="adwaita"]) .btn-sm { height: var(--control-h-sm); padding: 0 10px; gap: 6px; border-radius: 6px; font-size: 13px; }
+:where(:root[data-style="adwaita"]) .btn-lg { height: 44px; padding: 0 32px; border-radius: 999px; font-size: 15px; }
+:where(:root[data-style="adwaita"]) .btn-icon { width: var(--control-h); padding: 0; }
+:where(:root[data-style="adwaita"]) .btn-icon.btn-sm { width: var(--control-h-sm); }
+:where(:root[data-style="adwaita"]) .topbar .btn-icon, :where(:root[data-style="adwaita"]) .modal-head .btn-icon, :where(:root[data-style="adwaita"]) .drawer-head .btn-icon { border-radius: 6px; }
+
+/* ---------- entries (AdwEntryRow-like: filled, no border, accent ring on focus) ---------- */
+:where(:root[data-style="adwaita"]) .field > label, :where(:root[data-style="adwaita"]) .field-label { font-weight: 400; font-size: 13px; color: var(--text-2); }
+:where(:root[data-style="adwaita"]) .field .hint { color: var(--text-3); }
+:where(:root[data-style="adwaita"]) .input, :where(:root[data-style="adwaita"]) .select, :where(:root[data-style="adwaita"]) .textarea {
+  height: var(--control-h); border-radius: 6px; background-color: var(--fill);
+  border: 0; padding: 0 12px; font-size: 14px; color: var(--text);
+}
+:where(:root[data-style="adwaita"]) .input:hover, :where(:root[data-style="adwaita"]) .select:hover, :where(:root[data-style="adwaita"]) .textarea:hover { background-color: var(--fill-hover); }
+:where(:root[data-style="adwaita"]) .input:focus, :where(:root[data-style="adwaita"]) .select:focus, :where(:root[data-style="adwaita"]) .textarea:focus { background-color: var(--fill); border: 0; box-shadow: none; outline: 2px solid var(--focus); outline-offset: -2px; }
+:where(:root[data-style="adwaita"]) .input[aria-invalid="true"], :where(:root[data-style="adwaita"]) .select[aria-invalid="true"], :where(:root[data-style="adwaita"]) .textarea[aria-invalid="true"] { outline: 2px solid color-mix(in srgb, var(--bad) 55%, transparent); outline-offset: -2px; }
+:where(:root[data-style="adwaita"]) .input:disabled, :where(:root[data-style="adwaita"]) .select:disabled, :where(:root[data-style="adwaita"]) .textarea:disabled { background: var(--fill); opacity: .5; }
+:where(:root[data-style="adwaita"]) .textarea { padding: 8px 12px; }
+:where(:root[data-style="adwaita"]) .input-lg { height: 42px; font-size: 15px; }
+:where(:root[data-style="adwaita"]) .input-group { gap: 6px; }
+:where(:root[data-style="adwaita"]) .input-group .input { border-radius: 6px; }
+:where(:root[data-style="adwaita"]) .input-group .btn { border-radius: 6px; margin-left: 0; }
+:where(:root[data-style="adwaita"]) .check input { accent-color: var(--accent-bg); }
+:where(:root[data-style="adwaita"]) .token, :where(:root[data-style="adwaita"]) .code-block { border-radius: 6px; border: 0; background: var(--code-bg); }
+:where(:root[data-style="adwaita"]) .token code { color: var(--text); }
+
+/* inline view switcher / toggle group */
+:where(:root[data-style="adwaita"]) .segmented { border-radius: 9px; padding: 3px; gap: 3px; background: var(--fill); border: 0; }
+:where(:root[data-style="adwaita"]) .segmented label, :where(:root[data-style="adwaita"]) .segmented button { height: 28px; border-radius: 6px; font-weight: 700; font-size: 13px; color: var(--text); padding: 0 12px; }
+:where(:root[data-style="adwaita"]) .segmented label:hover, :where(:root[data-style="adwaita"]) .segmented button:hover { background: var(--flat-hover); }
+:where(:root[data-style="adwaita"]) .segmented label:has(input:checked), :where(:root[data-style="adwaita"]) .segmented button[aria-pressed="true"], :where(:root[data-style="adwaita"]) .segmented .on {
+  background: var(--toggle-checked); color: var(--text); box-shadow: 0 1px 3px rgba(0, 0, 6, .12), 0 0 0 1px rgba(0, 0, 6, .04);
+}
+:where(:root[data-style="adwaita"]) .choice { border-radius: 12px; background: var(--card-bg); border: 0; box-shadow: var(--card-shadow); }
+:where(:root[data-style="adwaita"]) .choice:has(input:checked) { box-shadow: inset 0 0 0 2px var(--accent-bg); background: color-mix(in srgb, var(--accent-bg) 7%, var(--card-bg)); }
+:where(:root[data-style="adwaita"]) .choice:has(input:checked) .icon { color: var(--accent-text); }
+
+/* GtkSwitch: 48×26 track, 20px white knob */
+:where(:root[data-style="adwaita"]) .switch { gap: 12px; }
+:where(:root[data-style="adwaita"]) .switch > span:first-of-type { width: 48px; height: 26px; border: 0; background: var(--switch-off); box-shadow: none; }
+:where(:root[data-style="adwaita"]) .switch > span:first-of-type::after { top: 3px; left: 3px; width: 20px; height: 20px; background: var(--switch-knob); box-shadow: 0 2px 4px rgba(0, 0, 6, .2); }
+:where(:root[data-style="adwaita"]) .switch:hover > span:first-of-type { background: var(--switch-off-hover); }
+:where(:root[data-style="adwaita"]) .switch input:checked + span { background: var(--accent-bg); border-color: transparent; }
+:where(:root[data-style="adwaita"]) .switch:hover input:checked + span { background: var(--accent-hover); }
+:where(:root[data-style="adwaita"]) .switch input:checked + span::after { transform: translateX(22px); }
+:where(:root[data-style="adwaita"]) .switch input:focus-visible + span { box-shadow: none; outline: 2px solid var(--focus); outline-offset: 2px; }
+
+/* ---------- tabs: AdwViewSwitcher (flat toggles, the current one filled) ---------- */
+:where(:root[data-style="adwaita"]) .tabs { border-bottom: 0; gap: 4px; }
+:where(:root[data-style="adwaita"]) .tab { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 14px; border-radius: 6px; color: var(--text); font-weight: 700; font-size: 14px; }
+:where(:root[data-style="adwaita"]) .tab:hover { background: var(--flat-hover); color: var(--text); }
+:where(:root[data-style="adwaita"]) .tab[aria-selected="true"], :where(:root[data-style="adwaita"]) .tab.active { background: var(--fill); color: var(--text); }
+:where(:root[data-style="adwaita"]) .tab[aria-selected="true"]::after, :where(:root[data-style="adwaita"]) .tab.active::after { display: none; }
+:where(:root[data-style="adwaita"]) .tab .count {
+  display: inline-flex; align-items: center; justify-content: center; height: 18px; min-width: 18px; padding: 0 6px;
+  border-radius: 9px; background: var(--fill); color: var(--text-2); font-size: 12px; font-weight: 700; line-height: 1;
+}
+
+/* ---------- banner: a tinted card (AdwBanner colours, boxed-list shape) ---------- */
+:where(:root[data-style="adwaita"]) .banner {
+  --tone: var(--info);
+  border: 0; border-radius: 12px; padding: 12px var(--sp-4);
+  background: color-mix(in srgb, var(--tone) 12%, var(--card-bg));
+  gap: 12px; color: var(--text);
+}
+:where(:root[data-style="adwaita"]) .banner > .icon { color: var(--tone); margin-top: 2px; }
+:where(:root[data-style="adwaita"]) .banner .banner-title { font-weight: 700; }
+:where(:root[data-style="adwaita"]) .banner .muted { color: var(--text-2); }
+:where(:root[data-style="adwaita"]) .banner.ok { --tone: var(--ok); }
+:where(:root[data-style="adwaita"]) .banner.warn { --tone: var(--warn); }
+:where(:root[data-style="adwaita"]) .banner.bad { --tone: var(--bad); }
+:where(:root[data-style="adwaita"]) .banner.accent { --tone: var(--accent-bg); }
+:where(:root[data-style="adwaita"]) .banner.accent > .icon { color: var(--accent-text); }
+:where(:root[data-style="adwaita"]) .banner .btn:not(.btn-primary) { --btn-bg: color-mix(in srgb, var(--text) 9%, transparent); --btn-hover: color-mix(in srgb, var(--text) 14%, transparent); }
+
+/* ---------- code ---------- */
+:where(:root[data-style="adwaita"]) .log { border-radius: 12px; }
+:where(:root[data-style="adwaita"]) kbd { border-radius: 6px; border: 0; background: var(--fill); }
+
+/* ---------- steps ---------- */
+:where(:root[data-style="adwaita"]) .step::before { background: var(--fill); border-color: transparent; color: var(--text-2); font-weight: 700; }
+:where(:root[data-style="adwaita"]) .step.done::before { background: color-mix(in srgb, var(--ok) 16%, transparent); border-color: transparent; color: var(--ok); }
+:where(:root[data-style="adwaita"]) .step.current::before { background: var(--accent-bg); border-color: var(--accent-bg); color: var(--accent-fg); }
+:where(:root[data-style="adwaita"]) .step.failed::before { background: color-mix(in srgb, var(--bad) 16%, transparent); border-color: transparent; }
+:where(:root[data-style="adwaita"]) .step:not(:last-child)::after { background: var(--separator-strong); }
+:where(:root[data-style="adwaita"]) .step .step-title { font-weight: 700; }
+
+/* ---------- popovers, dialogs, toasts ---------- */
+:where(:root[data-style="adwaita"]) .menu, :where(:root[data-style="adwaita"]) .topo-card, :where(:root[data-style="adwaita"]) .topo-panel { background: var(--popover-bg); color: var(--text); border: 0; border-radius: 12px; box-shadow: var(--popover-shadow); }
+:where(:root[data-style="adwaita"]) .menu { padding: 6px; }
+:where(:root[data-style="adwaita"]) .menu-item { height: 34px; padding: 0 12px; border-radius: 6px; font-size: 14px; }
+:where(:root[data-style="adwaita"]) .menu-item:hover { background: var(--flat-hover); }
+:where(:root[data-style="adwaita"]) .menu-item:active { background: var(--fill-active); }
+:where(:root[data-style="adwaita"]) .menu-sep { background: var(--separator); margin: 6px 0; }
+:where(:root[data-style="adwaita"]) .appearance-menu { padding: 12px; }
+:where(:root[data-style="adwaita"]) .appearance-label { font-weight: 700; color: var(--text-3); }
+:where(:root[data-style="adwaita"]) .overlay { background: var(--overlay); }
+:where(:root[data-style="adwaita"]) .modal { border-radius: 12px; border: 0; background: var(--dialog-bg); box-shadow: var(--dialog-shadow); }
+:where(:root[data-style="adwaita"]) .modal-head, :where(:root[data-style="adwaita"]) .drawer-head { padding: 14px 14px 8px var(--sp-5); }
+:where(:root[data-style="adwaita"]) .modal-head h2, :where(:root[data-style="adwaita"]) .drawer-head h2 { font-size: 15px; font-weight: 700; }
+:where(:root[data-style="adwaita"]) .modal-head .titles { padding-top: 6px; }
+:where(:root[data-style="adwaita"]) .modal-body { padding-top: var(--sp-3); }
+:where(:root[data-style="adwaita"]) .modal-foot, :where(:root[data-style="adwaita"]) .drawer-foot { background: transparent; border-top: 0; border-radius: 0 0 12px 12px; padding: var(--sp-2) var(--sp-5) var(--sp-5); gap: 12px; }
+:where(:root[data-style="adwaita"]) .drawer { background: var(--dialog-bg); border-left: 0; box-shadow: var(--dialog-shadow); }
+:where(:root[data-style="adwaita"]) .drawer-head { border-bottom: 1px solid var(--headerbar-shade); padding-bottom: 12px; }
+:where(:root[data-style="adwaita"]) .drawer-foot { border-top: 1px solid var(--separator); border-radius: 0; padding-top: var(--sp-4); padding-bottom: var(--sp-4); }
+/* AdwToast: dark OSD pill, bottom centre */
+:where(:root[data-style="adwaita"]) .toast-stack { right: auto; left: 50%; transform: translateX(-50%); align-items: center; bottom: 24px; }
+:where(:root[data-style="adwaita"]) .toast {
+  background: var(--toast-bg); color: #ffffff; border: 0; border-radius: 18px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .25); padding: 9px 18px; min-height: 36px; align-items: center;
+}
+:where(:root[data-style="adwaita"]) .toast > .icon { color: #ffffff; margin-top: 0; }
+:where(:root[data-style="adwaita"]) .toast.ok > .icon { color: #8ff0a4; } :where(:root[data-style="adwaita"]) .toast.bad > .icon { color: #ff7b63; } :where(:root[data-style="adwaita"]) .toast.warn > .icon { color: #f8e45c; }
+:where(:root[data-style="adwaita"]) .toast .toast-action { color: #ffffff; text-decoration: underline; text-underline-offset: 3px; }
+
+/* ---------- auth: AdwStatusPage-like login (big icon, title-1, boxed fields, pill button) ---------- */
+:where(:root[data-style="adwaita"]) .auth { background: var(--window-bg); }
+:where(:root[data-style="adwaita"]) .auth-card { width: min(400px, 100%); border: 0; border-radius: 12px; padding: 36px 28px 28px; gap: var(--sp-5); background: var(--card-bg); box-shadow: var(--card-shadow); }
+:where(:root[data-style="adwaita"]) .auth-head h1 { font-size: 24px; font-weight: 800; }
+:where(:root[data-style="adwaita"]) .auth-head .brand-mark { width: 64px; height: 64px; }
+:where(:root[data-style="adwaita"]) .auth-head svg { width: 64px; height: 64px; }
+:where(:root[data-style="adwaita"]) .auth-card .btn-lg { height: 42px; }
+:where(:root[data-style="adwaita"]) .auth-foot { color: var(--text-3); }
+:where(:root[data-style="adwaita"]) .scope-list { border: 0; border-radius: 12px; background: var(--card-bg); box-shadow: var(--card-shadow); }
+:where(:root[data-style="adwaita"]) .scope-list > div { border-top-color: var(--separator); }
+
+/* ---------- inbox ---------- */
+:where(:root[data-style="adwaita"]) .inbox-list, :where(:root[data-style="adwaita"]) .inbox-list .inbox-toolbar, :where(:root[data-style="adwaita"]) .thread-item, :where(:root[data-style="adwaita"]) .message, :where(:root[data-style="adwaita"]) .composer { border-color: var(--separator); }
+:where(:root[data-style="adwaita"]) .inbox-list { background: var(--sidebar-bg); border-radius: 12px 0 0 12px; }
+:where(:root[data-style="adwaita"]) .thread-item { margin: 0; }
+:where(:root[data-style="adwaita"]) .thread-item.active { background: var(--row-selected); }
+:where(:root[data-style="adwaita"]) .ask-card { border-radius: 12px; border: 0; background: color-mix(in srgb, var(--accent-bg) 9%, var(--card-bg)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-bg) 35%, transparent); }
+
+/* ---------- chat (only .chat-* parts; the page itself stays on the window background) ---------- */
+:where(:root[data-style="adwaita"]) .chat-side { background: var(--sidebar-bg); border-right-color: var(--sidebar-border); }
+:where(:root[data-style="adwaita"]) .chat-sess { border-radius: 6px; }
+:where(:root[data-style="adwaita"]) .chat-sess:hover { background: var(--row-hover); }
+:where(:root[data-style="adwaita"]) .chat-sess.active { background: var(--row-selected); }
+:where(:root[data-style="adwaita"]) .chat-sess-title { font-weight: 400; }
+:where(:root[data-style="adwaita"]) .chat-sess.active .chat-sess-title { font-weight: 700; color: var(--text); }
+:where(:root[data-style="adwaita"]) .chat-group-label { font-weight: 700; }
+:where(:root[data-style="adwaita"]) .chat-head-title { font-weight: 700; color: var(--text); }
+:where(:root[data-style="adwaita"]) .chat-bubble { background: color-mix(in srgb, var(--accent-bg) 13%, var(--window-bg)); border-radius: 18px 18px 6px 18px; }
+:where(:root[data-style="adwaita"]) .chat-composer { border: 0; border-radius: 12px; background: var(--card-bg); box-shadow: var(--card-shadow); }
+:where(:root[data-style="adwaita"]) .chat-composer:focus-within { box-shadow: var(--card-shadow), 0 0 0 2px var(--focus); }
+:where(:root[data-style="adwaita"]) .chat-chip { border-radius: 6px; }
+:where(:root[data-style="adwaita"]) .chat-code, :where(:root[data-style="adwaita"]) .chat-table-wrap, :where(:root[data-style="adwaita"]) .chat-preview-code { border-radius: 12px; border-color: var(--separator); }
+:where(:root[data-style="adwaita"]) .chat-ctx { border-radius: 6px; }
+
+/* ---------- remote terminal: a card whose top strip is a header bar ---------- */
+:where(:root[data-style="adwaita"]) .term-shell { border: 0; border-radius: 12px; box-shadow: var(--card-shadow); }
+:where(:root[data-style="adwaita"]) .term-toolbar { background: var(--headerbar-bg); border-bottom: 1px solid var(--headerbar-shade); padding: 6px 8px 6px 14px; }
+:where(:root[data-style="adwaita"]) .term-toolbar .title { font-weight: 700; }
+:where(:root[data-style="adwaita"]) .term-toolbar .select { height: 30px; }
+:where(:root[data-style="adwaita"]) .term-keys { background: var(--headerbar-bg); border-top-color: var(--headerbar-shade); }
+
+/* ---------- misc ---------- */
+:where(:root[data-style="adwaita"]) .empty .empty-icon { width: 64px; height: 64px; border-radius: 50%; background: var(--fill); color: var(--text-3); }
+:where(:root[data-style="adwaita"]) .empty h3 { font-size: 20px; font-weight: 800; }
+:where(:root[data-style="adwaita"]) .chip { border-radius: 999px; background: var(--fill); border: 0; font-weight: 700; }
+:where(:root[data-style="adwaita"]) .chip:hover { background: var(--fill-hover); }
+:where(:root[data-style="adwaita"]) .qr-box { border-radius: 12px; }
+:where(:root[data-style="adwaita"]) .topo-tools .btn { background: var(--popover-bg); box-shadow: var(--popover-shadow); }
+:where(:root[data-style="adwaita"]) .skeleton { background: linear-gradient(90deg, var(--fill) 25%, var(--fill-hover) 37%, var(--fill) 63%); background-size: 400% 100%; }
+
+/* ---------- responsive ---------- */
+@media (max-width: 1023px) and (min-width: 769px) {
+  :where(:root[data-style="adwaita"]) .sidebar-brand { justify-content: center; padding: 0; }
+  :where(:root[data-style="adwaita"]) .nav { padding: 0 8px; }
+  :where(:root[data-style="adwaita"]) .nav-item { width: 44px; padding: 0; justify-content: center; }
+  :where(:root[data-style="adwaita"]) .nav-section { display: none; }
+  :where(:root[data-style="adwaita"]) .sidebar-foot { margin: 0 8px; }
+}
+@media (max-width: 768px) {
+  :where(:root[data-style="adwaita"]) .page { padding-top: var(--sp-5); }
+  :where(:root[data-style="adwaita"]) .topbar { padding: 0 6px 0 var(--sp-3); }
+  :where(:root[data-style="adwaita"]) .topbar .crumbs .current { font-size: 14px; }
+  :where(:root[data-style="adwaita"]) .sidebar.open { background: var(--sidebar-bg); box-shadow: var(--dialog-shadow); }
+  :where(:root[data-style="adwaita"]) .tabbar { background: var(--headerbar-bg); border-top: 1px solid var(--headerbar-shade); }
+  :where(:root[data-style="adwaita"]) .tabbar a, :where(:root[data-style="adwaita"]) .tabbar button { border-radius: 6px; }
+  :where(:root[data-style="adwaita"]) .tabbar .active { color: var(--text); background: var(--row-selected); }
+  :where(:root[data-style="adwaita"]) .modal, :where(:root[data-style="adwaita"]) .modal.sm, :where(:root[data-style="adwaita"]) .modal.lg, :where(:root[data-style="adwaita"]) .drawer, :where(:root[data-style="adwaita"]) .drawer.lg { border-radius: 12px 12px 0 0; }
+  :where(:root[data-style="adwaita"]) .toast-stack { bottom: calc(var(--tabbar-h) + 12px); }
+}
+
+/* ---------- desktop window bar (docs/ui-spec.md §1.8): a GNOME header bar with round window buttons ---------- */
+:where(:root[data-style="adwaita"][data-desktop]) {
+  --winbar-bg: var(--headerbar-bg); --winbar-fg: var(--headerbar-fg); --winbar-hover: var(--flat-hover); --winbar-press: var(--fill-active);
+}
+:where(:root[data-style="adwaita"][data-desktop]) .winbar { box-shadow: inset 0 -1px var(--headerbar-shade); }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-menu { font-weight: 400; }
+:where(:root[data-style="adwaita"][data-desktop]) .sidebar { padding-top: 8px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-caps { align-self: center; gap: 12px; padding: 0 12px 0 8px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap {
+  width: 24px; height: 24px; border-radius: 50%;
+  background: color-mix(in srgb, var(--headerbar-fg) 10%, transparent);
+}
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap:hover, :where(:root[data-style="adwaita"][data-desktop]) .winbar-cap.close:hover { background: color-mix(in srgb, var(--headerbar-fg) 15%, transparent); color: inherit; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap:active, :where(:root[data-style="adwaita"][data-desktop]) .winbar-cap.close:active { background: color-mix(in srgb, var(--headerbar-fg) 25%, transparent); color: inherit; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap svg { width: 8px; height: 8px; shape-rendering: geometricPrecision; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap svg * { stroke-width: 1.7px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-cap.min svg { transform: translateY(2px); }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-popup { background: var(--popover-bg); border: 0; border-radius: 12px; box-shadow: var(--popover-shadow); padding: 6px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-item { height: 32px; border-radius: 6px; padding: 0 12px 0 6px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-sep { background: var(--separator); margin: 6px 4px; }
+:where(:root[data-style="adwaita"][data-desktop]) .winbar-find { background: var(--popover-bg); border: 0; border-radius: 12px; box-shadow: var(--popover-shadow); }

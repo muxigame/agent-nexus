@@ -37,7 +37,7 @@ const NAV = {
 
 const params = new URLSearchParams(location.search);
 if (params.get("theme")) setTheme(params.get("theme"));
-// ?style=auto|pure|mica picks the shipped appearance style (style-pure.css / style-mica.css, see ui.js setStyle).
+// ?style=auto|pure|mica|adwaita picks the shipped appearance style (style-pure.css / style-mica.css / style-adwaita.css, see ui.js setStyle).
 if (params.get("style")) setStyle(params.get("style"));
 // ?skin=<name> layers docs/mockups/skins/<name>.css over tokens.css + ui.css (style exploration);
 // the shipped style is switched off so the two do not mix.

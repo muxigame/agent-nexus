@@ -52,9 +52,9 @@ code, kbd, pre, .mono { font-family: var(--font-mono); font-size: .92em; }
 .brand-sub { display: block; color: var(--text-3); font-size: var(--fs-xs); font-weight: 400; letter-spacing: 0; line-height: 1.2; }
 
 /* ---------- app shell ---------- */
-.app { min-height: 100vh; min-height: 100dvh; padding-left: var(--sidebar-w); }
+.app { min-height: calc(100vh - var(--winbar-h)); min-height: calc(100dvh - var(--winbar-h)); padding-left: var(--sidebar-w); }
 .sidebar {
-  position: fixed; top: 0; bottom: 0; left: 0; width: var(--sidebar-w); z-index: var(--z-nav);
+  position: fixed; top: var(--winbar-h); bottom: 0; left: 0; width: var(--sidebar-w); z-index: var(--z-nav);
   display: flex; flex-direction: column; gap: var(--sp-1);
   padding: var(--sp-3) var(--sp-3) var(--sp-4); background: var(--surface); border-right: 1px solid var(--border);
   overflow-y: auto;
@@ -82,7 +82,7 @@ code, kbd, pre, .mono { font-family: var(--font-mono); font-size: .92em; }
 
 .main { min-width: 0; display: flex; flex-direction: column; }
 .topbar {
-  position: sticky; top: 0; z-index: var(--z-sticky); height: var(--topbar-h);
+  position: sticky; top: var(--winbar-h); z-index: var(--z-sticky); height: var(--topbar-h);
   display: flex; align-items: center; gap: var(--sp-3); padding: 0 var(--sp-6);
   background: color-mix(in srgb, var(--bg) 86%, transparent); backdrop-filter: saturate(1.4) blur(10px);
   -webkit-backdrop-filter: saturate(1.4) blur(10px); border-bottom: 1px solid transparent;
@@ -104,6 +104,86 @@ code, kbd, pre, .mono { font-family: var(--font-mono); font-size: .92em; }
 
 /* phone tab bar */
 .tabbar { display: none; }
+
+/* ---------- desktop window bar (docs/ui-spec.md §1.8) ----------
+ * Only inside the desktop app (<html data-desktop>, set from the shell's bridge before first paint): the window has
+ * no native title bar, this 40px bar is it. --winbar-h is 0 everywhere else, so the layout above is unchanged. */
+:root[data-desktop] {
+  --winbar-h: 40px;
+  --winbar-bg: var(--bg); --winbar-fg: var(--text); --winbar-dim: var(--text-3);
+  --winbar-hover: color-mix(in srgb, var(--text) 7%, transparent);
+  --winbar-press: color-mix(in srgb, var(--text) 11%, transparent);
+  --winbar-close: #c42b1c;
+}
+.winbar, .winbar-popup, .winbar-find { display: none; }
+:root[data-desktop] body { padding-top: var(--winbar-h); }
+:root[data-desktop] .sidebar-brand, :root[data-desktop] .topbar > .brand { display: none; }
+:root[data-desktop] .winbar {
+  position: fixed; z-index: calc(var(--z-toast) + 1); top: 0; left: 0; right: 0; height: var(--winbar-h);
+  display: flex; align-items: center; gap: 2px; padding-left: 6px;
+  background: var(--winbar-bg); color: var(--winbar-fg); font-size: 13px; line-height: 1;
+  -webkit-user-select: none; user-select: none; cursor: default;
+}
+:root[data-desktop="macos"] .winbar { padding-left: 78px; } /* the native traffic lights; the menus are in the system menu bar */
+:root[data-desktop="macos"][data-window-fullscreen="true"] .winbar { padding-left: 6px; } /* macOS hides them in fullscreen */
+/* the Ubuntu launcher's window has a GTK header bar (title, navigation, primary menu, window buttons): no web bar */
+:root[data-desktop="linux-gtk"] { --winbar-h: 0px; }
+.winbar-nav { display: flex; align-items: center; gap: 2px; }
+.winbar-btn, .winbar-menu {
+  height: 28px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; cursor: default;
+  transition: background var(--dur-fast);
+}
+.winbar-btn { width: 32px; display: grid; place-items: center; padding: 0; }
+.winbar-btn:disabled { color: var(--winbar-dim); opacity: .55; }
+.winbar-menus { display: flex; align-items: center; margin-left: 4px; }
+.winbar-menu { padding: 0 9px; font-size: 13px; }
+.winbar-btn:hover:not(:disabled), .winbar-menu:hover, .winbar-menu.open, .winbar.keyboard .winbar-menu:focus { background: var(--winbar-hover); outline: none; }
+.winbar-btn:active:not(:disabled), .winbar-menu:active { background: var(--winbar-press); }
+.winbar :focus-visible { outline: none; box-shadow: inset 0 0 0 1.5px var(--accent); }
+.winbar-drag { flex: 1 1 auto; align-self: stretch; min-width: 16px; }
+.winbar-caps { display: flex; align-self: stretch; }
+:root[data-desktop-controls="none"] .winbar-caps { display: none; }
+.winbar-cap { width: 46px; padding: 0; border: 0; background: none; color: inherit; display: grid; place-items: center; cursor: default; transition: background var(--dur-fast); }
+.winbar-cap svg { display: block; overflow: visible; shape-rendering: crispEdges; }
+.winbar-cap:hover { background: var(--winbar-hover); }
+.winbar-cap:active { background: var(--winbar-press); }
+.winbar-cap.close:hover { background: var(--winbar-close); color: #fff; }
+.winbar-cap.close:active { background: color-mix(in srgb, var(--winbar-close) 88%, #000); color: rgba(255, 255, 255, .85); }
+:root[data-window-focused="false"] .winbar-nav, :root[data-window-focused="false"] .winbar-menus, :root[data-window-focused="false"] .winbar-cap:not(:hover) { color: var(--winbar-dim); }
+/* the menus: compact popovers */
+:root[data-desktop] .winbar-popup {
+  display: block; position: fixed; z-index: calc(var(--z-toast) + 2); min-width: 232px; padding: 4px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow-pop);
+  font-size: 13px; -webkit-user-select: none; user-select: none; animation: winbar-pop .1s var(--ease);
+}
+@keyframes winbar-pop { from { opacity: 0; transform: translateY(-3px); } }
+.winbar-item {
+  display: flex; align-items: center; gap: 6px; width: 100%; height: 30px; padding: 0 10px 0 4px;
+  border: 0; border-radius: 5px; background: none; color: inherit; font: inherit; text-align: left; white-space: nowrap; cursor: default;
+}
+.winbar-item:hover:not(:disabled), .winbar-item:focus, .winbar-item[aria-expanded="true"] { background: var(--winbar-hover, var(--surface-2)); outline: none; }
+.winbar-item:disabled { opacity: .4; }
+.winbar-check { width: 18px; flex: none; display: grid; place-items: center; color: var(--accent-text); }
+.winbar-label { flex: 1 1 auto; }
+.winbar-accel { margin-left: 28px; color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.winbar-more { margin-left: 28px; color: var(--text-3); }
+.winbar-sep { height: 1px; margin: 4px 8px; background: var(--border); }
+/* find in page */
+:root[data-desktop] .winbar-find {
+  display: flex; align-items: center; gap: 2px; position: fixed; z-index: calc(var(--z-toast) + 1); top: calc(var(--winbar-h) + 8px); right: 16px;
+  padding: 4px 4px 4px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow-pop);
+}
+.winbar-find .input { width: 220px; height: 28px; margin-left: 6px; border: 0; box-shadow: none; background: transparent; padding: 0 4px; }
+.winbar-find .input:focus { box-shadow: none; outline: none; }
+.winbar-find-status { min-width: 40px; }
+.winbar-find .flip { transform: rotate(180deg); }
+.winbar-about { display: flex; align-items: center; gap: var(--sp-4); }
+.winbar-about-mark .brand-mark { display: block; }
+/* 显示/隐藏侧边栏 */
+@media (min-width: 769px) {
+  :root[data-sidebar="hidden"] .app { padding-left: 0; }
+  :root[data-sidebar="hidden"] .sidebar { display: none; }
+}
 
 /* ---------- grid ---------- */
 .grid { display: grid; gap: var(--sp-4); }
@@ -394,16 +474,18 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .menu-item { display: flex; align-items: center; gap: var(--sp-2); width: 100%; height: 32px; padding: 0 10px; border: 0; background: none; border-radius: var(--radius-sm); color: var(--text); font: inherit; font-size: var(--fs-sm); cursor: pointer; text-align: left; }
 .menu-item:hover { background: var(--surface-2); }
 .menu-item.danger { color: var(--bad); }
-.appearance-menu { display: grid; gap: 10px; padding: 12px; min-width: 0; }
+.appearance-menu { display: grid; gap: 10px; padding: 12px; min-width: 0; max-width: calc(100vw - 16px); }
+/* the 外观 groups (topbar panel and settings card) wrap on narrow screens instead of hiding options behind a sideways scroll */
+.segmented.appearance-seg { flex-wrap: wrap; overflow: visible; }
 .appearance-row { display: grid; gap: 6px; }
 .appearance-label { font-size: var(--fs-xs); color: var(--text-3); }
 .menu-sep { height: 1px; margin: 4px 0; background: var(--border); }
 
 /* ---------- overlay: modal & drawer ---------- */
-.scrim { position: fixed; inset: 0; z-index: var(--z-overlay); background: var(--overlay); animation: fade-in var(--dur) var(--ease); }
-.overlay { position: fixed; inset: 0; z-index: var(--z-overlay); background: var(--overlay); display: flex; align-items: center; justify-content: center; padding: var(--sp-4); animation: fade-in var(--dur) var(--ease); }
+.scrim { position: fixed; inset: var(--winbar-h) 0 0; z-index: var(--z-overlay); background: var(--overlay); animation: fade-in var(--dur) var(--ease); }
+.overlay { position: fixed; inset: var(--winbar-h) 0 0; z-index: var(--z-overlay); background: var(--overlay); display: flex; align-items: center; justify-content: center; padding: var(--sp-4); animation: fade-in var(--dur) var(--ease); }
 .modal {
-  width: min(520px, 100%); max-height: calc(100dvh - 32px); display: flex; flex-direction: column;
+  width: min(520px, 100%); max-height: calc(100dvh - var(--winbar-h) - 32px); display: flex; flex-direction: column;
   background: var(--surface); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow-modal);
   animation: pop-in var(--dur) var(--ease);
 }
@@ -615,13 +697,13 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .term-toolbar .title { font-weight: 600; }
 .term-toolbar .sub { font-size: 11px; color: var(--text-3); }
 .term-toolbar .select { height: 30px; min-width: 160px; }
-.term-frame { height: calc(100vh - 280px); min-height: 320px; padding: 6px 0 0 8px; background: #0c0c0c; }
+.term-frame { height: calc(100vh - var(--winbar-h) - 280px); min-height: 320px; padding: 6px 0 0 8px; background: #0c0c0c; }
 .term-shell:fullscreen .term-frame { height: auto; flex: 1; }
 .term-frame .xterm { height: 100%; }
 .term-frame.skeleton-block { border-radius: var(--radius); background: var(--surface-2); }
 .term-keys { display: none; gap: 6px; padding: 6px 8px; overflow-x: auto; background: var(--surface); border-top: 1px solid var(--border); }
 .term-keys .btn { flex: none; font-family: var(--font-mono); }
-@media (max-width: 720px), (pointer: coarse) { .term-keys { display: flex; } .term-frame { height: calc(100vh - 300px); padding-left: 4px; } }
+@media (max-width: 720px), (pointer: coarse) { .term-keys { display: flex; } .term-frame { height: calc(100vh - var(--winbar-h) - 300px); padding-left: 4px; } }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chip { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-size: 12px; cursor: pointer; }
 .chip:hover { border-color: var(--accent); }
@@ -635,7 +717,7 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
    comes back when the pointer reaches the top edge. */
 .page.page-desktop { max-width: none; padding: 0; gap: 0; }
 .desktop-shell { --desk-bar: #15171b; --desk-line: #2a2d33; --desk-text: #e7e9ee; --desk-dim: #9aa0aa;
-  position: relative; display: flex; flex-direction: column; height: calc(100dvh - var(--topbar-h)); min-height: 360px;
+  position: relative; display: flex; flex-direction: column; height: calc(100dvh - var(--winbar-h) - var(--topbar-h)); min-height: 360px;
   background: #000; color: var(--desk-text); overflow: hidden; }
 .desktop-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px;
   padding: 5px 10px; background: var(--desk-bar); border-bottom: 1px solid var(--desk-line); z-index: 2; flex-wrap: wrap; }
@@ -687,7 +769,7 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .desktop-shell:fullscreen .desktop-reveal:hover ~ .desktop-bar, .desktop-shell:fullscreen .desktop-bar:hover,
 .desktop-shell:fullscreen .desktop-bar:focus-within { transform: translate(-50%, 0); }
 @media (max-width: 768px) {
-  .desktop-shell { height: calc(100dvh - 52px - var(--tabbar-h, 0px) - env(safe-area-inset-bottom, 0px)); }
+  .desktop-shell { height: calc(100dvh - var(--winbar-h) - 52px - var(--tabbar-h, 0px) - env(safe-area-inset-bottom, 0px)); }
   .desktop-bar .label, .desktop-id, .desktop-status { display: none; }
   .desktop-name { max-width: 150px; }
   .desktop-bar-left { flex-basis: auto; }
@@ -773,7 +855,7 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 /* ---------------------------------------------------------------- agent chat (ui/chat.js, docs/agent-chat.md §11) */
 /* No card: the messages sit on the page background; the composer is the one raised surface (docs/agent-chat.md §16.1). */
 .chat { --chat-side-w: 272px; --chat-col: 820px; position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr);
-  height: var(--chat-h, clamp(520px, calc(100dvh - 160px), 880px)); overflow: hidden; container: chat / inline-size; }
+  height: var(--chat-h, clamp(520px, calc(100dvh - var(--winbar-h) - 160px), 880px)); overflow: hidden; container: chat / inline-size; }
 .chat button { font: inherit; }
 
 /* sidebar */
@@ -1239,7 +1321,7 @@ button.chat-msg-att.img img { display: block; min-width: 56px; min-height: 56px;
 }
 @media (max-width: 768px) {
   .page .chat { margin-inline: calc(-1 * var(--sp-4)); }
-  .chat { --chat-h: calc(100dvh - 52px - var(--tabbar-h) - 40px - env(safe-area-inset-bottom, 0px)); min-height: 460px; }
+  .chat { --chat-h: calc(100dvh - var(--winbar-h) - 52px - var(--tabbar-h) - 40px - env(safe-area-inset-bottom, 0px)); min-height: 460px; }
   .chat-pop { max-width: calc(100vw - 16px); }
 }
 
@@ -1351,7 +1433,7 @@ button.chat-msg-att.img img { display: block; min-width: 56px; min-height: 56px;
 .pe-text { min-height: 190px; font-size: 12.5px; line-height: 1.65; resize: vertical; }
 .pe-editor-foot { display: flex; align-items: center; gap: var(--sp-2); }
 .pe-empty { padding: var(--sp-6) var(--sp-4); text-align: center; color: var(--text-3); font-size: var(--fs-sm); }
-.pe-right { position: sticky; top: calc(var(--topbar-h) + var(--sp-2)); display: flex; flex-direction: column; max-height: calc(100dvh - 120px); overflow: hidden; }
+.pe-right { position: sticky; top: calc(var(--winbar-h) + var(--topbar-h) + var(--sp-2)); display: flex; flex-direction: column; max-height: calc(100dvh - var(--winbar-h) - 120px); overflow: hidden; }
 .pe-right-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; padding: 10px 10px 10px 16px; border-bottom: 1px solid var(--border); }
 .pe-right-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .pe-right-title h3 { font-size: var(--fs-md); white-space: nowrap; }
@@ -1394,10 +1476,10 @@ button.chat-msg-att.img img { display: block; min-width: 56px; min-height: 56px;
 /* edge to edge: the session list meets the left edge and the conversation's scroll bar the right edge, at any width */
 .page.page-chat { max-width: none; padding: 0; gap: 0; }
 .page-chat .chat-page { display: contents; }
-.page-chat .chat { --chat-h: calc(100dvh - var(--topbar-h)); min-height: 420px; }
+.page-chat .chat { --chat-h: calc(100dvh - var(--winbar-h) - var(--topbar-h)); min-height: 420px; }
 @media (max-width: 768px) {
   .page.page-chat { padding: 0 0 calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px)); }
-  .page-chat .chat { --chat-h: calc(100dvh - 52px - var(--tabbar-h) - env(safe-area-inset-bottom, 0px)); min-height: 360px; margin-inline: 0; }
+  .page-chat .chat { --chat-h: calc(100dvh - var(--winbar-h) - 52px - var(--tabbar-h) - env(safe-area-inset-bottom, 0px)); min-height: 360px; margin-inline: 0; }
 }
 
 /* wide layouts: the session list is open by default and can be collapsed (remembered); the head's toggle brings it back */

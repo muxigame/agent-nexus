@@ -48,13 +48,15 @@ export function mount(target, ...children) {
 
 // ---------------------------------------------------------------- brand
 
-/** The Agent Nexus mark: a hub with three linked nodes on the accent tile. */
+/** The Agent Nexus mark ("精修枢纽", same drawing as the app icon desktop/src-tauri/icons/source/icon.svg):
+ * a hollow hub ring linked to three device nodes, on the accent tile so it follows the theme. */
 export function logoSVG(size = 28) {
-  return `<svg class="brand-mark" width="${size}" height="${size}" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-<rect width="32" height="32" rx="9" fill="var(--accent)"/>
-<g stroke="var(--text-on-accent)" stroke-width="2.2" stroke-linecap="round" fill="none">
-<path d="M16 16 L16 8.5 M16 16 L9.5 20.5 M16 16 L22.5 20.5" opacity=".75"/></g>
-<g fill="var(--text-on-accent)"><circle cx="16" cy="16" r="3.6"/><circle cx="16" cy="7.6" r="2.4"/><circle cx="8.7" cy="21.2" r="2.4"/><circle cx="23.3" cy="21.2" r="2.4"/></g>
+  return `<svg class="brand-mark" width="${size}" height="${size}" viewBox="0 0 256 256" aria-hidden="true" focusable="false">
+<rect width="256" height="256" rx="56" fill="var(--accent)"/>
+<g stroke="var(--text-on-accent)" stroke-width="18" stroke-linecap="round">
+<path d="M128 136 L128 62 M128 136 L192 173 M128 136 L64 173"/></g>
+<circle cx="128" cy="136" r="34" fill="var(--accent)" stroke="var(--text-on-accent)" stroke-width="18"/>
+<g fill="var(--text-on-accent)"><circle cx="128" cy="58" r="28"/><circle cx="196" cy="175" r="28"/><circle cx="60" cy="175" r="28"/></g>
 </svg>`;
 }
 
@@ -518,6 +520,14 @@ export function renderShell(target, { sub = "", nav = [], status = null, footer 
   if (active) setActiveNav(active);
   return {
     main, topbar, page,
+    /** 显示/隐藏侧边栏 (the desktop window bar, docs/ui-spec.md §1.8): wide windows hide the sidebar (remembered);
+     *  narrow ones, where it is already a drawer, open the drawer. */
+    toggleSidebar() {
+      if (matchMedia("(max-width: 768px)").matches) { toggleMore(!sidebar.classList.contains("open")); return; }
+      const root = document.documentElement, hidden = root.dataset.sidebar !== "hidden";
+      if (hidden) root.dataset.sidebar = "hidden"; else delete root.dataset.sidebar;
+      try { localStorage.setItem("anx-sidebar", hidden ? "hidden" : "shown"); } catch { /* storage may be unavailable */ }
+    },
     setTitle(text, crumbs = []) {
       mount(title, crumbs.flatMap((crumb) => [el("a", { href: crumb.href }, crumb.label), icon("chevron-right", { size: 14, cls: "faint" })]), el("span", { class: "current" }, text));
       document.title = `${text} · Agent Nexus`;
@@ -542,6 +552,12 @@ export function setTheme(mode) {
   const root = document.documentElement;
   if (mode === "light" || mode === "dark") root.dataset.theme = mode; else delete root.dataset.theme;
   try { localStorage.setItem("anx-theme", mode); } catch { /* storage may be unavailable */ }
+  appearanceChanged();
+}
+
+/** Tell the desktop window's native menu (winbar.js, docs/ui-spec.md §1.8) that 外观 or 风格 changed. */
+function appearanceChanged() {
+  try { window.dispatchEvent(new Event("anx:appearance")); } catch { /* no window (tests) */ }
 }
 
 /** The remembered light/dark choice: "system" | "light" | "dark". */
@@ -550,9 +566,10 @@ export function themeMode() {
 }
 
 // Appearance style (skin), independent of light/dark. /ui/appearance.js applies it before first paint;
-// the stylesheets /ui/style-pure.css and /ui/style-mica.css are scoped under <html data-style>.
-export const STYLES = [["auto", "自动"], ["pure", "纯净白"], ["mica", "Win11 云母"]];
+// the stylesheets /ui/style-pure.css, /ui/style-mica.css and /ui/style-adwaita.css are scoped under <html data-style>.
+export const STYLES = [["auto", "自动"], ["pure", "纯净白"], ["mica", "Win11 云母"], ["adwaita", "Ubuntu（Adwaita）"]];
 export const THEMES = [["system", "跟随系统"], ["light", "亮"], ["dark", "暗"]];
+const STYLE_NAMES = ["pure", "mica", "adwaita"];
 
 /** True on Windows (User-Agent Client Hints first, then the UA string). */
 export function isWindows() {
@@ -560,16 +577,30 @@ export function isWindows() {
   return /windows/i.test(navigator.userAgent || "") || /^win/i.test(navigator.platform || "");
 }
 
-/** The remembered style choice: "auto" | "pure" | "mica". */
-export function styleMode() {
-  try { const mode = localStorage.getItem("anx-style"); return mode === "pure" || mode === "mica" ? mode : "auto"; } catch { return "auto"; }
+/** True on a Linux desktop (Ubuntu, the Tauri/WebKitGTK window); Android and ChromeOS are not. Same rule as appearance.js. */
+export function isLinuxDesktop() {
+  const ua = navigator.userAgent || "";
+  if (/android|cros/i.test(ua)) return false;
+  try { const platform = navigator.userAgentData?.platform; if (platform) return /linux/i.test(platform); } catch { /* ignore */ }
+  return /linux|x11|ubuntu/i.test(ua) || /linux/i.test(navigator.platform || "");
 }
 
-/** setStyle("auto" | "pure" | "mica"); auto is mica on Windows and pure elsewhere. Remembered per browser. */
+/** The style "auto" resolves to: mica on Windows, adwaita on Linux desktops, pure elsewhere (macOS, phones). */
+export function autoStyle() {
+  return isWindows() ? "mica" : isLinuxDesktop() ? "adwaita" : "pure";
+}
+
+/** The remembered style choice: "auto" | "pure" | "mica" | "adwaita". */
+export function styleMode() {
+  try { const mode = localStorage.getItem("anx-style"); return STYLE_NAMES.includes(mode) ? mode : "auto"; } catch { return "auto"; }
+}
+
+/** setStyle("auto" | "pure" | "mica" | "adwaita"); auto follows autoStyle(). Remembered per browser; an explicit choice always wins. */
 export function setStyle(mode) {
-  const value = mode === "pure" || mode === "mica" ? mode : "auto";
-  document.documentElement.dataset.style = value === "auto" ? (isWindows() ? "mica" : "pure") : value;
+  const value = STYLE_NAMES.includes(mode) ? mode : "auto";
+  document.documentElement.dataset.style = value === "auto" ? autoStyle() : value;
   try { localStorage.setItem("anx-style", value); } catch { /* storage may be unavailable */ }
+  appearanceChanged();
 }
 
 export function restoreTheme() {
@@ -587,7 +618,7 @@ export function toggleTheme() {
 /** The 外观 settings: two segmented groups (风格 and 明暗), each applied and remembered at once. */
 export function appearanceControls() {
   const group = (label, options, current, apply) => {
-    const node = el("div", { class: "segmented", role: "group", "aria-label": label },
+    const node = el("div", { class: "segmented appearance-seg", role: "group", "aria-label": label },
       options.map(([value, text]) => el("button", { type: "button", "data-value": value, "aria-pressed": String(current === value),
         onclick: (event) => {
           apply(value);
@@ -621,7 +652,9 @@ export function appearanceButton() {
     const rect = button.getBoundingClientRect();
     panel.style.position = "fixed";
     panel.style.top = `${Math.round(rect.bottom + 6)}px`;
-    panel.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+    const right = Math.max(8, Math.round(window.innerWidth - rect.right));
+    panel.style.right = `${right}px`;
+    panel.style.maxWidth = `${window.innerWidth - right - 8}px`; // keep an 8px gutter on the left too; the groups wrap
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("keydown", onKey, true);
     button.setAttribute("aria-expanded", "true");

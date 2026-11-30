@@ -25,8 +25,10 @@
 |---|---|
 | `agent_nexus/static/ui/tokens.css` | 设计令牌（颜色、字体、间距、圆角、阴影、层级、动效），浅色 + 深色 |
 | `agent_nexus/static/ui/ui.css` | 组件样式（§1.4 的全部组件） |
+| `agent_nexus/static/ui/appearance.js`、`style-pure.css`、`style-mica.css`、`style-adwaita.css` | 外观风格：首帧前选定风格与明暗，三套限定在 `<html data-style>` 下的皮肤（§1.7） |
 | `agent_nexus/static/ui/icons.js` | 内联 SVG 图标（Lucide 子集，ISC，见 `LICENSE-lucide.txt`）：`ICONS`、`iconHTML()`、`icon()`、`hydrateIcons()` |
 | `agent_nexus/static/ui/ui.js` | 小工具：`el()`、`toast()`、`modal()`、`drawer()`、`confirmDialog()`、`copy()`、`fetchJSON()`、`createRouter()`、`renderShell()`、`pill()`、`tokenField()`、`emptyState()`、`skeletonRows()`、`relTime()`、`bytes()`、`logoSVG()`、`setTheme()` |
+| `agent_nexus/static/ui/winbar.js` | 桌面应用的窗口控件（§1.8）：`mountWindowBar()`（Windows 的整条栏、macOS 的拖动区、GTK 下不画）、三个平台共用的菜单模型 `MENUS`、快捷键 `commandForKey()` / `accelLabel()`、`chromeMode()`、`menuStateCode()`、原生菜单调用的 `window.__ANX_RUN__`、`desktopBridge()`；浏览器里不做任何事 |
 | `agent_nexus/ui_assets.py` | `ui_route()`：把上面的目录以 `/ui/<name>` 提供出去（只认目录里的直接文件和已知后缀，`Cache-Control: no-cache`、`nosniff`） |
 | `docs/mockups/*.html` | 用真实 `ui.css` 做的静态样稿；`mock.js` 用真实 `ui.js` 渲染外壳 |
 
@@ -120,6 +122,82 @@
 - **写请求**：都带 `X-ANX: 1`（`fetchJSON` 自动加）；成功 toast 用动词过去式（“已保存”“已吊销”）。
 - **无障碍**：所有交互元素可 Tab 到达并有可见焦点环；图标按钮有 `aria-label`；颜色不是唯一的状态信号（胶囊都有文字）；`prefers-reduced-motion` 时动画降为 1ms。
 - **文案**：中文，句末不加句号的短标签；技术名词（MCP、OAuth、agent_id）保留英文。
+
+### 1.7 外观风格（皮肤）
+
+令牌和组件（`tokens.css` + `ui.css`）之上叠一层“风格”样式表，三套并存，每条规则都限定在 `<html data-style="…">` 下（变量写在 `:root:where([data-style=…])`，规则写在 `:where(:root[data-style=…]) .x`，选择器权重与 `ui.css` 相同），互不干扰；明暗是另一条独立的轴（`data-theme` / `prefers-color-scheme`），三套风格都各有浅色和深色。
+
+| 值 | 选择器里的名字 | 文件 | 方向 |
+|---|---|---|---|
+| `pure` | 纯净白 | `style-pure.css` | macOS 系统设置式的白玻璃，Nexus teal |
+| `mica` | Win11 云母 | `style-mica.css` | Windows 11 / Fluent 2：云母底、层叠内容区、4/8px 圆角 |
+| `adwaita` | Ubuntu（Adwaita） | `style-adwaita.css` | GNOME / libadwaita（Ubuntu 24.04）＋ Yaru 橙 `#E95420`，见下 |
+
+- **怎么选**：`/ui/appearance.js`（`<head>` 里同步执行，首帧之前）读 `localStorage["anx-style"]`；值为 `auto`（默认、或没存过、或无效值）时按平台取：**Windows → `mica`，Linux 桌面（Ubuntu、Tauri 的 WebKitGTK 窗口，UA 含 Linux/X11 且不是 Android、ChromeOS）→ `adwaita`，其他（macOS、手机）→ `pure`**。用户在“外观”里明确选过的风格永远优先，任何平台都不被覆盖。`ui.js` 的 `STYLES`、`autoStyle()`、`styleMode()`、`setStyle()` 用同一条规则（`isWindows()` / `isLinuxDesktop()`），顶栏太阳按钮弹出的“外观”面板和设置页都列出四项：自动、纯净白、Win11 云母、Ubuntu（Adwaita）。两个分段组带 `.appearance-seg`，窄屏（手机 375px）时自动换行而不是横向滚动藏掉第四项；顶栏面板左右都留 8px，不贴屏幕边。
+- **每个页面**（`console.html`、`index.html`、`pwa.html`、`downloads.html`、网关登录页 `console.py`、`docs/mockups/*.html`）在 `ui.css` 之后依次加载三张风格表；样稿可用 `?style=adwaita` 切换。
+- **Ubuntu（Adwaita）的要点**（`style-adwaita.css` 文件头有完整说明）：
+  - 调色板取 libadwaita 1.4+：窗口 `#fafafa` / `#242424`，卡片（view）`#ffffff` / `#363636`，侧栏 `#ebebeb` / `#303030`，内容区标题栏 `#ffffff` / `#303030` 带 1px 阴影线；不用任何半透明、模糊或云母。
+  - 强调色 Ubuntu 橙 `#E95420`（白字）：主按钮（suggested-action）、开关、当前步骤、角标、焦点环（橙 50%）；链接与强调文字用 `#c34113`（浅）/ `#ff8a5c`（深）以保证可读。
+  - 有意的例外：橙底白字（主按钮、角标、横幅里的“去登录”）对比度约 3.6:1，低于 WCAG AA 正文 4.5:1，但这是 Ubuntu / Yaru 原生的配色，为了“像原生”保留；这些文字都是 13–14px 粗体短标签。正文、链接和提示文字不用橙色，仍满足 4.5:1。
+  - 标题栏：按钮扁平，页面标题居中加粗（AdwWindowTitle），上一级面包屑变成下面一行灰色小字副标题（只用 CSS，不改 DOM；手机宽度维持原样）；侧栏有与标题栏等高的品牌行。
+  - 侧栏行像 GNOME 设置 / 文件：38px 高、6px 圆角，选中是中性灰 10% 填充；卡片、列表、表格、收件箱都是 12px 圆角的 boxed list（libadwaita 三层阴影，行间细分隔线，无描边）。
+  - 控件：按钮是 10% 文字色填充 + 粗体 + 6px 圆角，大按钮是药丸形；输入框无边框填充、聚焦时内嵌橙色环；开关 48×26 轨道、20px 白色圆钮；分段控件是 AdwToggleGroup，标签页是 AdwViewSwitcher（选中项填充，无下划线）。
+  - 弹出菜单和对话框 12px 圆角；toast 是 AdwToast 式的深色 OSD 胶囊，底部居中。
+  - 字体：`"Ubuntu Sans", "Ubuntu", "Cantarell", "Adwaita Sans", "Noto Sans"`，再接 Noto Sans CJK SC / 思源黑体 / 文泉驿等中文字体；等宽 `"Ubuntu Sans Mono", "Ubuntu Mono"`。页面标题 26px/800（title-1），卡片和分组标题 15px/700（heading），正文 14px。
+  - 和另两套一样不给 `.chat` 本身加卡片面（只改 `.chat-*` 部件：会话列表用侧栏色、输入框是卡片、用户气泡淡橙）。
+- 测试：`tests/test_ui_assets.py`（三张表都按名字限定作用域、每个页面都加载、`adwaita` 已登记、在 node 里跑 `appearance.js` 与 `ui.js` 验证各平台默认值和“明确选择优先”）。
+
+### 1.8 桌面应用的窗口控件（`ui/winbar.js`）
+
+桌面应用里窗口的标题栏、菜单和窗口按钮**按各平台自己的习惯**来做，命令是同一套（`winbar.js` 的 `MENUS`：文件 / 编辑 / 视图 / 帮助里的每一项，macOS 菜单栏和 Ubuntu 主菜单里 id、文字一致，测试比对）。三种情况都不再在左上角显示“Agent Nexus”字样和图标（侧栏的品牌行、手机宽度顶栏里的品牌在桌面应用里隐藏；普通浏览器里照旧）。
+
+| 平台 | 标题栏 | 菜单 | 窗口按钮 | 为什么 |
+|---|---|---|---|---|
+| Windows（及 Linux 上的 Tauri 窗口） | 页面画的 40px 窗口栏 | 栏里的 文件 编辑 视图 帮助 | 页面画的 Windows 11 标题按钮 | Windows 应用的菜单本来就在窗口里；样子参照 ChatGPT 的 Windows 桌面版 |
+| macOS | 系统的 Overlay 标题栏（标题隐藏，内容延伸到顶），页面只有一条细的拖动区 | **系统菜单栏**（应用菜单 Agent Nexus、文件、编辑、视图、窗口、帮助） | 系统的红黄绿按钮 | Apple HIG：菜单属于屏幕顶部的全局菜单栏；编辑菜单用系统自带的项，⌘C ⌘V ⌘Z ⌘A 在所有输入框里原生可用 |
+| Ubuntu（GTK 启动器） | **GTK 的 HeaderBar**（标题“Agent Nexus”） | 右侧的主菜单按钮（☰，GNOME 的 primary menu） | 系统的，位置跟随 `gtk-decoration-layout` | GNOME HIG：标题栏放导航和一个主菜单，不放菜单栏；移动、缩放、贴靠由合成器（含 Wayland）负责 |
+
+页面怎么知道在哪种窗口里：只看外壳注入的 `window.__ANX_DESKTOP__.platform`（`windows` / `linux`：画整条栏；`macos`：只画拖动区；`linux-gtk`：什么都不画），`chromeMode()` 据此返回 `app` / `mac` / `native`。
+
+**Windows：页面里的窗口栏**
+
+- **从左到右**：显示/隐藏侧边栏、后退、前进（控制台的 `#/` 历史；WebView2 有 Navigation API 时不能后退 / 前进就变灰，变灰时快捷键也不动作；外壳从启动页进入控制台时用 `location.replace` 替换掉启动页的历史项，所以后退不会回到不再更新的启动页）、菜单栏 **文件 编辑 视图 帮助**；中间的空白是窗口拖动区（按住拖动窗口，双击最大化 / 还原）；最右是最小化、最大化 / 向下还原、关闭三个按钮。
+  - 按钮的样子跟着风格走：`mica`、`pure` 是 Windows 11 标题按钮（46px 宽、整条栏高，悬停浅灰，关闭悬停 `#c42b1c` 红底白字，10px 细线图标）；`adwaita` 是 GNOME 的圆形按钮（24px、10% 前景色底、间距 12px，关闭不变红）。窗口失去焦点时栏上的文字和按钮变淡。
+  - 栏的底色：`mica` 与云母框架同一块背景，`pure` 与页面的环境底色相同，`adwaita` 是标题栏色带 1px 阴影线。下面原有的内容顶栏（面包屑、锁、外观按钮）不变，位置在窗口栏之下。
+- **菜单**（紧凑的弹出层：30px 行高、8px 圆角，`mica` 是 Acrylic，`adwaita` 是 12px 圆角的 GNOME popover；右侧灰字显示快捷键）：
+  - 文件：新对话（Ctrl+N，`#/chat?new=1`）、新终端（本机设备支持终端时打开它的终端，否则到设备页选）、打开数据目录、关闭窗口（核心继续在托盘运行）、退出 Agent Nexus（与托盘的退出相同，先确认；为所有用户安装时只退出界面）。
+  - 编辑：撤销 Ctrl+Z、重做 Ctrl+Y / Ctrl+Shift+Z、剪切、复制、粘贴、全选、查找 Ctrl+F。编辑类快捷键由 WebView 自己处理，菜单只显示；点菜单项作用于之前有焦点的输入框（菜单不抢焦点）。粘贴在 WebView 不允许 `execCommand("paste")` 时改读剪贴板。查找：页面有自己的搜索框（对话的会话搜索、收件箱、模型列表）就聚焦它，否则在右上角打开一个小查找条（Enter 下一个、Shift+Enter 上一个、Esc 关闭，用 `window.find`）。
+  - 视图：显示/隐藏侧边栏 Ctrl+B（宽窗口隐藏侧栏并记住，`anx-sidebar`；窄窗口打开侧栏抽屉）、后退 Alt+←、前进 Alt+→（焦点在输入框、文本框或可编辑区域时这两个键留给它们）、重新加载 Ctrl+R / F5（先确认核心应答，否则提示稍后再试，不让窗口停在错误页）、放大 Ctrl+= / 缩小 Ctrl+- / 实际大小 Ctrl+0（WebView 缩放，Chromium 的档位 50%–200%，记在 `anx-zoom`，每次加载重新应用）、外观（跟随系统 / 浅色 / 深色）、风格（自动 / 云母 / 纯净 / Ubuntu）、全屏 F11。
+  - 帮助：检查更新（`/api/app/update/check`，有新版本时 toast 带“前往设置”）、打开日志目录（`<数据目录>/.anx/logs`）、复制诊断信息（核心与外壳版本、平台、安装方式、核心地址、更新状态、外观与缩放；不含任何令牌、密钥或路径——数据目录的路径带着系统用户名，而这段文字是贴到问题报告里的）、项目主页、关于 Agent Nexus（版本对话框）。
+- **键盘**：Alt（单独按下再松开）或 F10 聚焦菜单栏，←/→ 在菜单间移动，↓ / Enter 打开，↑↓ Home End 在菜单项间移动，→ 打开子菜单，← / Esc 返回，Esc 关闭并把焦点还给页面；Alt+F / E / V / H 直接打开对应菜单。菜单开着时悬停另一个菜单就切过去，点外面或窗口失焦就关闭。快捷键只在窗口有焦点时生效；焦点在终端（xterm）或远程桌面画面里时这些键都交给页面（tmux 的 Ctrl+B、shell 的 Ctrl+R、htop / mc 的 F10、单独的 Alt 和 Alt+字母），只有 F11 仍然全屏。
+
+**macOS：系统菜单栏 + 细拖动区**（`desktop/src-tauri/src/app_menu.rs`）
+
+- 页面顶部只有一条 40px 的拖动区（同样能拖动窗口、双击按系统习惯在松开时缩放），左边留 78px 给系统的红黄绿按钮，紧挨着放显示/隐藏侧边栏、后退、前进；**没有**页面里的菜单栏和窗口按钮。原生全屏时系统藏起红黄绿按钮，拖动区也不再留这段空（`data-window-fullscreen="true"`）。
+- 菜单在系统菜单栏，命令与 Windows 的相同，排法按 Mac 习惯：
+  - **Agent Nexus**：关于 Agent Nexus（系统的关于面板：名称、版本，说明文字和项目主页放在 credits 里——AppKit 的关于面板不显示网址和 comments）、检查更新、服务、隐藏 Agent Nexus ⌘H、隐藏其他 ⌥⌘H、全部显示、退出 Agent Nexus ⌘Q（控制台显示时由页面先确认，同 Windows 的退出）。
+  - **文件**：新对话 ⌘N、新终端、打开数据目录、关闭窗口 ⌘W。
+  - **编辑**：撤销、重做、剪切、复制、粘贴、全选都是系统自带的项（AppKit 处理，⌘Z ⇧⌘Z ⌘X ⌘C ⌘V ⌘A 在任何输入框里原生可用），再加查找 ⌘F。
+  - **视图**：显示/隐藏侧边栏 ⌃⌘S、后退 ⌘[、前进 ⌘]（不能后退 / 前进时变灰）、重新加载 ⌘R、放大 ⌘= / 缩小 ⌘- / 实际大小 ⌘0、外观 / 风格（勾选当前项）、全屏 ⌃⌘F。
+  - **窗口**：最小化 ⌘M、缩放、前置全部窗口（系统再加窗口列表）。**帮助**：打开日志目录、复制诊断信息、项目主页（系统再加搜索框）。
+- 快捷键只由系统菜单处理，页面在 macOS 上不监听任何快捷键（不会重复执行一次）。
+- 菜单项怎么执行：窗口操作（打开数据 / 日志目录、项目主页、关闭窗口、全屏、退出）走外壳固定的动作；页面的命令（新对话、查找、外观……）由外壳在控制台里执行 `window.__ANX_RUN__("<命令 id>")`——页面自己的接口，只认 `MENUS` 里的 id；控制台没在显示时（窗口关到托盘或还在启动页）先像托盘的“打开”一样打开窗口，命令等控制台第一次报告 `menu_state` 时再执行（⌘N 在没有窗口时也能用）；隐藏或最小化的控制台先回到前面再执行。外观 / 风格的勾选只在页面真的应用了才移动。页面反过来用 `menu_state` 动作告诉菜单当前的外观 / 风格（勾选）和能否后退 / 前进（一个 0–47 的数，`menuStateCode()`）。
+
+**Ubuntu：GTK 标题栏 + 主菜单**（`packaging/ubuntu/ubuntu_launcher.py`）
+
+- 窗口用 `Gtk.HeaderBar`（`set_titlebar`）：标题“Agent Nexus”；左边是显示/隐藏侧边栏（`sidebar-show-symbolic`）和连在一起的后退 / 前进（`go-previous-symbolic` / `go-next-symbolic`，可用与否跟随 WebView 的历史）；右边是主菜单按钮（`open-menu-symbolic`）；最小化 / 最大化 / 关闭由 GTK 按系统的按钮布局（`gtk-decoration-layout`，Ubuntu 默认在右，也可能在左）画。页面**不画**任何栏（`platform: "linux-gtk"`，`--winbar-h` 为 0），启动页也不画拖动条。
+- 主菜单（GNOME 的 primary menu，分组用分隔线，没有 文件 / 编辑 / 视图 / 帮助 菜单栏）：新对话、新终端 ｜ 打开数据目录 ｜ 外观 ▸、风格 ▸（单选） ｜ 一排按钮：缩小、当前缩放（如“100%”，点了回到实际大小）、放大、全屏 ｜ 检查更新、打开日志目录、复制诊断信息 ｜ 项目主页、键盘快捷键（`Gtk.ShortcutsWindow`）、关于 Agent Nexus（`Gtk.AboutDialog`） ｜ 退出 Agent Nexus（先确认）。编辑类命令（撤销、复制……）在 WebView 自己的右键菜单和快捷键里。
+- 快捷键是 GTK 的应用快捷键：Ctrl+N 新对话、Ctrl+F 查找、Ctrl+B 侧边栏、Alt+← / Alt+→ 后退 / 前进、Ctrl+R / F5 重新加载、Ctrl+= / Ctrl+- / Ctrl+0 缩放、F11 全屏、Ctrl+W 关闭窗口、Ctrl+Q 退出、Ctrl+? 键盘快捷键。按键**先给页面**：输入框、文本框、终端（tmux 的 Ctrl+B、shell 的 Ctrl+R）用掉的键不会再触发菜单命令，只有页面没用的键才交给这些快捷键；F11 始终是全屏。Alt+← / Alt+→ 例外：WebKitGTK 自己留下方向键、从不交回窗口，所以这两个键由页面处理（焦点不在文本框和终端里时 `history.back()` / `forward()`，并 `preventDefault`，GTK 的快捷键不会再执行一次）。
+- 标题栏的深浅跟随应用的外观：选“深色”时 GTK 用深色变体，“浅色”时用浅色，“跟随系统”时看 GNOME 的深色偏好（`org.gnome.desktop.interface color-scheme`，并监听它的变化，运行中切换系统深浅标题栏和页面一起变）；窗口创建前就先设好，启动页第一帧就是对的深浅；系统主题本身就是深色主题（如 Yaru-dark）时 GTK 不会把它变浅。
+- 页面命令同样经 `window.__ANX_RUN__(id)` 执行（`run_javascript`），缩放、全屏、后退 / 前进、目录、关于、退出由启动器自己做；缩放记在 `$XDG_CONFIG_HOME/agent-nexus/desktop.json`（不在数据目录里：系统安装时数据目录属于服务用户），下次启动沿用，页面不再用 `anx-zoom`（GTK 下挂载时把旧值删掉）；页面用 `menu_state` 告诉标题栏当前的外观 / 风格。
+
+**共同的部分**
+
+- **怎么知道在桌面应用里**：只看外壳注入的 `window.__ANX_DESKTOP__`（`{shell, platform, controls, version, install, call(action, value)}`，Tauri 的初始化脚本或 Ubuntu 启动器的 user script 在页面脚本之前定义，只在顶层框架、只对启动页和本机回环地址的控制台定义）。`appearance.js` 在首帧前据此设 `<html data-desktop="windows|macos|linux|linux-gtk">`（macOS、GTK 另设 `data-desktop-controls="none"`）和记住的 `data-sidebar`；`--winbar-h` 平时是 0，Windows / macOS 的桌面应用里 40px，所有按视口高度算的布局（对话、远程桌面、终端、弹窗、遮罩）都减去它。普通浏览器没有这个对象，布局完全不变。外观或风格变化时 `ui.js` 派发 `anx:appearance` 事件，原生菜单据此更新勾选。
+- **窗口操作**：页面调用 `__ANX_DESKTOP__.call(action, value)`，Tauri 外壳认的动作只有 `state minimize toggle_maximize close start_dragging toggle_fullscreen zoom open_data_dir open_log_dir open_homepage quit menu_state`，Ubuntu 启动器只认 `menu_state`；Tauri 外壳把窗口状态推回来：`window.__ANX_WINDOW__` 和 `anx:window` 事件（`{maximized, fullscreen, focused}`），最大化按钮据此换成“向下还原”。谁能调用见 design.md §9.9。
+- **启动页**（`desktop/dist/index.html`）也在这个窗口里显示：Windows 上有一条透明的拖动条和三个窗口按钮，macOS 上只有拖动条，Ubuntu 上什么都没有（标题栏是原生的）。
+- **兜底条**（只在 Tauri 窗口）：窗口只跟随启动页和当前控制台（别的链接交给默认浏览器）；控制台的来源上却没有窗口栏的页面（核心返回的错误而不是控制台）加载 2.5 秒后仍没有 `.winbar` / `#winbar` 时，外壳的脚本在顶部放一条 32px 的灰条：可拖动、双击最大化，有“重新加载”“最小化”“关闭”；页面自己的栏出现后它就移除。核心不在时控制台加载失败，窗口回到启动页显示“正在重新连接…”，核心一应答就回到控制台（design.md §9.9）。
+- 测试：`tests/test_winbar_ui.cjs`（菜单项与快捷键、终端里不抢键、F10、文本框里 Alt+← 不后退、缩放档位、诊断信息不含密钥和路径、`appearance.js` 只认外壳的对象、`chromeMode()` 与 `menu_state` 的编码、**macOS 菜单栏（app_menu.rs）和 Ubuntu 主菜单（GTK_MENU / GTK_KEYS）与 `MENUS` 的 id、文字、快捷键一致**、样式只在桌面应用里占位）、`tests/test_window_bar.py`（能力文件、Ubuntu 标题栏与它的一条消息；Playwright 在浏览器里模拟外壳：Windows 的拖动、双击最大化、标题按钮、快捷键、键盘操作菜单、终端和文本框不被抢键；macOS 只有拖动区、不接任何快捷键、`__ANX_RUN__` 与 `menu_state`；GTK 下页面什么都不画）、`tests/test_ubuntu_lifecycle.py`（标题栏的组成、主菜单分组、快捷键、命令去向、`menu_state`、缩放记住、深浅跟随系统、外观 / 风格只认菜单里的值）。`tests/test_window_bar.py::test_ubuntu_keys_in_the_real_window` 在有显示（`xvfb-run`）且系统 Python 有 GTK 3 + WebKitGTK 4.1 时启动真实的 GTK 窗口（`tests/gtk_keys_harness.py`），用合成的按键事件走启动器的 `key_press`：文本框里 Ctrl+B 到侧栏开关、终端留住 Ctrl+B、文本框里 Alt+← 不后退、焦点在页面上时 Alt+← / Alt+→ 后退 / 前进且快捷键不重复执行；没有这些条件时跳过。Playwright 不在 dev 依赖里，普通的 `uv run pytest` 会**跳过**浏览器那一项；要跑它：`xvfb-run -a uv run --with playwright pytest tests/test_window_bar.py`（没有 Playwright 自己下载的浏览器时用 `ANX_PW_CHROMIUM` 指定 Chromium）。
 
 ## 2. 认证相关页面
 
@@ -300,7 +378,7 @@
 - 卡片“已授权的客户端”：DCR 注册的客户端列表（名称、类型、注册时间、最后使用），每行“撤销授权”（confirm）。
 - 卡片“邮箱”：保留天数、未读升级阈值（1h 再唤醒 / 24h 提醒 me / 30 天过期），开关 + 数字输入，“保存”。
 - 卡片“邀请”：默认有效期、最长有效期。
-- 卡片“外观”：主题 分段（跟随系统/浅色/深色，仅本浏览器）。
+- 卡片“外观”：风格分段（自动/纯净白/Win11 云母/Ubuntu（Adwaita），§1.7）与主题分段（跟随系统/浅色/深色），仅本浏览器。
 
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
@@ -332,6 +410,8 @@
 数据来源：网关配置 `downloads: {"dir": "<state_dir>/downloads", "release_url": null, "links": [{"label","url","description"}]}`；目录里放发布产物与 `SHA256SUMS`（M13 的 release 已产出），版本从文件名解析，响应另带 `links` 与 `release_url`。实现差异：网关不主动访问 `release_url`（不读远端 `latest.json`），本地没有的文件 302 到 `<release_url>/<文件名>`，`release_url` 本身作为一条链接显示；不带 `setup` 的 `.exe` 归为“Windows 便携版”（`kind: portable`）。部署时把新安装包复制进 `dir`（见 `deploy/gateway/README.md`）。
 
 ## 4. 本机控制台（`agent_nexus/static/index.html` + `web.py`，Tauri 窗口）
+
+桌面应用里窗口的标题栏、菜单和窗口按钮按平台而定（Windows 是页面顶部的窗口栏，macOS 是系统菜单栏，Ubuntu 是 GTK 标题栏，见 §1.8），侧栏不显示品牌行。
 
 导航：概览 `#/`、插件 `#/plugins`、连接云端 `#/cloud`、收件箱 `#/inbox`、—其他— 设置 `#/settings`；底部状态显示云端连接（“已连接 hub.example.com” / “仅本机 · 未加入网关” / “连接错误”）。没有登录（`LocalOnly` 只允许本机）。所有写请求带 `X-ANX: 1`。
 
@@ -410,7 +490,7 @@
 - “启动”：开机自启开关（`GET/PUT /api/app/autostart`，已存在）。
 - “更新”：当前版本、最新版本、上次检查时间；“检查更新”（`POST /api/app/update/check`），有更新时主按钮“更新到 vX.Y.Z”（`POST /api/app/update/apply`；决策 D7：只有点击才安装）。数据 `GET /api/app/update`（已存在）。
 - “本机”：根目录、配置文件、控制台端口（只读，等宽 + 复制）；“打开数据目录”“打开日志目录”（`POST /api/app/reveal {"what":"root|logs"}`，新增，经桌面壳 `--reveal` 动词；无桌面壳时 409 并显示路径）。
-- “外观”：主题分段（跟随系统/浅色/深色）。
+- “外观”：风格分段（自动/纯净白/Win11 云母/Ubuntu（Adwaita）；自动在 Ubuntu 上是 Adwaita，§1.7）与主题分段（跟随系统/浅色/深色）。
 - “高级”：退出 Agent Nexus（`POST /api/manager/shutdown`，已存在，danger confirm）。
 
 ## 5. 页面与样稿对照

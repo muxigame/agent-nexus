@@ -544,3 +544,11 @@ html:where([data-style="pure"]) { background: var(--bg); }
   :where(:root[data-style="pure"]) .tabbar { background: var(--chrome); -webkit-backdrop-filter: var(--chrome-blur); backdrop-filter: var(--chrome-blur); border-top-color: var(--hairline); }
   :where(:root[data-style="pure"]) .modal, :where(:root[data-style="pure"]) .modal.sm, :where(:root[data-style="pure"]) .modal.lg, :where(:root[data-style="pure"]) .drawer, :where(:root[data-style="pure"]) .drawer.lg { border-radius: 18px 18px 0 0; }
 }
+
+/* ---------- desktop window bar (docs/ui-spec.md §1.8): on the ambient backdrop, the frosted sidebar starts under it ---------- */
+:where(:root[data-style="pure"][data-desktop]) { --winbar-hover: var(--hover); --winbar-press: color-mix(in srgb, var(--text) 9%, transparent); }
+:where(:root[data-style="pure"][data-desktop]) .winbar { background: var(--ambient), var(--bg); background-attachment: fixed; }
+:where(:root[data-style="pure"][data-desktop]) .sidebar { top: calc(var(--winbar-h) + 2px); }
+@media (max-width: 768px) { :where(:root[data-style="pure"][data-desktop]) .sidebar.open { top: calc(var(--winbar-h) + 8px); } }
+:where(:root[data-style="pure"][data-desktop]) .winbar-popup { border-radius: 10px; }
+:where(:root[data-style="pure"][data-desktop]) .winbar-item { border-radius: 6px; }

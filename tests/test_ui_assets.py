@@ -1,4 +1,10 @@
 """The shared design system is served under /ui/ by the gateway and by the local console."""
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
 import pytest
 from starlette.testclient import TestClient
 
@@ -9,6 +15,7 @@ from agent_nexus.web import build_app
 
 CORE = {"tokens.css": "text/css", "ui.css": "text/css", "icons.js": "text/javascript", "ui.js": "text/javascript",
         "appearance.js": "text/javascript", "style-pure.css": "text/css", "style-mica.css": "text/css",
+        "style-adwaita.css": "text/css",
         "LICENSE-lucide.txt": "text/plain", "LICENSE-simple-icons.txt": "text/plain"}
 
 
@@ -65,14 +72,22 @@ def test_every_page_loads_the_appearance_styles():
         text = page.read_text(encoding="utf-8")
         boot, ui = text.index("/ui/appearance.js"), text.index("/ui/ui.css")
         assert boot < text.index("/ui/tokens.css") < ui, page.name
-        assert ui < text.index("/ui/style-pure.css") and ui < text.index("/ui/style-mica.css"), page.name
+        for name in ("pure", "mica", "adwaita"):
+            assert ui < text.index(f"/ui/style-{name}.css"), (page.name, name)
         assert 'type="module" src="/ui/appearance.js"' not in text  # must block, not defer
+    # the gateway login page (console.py) and every mockup load the same three styles
+    from agent_nexus import console
+    login = Path(console.__file__).read_text(encoding="utf-8")
+    mockups = sorted((Path(__file__).resolve().parents[1] / "docs" / "mockups").glob("*.html"))
+    for text, label in [(login, "console.py")] + [(m.read_text(encoding="utf-8"), m.name) for m in mockups]:
+        if "style-mica.css" in text:
+            assert text.index("style-mica.css") < text.index("style-adwaita.css"), label
 
 
 def test_style_sheets_are_scoped():
-    """Every rule in the skins applies only under <html data-style=...>, so the two never mix."""
+    """Every rule in the skins applies only under <html data-style=...>, so they never mix."""
     import re
-    for name in ("pure", "mica"):
+    for name in ("pure", "mica", "adwaita"):
         css = re.sub(r"/\*.*?\*/", "", (UI_DIR / f"style-{name}.css").read_text(encoding="utf-8"), flags=re.DOTALL)
         for prelude in re.findall(r"([^{}]+)\{", css):
             prelude = prelude.strip()
@@ -80,6 +95,94 @@ def test_style_sheets_are_scoped():
                 continue
             for selector in prelude.split(","):
                 assert f'[data-style="{name}"]' in selector, (name, selector)
+
+
+def test_adwaita_style_is_registered():
+    """The Ubuntu (Adwaita) style is offered in the 外观 picker next to pure and mica (docs/ui-spec.md §1.7)."""
+    ui = (UI_DIR / "ui.js").read_text(encoding="utf-8")
+    assert '["adwaita", "Ubuntu（Adwaita）"]' in ui
+    assert re.search(r'STYLES = \[\["auto", "自动"\], \["pure", [^]]+\], \["mica", [^]]+\], \["adwaita", ', ui)
+    css = (UI_DIR / "style-adwaita.css").read_text(encoding="utf-8")
+    for needle in ("#E95420", '"Ubuntu Sans", "Ubuntu", "Cantarell"', "#fafafa", "#242424", "#ebebeb", "#303030",
+                   'prefers-color-scheme: dark', ':root:where([data-style="adwaita"])[data-theme="dark"]',
+                   ':not([data-theme="light"])'):
+        assert needle in css, needle
+    # like the other skins, the chat itself never gets a card surface back (tests/test_chat_page_ui.cjs)
+    assert not re.search(r"\.chat[\s.{,]", re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL))
+
+
+def test_appearance_groups_wrap_on_phones():
+    """Four styles do not fit one row at 375px: the 外观 groups wrap instead of hiding 'Ubuntu（Adwaita）' behind a sideways scroll."""
+    ui = (UI_DIR / "ui.js").read_text(encoding="utf-8")
+    assert 'class: "segmented appearance-seg"' in ui
+    assert "panel.style.maxWidth" in ui
+    css = (UI_DIR / "ui.css").read_text(encoding="utf-8")
+    assert re.search(r"\.segmented\.appearance-seg \{[^}]*flex-wrap: wrap;[^}]*overflow: visible;", css)
+    static = UI_DIR.parent
+    for hint_file in (static / "local" / "settings.js", static / "console" / "pages.js"):
+        text = hint_file.read_text(encoding="utf-8")
+        assert "Ubuntu / Linux 上用 Ubuntu（Adwaita）" in text, hint_file
+
+
+APPEARANCE_PROBE = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+const [dir, casesJson] = process.argv.slice(2);
+const boot = fs.readFileSync(path.join(dir, "appearance.js"), "utf8");
+const cases = JSON.parse(casesJson);
+(async () => {
+  const ui = await import(pathToFileURL(path.join(dir, "ui.js")).href);
+  const out = [];
+  for (const c of cases) {
+    const attrs = {};
+    const store = c.stored ? { "anx-style": c.stored } : {};
+    const navigator = { userAgent: c.ua, platform: c.platform || "", userAgentData: c.uaPlatform ? { platform: c.uaPlatform } : undefined };
+    const document = { documentElement: { hasAttribute: (k) => k in attrs, setAttribute: (k, v) => { attrs[k] = v; } } };
+    const localStorage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } };
+    vm.runInNewContext(boot, { document, navigator, localStorage });
+    Object.defineProperty(globalThis, "navigator", { value: navigator, configurable: true, writable: true });
+    globalThis.localStorage = localStorage;
+    out.push({ boot: attrs["data-style"], auto: ui.autoStyle(), mode: ui.styleMode() });
+  }
+  console.log(JSON.stringify(out));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_style_defaults_by_platform_and_explicit_choice_wins(tmp_path):
+    """auto → mica on Windows, adwaita on Linux desktops (Ubuntu, WebKitGTK), pure on macOS / Android / ChromeOS;
+    a remembered style always wins. appearance.js (before paint) and ui.js (autoStyle / styleMode) agree."""
+    ubuntu_webkit = "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+    chrome_linux = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+    windows = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+    mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
+    android = "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36"
+    cros = "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+    cases = [
+        ({"ua": ubuntu_webkit, "platform": "Linux x86_64"}, ("adwaita", "adwaita", "auto")),
+        ({"ua": chrome_linux, "platform": "Linux x86_64", "uaPlatform": "Linux"}, ("adwaita", "adwaita", "auto")),
+        ({"ua": windows, "platform": "Win32", "uaPlatform": "Windows"}, ("mica", "mica", "auto")),
+        ({"ua": mac, "platform": "MacIntel"}, ("pure", "pure", "auto")),
+        ({"ua": android, "platform": "Linux armv81", "uaPlatform": "Android"}, ("pure", "pure", "auto")),
+        ({"ua": android, "platform": "Linux armv81"}, ("pure", "pure", "auto")),
+        ({"ua": cros, "platform": "Linux x86_64"}, ("pure", "pure", "auto")),
+        # the user's explicit choice always wins, on every platform
+        ({"ua": ubuntu_webkit, "platform": "Linux x86_64", "stored": "mica"}, ("mica", "adwaita", "mica")),
+        ({"ua": ubuntu_webkit, "platform": "Linux x86_64", "stored": "pure"}, ("pure", "adwaita", "pure")),
+        ({"ua": windows, "platform": "Win32", "stored": "adwaita"}, ("adwaita", "mica", "adwaita")),
+        ({"ua": ubuntu_webkit, "platform": "Linux x86_64", "stored": "bogus"}, ("adwaita", "adwaita", "auto")),
+    ]
+    probe = tmp_path / "probe.cjs"
+    probe.write_text(APPEARANCE_PROBE, encoding="utf-8")
+    result = subprocess.run(["node", str(probe), str(UI_DIR), json.dumps([case for case, _ in cases])],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    got = json.loads(result.stdout.strip().splitlines()[-1])
+    for (case, (boot, auto, mode)), seen in zip(cases, got):
+        assert (seen["boot"], seen["auto"], seen["mode"]) == (boot, auto, mode), (case, seen)
 
 
 AGENT_CHAT = ("chat.js", "chat-page.js", "prompts.js", "agent-admin.js", "agent-wire.js", "api-admin.js", "kind-icons.js",

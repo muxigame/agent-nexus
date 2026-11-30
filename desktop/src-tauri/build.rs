@@ -10,7 +10,11 @@ fn main() {
     let source = source.canonicalize().expect("Generate the runtime archive with make runtime first");
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rustc-env=ANX_RUNTIME_ARCHIVE_PATH={}", source.display());
-    tauri_build::build();
+    // An ACL manifest for the app's own command (window_shell.rs): with it no page reaches the command without a
+    // capability -- capabilities/startup.json for the bundled startup page, a runtime one for the console origin.
+    tauri_build::try_build(tauri_build::Attributes::new()
+        .app_manifest(tauri_build::AppManifest::new().commands(&["window_shell"])))
+        .expect("tauri build");
     // Tauri links its Windows manifest into binaries only. The native
     // lifecycle example also needs Common Controls v6 before main() runs.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
