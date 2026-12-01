@@ -124,6 +124,8 @@ class AgentDef:
     #: Several installs of the CLI (npm, the desktop app's own copy, a standalone install): use the one with the
     #: highest ``--version`` (the account's model catalog depends on the client version, §16.7). Off: the first found.
     newest_binary: bool = False
+    #: Who set :attr:`path`: "" (agents.custom) or "console" (chosen in the model check / Agent page, §16.7)
+    path_source: str = ""
 
     def supports(self) -> dict[str, bool]:
         return {"resume": self.resume, "relocate": self.relocate and self.resume, "approvals": self.approvals,
@@ -709,10 +711,11 @@ def version_key(version: str | None) -> tuple:
 
 
 def binary_version(path: str, env: dict, *, run_as: dict | None = None, version_args: tuple[str, ...] = ("--version",),
-                   timeout: float = 6.0, fresh: bool = False) -> tuple[str | None, str | None]:
+                   timeout: float = 6.0, fresh: bool = False, cached: bool = False) -> tuple[str | None, str | None]:
     """(version, error) of ``path --version`` as the run-as user. Asked once per file (its size and mtime): a good
     answer stays until the file changes, a failure (it did not run / could not be read by the run-as user) is
-    asked again after :data:`VERSION_RETRY_S` (``fresh``: at once)."""
+    asked again after :data:`VERSION_RETRY_S`; ``fresh`` (重新检测) asks again in any case. ``cached``: only what
+    is known already, never a process (None, None when nothing is)."""
     try:
         info = os.stat(path)
     except OSError as exc:
@@ -721,8 +724,10 @@ def binary_version(path: str, env: dict, *, run_as: dict | None = None, version_
            (run_as or {}).get("user"), (run_as or {}).get("session"))
     with _version_lock:
         hit = _version_cache.get(key)
-    if hit and (hit[1] is not None or (not fresh and time.monotonic() - hit[0] < VERSION_RETRY_S)):
+    if hit and (cached or (not fresh and (hit[1] is not None or time.monotonic() - hit[0] < VERSION_RETRY_S))):
         return hit[1], hit[2]
+    if cached:
+        return None, None
     try:
         code, text = run_capture(runnable(path, list(version_args)), env, timeout=timeout, run_as=run_as)
     except Exception as exc:  # noqa: BLE001 - a launcher runnable() refuses
@@ -784,8 +789,8 @@ def locate_detail(d: AgentDef, env: dict, *, run_as: dict | None = None, fresh: 
     ``candidates``: every install with its version (only when they were compared)."""
     if d.path:
         path = os.path.expanduser(d.path)
-        return {"path": path if _usable(path) else None, "version": None, "source": "config", "chosen": "explicit",
-                "candidates": []}
+        return {"path": path if _usable(path) else None, "version": None, "source": d.path_source or "config",
+                "chosen": "explicit", "candidates": []}
     walk = _walk_candidates(d, env)
     if not d.newest_binary:
         first = next(walk, None)
@@ -941,6 +946,9 @@ def invalidate(kind: str | None = None) -> None:
     if kind is None:
         with _prefix_lock:
             _prefix_cache.clear()
+        with _version_lock:  # the versions and --help of binaries (an install replaces the file anyway)
+            _version_cache.clear()
+            _help_cache.clear()
 
 
 def probe(d: AgentDef, env: dict, *, timeout: float = 6, fresh: bool = False, run_as: dict | None = None) -> dict:
@@ -1010,7 +1018,11 @@ def _probe(d: AgentDef, env: dict, timeout: float, run_as: dict | None, fresh: b
         thread.join(timeout * 2 + 2)
     state, detail = out.get("login") or ("unknown", "检测超时")
     result = {"installed": True, "path": binary, "version": out.get("version"), "login": state,
-              "login_detail": detail}
+              "login_detail": detail,
+              # which install runs and why (§16.7): explicit / newest (with every install's version) / first
+              "binary": {"chosen": found["chosen"], "source": found.get("source"),
+                         "candidates": [{k: c[k] for k in ("path", "source", "version", "error") if c.get(k) is not None}
+                                        for c in found["candidates"]]}}
     if out.get("version_error"):
         result["version_error"] = out["version_error"]
     return result

@@ -514,7 +514,20 @@ class Run:
                 "adapter": self.adapter.name, "started_at": self.created, "address": self.address,
                 "title": self.title, "busy": self.busy, "process": self.proc is not None,
                 "pending_approvals": len(self.approvals) + len(self.adapter.pending_approvals()),
-                "tmpdir": self.tmpdir, "model": self.opts.model or None}
+                "tmpdir": self.tmpdir, "model": self.opts.model or None, "effort": self.opts.effort or None}
+
+
+def _effort(params: dict) -> str | None:
+    """The console's ``effort`` (思考强度; None: not given; "" = the default). RunError when it is malformed."""
+    if params.get("effort") is None:
+        return None
+    value = params.get("effort")
+    if not isinstance(value, str):
+        raise RunError(registry.EFFORT_ERROR, "bad_effort")
+    value = value.strip()
+    if value and not registry.effort_ok(value):
+        raise RunError(registry.EFFORT_ERROR, "bad_effort")
+    return value
 
 
 def _model(params: dict) -> str | None:
@@ -1152,6 +1165,11 @@ class Runs:
         elif model and not d.model_args and d.adapter not in ("acp",):
             notices.append(f"{d.label} 不能选择模型，沿用它自己的设置（{model} 没有生效）")
             model = ""
+        effort = _effort(params) or ""
+        if effort and not d.effort_args:
+            if d.adapter != "api":
+                notices.append(f"{d.label} 不能选择思考强度，沿用默认（{effort} 没有生效）")
+            effort = ""
         permission = str(params.get("permission") or "ask")
         if permission not in d.permission_flags:
             if permission in ("edits", "readonly") and "ask" in d.permission_flags:
@@ -1167,17 +1185,28 @@ class Runs:
         if d.adapter == "api":  # an API model: no binary, the loop runs in process (§16.4)
             binary = binary or "api"
         if binary is None:
-            binary = await asyncio.to_thread(registry.locate, d, run_env)
+            binary = await asyncio.to_thread(registry.locate, d, run_env, run_as=popen)
         if not binary:
             raise RunError(f"这台设备上没有找到 {d.label}，可以先在 Agent 菜单里安装", "not_installed")
+        cli_version = ""
         if d.adapter != "api":
             registry.cli_folder_on_path(run_env, binary, after=len([f for f in (path_first or []) if f]))
+            if effort and d.effort_help:  # a flag only newer versions take (claude --effort): asked once per binary
+                levels = await asyncio.to_thread(registry.cli_efforts, d, binary, run_env, run_as=popen)
+                if levels is None or effort not in levels:
+                    notices.append(f"这个版本的 {d.label} 不能设置思考强度 {effort}，沿用默认" if levels is None else
+                                   f"{d.label} 没有思考强度 {effort}（可选：{'、'.join(levels)}），沿用默认")
+                    effort = ""
+            if d.adapter == "codex-exec":  # for the explanation of a model this version does not know (§16.7):
+                # what the probe / the model list already learnt, never one more process here
+                cli_version = registry.binary_version(binary, run_env, run_as=popen, version_args=d.version_args,
+                                                      cached=True)[0] or ""
         prefix, batch = launcher(binary, run_env)
         if system_prompt is None:
             system_prompt = params.get("system_prompt") if isinstance(params.get("system_prompt"), str) else ""
         opts = AdapterOptions(binary=binary, workdir=workdir, permission=permission, system_prompt=system_prompt or "",
                               resume_id=resume_id, batch=batch, extra=dict(extra or {}), model=model,
-                              strict_resume=bool(strict_resume and resume_id))
+                              effort=effort, cli_version=cli_version, strict_resume=bool(strict_resume and resume_id))
         if d.adapter == "codex-exec":  # the context window lives in the thread's rollout (§16.3)
             opts.context_lookup = _codex_lookup(account, run_env)
         rid = rid or uuid.uuid4().hex[:12]
@@ -1249,7 +1278,7 @@ class Runs:
             raise
         return {"rid": rid, "session_id": run.session_id, "state": run.state, "address": address,
                 "adapter": run.adapter.name, "tmpdir": run.tmpdir, "permission": permission,
-                "model": model or None}
+                "model": model or None, "effort": effort or None}
 
     @staticmethod
     def _user_event(prompt: str, files: list[dict]) -> dict:
@@ -1289,10 +1318,13 @@ class Runs:
         if len(prompt) > MAX_PROMPT:
             raise RunError("消息太长了", "too_long")
         model = _model(params)
+        effort = _effort(params)
         if run.busy:
             raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
         if model is not None and model != (run.opts.model or "") and run.d.adapter != "api":
             self.set_model(run, model)
+        if effort is not None and effort != (run.opts.effort or "") and run.d.adapter != "api":
+            self._push_all(run, run.adapter.set_effort(effort, live=run.proc is not None))
         files = await self._load_files(run, files)
         if run.busy or run.closed:  # a turn began while the images were read
             raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
@@ -1306,7 +1338,8 @@ class Runs:
             self._settled_turn(run, run.last_prompt, files)
         else:
             self._start_turn(run, run.last_prompt, files)
-        return {"ok": True, "session_id": run.session_id, "state": run.state, "model": run.opts.model or None}
+        return {"ok": True, "session_id": run.session_id, "state": run.state, "model": run.opts.model or None,
+                "effort": run.opts.effort or None}
 
     def set_model(self, run: Run, model: str) -> None:
         """Switch ``run`` to ``model`` ("" = the CLI's default) from its next turn on (§16.7)."""

@@ -629,7 +629,7 @@ async def test_handler_errors_are_returned_not_raised(runs, work, tmp_path):
 
 
 async def test_untrusted_binary_param_is_ignored(runs, work, monkeypatch):
-    monkeypatch.setattr(registry, "locate", lambda d, env: None)
+    monkeypatch.setattr(registry, "locate", lambda d, env, **kw: None)
     result = await runs.handlers()["agent_run_open"]({"kind": "codex", "workdir": work, "binary": CODEX})
     assert result["code"] == "not_installed" and "安装" in result["error"]
 
@@ -861,7 +861,10 @@ def test_codex_error_then_turn_failed_with_the_same_message_shows_once():
     adapter.feed('{"type": "turn.started"}')
     assert adapter.feed(json.dumps({"type": "error", "message": note})) == []
     events = adapter.feed(json.dumps({"type": "turn.failed", "error": {"message": note}}))
-    assert [(e["type"], e.get("level"), e.get("text")) for e in events if e["type"] == "error"] == [("error", None, note)]
+    errors = [e for e in events if e["type"] == "error"]
+    # once, and in plain Chinese (§16.7): the version in use does not list the model
+    assert len(errors) == 1 and errors[0].get("level") is None and errors[0]["code"] == "model_unsupported"
+    assert errors[0]["text"].startswith("当前 Codex 不支持 gpt-5.5") and errors[0]["action"] == "model_check"
     # a notice that is not followed by the same failure still shows, as a warning
     adapter.feed('{"type": "turn.started"}')
     assert adapter.feed(json.dumps({"type": "error", "message": "config notice"})) == []

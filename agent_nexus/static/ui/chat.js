@@ -1,5 +1,5 @@
 // Agent chat (docs/agent-chat.md §3, §4, §10, §11, §16): session sidebar grouped by CLI, a light head line
-// (会话列表 · title · ⋯), unified event stream, composer with a chip row (运行设备 / Agent / 模型 / 目录 / 权限) and the
+// (会话列表 · title · ⋯), unified event stream, composer with a chip row (运行设备 / Agent / 模型 / 思考强度 / 目录 / 权限) and the
 // context-usage ring.
 //
 //   import { mountChat } from "/ui/chat.js";
@@ -169,7 +169,7 @@ export function modelLabel(id, list = {}) {
 }
 /** The model menu's entries: default, the known models, the session's last one, then "其他模型…". */
 export function modelMenuItems(list = {}, current = "", { cli = "CLI", last = "" } = {}) {
-  const models = list.models || [];
+  const models = (list.models || []).filter((m) => !m.hidden || m.id === current);
   const items = [{ id: "", label: "默认模型", desc: `使用 ${cli} 自己的设置${list.default ? `（${list.default}）` : ""}`, checked: !current }];
   const lastNote = "这个会话上次用的";
   for (const m of models) {
@@ -179,6 +179,46 @@ export function modelMenuItems(list = {}, current = "", { cli = "CLI", last = ""
   }
   if (current && !models.some((m) => m.id === current)) items.push({ id: current, label: current, desc: ["手动填写的模型", last === current ? lastNote : ""].filter(Boolean).join(" · "), checked: true });
   if (last && last !== current && !models.some((m) => m.id === last)) items.push({ id: last, label: last, desc: lastNote, checked: false });
+  return items;
+}
+
+/** Whether a model list (agent_models) names `id` (hidden models count: Codex accepts them; case does not matter). */
+export function modelListed(list = {}, id = "") {
+  const wanted = String(id || "").toLowerCase();
+  return !!wanted && (list.models || []).some((m) => String(m.id).toLowerCase() === wanted);
+}
+/** Keep the last good list: an answer without models (a CLI that failed once) never replaces one with models. */
+export function mergeModelList(prev, next) {
+  if (prev?.models?.length && !next?.models?.length) return { ...prev, ...next, models: prev.models, source: prev.source, stale: true };
+  return { ...(prev || {}), ...(next || {}) };
+}
+
+// ---------------------------------------------------------------- 思考强度 (reasoning effort, §16.7)
+
+/** Chinese names of the levels the CLIs use; anything else shows as it is (the raw value is always in the title). */
+export const EFFORT_LABELS = { none: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "超高", max: "极高", ultra: "极限" };
+export function effortLabel(id) { return EFFORT_LABELS[id] || String(id || ""); }
+/**
+ * The levels the chosen model takes: its own (Codex lists them per model), else the CLI's (Claude's --effort);
+ * `def` is what the CLI uses when none is chosen (its config, else the model's default). Empty: no 思考强度 chip.
+ */
+export function effortChoices(list = {}, model = "") {
+  if (!list || !list.effort) return { efforts: [], def: "" };
+  const models = list.models || [];
+  const id = model || list.default || "";
+  const hit = (id && models.find((m) => String(m.id).toLowerCase() === String(id).toLowerCase())) || (!model ? models.find((m) => m.default) : null);
+  const raw = hit?.efforts?.length ? hit.efforts : list.efforts || [];   // Codex: per model; Claude: the CLI's
+  const efforts = raw.map((e) => (typeof e === "string" ? { id: e } : e)).filter((e) => e && typeof e.id === "string" && e.id);
+  return { efforts, def: list.default_effort || hit?.default_effort || "" };
+}
+/** The 思考强度 menu: 默认 (with what that is when known), then each level (Chinese name, its raw value and description). */
+export function effortMenuItems(choices = {}, current = "") {
+  const efforts = choices.efforts || [];
+  const valid = efforts.some((e) => e.id === current) ? current : "";
+  const items = [{ id: "", label: choices.def ? `默认（${effortLabel(choices.def)}）` : "默认", desc: "使用 CLI 自己的设置", title: choices.def || "", checked: !valid }];
+  for (const e of efforts) {
+    items.push({ id: e.id, label: effortLabel(e.id), desc: [e.id !== effortLabel(e.id) ? e.id : "", e.desc || ""].filter(Boolean).join(" · "), title: e.id, checked: valid === e.id });
+  }
   return items;
 }
 
@@ -326,7 +366,7 @@ function menu(anchor, items, opts = {}) {
     const radio = item.checked !== undefined;
     return el("button", {
       class: `menu-item chat-menu-item ${item.danger ? "danger" : ""} ${item.desc ? "two-line" : ""}`, type: "button",
-      role: radio ? "menuitemradio" : "menuitem", "aria-checked": radio ? String(!!item.checked) : null, disabled: !!item.disabled,
+      role: radio ? "menuitemradio" : "menuitem", "aria-checked": radio ? String(!!item.checked) : null, disabled: !!item.disabled, title: item.title || null,
       onclick: () => { pop.close(); item.onClick?.(); },
     },
     item.icon ? xicon(item.icon, { size: 15 }) : radio ? el("span", { class: "chat-menu-tick" }, item.checked ? xicon("check", { size: 14 }) : null) : null,
@@ -486,11 +526,14 @@ export function mountChat(container, api, opts = {}) {
     deviceError: "", loading: true, gen: 0, alive: true, usage: null,
     // the model per CLI kind (aliases are the same everywhere, so not per device); modelLists: per "device:kind"; runModel: what the open run uses
     modelByKind: {}, modelLists: {}, runModel: null,
+    // 思考强度 per "device:kind" ("" = the CLI's default); runEffort: what the open run uses
+    effortBy: {}, runEffort: null,
     // caps: what the device's AgentHub can do beyond the first agents/1 ops (agent_info.caps: attachments, relocate);
     // relocateTo: the folder a session whose own folder is gone will be continued in (§19)
     caps: null, relocateTo: null,
   };
   { const stored = store.read().modelByKind; if (stored && typeof stored === "object") S.modelByKind = { ...stored }; }
+  { const stored = store.read().effortBy; if (stored && typeof stored === "object") S.effortBy = { ...stored }; }
   const installs = new Map();   // kind -> {watch, job}
   let convTimer = null;
   let fellBack = false;         // the "device offline, using another" toast is said once
@@ -1308,7 +1351,18 @@ export function mountChat(container, api, opts = {}) {
     const modelChip = modelChoosable(info, S.kind) ? chip({ name: `模型：${modelLabel(currentModel(), S.modelLists[modelKey(S.kind)])}`,
       value: currentModel() ? modelLabel(currentModel(), S.modelLists[modelKey(S.kind)]) : null, cls: `chat-chip-model ${currentModel() ? "" : "dim icon-only"}`,
       iconNode: xicon("cpu", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => modelMenu(event.currentTarget) }) : null;
-    mount(chips, device, agent, modelChip, dir, perm);
+    // 思考强度: only when the chosen model / the CLI has levels to choose from (otherwise the CLI cannot take one)
+    const choices = modelChip ? effortChoices(S.modelLists[modelKey(S.kind)], currentModel()) : { efforts: [] };
+    const effort = currentEffort(choices);
+    const effortName = effort ? `${effortLabel(effort)}（${effort}）` : choices.def ? `默认（${effortLabel(choices.def)}）` : "默认";
+    const effortChip = choices.efforts.length ? chip({ name: `思考强度：${effortName}`, value: effort ? effortLabel(effort) : null,
+      cls: `chat-chip-effort ${effort ? "" : "dim icon-only"}`, iconNode: xicon("brain", { size: 14, cls: "chat-chip-icon" }),
+      onClick: (event) => effortMenu(event.currentTarget) }) : null;
+    if (modelChip && !S.modelLists[modelKey(S.kind)] && !modelsAsked.has(modelKey(S.kind))) {
+      modelsAsked.add(modelKey(S.kind));   // the levels come with the model list: ask for it once, quietly
+      loadModels(S.kind).then(() => renderBar()).catch(() => {});
+    }
+    mount(chips, device, agent, modelChip, effortChip, dir, perm);
     requestAnimationFrame(() => chipsEdge());
     renderTitle();
     renderCtxLine();
@@ -1322,7 +1376,32 @@ export function mountChat(container, api, opts = {}) {
   }
 
   // --- the model (§16.7)
+  const modelsAsked = new Set();   // "device:kind" lists asked for by the chip row (once)
   function currentModel() { return (S.kind && S.modelByKind[S.kind]) || ""; }
+  // 思考强度 per device and kind; a level the chosen model does not take counts as 默认 (nothing is sent)
+  function currentEffort(choices) {
+    const value = (S.kind && S.effortBy[modelKey(S.kind)]) || "";
+    const list = choices || effortChoices(S.modelLists[modelKey(S.kind)], currentModel());
+    return list.efforts.some((e) => e.id === value) ? value : "";
+  }
+  function setEffort(kind, id, { quiet = false } = {}) {
+    S.effortBy = { ...S.effortBy, [modelKey(kind)]: id || "" };
+    store.write({ effortBy: S.effortBy });
+    renderBar();
+    if (!quiet && S.rid && kind === S.kind && (id || "") !== (S.runEffort || "")) toast(`下一轮起思考强度：${id ? effortLabel(id) : "默认"}`, { type: "info", timeout: 2200 });
+  }
+  async function effortMenu(anchor) {
+    const kind = S.kind;
+    if (!kind) return;
+    const list = await loadModels(kind);
+    if (kind !== S.kind || !anchor.isConnected) return;
+    const choices = effortChoices(list, currentModel());
+    const items = effortMenuItems(choices, currentEffort(choices));
+    menu(anchor, [
+      { heading: currentModel() ? `${modelLabel(currentModel(), list)} 的思考强度` : "思考强度" },
+      ...items.map((item) => ({ label: item.label, desc: item.desc, title: item.title ? `${item.label}：${item.title}` : item.label, checked: item.checked, onClick: () => setEffort(kind, item.id) })),
+    ], { label: "思考强度" });
+  }
   // model lists are per device and kind: Codex' model/list is account-specific, the CLI default is the device's config
   function modelKey(kind) { return `${S.device ?? ""}:${kind}`; }
   function setModel(kind, id) {
@@ -1333,16 +1412,23 @@ export function mountChat(container, api, opts = {}) {
   }
   async function loadModels(kind, { fresh = false } = {}) {
     const key = modelKey(kind);   // the device asked, even if the user switches devices meanwhile
-    if (S.modelLists[key] && !fresh) return S.modelLists[key];
+    // a stale list (the device answered from its saved catalog while it asks the CLI again) is asked for once more
+    const have = S.modelLists[key];
+    if (have && !fresh && !(have.stale && Date.now() - (have.at || 0) > 8000)) return have;
     const hints = agentInfo(kind)?.models?.hints || [];
     let list;
     try {
       const value = await call("agent_models", { kind, fresh: fresh || undefined });
-      list = { models: Array.isArray(value?.models) && value.models.length ? value.models : hints, default: value?.default || "", source: value?.source || "hints" };
+      const models = Array.isArray(value?.models) && value.models.length ? value.models : hints;
+      list = { models, default: value?.default || "", source: models === hints ? "hints" : value?.source || "hints",
+        stale: !!value?.stale, note: value?.note || "", cli_version: value?.cli_version || "", binary: value?.binary || null,
+        catalog_version: value?.catalog_version || "", effort: !!value?.effort, efforts: Array.isArray(value?.efforts) ? value.efforts : [],
+        default_effort: value?.default_effort || "", at: Date.now() };
     } catch {
-      list = { models: hints, default: "", source: "hints" };   // an older device: no agent_models
+      list = { models: hints, default: "", source: "hints", at: Date.now() };   // an older device: no agent_models
     }
-    S.modelLists[key] = { ...(S.modelLists[key] || {}), ...list };
+    // never trade a list with models for an empty one (the menu's options "disappearing" when the CLI failed once)
+    S.modelLists[key] = mergeModelList(S.modelLists[key], list);
     return S.modelLists[key];
   }
   async function modelMenu(anchor) {
@@ -1352,7 +1438,11 @@ export function mountChat(container, api, opts = {}) {
     if (kind !== S.kind || !anchor.isConnected) return;
     const cli = kindShort(kind, agentInfo(kind));
     const items = modelMenuItems(list, currentModel(), { cli, last: S.session?.kind === kind ? S.lastModel || "" : "" });
+    // where the list comes from: the CLI version it is for, and whether it may be out of date
+    const where = list.cli_version ? `${cli} ${list.cli_version} 的模型${list.catalog_version ? `（暂用 ${list.catalog_version} 时的列表）` : list.stale ? "（正在刷新）" : ""}`
+      : list.source === "cache" ? `${cli} 缓存的模型列表` : "";
     menu(anchor, [
+      ...(where ? [{ heading: where }] : []),
       ...items.map((item) => ({ label: item.label, desc: item.desc, checked: item.checked, onClick: () => setModel(kind, item.id) })),
       "sep",
       { label: "其他模型…", icon: "square-pen", onClick: () => otherModel(kind) },
@@ -1954,6 +2044,7 @@ export function mountChat(container, api, opts = {}) {
   let lastBlock = null;         // {type, role, key, ev, node}
   const pendingUser = [];
   const notices = new Set();    // §16.6: one line per notice text per session
+  let lastEffortLine = null;    // the 思考强度 an "effort" line last named
   let lastModelLine = null;     // the model a "模型：X" line last named (said once per change)
   let turnUsage = null;         // the last live usage event's `turn`, for the "完成 · 输入 … 输出 …" line
   let apiBack = false;          // left for Agent 设置 → API (设置密钥)
@@ -2281,6 +2372,7 @@ export function mountChat(container, api, opts = {}) {
     notices.clear();
     turnUsage = null;
     lastModelLine = null;
+    lastEffortLine = null;
     S.usage = null;
     renderUsage();
     mount(stream);
@@ -2585,6 +2677,16 @@ export function mountChat(container, api, opts = {}) {
         if (!history) renderBar();
         break;
       }
+      case "effort": {
+        // a confirmed 思考强度 switch (from the next turn on): one grey line per change
+        if (!history && (ev.effort || "") !== (lastEffortLine ?? "")) {
+          const first = lastEffortLine === null;
+          lastEffortLine = ev.effort || "";
+          if (!first || ev.effort) put(null, el("div", { class: "chat-turn-end chat-note-line" }, xicon("brain", { size: 13 }),
+            el("span", { title: ev.effort || "" }, `思考强度：${ev.effort ? effortLabel(ev.effort) : "默认"}`)), ev);
+        }
+        break;
+      }
       case "status": {
         if (ev.forked_from && ev.session_id && !history && S.session?.id === ev.forked_from && S.session.kind === S.kind) {
           // "分叉继续" (§5): the run goes on in a new thread; the chat follows it (the old session stays as it was)
@@ -2613,7 +2715,9 @@ export function mountChat(container, api, opts = {}) {
         }
         const warn = ev.level === "warn";
         // a Codex session another process writes (code thread_busy, §5): "分叉继续" sends the message again in a fork
-        const action = ev.action === "fork" && !history && S.rid ? forkButton(S.rid) : null;
+        const action = ev.action === "fork" && !history && S.rid ? forkButton(S.rid)
+          // Codex refused the model (400 model_not_in_accessible_catalog, §16.7): look for a newer Codex / an upgrade
+          : ev.action === "model_check" && !history && ev.model ? modelCheckButton(ev.model) : null;
         put(null, el("div", { class: `chat-error ${warn ? "warn" : ""}`, role: history ? null : warn ? "status" : "alert" },
           icon(warn ? "triangle-alert" : "circle-alert", { size: 16 }), el("div", {}, text,
             action ? el("div", { style: { marginTop: "8px" } }, action) : null)), ev);
@@ -2624,6 +2728,90 @@ export function mountChat(container, api, opts = {}) {
     if (ev.type === "approval" || ev.type === "ask") { countWaiting(); setWorking(["starting", "running"].includes(S.runState)); }
     if (!welcome.hidden || stream.hidden) renderWelcome();
     queueScroll();
+  }
+
+  function modelCheckButton(model) {
+    const kind = S.kind;
+    return el("button", { class: "btn btn-sm", type: "button", title: `看看这台设备上有没有支持 ${model} 的 Codex，或者能不能升级`,
+      onclick: async () => {
+        let result;
+        try { result = await call("agent_model_check", { kind, model }); } catch (error) { toast(`没能检查：${error.message}`, { type: "warn" }); return; }
+        if (result?.ok !== false) {
+          toast(result?.known ? `${model} 在当前 Codex 的模型列表里，可能是账户暂时不能用它` : result?.note || "无法事先确认这个模型", { type: "info", timeout: 3600 });
+          return;
+        }
+        await modelProblemDialog(kind, model, result, { after: true });
+      } }, icon("search", { size: 14 }), "检查可用的 Codex");
+  }
+
+  // --- a model the CLI in use does not list (§16.7): said before sending, with what can be done about it
+  const modelChecked = new Set();   // "device:kind:model" already checked fine (or sent anyway)
+  async function modelCheckBeforeSend() {
+    const kind = S.kind;
+    const model = kind && modelChoosable(agentInfo(), kind) ? currentModel() : "";
+    if (!model || (S.rid && model === (S.runModel || ""))) return true;
+    const key = `${modelKey(kind)}:${model}`;
+    if (modelChecked.has(key)) return true;
+    let list = S.modelLists[modelKey(kind)];
+    if (!list) { try { list = await loadModels(kind); } catch { return true; } }
+    // only a catalog of the CLI version in use can say "not there" (Codex); a hint list or another version's cannot
+    if (!list || !["cli", "saved"].includes(list.source) || list.catalog_version || modelListed(list, model)) return true;
+    let result;
+    try { result = await call("agent_model_check", { kind, model }); } catch { return true; }   // an older device
+    if (!result || result.ok !== false) { modelChecked.add(key); return true; }
+    return modelProblemDialog(kind, model, result);
+  }
+  /** Explains result.message; actions: 改用 that Codex / 升级 Codex CLI / 仍然发送 / 取消. Resolves true = send now. */
+  function modelProblemDialog(kind, model, result, { after = false } = {}) {
+    return new Promise((resolve) => {
+      let answer = false;
+      const actions = [{ label: after ? "关闭" : "取消" }];
+      if (!after) actions.push({ label: "仍然发送", onClick: () => { modelChecked.add(`${modelKey(kind)}:${model}`); answer = true; } });
+      if (result.upgrade) actions.push({ label: "升级 Codex CLI", icon: "download", onClick: () => { upgradeCli(kind, result.upgrade); } });
+      if (result.alternative) {
+        actions.push({ label: `改用 Codex ${result.alternative.version}`, variant: "primary", onClick: async () => {
+          try { await call("agent_binary_use", { kind, path: result.alternative.path }); } catch (error) { toast(`没能切换：${error.message}`, { type: "bad" }); return false; }
+          delete S.modelLists[modelKey(kind)];
+          modelsAsked.delete(modelKey(kind));
+          toast(`已改用 ${result.alternative.path}（Codex ${result.alternative.version}）`, { type: "ok", timeout: 3200 });
+          refreshAgents();
+          answer = !after;
+          return true;
+        } });
+      }
+      const body = el("div", { class: "stack" },
+        el("p", {}, result.message || `当前 Codex 不支持 ${model}`),
+        result.binary?.path ? el("p", { class: "faint xs mono", title: result.binary.path }, `正在使用：${shortPath(result.binary.path)}${result.cli_version ? `（${result.cli_version}）` : ""}`) : null,
+        result.upgrade ? el("p", { class: "faint xs" }, `升级会以执行账户运行 `, el("code", {}, result.upgrade.command), "，输出会显示在这里。") : null);
+      const dialog = modal({ title: `当前 Codex 不支持 ${model}`, size: "sm", body, actions });
+      dialog.closed.then(() => resolve(answer));
+    });
+  }
+  /** 「升级 Codex CLI」: npm install -g <pkg>@latest as the run-as user, only when the owner clicks it; output shown. */
+  async function upgradeCli(kind, upgrade) {
+    let job;
+    try { job = await call("agent_install", { kind, method: "npm", update: true }); } catch (error) { toast(`没能开始升级：${error.message}`, { type: "bad" }); return; }
+    if (!job?.job_id) { toast("设备没有返回升级任务", { type: "bad" }); return; }
+    const log = el("pre", { class: "log chat-upgrade-log" }, `$ ${job.command || upgrade?.command || "npm install -g @openai/codex@latest"}`);
+    const bar = progressBar(0, { label: "升级进度" });
+    const state = el("span", { class: "faint xs" }, "正在升级…");
+    const dialog = modal({ title: "升级 Codex CLI", body: el("div", { class: "stack" }, bar, state, log), actions: [{ label: "关闭" }] });
+    const watch = watchInstall(api, S.device, job.job_id, (update) => {
+      bar.set(update.progress);
+      log.textContent = [`$ ${job.command || ""}`, ...update.lines].join("\n");
+      log.scrollTop = log.scrollHeight;
+      if (!jobActive(update)) {
+        const ok = update.state === "done" || update.state === "ok";
+        state.textContent = ok ? "升级完成，模型列表会按新版本重新读取" : update.error || "升级没有成功，日志里有原因";
+        if (ok) {
+          delete S.modelLists[modelKey(kind)];
+          modelsAsked.delete(modelKey(kind));
+          for (const k of Array.from(modelChecked)) if (k.startsWith(`${modelKey(kind)}:`)) modelChecked.delete(k);
+          refreshAgents();
+        }
+      } else if (update.stage) state.textContent = update.stage;
+    });
+    dialog.closed.then(() => watch.stop());
   }
 
   function forkButton(rid) {
@@ -2997,6 +3185,7 @@ export function mountChat(container, api, opts = {}) {
       events = listOf(result, "events");
       if (result.address) S.address = result.address;
       S.lastModel = result.model || "";   // the model the console last asked for in this session (§16.7)
+      if (result.effort && result.kind) setEffort(result.kind, result.effort, { quiet: true });   // and its 思考强度
     } catch (error) {
       if (gen !== S.gen) return;
       if (restoring && error.code === "not_found") {
@@ -3039,7 +3228,9 @@ export function mountChat(container, api, opts = {}) {
       Object.assign(S, { session: S.sessions.find((x) => x.id === run.session_id) || null });
     }
     Object.assign(S, { rid: run.rid, cursor: 0, runState: run.state || "running", kind: run.kind || S.kind, address: run.address || S.address,
-      runModel: run.model !== undefined ? run.model || "" : null });
+      runModel: run.model !== undefined ? run.model || "" : null, runEffort: run.effort !== undefined ? run.effort || "" : null });
+    // the open run's 思考强度 is the one the chip shows (a change applies from its next turn)
+    if (run.effort !== undefined && S.kind) setEffort(S.kind, run.effort || "", { quiet: true });
     if (run.context) adoptContext({ ...run.context, name: run.context.name || run.context_device });
     else if (run.mode === "direct") adoptContext(null);
     else if (run.mode === "gateway") {
@@ -3100,6 +3291,7 @@ export function mountChat(container, api, opts = {}) {
     if (blocked && !S.rid) { toast(blocked.text, { type: "warn" }); return; }
     if (items.some((item) => item.state === "up")) { toast("附件还在上传，传完再发", { type: "info", timeout: 2200 }); return; }
     if (items.some((item) => item.state === "err")) { toast("有附件没传上去：先移除它，或者重新添加", { type: "warn" }); return; }
+    if (!(await modelCheckBeforeSend())) return;
     const files = items.map((item) => ({ path: item.path, name: item.stored || item.name, size: item.size, mime: item.mime }));
     const staged = items.some((item) => item.where?.stage) ? att.stage : null;
     const relocate = !S.rid && S.session?.cwd_missing && S.relocateTo ? S.relocateTo : null;
@@ -3115,12 +3307,16 @@ export function mountChat(container, api, opts = {}) {
     setRunState("starting");
     try {
       const model = modelChoosable(agentInfo(), S.kind) ? currentModel() : "";
+      const effort = modelChoosable(agentInfo(), S.kind) ? currentEffort() : "";
       if (S.rid) {
         const sendParams = { rid: S.rid, prompt: text };
         if (files.length) { sendParams.attachments = files.map((f) => f.path); if (staged) sendParams.stage = staged; }
         if (model !== (S.runModel || "") && modelChoosable(agentInfo(), S.kind)) sendParams.model = model;
+        // the 思考强度 like the model: only a change is sent ("" = back to the default); an older device ignores it
+        if (S.runEffort !== null && effort !== (S.runEffort || "")) sendParams.effort = effort;
         await call("agent_run_send", sendParams);
         if (sendParams.model !== undefined) S.runModel = model;
+        if (sendParams.effort !== undefined) S.runEffort = effort;
       } else {
         const params = {
           // gateway mode: the folder is the other device's; the CLI starts in the session's own folder when resuming
@@ -3130,6 +3326,7 @@ export function mountChat(container, api, opts = {}) {
           title: S.session ? sessionTitle(S.session) : text.replace(/\s+/g, " ").slice(0, 80),
           context: gatewayCtx() ? { mode: "gateway", device: S.context.device, workdir: S.context.workdir } : { mode: "direct" },
           model: model || undefined,
+          effort: effort || undefined,
         };
         if (files.length) { params.attachments = files.map((f) => f.path); if (staged) params.stage = staged; }
         const result = await call("agent_run_open", params);
@@ -3143,6 +3340,7 @@ export function mountChat(container, api, opts = {}) {
         S.rid = result.rid;
         S.cursor = 0;
         S.runModel = result.model || model || "";
+        S.runEffort = result.effort !== undefined ? result.effort || "" : effort;
         if (relocate && S.session) {
           // the session lives in the new folder now (the device lists it there too): no longer "目录已不存在"
           Object.assign(S.session, { cwd: relocate, cwd_missing: false });

@@ -20,6 +20,7 @@ import socket
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,8 @@ from . import prompts as prompts_mod
 from . import registry, sessions, workdirs
 from .api import config as api_config
 from .api import service as api_service
-from .installs import InstallError, Installs
+from . import model_catalog
+from .installs import InstallError, Installs, npm_latest
 from .mcp_probe import NAME as MCP_NAME
 from .mcp_probe import codex_models, codex_models_cache
 from .prompts import Prompts
@@ -51,7 +53,7 @@ OPS: tuple[str, ...] = (
     "agent_run_open", "agent_run_send", "agent_run_read", "agent_run_answer", "agent_run_stop", "agent_run_close",
     "agent_run_list",
     "agent_dirs", "agent_prompts", "agent_prompt_save", "agent_prompt_preview",
-    "agent_tmp_list", "agent_tmp_clean", "agent_models",
+    "agent_tmp_list", "agent_tmp_clean", "agent_models", "agent_model_check", "agent_binary_use",
     "agent_file_stat", "agent_file_read",
     "agent_attach_begin", "agent_attach_put", "agent_attach_drop", "agent_scratch",
     *api_service.OPS,
@@ -60,7 +62,7 @@ READ_WAIT_S = 20.0
 #: How long a forwarded call may take before the caller gives up waiting (it is never cancelled).
 CALL_TIMEOUT_S = {"agent_info": 45.0, "agent_install": 45.0, "agent_sessions": 45.0, "agent_session_read": 45.0,
                   "agent_run_open": 60.0, "agent_api_test": 45.0, "agent_api_models": 45.0,
-                  "agent_models": 45.0}
+                  "agent_models": 45.0, "agent_model_check": 60.0}
 DEFAULT_TIMEOUT_S = 30.0
 SWEEP_EVERY_S = 6 * 3600.0
 #: how long a run waits for the target device's scratch folder (gateway mode) before it goes on without one (the
@@ -270,9 +272,12 @@ def shadow_hint(nx: dict | None) -> str:
             f"不要调用 {shadowed}.*；需要 Agent Nexus 工具时用连接器 {connector_name(nx) or MCP_NAME}。")
 
 
+#: a saved catalog older than this is answered as ``stale`` and asked again in the background
 MODELS_TTL_S = 600.0
 #: a failed or empty ``model/list`` is not asked again for this long; ``fresh`` re-asks at most this often
 MODELS_RETRY_S = 60.0
+#: the binaries the console chose (``agent_binary_use``, §16.7): ``{kind: path}`` in ``<root>/.anx/``
+BINARY_CHOICE_FILE = "agent-binaries.json"
 
 
 def _cli_default_model(kind: str, home: Path, env: dict) -> str | None:
@@ -291,6 +296,24 @@ def _cli_default_model(kind: str, home: Path, env: dict) -> str | None:
     except (OSError, ValueError, AttributeError):
         return None
     return value if registry.model_ok(value) else None
+
+
+def _cli_default_effort(kind: str, home: Path, env: dict) -> str | None:
+    """The reasoning effort a CLI uses by its own settings (codex ``config.toml`` ``model_reasoning_effort``, Claude
+    ``settings.json`` ``effortLevel``), for the menu's "默认（X）"."""
+    try:
+        if kind == "codex":
+            import tomllib
+            base = Path(env.get("CODEX_HOME") or Path(home) / ".codex")
+            value = tomllib.loads((base / "config.toml").read_text(encoding="utf-8-sig")).get("model_reasoning_effort")
+        elif kind == "claude":
+            import json
+            value = json.loads((Path(home) / ".claude" / "settings.json").read_text(encoding="utf-8-sig")).get("effortLevel")
+        else:
+            return None
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if registry.effort_ok(value) else None
 
 
 def codex_writable_roots(home: Path, env: dict) -> list[str]:
@@ -372,9 +395,12 @@ class AgentHub:
         self._sweeper: asyncio.Task | None = None
         self._last_sweep = 0.0
         self._releases: set[asyncio.Task] = set()
-        #: (account, kind) -> (asked at, payload, ok): ok=False is a short negative entry (MODELS_RETRY_S)
-        self._models_cache: dict[tuple[str, str], tuple[float, dict, bool]] = {}
-        self._models_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        #: the last good model catalog per (account, kind, CLI version), on disk (§16.7)
+        self.catalog = model_catalog.Catalog(self.root)
+        #: (account, kind, version) -> (asked at, error): a failed ``model/list`` is not asked again for MODELS_RETRY_S
+        self._models_tried: dict[tuple, tuple[float, str]] = {}
+        self._models_locks: dict[tuple, asyncio.Lock] = {}
+        self._models_refresh: dict[tuple, asyncio.Task] = {}
         #: (kind, resume id) -> [lock, users]: opens of one session take turns, so a second one (two tabs, the cloud
         #: and the local console at once) finds the first one's run and attaches instead of starting a second CLI
         self._open_locks: dict[tuple[str, str], list] = {}
@@ -386,10 +412,23 @@ class AgentHub:
 
     def cli_definitions(self) -> dict[str, registry.AgentDef]:
         try:
-            return registry.definitions(self._config())
+            defs = registry.definitions(self._config())
         except Exception:
             log.exception("agents: reading agents.custom failed")
-            return registry.definitions()
+            defs = registry.definitions()
+        # a binary the console chose (agent_binary_use): above agents.custom's path and the automatic choice
+        for kind, path in self._binary_choices().items():
+            if kind in defs and isinstance(path, str) and path:
+                defs[kind] = replace(defs[kind], path=path, path_source="console")
+        return defs
+
+    def _binary_choices(self) -> dict:
+        try:
+            import json
+            data = json.loads((self.root / ".anx" / BINARY_CHOICE_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
 
     def _account(self) -> Any:
         try:
@@ -566,6 +605,7 @@ class AgentHub:
             context = run.context or {}
             self.meta.set(run.kind, session_id, managed=True, rid=run.rid, address=run.address or None,
                           context=self._meta_context(run.context), model=getattr(run.opts, "model", "") or None,
+                          effort=getattr(run.opts, "effort", "") or None,
                           chat=self._run_key(run) or None,
                           scratch_on=context.get("context_device_id") if context.get("target_scratch") else None,
                           **({"first_prompt": run.last_prompt} if fresh and run.last_prompt else {}))
@@ -607,7 +647,8 @@ class AgentHub:
             self._release_soon(handle)
         if run.session_id:
             try:  # the model the run ended on: switches made during the run (agent_run_send) included
-                self.meta.set(run.kind, run.session_id, rid=None, model=getattr(run.opts, "model", "") or None)
+                self.meta.set(run.kind, run.session_id, rid=None, model=getattr(run.opts, "model", "") or None,
+                              effort=getattr(run.opts, "effort", "") or None)
             except (OSError, ValueError):
                 pass
 
@@ -733,7 +774,8 @@ class AgentHub:
         account = self._account()
         env = self._env(account)
         try:
-            job_id = await asyncio.to_thread(self.installs.start, kind, env, self._popen(account), method=method)
+            job_id = await asyncio.to_thread(self.installs.start, kind, env, self._popen(account), method=method,
+                                             update=bool(params.get("update")))
         except InstallError as exc:
             return exc.view()
         job = self.installs.get(job_id, 0) or {}
@@ -828,6 +870,8 @@ class AgentHub:
             result["address"] = entry["address"]
         if entry.get("model"):
             result["model"] = entry["model"]  # the model the console last asked for (§16.7)
+        if entry.get("effort"):
+            result["effort"] = entry["effort"]
         run = next((r for r in self.runs.runs.values() if r.kind == kind and r.session_id == session_id), None)
         if run is not None:
             result["rid"] = run.rid
@@ -954,6 +998,9 @@ class AgentHub:
         model = params.get("model")
         if model is not None and not (isinstance(model, str) and (not model.strip() or registry.model_ok(model.strip()))):
             return _error(registry.MODEL_ERROR, "bad_model")
+        effort = params.get("effort")
+        if effort is not None and not (isinstance(effort, str) and (not effort.strip() or registry.effort_ok(effort.strip()))):
+            return _error(registry.EFFORT_ERROR, "bad_effort")
         # its key: the one the session already has, else the folder named, else the new chat's stage, else a new one
         # (a session folder's path counts only for the session being resumed: a new chat never shares one)
         key = self._known_key(kind, resume_id) or (chosen_key if resume_id else None) or stage or tmpdirs.new_key()
@@ -1007,7 +1054,7 @@ class AgentHub:
                 return _error("找不到这个会话，它可能已经被删除", "not_found")
             binary = "api"
         else:
-            binary = await asyncio.to_thread(registry.locate, d, run_env)
+            binary = await asyncio.to_thread(registry.locate, d, run_env, run_as=self._popen(account))
         if not binary:
             await discard()
             return _error(f"这台设备上没有找到 {d.label}，可以先在 Agent 菜单里安装", "not_installed")
@@ -1097,7 +1144,7 @@ class AgentHub:
             system_prompt = ""
 
         console = {key: params[key] for key in ("kind", "workdir", "prompt", "resume_id", "permission", "title",
-                                                "model") if key in params}
+                                                "model", "effort") if key in params}
         console["workdir"] = workdir
         if api_spec is not None and handle:
             # ask_user / mail_send of an API model (§16.4): through the gateway, as this run's mailbox address
@@ -1204,7 +1251,7 @@ class AgentHub:
             result["moved_from"] = moved_from
         if resume_id and run is not None:  # the model this open asked for; None: the CLI's default (§16.7)
             try:
-                self.meta.set(kind, resume_id, model=result.get("model") or None)
+                self.meta.set(kind, resume_id, model=result.get("model") or None, effort=result.get("effort") or None)
             except (OSError, ValueError, TypeError):
                 pass
         # the context the session now runs in (a gateway target, or cleared for direct): a resumed one at once, a new
@@ -1273,8 +1320,9 @@ class AgentHub:
         if prompt.strip() or files:
             try:
                 sent = {"rid": run.rid, "prompt": prompt}
-                if params.get("model") is not None:
-                    sent["model"] = params["model"]
+                for key in ("model", "effort"):
+                    if params.get(key) is not None:
+                        sent[key] = params[key]
                 await self.runs.send(sent, files=files)
             except RunError as exc:
                 if exc.code == "busy":
@@ -1489,9 +1537,13 @@ class AgentHub:
 
     # -- models (§16.7) --------------------------------------------------------------------------------------
     async def agent_models(self, params: dict) -> dict:
-        """``{kind, models: [{id, label, desc?, default?}], default, source: cli|cache|session|hints}``: what the
-        model menu offers. Codex asks its app-server (``model/list``; cached), else reads its models cache; ACP
-        agents tell at session start (a running run's list); the rest are the definition's hints."""
+        """``{kind, models: [{id, label, desc?, default?, efforts?, default_effort?, hidden?}], default,
+        default_effort, source: cli|saved|cache|session|hints, stale, cli_version, binary, effort, efforts}``: what
+        the model and 思考强度 menus offer. Codex: the catalog of the binary in use (``model/list``), saved per
+        account and CLI version and answered from disk at once while a stale one is asked again in the background;
+        then its own models cache. ACP agents tell at session start (a running run's list); the rest are the
+        definition's hints. ``efforts``: the levels of a CLI that does not list them per model (Claude's
+        ``--effort``, when the binary has it); ``effort``: whether a level can be chosen at all."""
         kind = str(params.get("kind") or "")
         d = self.definitions().get(kind)
         if d is None:
@@ -1501,21 +1553,25 @@ class AgentHub:
         home = self._home(account, env)
         out: dict[str, Any] = {"kind": kind, "models": [dict(h) for h in d.model_hints], "source": "hints",
                                "default": await asyncio.to_thread(_cli_default_model, kind, home, env),
-                               "flag": bool(d.model_args), "protocol": d.adapter == "acp"}
+                               "default_effort": await asyncio.to_thread(_cli_default_effort, kind, home, env),
+                               "flag": bool(d.model_args), "protocol": d.adapter == "acp",
+                               "effort": False, "efforts": []}
         if d.adapter == "api":
             return {**out, "models": [], "source": "api", "flag": False}
-        if kind == "codex":
-            key = (getattr(account, "name", None) or "", kind)
-            # one app-server at a time per account (it also starts the user's stdio MCP servers): callers wait
-            # for the one asking, and a failure is not retried for MODELS_RETRY_S
-            lock = self._models_locks.setdefault(key, asyncio.Lock())
-            async with lock:
-                found = await self._codex_models(key, d, env, account, fresh=bool(params.get("fresh")))
+        if d.effort_args and d.adapter != "codex-exec":
+            binary = await asyncio.to_thread(registry.locate, d, env, run_as=self._popen(account))
+            levels = await asyncio.to_thread(registry.cli_efforts, d, binary, env, run_as=self._popen(account))
+            if levels:
+                out.update(effort=True, efforts=[{"id": level} for level in levels])
+        if d.adapter == "codex-exec":
+            found = await self._codex_catalog(d, env, account, fresh=bool(params.get("fresh")))
+            out.update(effort=bool(d.effort_args), cli_version=found.get("cli_version"), binary=found.get("binary"))
             if found.get("models"):
-                return {**out, "models": found["models"], "source": found.get("source") or "cli"}
+                return {**out, **{k: v for k, v in found.items() if k != "error"}}
             listed = await asyncio.to_thread(codex_models_cache, home, env)
             if listed:
-                return {**out, "models": listed, "source": "cache"}
+                return {**out, "models": listed, "source": "cache", "stale": True,
+                        **({"note": found["error"]} if found.get("error") else {})}
             if found.get("error"):
                 out["note"] = found["error"]
             return out
@@ -1528,27 +1584,190 @@ class AgentHub:
                         return {**out, "models": listed, "source": "session"}
         return out
 
-    async def _codex_models(self, key: tuple[str, str], d: registry.AgentDef, env: dict, account: Any, *,
-                            fresh: bool) -> dict:
-        """``model/list`` through the cache: a good answer for MODELS_TTL_S, a failed / empty one for MODELS_RETRY_S;
-        ``fresh`` skips the cache only when the entry is older than MODELS_RETRY_S."""
-        now = time.monotonic()
-        cached = self._models_cache.get(key)
-        if cached:
-            age, payload, ok = now - cached[0], cached[1], cached[2]
-            if age < MODELS_RETRY_S or (ok and age < MODELS_TTL_S and not fresh):
-                return {**payload, "source": "cache" if not ok else payload.get("source", "cli")}
-        binary = await asyncio.to_thread(registry.locate, d, env)
-        found: dict = {}
+    async def _codex_catalog(self, d: registry.AgentDef, env: dict, account: Any, *, fresh: bool = False,
+                             binary: str | None = None, version: str | None = None) -> dict:
+        """The catalog of Codex's binary in use (or ``binary`` / ``version``): ``{models, source, stale, checked_at,
+        cli_version, binary}`` or ``{error, cli_version, binary}``.
+
+        Saved per (account, kind, CLI version) in ``<root>/.anx/model-catalog.json``: a saved one is answered at once
+        (``source: saved``; older than MODELS_TTL_S it is ``stale`` and asked again in the background, ``fresh``
+        asks again now when the last ask is older than MODELS_RETRY_S). Nothing saved for this version: ``model/list``
+        now (one app-server at a time per account and version; a failure is not asked again for MODELS_RETRY_S),
+        else the catalog saved for another version of the CLI (``stale``, ``catalog_version``) -- never an empty list
+        when a previous one exists."""
+        name = getattr(account, "name", None) or ""
+        popen = self._popen(account)
+        detail: dict = {"path": binary, "version": version, "chosen": "given", "source": None}
+        if binary is None:
+            detail = await asyncio.to_thread(registry.locate_detail, d, env, run_as=popen)
+            binary, version = detail.get("path"), detail.get("version")
+            if binary and not version:
+                version = (await asyncio.to_thread(registry.binary_version, binary, env, run_as=popen,
+                                                   version_args=d.version_args))[0]
+        base = {"cli_version": version, "binary": model_catalog.binary_view({**detail, "path": binary,
+                                                                            "version": version})}
+        key = (name, d.kind, version or "?")
+
+        def answer(entry: dict, source: str, stale: bool, **extra: Any) -> dict:
+            return {**base, "models": entry["models"], "source": source, "stale": stale,
+                    "checked_at": entry.get("checked_at"), **extra}
+
+        saved = await asyncio.to_thread(self.catalog.get, name, d.kind, version)
+        if saved is not None:
+            age = time.time() - float(saved.get("checked_at") or 0)
+            if binary and fresh and age > MODELS_RETRY_S:
+                asked = await self._ask_models(key, d, binary, env, popen)
+                if asked.get("models"):
+                    return answer(asked, "cli", False)
+            elif binary and age > MODELS_TTL_S:
+                self._refresh_models(key, d, binary, env, popen)
+            return answer(saved, "saved", age > MODELS_TTL_S)
+        error = "这台设备上没有找到 Codex" if not binary else None
         if binary:
-            found = await asyncio.to_thread(codex_models, binary, env, self._popen(account))
-        if found.get("models"):
-            payload = {"models": found["models"], "source": "cli"}
-            self._models_cache[key] = (time.monotonic(), payload, True)
-            return payload
-        payload = {"models": [], **({"error": found["error"]} if found.get("error") else {})}
-        self._models_cache[key] = (time.monotonic(), payload, False)
-        return payload
+            asked = await self._ask_models(key, d, binary, env, popen)
+            if asked.get("models"):
+                return answer(asked, "cli", False)
+            error = asked.get("error") or "Codex 没有列出模型"
+        latest = await asyncio.to_thread(self.catalog.latest, name, d.kind)
+        if latest is not None:
+            other, entry = latest
+            note = f"没能向 Codex {version or ''} 取得模型列表（{error}），先显示 Codex {other} 时保存的列表".replace("  ", " ")
+            return answer(entry, "saved", True, catalog_version=other, note=note, error=error)
+        return {**base, "error": error}
+
+    async def _ask_models(self, key: tuple, d: registry.AgentDef, binary: str, env: dict, popen: Any) -> dict:
+        """``model/list`` of ``binary`` saved under ``key`` (account, kind, version): ``{models, checked_at}`` or
+        ``{error}``. Callers of one key wait for the one asking (an app-server also starts the user's stdio MCP
+        servers); a failure is answered from memory for MODELS_RETRY_S."""
+        lock = self._models_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            saved = await asyncio.to_thread(self.catalog.get, key[0], key[1], None if key[2] == "?" else key[2])
+            if saved is not None and time.time() - float(saved.get("checked_at") or 0) < MODELS_RETRY_S:
+                return saved  # asked by the caller this one waited for
+            tried = self._models_tried.get(key)
+            if tried and time.monotonic() - tried[0] < MODELS_RETRY_S:
+                return {"error": tried[1]}
+            found = await asyncio.to_thread(codex_models, binary, env, popen)
+            if found.get("models"):
+                self._models_tried.pop(key, None)
+                return await asyncio.to_thread(self.catalog.put, key[0], key[1], None if key[2] == "?" else key[2],
+                                               found["models"], binary=binary)
+            error = found.get("error") or "Codex 没有列出模型"
+            self._models_tried[key] = (time.monotonic(), error)
+            return {"error": error}
+
+    def _refresh_models(self, key: tuple, d: registry.AgentDef, binary: str, env: dict, popen: Any) -> None:
+        """Ask ``model/list`` again in the background (stale-while-revalidate); one refresh per key at a time."""
+        if key in self._models_refresh:
+            return
+        tried = self._models_tried.get(key)
+        if tried and time.monotonic() - tried[0] < MODELS_RETRY_S:
+            return
+
+        async def refresh() -> None:
+            try:
+                await self._ask_models(key, d, binary, env, popen)
+            except Exception:  # noqa: BLE001 - the saved catalog stays
+                log.debug("agents: refreshing the model catalog failed", exc_info=True)
+
+        try:
+            task = asyncio.get_running_loop().create_task(refresh())
+        except RuntimeError:
+            return
+        self._models_refresh[key] = task
+        task.add_done_callback(lambda _t: self._models_refresh.pop(key, None))
+
+    async def agent_model_check(self, params: dict) -> dict:
+        """``{kind, model}`` -> whether the binary in use lists ``model`` (before a send, §16.7):
+        ``{ok, known: true|false|null, model, cli_version, binary, message?, alternative?, upgrade?}``. Not listed:
+        ``message`` says so in Chinese; ``alternative``: another install on this device (a higher version) whose
+        catalog has it (``agent_binary_use`` switches to it); ``upgrade``: npm's latest is newer than the version in
+        use (``agent_install {kind, method: "npm", update: true}``, only when the owner clicks it). ``known: null``:
+        no catalog to check against (the send goes on)."""
+        kind = str(params.get("kind") or "")
+        model = str(params.get("model") or "").strip()
+        d = self.definitions().get(kind)
+        if d is None:
+            return _error(f"不认识的 Agent：{kind or '（未选择）'}", "unknown_kind")
+        if not registry.model_ok(model):
+            return _error(registry.MODEL_ERROR, "bad_model")
+        if d.adapter != "codex-exec":
+            return {"ok": True, "known": None, "model": model}
+        account = self._account()
+        env = self._env(account)
+        popen = self._popen(account)
+        found = await self._codex_catalog(d, env, account)
+        version = found.get("cli_version")
+        result: dict[str, Any] = {"ok": True, "known": None, "model": model, "cli_version": version,
+                                  "binary": found.get("binary")}
+        if not found.get("models") or found.get("catalog_version"):
+            return {**result, "note": "没能取得这个版本 Codex 的模型列表，无法事先确认"}
+        if model_catalog.has_model(found["models"], model):
+            return {**result, "known": True}
+        result.update(ok=False, known=False)
+        parts = [model_catalog.unsupported_text(d.label, version, model)]
+        # another install of Codex on this device with a higher version (the one in use was chosen by hand)
+        everything = replace(d, path="", path_source="", newest_binary=True)
+        detail = await asyncio.to_thread(registry.locate_detail, everything, env, run_as=popen)
+        in_use = os.path.normcase(os.path.realpath((found.get("binary") or {}).get("path") or ""))
+        newer = sorted((c for c in detail.get("candidates") or [] if c.get("version")
+                        and registry.version_key(c["version"]) > registry.version_key(version)
+                        and os.path.normcase(os.path.realpath(c["path"])) != in_use),
+                       key=lambda c: registry.version_key(c["version"]), reverse=True)
+        for candidate in newer[:2]:
+            other = await self._codex_catalog(d, env, account, binary=candidate["path"], version=candidate["version"])
+            if model_catalog.has_model(other.get("models"), model):
+                result["alternative"] = {k: candidate.get(k) for k in ("path", "version", "source")}
+                parts.append(f"这台设备上的另一个 Codex（{candidate['version']}，{candidate['path']}）支持它，可以改用那个版本。")
+                break
+        npm_installs = [c for c in detail.get("candidates") or [] if c.get("source") == "npm"]
+        if d.npm_package and npm_installs and "alternative" not in result:
+            latest = await asyncio.to_thread(npm_latest, d.npm_package, env, popen)
+            current = max((c.get("version") for c in npm_installs if c.get("version")), key=registry.version_key,
+                          default=None)
+            if latest and registry.version_key(latest) > registry.version_key(version):
+                result["upgrade"] = {"method": "npm", "current": current, "latest": latest,
+                                     "command": f"npm install -g {d.npm_package}@latest"}
+                parts.append(f"npm 上的 Codex CLI 最新是 {latest}（这台设备用 npm 装的是 {current or '旧版本'}），"
+                             "可以点「升级 Codex CLI」，升级后再试。")
+        if len(parts) == 1:
+            parts.append("换一个模型列表里有的模型，或者等 Codex 更新后再试。")
+        result["message"] = "".join(parts)
+        return result
+
+    async def agent_binary_use(self, params: dict) -> dict:
+        """``{kind, path | null}``: use this install of the CLI (one this device found, §16.7) instead of the
+        automatic choice and agents.custom's path; ``path: null`` goes back to them."""
+        kind = str(params.get("kind") or "")
+        defs = self.cli_definitions()
+        if kind not in defs:
+            return _error(f"不认识的 Agent：{kind or '（未选择）'}", "unknown_kind")
+        path = params.get("path")
+        choices = self._binary_choices()
+        if path is None or path == "":
+            choices.pop(kind, None)
+        else:
+            if not isinstance(path, str):
+                return _error("路径不对", "bad_path")
+            account = self._account()
+            env = self._env(account)
+            everything = replace(defs[kind], path="", path_source="", newest_binary=False)
+            found = await asyncio.to_thread(registry.locate_all, everything, env)
+            wanted = os.path.normcase(os.path.realpath(path))
+            if not any(os.path.normcase(os.path.realpath(c["path"])) == wanted for c in found):
+                return _error("只能选这台设备上找到的安装", "unknown_binary")
+            choices[kind] = path
+        try:
+            import json
+            folder = self.root / ".anx"
+            folder.mkdir(parents=True, exist_ok=True)
+            temp = folder / (BINARY_CHOICE_FILE + ".tmp")
+            temp.write_text(json.dumps(choices, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(temp, folder / BINARY_CHOICE_FILE)
+        except OSError as exc:
+            return _error(f"没能保存：{exc}", "io_error")
+        registry.invalidate(kind)
+        return {"ok": True, "kind": kind, "path": choices.get(kind)}
 
     # -- folders ---------------------------------------------------------------------------------------------
     async def agent_dirs(self, params: dict) -> dict:
@@ -1608,7 +1827,8 @@ class AgentHub:
             "agent_prompt_save": threaded(prompt_ops["agent_prompt_save"]),
             "agent_prompt_preview": threaded(prompt_ops["agent_prompt_preview"]),
             "agent_tmp_list": threaded(self.tmp.op_list), "agent_tmp_clean": threaded(self.tmp.op_clean),
-            "agent_models": self.agent_models,
+            "agent_models": self.agent_models, "agent_model_check": self.agent_model_check,
+            "agent_binary_use": self.agent_binary_use,
             "agent_file_stat": threaded(self.files.handlers()["agent_file_stat"]),
             "agent_file_read": threaded(self.files.handlers()["agent_file_read"]),
             "agent_attach_begin": self.agent_attach_begin,

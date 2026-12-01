@@ -724,7 +724,7 @@ def test_the_refresh_rate_comes_from_the_display(monkeypatch):
 
 def test_the_capture_limit_the_viewer_shows(monkeypatch):
     """vnc.capture_hz -> the device block's desktop_hz -> /api/devices (主机上限 N fps), without a capture."""
-    from agent_nexus import vnc_mac
+    from agent_nexus import vnc, vnc_mac
     from agent_nexus.devices import _desktop_hz
     monkeypatch.setattr(vnc, "_refresh_hz", lambda: 144)
     assert vnc.capture_hz("win32") == 144
@@ -1299,3 +1299,28 @@ def test_one_millisecond_timers_on_windows_for_the_session(monkeypatch):
     with vnc._timer_resolution("linux", winmm) as took:
         assert not took
     assert len(winmm.calls) == 2
+
+
+def test_a_reopened_capture_takes_the_input_with_it(monkeypatch):
+    """Session._recapture: the input backend maps onto the new screen (its origin, a Retina scale)."""
+    from agent_nexus import vnc
+
+    class Old:
+        def close(self):
+            self.closed = True
+
+    new = object()
+    monkeypatch.setattr(vnc, "open_screen", lambda: new)
+
+    async def go():
+        session = vnc.Session(None, None, "host")
+        session.screen = Old()
+        session.input = type("In", (), {"screen": session.screen})()
+        real_sleep = asyncio.sleep
+        monkeypatch.setattr(vnc.asyncio, "sleep", lambda s: real_sleep(0))
+        await session._recapture(OSError("secure desktop"))
+        assert session.screen is new and session.input.screen is new and session.full
+        session.capture.shutdown(wait=False)
+        session.encoding.shutdown(wait=False)
+
+    asyncio.run(go())

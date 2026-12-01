@@ -973,6 +973,10 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .chat-chip-model.dim .chat-chip-value { color: var(--text-2); }
 /* no model chosen: the cpu icon alone (the title says 默认模型) */
 .chat-chip-model.icon-only { min-width: 0; padding: 0 7px; color: var(--text-2); }
+/* 思考强度 (§16.7): next to the model; the brain icon alone while the CLI's default is used */
+.chat-chip-effort { flex: 0 0 auto; }
+.chat-chip-effort.icon-only { min-width: 0; padding: 0 7px; color: var(--text-2); }
+.chat-upgrade-log { max-height: 280px; overflow: auto; margin: 0; font-size: 11.5px; white-space: pre-wrap; word-break: break-all; }
 .chat-chip.fit { flex-shrink: 0; }  /* a short name ("本机", "Codex") is never cut; only long ones give way */
 .chat-chip-dir .chat-chip-value { font-family: var(--font-mono); font-size: 11.5px; }
 /* no folder chosen: fine (the session works in its own folder), so a quiet label, not a warning */
@@ -1394,6 +1398,9 @@ button.chat-msg-att.img img { display: block; min-width: 56px; min-height: 56px;
 .aa-cli-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px var(--sp-4); margin: 0 0 0 44px; font-size: var(--fs-xs); }
 .aa-cli-facts dt { color: var(--text-3); }
 .aa-cli-facts dd { margin: 0; min-width: 0; color: var(--text-2); }
+.aa-cli-source { display: flex; align-items: center; gap: var(--sp-2); }
+.aa-cli-others { display: grid; gap: 2px; }
+.aa-cli-other { gap: var(--sp-2); align-items: center; min-width: 0; }
 .aa-cli-row > .aa-progress, .aa-cli-log { margin-left: 44px; }
 .aa-cli-row > .aa-progress { flex: none; }
 .aa-cli-log { max-height: 180px; font-size: 11.5px; }

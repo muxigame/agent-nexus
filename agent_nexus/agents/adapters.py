@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import attachments, registry, sessions
+from . import attachments, model_catalog, registry, sessions
 from .registry import AgentDef
 
 TOOL_OUTPUT_MAX = 8000
@@ -57,6 +57,10 @@ class AdapterOptions:
     context_lookup: Callable[[str], dict | None] | None = None
     #: The model the console asked for ("" = the CLI's own default; checked with registry.MODEL_RE), §16.7
     model: str = ""
+    #: The reasoning effort (思考强度) the console asked for ("" = the CLI's / model's default; registry.EFFORT_RE)
+    effort: str = ""
+    #: The version of the binary in use (``codex --version``), for the explanation of a model it does not know
+    cli_version: str = ""
     #: The session's folder (``~/.agent-nexus/chats/<key>``, §8; attachments in its ``.anx/attachments/``, §18):
     #: claude gets ``--add-dir``
     tmpdir: str = ""
@@ -208,7 +212,7 @@ class Adapter:
                                   "prompt": prompt or "", "approval_tool": APPROVAL_TOOL,
                                   # custom CLIs (agents.custom): the 本机 MCP's URL, e.g. --mcp {mcp_url}
                                   "mcp_url": str(self.opts.extra.get("mcp_url") or attach.get("url") or ""),
-                                  "model": self.opts.model or ""}
+                                  "model": self.opts.model or "", "effort": self.opts.effort or ""}
         if self._system_prompt_in_argv():
             values["system_prompt"] = self.opts.system_prompt
         return values
@@ -238,6 +242,14 @@ class Adapter:
             return [{"type": "error", "level": "notice", "text": f"{self.d.label} 的这种运行方式不能选择模型，沿用默认模型"}]
         self.opts.model = model
         return [{"type": "model", "model": model or None}]
+
+    def set_effort(self, effort: str, live: bool = False) -> list[dict]:
+        """Use the reasoning effort ``effort`` ("" = the default) from the next turn on: a per-turn process takes it
+        in its next argv. A ``{type: effort}`` event says the switch is final."""
+        if effort and not self.d.effort_args:
+            return [{"type": "error", "level": "notice", "text": f"{self.d.label} 不能选择思考强度，沿用默认"}]
+        self.opts.effort = effort
+        return [{"type": "effort", "effort": effort or None}]
 
     def feed(self, line: str) -> list[dict]:
         return []
@@ -419,6 +431,15 @@ class ClaudeStream(Adapter):
         self.outbox.append(_dumps({"type": "control_request", "request_id": f"anx_model_{self._interrupt_n}",
                                    "request": {"subtype": "set_model", "model": model or "default"}}))
         return []
+
+    def set_effort(self, effort: str, live: bool = False) -> list[dict]:
+        """``--effort`` is read once at start: a live process keeps its level (stream-json has no switch for it that
+        does not write the user's settings), the next start of the CLI (a resumed session) uses the new one."""
+        events = super().set_effort(effort, live)
+        if live and events and events[0].get("type") == "effort":
+            events.append({"type": "error", "level": "notice",
+                           "text": "Claude Code 的思考强度在启动时设定：这次对话的 CLI 重新启动后（例如稍后续接这个会话）才生效"})
+        return events
 
     def retry_without(self, stderr_tail: str) -> bool:
         if self.opts.partial and not self.saw_output and "include-partial-messages" in stderr_tail:
@@ -804,7 +825,8 @@ class CodexExec(Adapter):
         if kind == "turn.failed":
             self._turn_done, self.turn_active, self.stopping = True, False, False
             error = obj.get("error") if isinstance(obj.get("error"), dict) else {}
-            return [{"type": "error", "text": str(error.get("message") or "Codex 这一轮失败了")},
+            text = str(error.get("message") or "Codex 这一轮失败了")
+            return [self._model_error(text) or {"type": "error", "text": text},
                     {"type": "status", "state": "failed", "session_id": self.session_id}]
         if kind == "error":
             return [{**event, "_hold": True} for event in self._warn(str(obj.get("message") or "Codex 报告了一个错误"))]
@@ -934,7 +956,23 @@ class CodexExec(Adapter):
         if text in seen:
             return []
         seen.add(text)
+        mapped = self._model_error(text)
+        if mapped is not None:
+            return [{**mapped, "level": "warn"}]
         return [{"type": "error", "level": "notice" if _codex_config_notice(text) else "warn", "text": text}]
+
+    def _model_error(self, text: str) -> dict | None:
+        """Codex refusing the model (``400 model_not_in_accessible_catalog``, or its "Model metadata for X not found"
+        warning before it) in plain Chinese, with the version in use and ``action: model_check`` (the console
+        offers to look for a newer Codex, §16.7)."""
+        found = model_catalog.codex_model_error(text, self.opts.model or None, self.opts.cli_version or None)
+        if found is None:
+            return None
+        event = {"type": "error", "text": found["text"], "code": found["code"], "model": found["model"],
+                 "action": "model_check", "detail": trunc(text, 600)}
+        if found.get("level"):
+            event["level"] = found["level"]
+        return event
 
     def _legacy(self, msg: dict) -> list[dict]:
         kind = msg.get("type")
@@ -964,7 +1002,8 @@ class CodexExec(Adapter):
             self._turn_done, self.turn_active, self.stopping = True, False, False
             return self._context({}) + [{"type": "status", "state": "done", "session_id": self.session_id}]
         if kind == "error":
-            return [{"type": "error", "text": str(msg.get("message") or "Codex 报告了一个错误")}]
+            text = str(msg.get("message") or "Codex 报告了一个错误")
+            return [self._model_error(text) or {"type": "error", "text": text}]
         return []
 
     def exited(self, code: int | None, stderr_tail: str) -> list[dict]:

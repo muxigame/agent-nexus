@@ -24,7 +24,7 @@ def test_command_argv_puts_the_model_flag_at_options_only_when_asked():
         assert flag not in registry.command_argv(d, "bin", values={}), kind
     # dsh: no flag at all (ACP only)
     assert registry.command_argv(DEFS["dsh"], "dsh", values={"model": "x"}) == ["dsh", "--profile", "acp"]
-    assert DEFS["dsh"].models() == {"flag": False, "protocol": True, "hints": []}
+    assert DEFS["dsh"].models() == {"flag": False, "protocol": True, "hints": [], "effort": False}
     assert DEFS["claude"].models()["flag"] and any(h["id"] == "opus" for h in DEFS["claude"].models()["hints"])
 
 

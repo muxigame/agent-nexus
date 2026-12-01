@@ -155,7 +155,7 @@ test("the settings are one chip row inside the composer; a light head line repla
     assert.ok(at > 0, cls);
     assert.ok(chat.slice(at, at + 600).includes(opener), `${cls} opens ${opener}`);
   }
-  assert.match(chat, /mount\(chips, device, agent, modelChip, dir, perm\)/);
+  assert.match(chat, /mount\(chips, device, agent, modelChip, effortChip, dir, perm\)/);
   assert.match(chat, /agentChipMark\(status\)/, "the Agent chip shows the CLI's mark");
   assert.match(chat, /mark\.dataset\.tone = status\.tone/, "with a status dot when the CLI is not ready");
   // head line: session toggle · current title · ⋯ (the ⋯ menu keeps presets / temp dirs / 新对话; the work context

@@ -2490,9 +2490,9 @@ class SessionMeta:
                     else:
                         entry.pop("cwd", None)
                         entry.pop("cwd_at", None)
-                elif name in ("rid", "address", "model") and (value is None or isinstance(value, str)):
+                elif name in ("rid", "address", "model", "effort") and (value is None or isinstance(value, str)):
                     # rid: the console run using it; address: its mailbox address (§10), shown again on reopen;
-                    # model: the model the console last asked for (§16.7)
+                    # model / effort: the model and reasoning effort the console last asked for (§16.7)
                     if value:
                         entry[name] = value[:200]
                     else:
