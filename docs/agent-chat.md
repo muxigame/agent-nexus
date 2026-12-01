@@ -95,9 +95,9 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 
 `agent_nexus/agents/runner.py`。一个 run = 一个会话窗口，在运行设备上：
 
-- `agent_run_open {kind, workdir, resume_id?, prompt, permission, preset?, fragments?, context?, model?, attachments?, stage?}` → `{rid, session_id?, model, moved_from?}`
+- `agent_run_open {kind, workdir, resume_id?, prompt, permission, preset?, fragments?, context?, model?, effort?, attachments?, stage?}` → `{rid, session_id?, model, effort, moved_from?}`
   （`attachments` / `stage` 见 §18；`workdir` 和会话记录的目录不同时是“换目录续接”，见 §19，成功时带 `moved_from` = 原目录）
-- `agent_run_send {rid, prompt, model?, attachments?, stage?}`：发下一轮（claude-stream 写入 stdin；codex-exec 启动 `exec resume`）；`model` 与当前不同时从这一轮起换模型（§16.7）；
+- `agent_run_send {rid, prompt, model?, effort?, attachments?, stage?}`：发下一轮（claude-stream 写入 stdin；codex-exec 启动 `exec resume`）；`model` / `effort` 与当前不同时从这一轮起换模型 / 思考强度（§16.7）；
   有附件时 `prompt` 可以为空
 - `agent_run_read {rid, cursor, wait≤20}` → `{events, cursor, state}`（长轮询，与 `term_read` 一样有上限，不取消进行中的调用）
 - `agent_run_answer {rid, approval_id, allow, remember?}`：回应审批
@@ -108,7 +108,7 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 **Ubuntu 系统服务（root 核心）里找 CLI**：和 Windows「为所有用户安装」（SYSTEM 服务按当前登录用户运行）是同一个模型——对话、终端都以执行账户
 （`accounts.default`，安装时写成桌面用户）运行，env 是执行账户的（`HOME`、`USER`、`/run/user/<uid>`），PATH 仍是 systemd 给核心的 PATH，
 不含用户 `~/.profile` 里加的目录。所以：
-- `registry.locate` / `agent_cli.find` 先查这个 PATH，再查安装器常放、但不在 PATH 上的位置（`agent_cli.candidates`）：`~/.local/bin`
+- `registry.locate` / `agent_cli.find` 先查这个 PATH（同一个 CLI 装了好几份时 Codex 用版本最高的那份，见 §16.7「用哪个 Codex」），再查安装器常放、但不在 PATH 上的位置（`agent_cli.candidates`）：`~/.local/bin`
   （Codex、Claude 的官方安装脚本）、`~/.npm-global/bin`、`~/.npmrc` 里 `prefix=` 指的 `<prefix>/bin`、`~/.local/share/pnpm`、
   `~/.bun/bin`、`~/.volta/bin`、`~/bin`、`~/.nvm/versions/node/*/bin`（新版本在前）、`~/.claude/local/claude`。
 - npm 装的 CLI 是 `#!/usr/bin/env node` 脚本，node 就在同一个 nvm 目录里；以前 systemd 的 PATH 里没有 node，启动报
@@ -347,6 +347,7 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
   Agent 标签里图标代替原来的状态点；CLI 没就绪时图标右下角加一个小状态点（安装中蓝色、未登录等黄色、出错红色、其他灰色）。
   会话列表里的图标带 CLI 名称（`title` 和 `aria-label`）；API 模型的图标右下角有一个小“API”角标，和同一家的 CLI（DeepSeek 鲸鱼、Gemini）区分开。
 - **“模型”标签**（§16.7）：在 Agent 和目录之间，CLI 能选模型时才显示（旧设备的 `agent_info` 没有 `models` 就不显示，API 模型本身就是模型）。
+  紧跟着的**“思考强度”标签**（§16.7）只在所选模型 / CLI 有可选级别时显示（Codex 按模型，Claude Code 看它的 `--help` 有没有 `--effort`）。
 - Agent 下拉里每个 CLI 显示状态：未安装（安装按钮 → 进度条）/ 安装中 xx% / 未登录（“在终端登录”按钮打开该设备终端并键入登录命令）/ 就绪。
 - **“目录”标签**（工作上下文就在这里选，原来 ⋯ 里的“工作上下文…”对话框已去掉）：菜单先列运行设备的目录（路径输入、最近使用、
   已登记的工作区、浏览），再按设备分组列出网络里其他在线设备的目录（“其他设备 · 经网关”）：本控制台在那台设备上用过的目录、
@@ -450,7 +451,7 @@ class AgentHub:  # 组合以上；handlers() -> {"agent_info": …, "agent_insta
                  #  "agent_sessions": …, "agent_session_read": …, "agent_session_meta": …,
                  #  "agent_run_open"/"send"/"read"/"answer"/"stop"/"close"/"list",
                  #  "agent_dirs", "agent_prompts", "agent_prompt_save", "agent_prompt_preview",
-                 #  "agent_tmp_list", "agent_tmp_clean", "agent_models",
+                 #  "agent_tmp_list", "agent_tmp_clean", "agent_models", "agent_model_check", "agent_binary_use",
                  #  "agent_file_stat", "agent_file_read",   # 见 §17（fileview.py）
                  #  "agent_attach_begin", "agent_attach_put", "agent_attach_drop"}   # 见 §18（attachments.py）
 FEATURE = "agents/1"
@@ -625,7 +626,7 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
   经网关时 `$folder_hint` 只点到目标、细节留给“网关工作方式”。
 - `Codex is ignoring … unrecognized configuration setting` 这类来自 CLI 自身配置的提示：适配器发 `{"type":"error","level":"notice",…}`；界面把 `notice` 显示成一行灰色小字（可展开），同一会话同一文本只显示一次。`warn` 仍为黄色，无 level 为红色。
 
-### 16.7 选择模型
+### 16.7 选择模型与思考强度
 - **每个 CLI 怎么换**（registry `model_args` / `model_hints`，`agent_info` 和 `AgentDef.view()` 里是 `models: {flag, protocol, hints}`）：
   - Claude Code：`--model <别名或全名>`（sonnet / opus / haiku / opusplan …），放在 `{options...}`，续接时也带；进程活着时换模型发
     stream-json 控制请求 `{"type":"control_request","request":{"subtype":"set_model","model":…}}`，Claude 回答成功后才发 `model` 事件，
@@ -643,17 +644,63 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
   - API 模型：kind 本身就是模型，不显示模型标签，`model` 被忽略。
 - **模型名**：`[A-Za-z0-9][A-Za-z0-9._:/@+=\[\]-]{0,99}`（不能以 `-` 开头，没有空格、引号、`%`、`!`），总是单独一个 argv，不拼进 shell 字符串；
   不合法时 `agent_run_open` / `agent_run_send` 返回 `bad_model`（在找网关要 handle 之前）；空值或不传 = CLI 自己的默认模型。
-- **`agent_models {kind, fresh?}`** → `{models: [{id, label, desc?, default?}], default, source: cli|cache|session|hints, flag, protocol}`：
-  Codex 以执行账户启动 `codex app-server` 调 `model/list`（结果缓存 10 分钟；失败或空的结果缓存 60 秒，`fresh` 也要距上次询问 60 秒以上
-  才重问；同一账户同时只起一个 app-server，其他调用等它的结果——这个 op 远程也能调，而 app-server 会顺带启动用户配置的 stdio MCP；
-  账户能用哪些模型以它为准，真机上 ChatGPT 账户拒绝过 gpt-5.5），失败时读 `~/.codex/models_cache.json`，再不行用提示列表；ACP 代理用正在运行的会话报告的列表；其他用定义里的提示。
-  `default` 是 CLI 自己设置里的模型（Codex `config.toml` 的 `model`、Claude `~/.claude/settings.json` 的 `model`，都不是凭据文件）。
-  旧设备没有这个 op 时界面只用 `agent_info.models.hints`。
+- **用哪个 Codex**（`registry.locate_detail`，`AgentDef.newest_binary`）：一台机器上常有好几份 Codex——npm 装的 CLI、Codex 桌面版
+  自带的 `codex(.exe)`（Windows `C:\Program Files\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe`，macOS
+  `/Applications/Codex.app/Contents/Resources/codex`）、官方脚本装的 `~/.local/bin/codex` / `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`。
+  **服务端按客户端版本决定账户能用哪些模型**：真机上 npm 的 codex-cli 0.164.0 的 `model/list` 没有 gpt-6.2-sol / gpt-6.2-astra，桌面版自带的
+  0.171.0-alpha.13.2 有；用旧 CLI 跑 `-m gpt-6.2-sol` 先警告 “Model metadata for `gpt-6.2-sol` not found”，再 400
+  `model_not_found` / `model_not_in_accessible_catalog`。所以 Codex 不再用“先找到的那份”，而是把所有安装（PATH、`agent_cli.candidates`、
+  `extra_paths`；都没有时 npm 全局目录）都以执行账户跑一次 `--version`，用版本最高的（预发布版排在同号正式版之前，同版本取先找到的）。
+  `--version` 按「路径 + 大小 + mtime + 执行账户」缓存：文件不变不再问，跑不起来的（执行账户读不了、不能执行）60 秒后再试，不会被选中；
+  「重新检测」（`fresh`）重问。`agents.custom.codex.path` 指定的路径永远优先（不比较版本）；在模型检查或 Agent 页“其他安装”里点“使用”
+  （`agent_binary_use {kind, path|null}`，只接受这台设备找到的安装，存在 `<root>/.anx/agent-binaries.json`）又优先于它，“恢复自动选择”清掉。
+  `agent_info` 每个 CLI 带 `binary: {chosen: explicit|newest|first, source: path|npm|native|app|config|console, candidates: [{path, source, version|error}]}`，
+  Agent 页的 CLI 行显示“来源”（如“桌面版自带 · 找到 2 个，用版本最新的”）和其他安装的版本。Windows 服务里探测照旧以 SYSTEM 带用户 env 运行，
+  对话本身以用户会话运行（§2）。
+- **`agent_models {kind, fresh?}`** → `{models: [{id, label, desc?, default?, efforts?: [{id, desc?}], default_effort?, hidden?}], default,
+  default_effort, source: cli|saved|cache|session|hints, stale, cli_version, binary, catalog_version?, note?, flag, protocol, effort, efforts}`：
+  Codex 以执行账户启动所用那份 codex 的 `app-server` 调 `model/list`（`includeHidden: true, limit: 100`，按 `nextCursor` 在同一个 app-server
+  里翻页，最多 10 页；隐藏模型带 `hidden`，菜单不列，但手填它不算“不支持”）。每个模型保留 `supportedReasoningEfforts`（`[{reasoningEffort, description?}]`
+  或字符串）和 `defaultReasoningEffort`。**目录存盘**：最后一次成功的列表按「账户 | kind | CLI 版本」存在 `<root>/.anx/model-catalog.json`
+  （每个账户 + kind 最多留 4 个版本）。有这个版本的存档就立即用它回答（`source: saved`），超过 10 分钟的标 `stale` 并在后台重问
+  （stale-while-revalidate，同一个键同时只问一次），`fresh` 且距上次询问超过 60 秒时当场重问；没有存档才当场问（同一账户和版本同时只起一个
+  app-server，其他调用等它——app-server 会顺带启动用户配置的 stdio MCP；失败 60 秒内不重问）。问失败时**绝不退回空列表**：先用同一账户别的
+  CLI 版本的存档（`stale`，`catalog_version`、`note` 说明），再用 `~/.codex/models_cache.json`（也读 `supported_reasoning_levels`），最后才是
+  提示列表。以前只有内存缓存，重启后 app-server 慢或失败一次，菜单就只剩“默认模型 / 其他模型”（“选项有时候就会消失”）；界面也不再用空列表顶替
+  已有的列表（`mergeModelList`）。ACP 代理用正在运行的会话报告的列表；其他用定义里的提示。
+  `default` 是 CLI 自己设置里的模型（Codex `config.toml` 的 `model`、Claude `~/.claude/settings.json` 的 `model`），`default_effort` 同理
+  （Codex `model_reasoning_effort`、Claude `effortLevel`），都不是凭据文件。旧设备没有这个 op 时界面只用 `agent_info.models.hints`。
+- **思考强度**（`effort`，`AgentDef.effort_args` / `effort_help` / `efforts`，`agent_info.models.effort`）：
+  - Codex：`-c model_reasoning_effort="<v>"`，放在 `{options...}`，所以 `exec`、`exec resume`、`exec fork` 都带；可选值按模型来自 `model/list`
+    （实测有 low / medium / high / xhigh / max / ultra），不在列表里的手填模型不显示这个标签。每轮一个进程，下一轮就生效。
+  - Claude Code：`--effort <level>`（2.1.333 的 `--help`：low, medium, high, xhigh, max）。只有这份 claude 的 `--help` 写了 `--effort` 才算支持
+    （按文件缓存），级别取帮助里括号中的列表；旧版本不显示标签，传了也会被去掉并提示。`--effort` 只在启动时读：进程活着时换强度只记下，
+    给一行灰字“CLI 重新启动后才生效”（stream-json 没有不写用户设置文件的切换方式）。
+  - Gemini CLI、DeepSeek Harness、自定义 CLI（没有 `effort_args`）：没有这个能力，不显示标签；API 模型忽略。
+  - 值：`[a-z][a-z0-9_-]{0,31}`，不合法时 `agent_run_open` / `agent_run_send` 返回 `bad_effort`；空 = CLI / 模型自己的默认。`Run.view()`、
+    `agent_run_open` / `agent_run_send` 的结果带 `effort`，会话元数据记下最后要的强度，`agent_session_read` 返回 `effort`；换强度确定后发
+    `{"type":"effort","effort":X|null}`，消息流里画一行“思考强度：高”。
+- **模型检查**（`agent_model_check {kind, model}` → `{ok, known: true|false|null, model, cli_version, binary, message?, alternative?, upgrade?}`）：
+  发送前，所选模型（手填的）不在所用 Codex 这个版本的目录里（只认 `cli` / `saved` 的同版本目录；提示列表、别的版本的存档都不能说“没有”）时，
+  界面先问设备：`message` 是“当前 Codex 0.164.0 不支持 gpt-6.2-sol：这个账户用这个版本的 Codex 能用的模型里没有它……”；这台设备上有更高版本的
+  另一份 Codex（只在手动指定了路径时才会出现）且它的目录有这个模型时给 `alternative`，界面的“改用 Codex X”调 `agent_binary_use`；有 npm 装的
+  Codex 且 `npm view @openai/codex version`（执行账户，缓存 1 小时）比所用版本新时给 `upgrade: {method: "npm", current, latest, command}`，
+  界面的“升级 Codex CLI”调 `agent_install {kind, method: "npm", update: true}`（`npm install -g @openai/codex@latest`，以执行账户运行，
+  进度和输出显示在对话框里）——**只在主人点这个按钮时运行，从不自动升级**。对话框还有“仍然发送”和“取消”。Agent 页的“更新”按钮同样装 `@latest`。
+  运行时 Codex 拒绝模型（`turn.failed` / `error` 里的 `model_not_in_accessible_catalog`、“model is not supported when using Codex”、
+  “Model metadata for X not found” 警告）由 `model_catalog.codex_model_error` 改写成同样的中文说明（带所用版本，原文在 `detail`），
+  `code: model_unsupported`、`action: model_check`，错误下面有“检查可用的 Codex”按钮，打开同一个对话框。
 - **事件**：`{"type":"model","model":X|null,"options"?:[{id,label,desc}]}`：换模型**确定之后**才发（每轮一个进程的 Codex、还没启动的进程：
   立即；活着的 Claude / ACP 进程：CLI 回答成功后），ACP 会话开始时也发；界面在消息流里画一行“模型：X”，有 `options` 时更新菜单。
   `Run.view()` 和 `agent_run_open` 的结果带 `model`；会话元数据记下控制台最后要的模型（续接时每次打开都记，默认模型记为空；运行中
   `agent_run_send` 换的模型在运行关闭时记下），`agent_session_read` 返回 `model`。
 - **界面**：模型标签只在选了模型时显示模型名；没选时只有一个芯片图标（提示文字仍是“模型：默认模型”），手机上不把目录和权限标签挤出屏幕。
+  模型标签右边是**思考强度**标签（大脑图标）：所选模型（没选时是 CLI 的默认模型）有可选级别时才显示；没选时只有图标，选了显示中文名
+  （低 / 中 / 高 / 超高 xhigh / 极高 max / 极限 ultra，最低 minimal，关闭 none，不认识的原样显示），原值在菜单说明和悬停提示里。
+  菜单第一项“默认（中）”写出默认是什么（CLI 设置，否则模型的默认）。按“设备:CLI”记在控制台存储的 `effortBy` 里；接上一个运行中的对话时
+  标签取那个 run 的强度；已有对话里改了，下一次 `agent_run_send` 带上新的 `effort`（“下一轮起思考强度：高”）。模型标签第一次显示时就静默
+  取一次模型列表（级别随列表来）；列表 `stale` 时再次打开菜单会重新取。模型菜单顶部写明列表来自哪个版本（“Codex 0.172.0 的模型”，
+  暂用别的版本的存档、正在刷新时注明）。
   菜单：默认模型（“使用 {CLI} 自己的设置（X）”）、列出的模型（标签和 id 只差大小写时不重复写 id）、手动填过的、“这个会话上次用的”
   （已在列表里就在那一项的说明后加“· 这个会话上次用的”；只取会话元数据，不取 ACP 会话开始时代理自己报告的模型）、
   分隔线、“其他模型…”（输入框，同一个正则先在浏览器里检查，示例“opus、gpt-5.6-sol、gemini-2.5-pro”）。选择按 CLI 记在控制台存储的

@@ -1963,7 +1963,7 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **关闭原因**：`remote.desktop_close_reason(error, code)` 把拒绝变成 WebSocket 关闭码 4404 的 reason：`code:<x> <中文说明>`，ASCII 码在前，整体按 UTF-8 截到 123 字节以内（RFC 6455；一个汉字 3 字节，以前按字符截 120 个会超长），在字符边界截断。查看端按 `code:` 自己显示中文指引（Track B）。
 - **协议常量**（私有负数伪编码，旧主机只做成员判断，收到也无害）：`ANX_FPS_BASE = -0x414E5000`，查看端发 `ANX_FPS_BASE - fps`（1..`ANX_FPS_MAX`=240；0 或不发为“自动”）；`ANX_KEEPALIVE = ANX_FPS_BASE + 1` 表示要静止时的心跳。会话解析成 `fps`、`keepalive` 字段，行为见 22.2（主机循环）。
 - **特性**：能处理这些的主机宣告 `desktop/3`（web.py、`features.AGENT_OPTIONAL_FEATURES`）；设备列表多一个 `desktop_fps`（对端有 `desktop/3`），查看端据此决定是否提供 60 以上的帧率。
-- 测试：`tests/test_desktop_video.py`——再导出、`open_screen` 的选择与退回、macOS 输入分派、`available` 的码与 macOS 委托、ERROR 帧带码且关闭原因不超过 123 字节、帧率/心跳伪编码的解析、后端 `changed` 取代字节比较、刷新率（假的 user32/gdi32）、`desktop/3` → `desktop_fps`。
+- 测试：`tests/test_desktop_video.py`——再导出、`open_screen` 的选择与退回、macOS 输入分派、`available` 的码与 macOS 委托、ERROR 帧带码且关闭原因不超过 123 字节、帧率/心跳伪编码的解析、后端 `changed` 取代字节比较、刷新率（假的 user32/gdi32）、`desktop/3` → `desktop_fps`、`capture_hz` → `desktop_hz`（假的 Quartz）、`_recapture` 把新屏幕交给输入后端。
 
 **查看端（`static/local/desktop.js`；noVNC 子类在 `static/local/desktop-rfb.js`，纯逻辑在 `static/local/desktop-protocol.js`，两者都不依赖 DOM 和 `/ui/`，node 测试直接加载——子类套在一个假的 RFB 上，检查真正发出的 SetEncodings 和指针节流）：**
 
@@ -1972,7 +1972,8 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **静止**：帧率为 0 时统计显示“静止 · 码率”而不是“0 fps”（心跳让码率不为 0；旧主机静止时什么都不发，也是静止）。只有发心跳的主机（`desktop/3`）连续 3 秒一个字节都没有时才显示“连接中断？”。
 - **拒绝指引**：子类重写 `_socketClose` 记下关闭码和 reason，`closeOutcome(close, attempts)` 决定怎么办。4404 不只是主机的拒绝：本机核心自己的隧道 / 网关失败（`web.py remote_desktop_socket`：`p2p_failed` 无法直连、`timeout`、`gateway_unreachable`、`no_relay`、`routing`）也用 4404，而且恰好发生在断网后的重连里。所以只有 `REFUSALS` 里的码才算拒绝：不再自动重连（重连只会再被拒），按 `code:` 显示中文标题、说明、步骤和“重试”按钮：`mac_screen_permission`、`mac_accessibility_permission`（系统设置 → 隐私与安全性 → 屏幕录制 / 辅助功能，必须本人在那台 Mac 前操作；未签名版本更新后要用“−”删掉再“+”加回）以及 `no_display`、`no_desktop`、`no_desktop_user`、`no_session_helper`、`session_helper_timeout`、`missing_dependency`。其中 `session_helper_timeout` 是一时的：首次连接显示指引，重连中则继续退避重连。其他码和纯文本 reason（旧核心、旧主机）：重连中照常退避重连（5 次，提示里是原文）；首次连接显示中性的“无法连接这台设备的桌面”+ 原文 +“重试”，不说“拒绝”。状态胶囊：可授权的为“需要授权”，其余拒绝为“无法共享”，连接失败为“无法直连”。本机核心这几处的 reason 也改用 `remote.desktop_close_reason(exc.message, exc.code)`：带上码，并按 UTF-8 字节截到 123 以内——以前按字符截 120 个，中文的“无法直连：…”可到 360 字节，关闭帧被拒，查看端只看到 1006 没有原因。
 - **Mac 权限（设备列表的 `desktop_mac_permissions`，Track A）**：设备页里其他 Mac 缺权限时，名字旁有“需要屏幕录制权限”/“只能查看”标签（悬停是步骤）；本机是 Mac 且缺权限时，本机卡片有“授予…权限”（`POST /api/desktop/permissions {"action": "request"}`，经桌面 App 让 macOS 弹窗）和每个缺的权限各一个“打开…设置”（`open_screen` / `open_accessibility`；只缺一个时就叫“打开设置”）——只放在本机卡片上，因为授权只能在那台 Mac 前做。本机卡片的权限来自网关的在线信息，客户端随目录约 30 秒才报一次；所以缺权限时设备页每次刷新（10 秒，点按钮后立即）另取 `GET /api/desktop/permissions` 的本机实况，授权后很快消失。查看端的工具栏在缺“辅助功能”时显示“只能查看”。手机宽度（≤768px）下隐藏路线标签（统计标签保留），选项去掉“画质 · ”/“帧率 · ”前缀（自动画质 / 原画 / 120 fps / 自动帧率），按钮收紧：390px 宽时设备名完整、右侧一行放下。
-- 尚未做：“主机上限 N fps”（主机还没有上报采集上限的字段）、直接画到可见画布（B5）。
+- **主机上限**：主机在设备块里报 `desktop_hz`（`vnc.capture_hz()`：Windows `GetDeviceCaps` 的刷新率、macOS 主显示器模式的刷新率、其余 60；不开采集，随目录每 30 秒刷新），设备列表规范成 `desktop_hz`（1 < hz ≤ 1000 的整数，否则 None）。帧率选项高于它时写成“帧率 · 144 · 主机上限 60”（窄屏“144 fps（≤60）”），悬停说明（`fpsTitle`）写“主机上限 N fps（对方显示器刷新率）”：选高了不会多出画面，只降低延迟；自动在 ≥ 90 Hz 的主机上说明网络一直很好时能到 N。旧主机不报，就不显示。
+- 尚未做：直接画到可见画布（B5）；GDI 的实际采集帧率（低于刷新率时）还不在“主机上限”里。
 
 ### 22.1 macOS：屏幕录制/辅助功能权限、Retina 与输入（Track A）
 
@@ -1990,7 +1991,7 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **桌面 App（`desktop/src-tauri/src/macos.rs`）**：`extern "C"` 声明 CoreGraphics / ApplicationServices / CoreFoundation（不加 crate），FFI 只在 `cfg(target_os = "macos")` 下编译，其余平台每个操作都答 `{"supported": false}`。操作 `status`、`request`（缺哪个请求哪个）、`request_screen`、`request_accessibility`、`open_screen`、`open_accessibility`（`open x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture` / `?Privacy_Accessibility`）。两个入口：argv 动词 `--mac-permissions=<op>`（verbs.rs，one-shot；第一实例只做这件事就退出）；控制台页面的 Tauri 命令 `macos_permissions`，放行方式与 `window_shell` 完全一样——build.rs 的 ACL 清单多一个命令（生成 `allow-macos-permissions`），运行时只给当前回环控制台源加这项能力（`window_shell::allow_console`，启动页没有），命令里再查一遍窗口和当前控制台地址；页面里是 `window.__ANX_DESKTOP__.permissions(op)`（`bridge_script`）。
 - **包**：`desktop/src-tauri/Info.plist`（Tauri 自动并入 App 的 Info.plist）只提供 `NSScreenCaptureUsageDescription`，说明包为什么要录屏；macOS 的屏幕录制和辅助功能授权弹窗用的是系统固定文字，不显示它。不放 `NSAppleEventsUsageDescription`：那是 Apple Events 自动化用的，这里没有任何东西发 Apple Events（输入走 `CGEventPost`，受辅助功能管，辅助功能没有对应的说明键）。`macos.rs` 按 CFDictionary.h 的真实布局声明 `CFDictionaryKeyCallBacks`/`CFDictionaryValueCallBacks`（version 加 5/4 个回调指针），只传系统表的地址。`scripts/build_desktop.py`：没有 Developer ID（`APPLE_SIGNING_IDENTITY`）时给 Tauri 加 `bundle.macOS.signingIdentity = "-"`，由 Tauri 在打 dmg 和更新包**之前**对整个 .app 做 ad-hoc 签名（标识就是 bundle identifier `io.github.muxigame.agentnexus`，并封住 Info.plist）；事后再对 .app 签名到不了已经打好的 dmg 和更新包，所以不用计划里那条事后 `codesign --deep` 命令。构建结束用 `codesign --verify --deep --strict` 和 `codesign --display` 检查签名有效且标识正确（`check_mac_signature`）。核心用的 CPython 不在 .app 里（它在可执行文件内嵌的运行时压缩包里，首次启动才解开），由 App 作为负责进程承担 TCC 身份。ad-hoc 签名和这次构建的代码绑定：每次更新授权都可能失效，直到有 Developer ID（发布任务，代码之外）；查看端的指引里写了“用 − 删掉再 + 加回，然后重启 App”。
 - 测试：`tests/test_desktop_mac.py`（权限闸门与码、拒绝帧/关闭原因/会话不开始/只请求一次、纯色只是提示不拒绝、`flat` 的置位与清除、每版本一次的状态文件、经 App 的动词与 `none`、像素/点/缩放/去填充/退回 mss、NULL 图像暂用 mss 后恢复、输入跟随重开的屏幕、像素格式检查与单次拷贝、指针在自动释放池里且限频、左右修饰键分开、Retina 会话端到端（帧缓冲是像素尺寸，点击落在点坐标）、鼠标拖动/双击/滚轮、键盘修饰键/美式键位/Unicode、无辅助功能时只读、设备块→设备列表、本机接口）；`tests/test_build_pipeline.py`（ad-hoc 签名覆盖、签名检查、Info.plist）；Rust `macos.rs`（操作解析与 vnc_mac.py 一致、只请求缺的、窗格、非 macOS 不支持、Info.plist）、`verbs.rs`（`--mac-permissions`）、`window_shell.rs`（桥接里的 `permissions`）。
-- 尚未做：ScreenCaptureKit（`SCStream`，帧状态给出 `changed`、`wait_change`，也能按比例缩小采集）与 VideoToolbox（Track E）；Developer ID 签名与公证；在 roc-macmini 上实测（授权前看到指引而非黑屏、授权后方差与输入、更新后授权是否保留，以及**全像素采集的 CPU/内存带宽**：2x 屏每帧是点分辨率的 4 倍字节，5K iMac 约 59 MB/帧、MacBook Air 约 21 MB/帧，会话的逐字节比较和 BGRA→YUV 也按 4 倍算；若超预算，按比例限制采集或提前做 ScreenCaptureKit）；查看端（Track B）显示 `flat` 提示；`Session._recapture` 里顺手 `self.input.screen = self.screen`（Track C，更直接，`MacInput` 现在自己跟随）。
+- 尚未做：ScreenCaptureKit（`SCStream`，帧状态给出 `changed`、`wait_change`，也能按比例缩小采集）与 VideoToolbox（Track E）；Developer ID 签名与公证；在 roc-macmini 上实测（授权前看到指引而非黑屏、授权后方差与输入、更新后授权是否保留，以及**全像素采集的 CPU/内存带宽**：2x 屏每帧是点分辨率的 4 倍字节，5K iMac 约 59 MB/帧、MacBook Air 约 21 MB/帧，会话的逐字节比较和 BGRA→YUV 也按 4 倍算；若超预算，按比例限制采集或提前做 ScreenCaptureKit）；查看端（Track B）显示 `flat` 提示。（`Session._recapture` 现在也把新的屏幕交给输入后端：`self.input.screen = self.screen`，Windows/X11/macOS 都是。）
 
 ### 22.2 主机循环：输入唤醒、保温心跳、帧率与采集流水线（Track C）
 
@@ -2009,7 +2010,13 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
   - 编码器：`H264Encoder(width, height, bitrate, fps=...)`——构造函数接受 `fps`（或 `**kwargs`）时才传，旧的和测试的假编码器照旧三个参数。编码器有 `fps` 属性且和会话要的不同时：有 `set_fps(fps) -> bool` 就用，否则重开（带关键帧）。握手时预热的编码器（按自动的 60 打开）也先试 `set_fps`，查看端选了固定帧率时不必再开一次硬件编码器（几百毫秒）；要关的编码器都在编码线程上关。
   - 新的帧率和码率上限在下一次采集前生效（不会在编码中途改编码器）；日志记一行所选帧率和显示器刷新率（超过刷新率时说明按刷新率封顶）。
 - 测试（`tests/test_desktop_video.py`）：静止 1.5 秒后（静止轮询改成 1 秒）的鼠标事件在 150 毫秒内出帧，包括 10 毫秒后才重绘的情况；轮询间隔与输入后的复查时刻（假时钟）；`poke` 立即结束等待；心跳只在提供了 `ANX_KEEPALIVE` 时发、频率对；保温重复帧变贵后停止；帧率改变帧间隔、码率上限、编码器的帧率，并按刷新率封顶；不压帧的编码器变化帧小时没有补充帧、会压帧的最多到第 2 次输出、输出逐帧变小的编码器补到第一个小输出为止；JPEG 路径输入之后静止画面的截屏频率回到约 1/`IDLE_POLL_STILL`（不是忙循环）；流水线的帧时刻不算“看过”；自动帧率升降的滞回，编码器帧率跟着节奏；预热编码器用 `set_fps` 接受查看端的帧率、不重开；每次采集最多比一次字节且在采集线程上；有 `wait_change` 的后端静止时不截屏、变化后立即出帧；旧的往返样本不提高码率、过期样本被清掉；心跳的回应不算速率样本；Windows 计时器（假 winmm）。原有的节奏、画质、压帧编码器测试不变。
-- 尚未做：主机把采集上限（刷新率、GDI 的实际帧率）报给查看端（“主机上限 N fps”需要一个字段或伪矩形）；在 roc-desktop 上用回环查看端测“空闲后输入 → 第一帧”的延迟。
+- **重开采集带上输入**：`_recapture`（锁屏/UAC、采集出错）换了屏幕对象后把它交给输入后端（`input.screen`），坐标原点和 Retina 比例跟着新的采集走。
+- **回环实测（集成后，Linux，Xvfb 1920x1080，libx264，真实 `Session` + 回应 Fence 的假查看端，提供 H.264、连续更新、`ANX_KEEPALIVE`；一个 X 客户端在指针处重绘方块，代表“悬停时重绘”的程序）**：
+  - 空闲 0.5 / 3 / 6 / 30 秒后发一个 PointerEvent → 第一帧到达：中位数 16.4 / 17.9 / 17.5 / 19.6 毫秒（最大 21 / 31 / 18 / 25；n = 15 / 8 / 6 / 3）。目标是“不论空闲多久，中位数 < 25 毫秒”：达到，且不再随空闲时间变长（以前 2 秒后要多等一个 50 毫秒的轮询）。
+  - 静止时：每秒约 4.4 个心跳 Fence，约 0.6 kbit/s（目标 < 10 kbit/s），0 帧。
+  - 持续动画时实际帧率：自动 / 60 / 120 / 144 都是 60.0（Xvfb 没有刷新率，按 60 封顶，符合设计）；假装显示器是 144 Hz（`refresh_hz = 144`）时，60 → 60.0，120 → 118.2，144 → 126.7（单核上 1080p 的 XGetImage + x264 每帧约 7 毫秒，加上测试里的重绘程序，跟不上 144）；自动仍是 60（4 秒内链路还没“干净”到上限，`FAST_AFTER`）。
+  - Windows（roc-desktop）没有做回环测：显示器在休眠（主人约 4 小时无操作），不能唤醒，也不能往主人的桌面注入指针。按各部分的实测推算 GDI 路径：输入后 4 毫秒复查 + GDI 一张 28-33 毫秒 + NVENC 约 7-9 毫秒 ≈ 40-50 毫秒，在“< 45 毫秒”目标边上；DXGI 路径要等显示器亮着时实测。
+- 尚未做：在 roc-desktop 上用回环查看端测“空闲后输入 → 第一帧”的延迟（要主人在场：显示器亮着，指针移动看得见）。
 
 ### 22.3 Windows：DXGI 桌面复制采集（Track D）
 

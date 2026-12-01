@@ -2781,7 +2781,8 @@ export function mountChat(container, api, opts = {}) {
       }
       const body = el("div", { class: "stack" },
         el("p", {}, result.message || `当前 Codex 不支持 ${model}`),
-        result.binary?.path ? el("p", { class: "faint xs mono", title: result.binary.path }, `正在使用：${shortPath(result.binary.path)}${result.cli_version ? `（${result.cli_version}）` : ""}`) : null,
+        result.binary?.path ? el("p", { class: "faint xs", title: result.binary.path }, "正在使用 ",
+          el("code", { style: { wordBreak: "break-all" } }, shortPath(result.binary.path)), result.cli_version ? `（${result.cli_version}）` : "") : null,
         result.upgrade ? el("p", { class: "faint xs" }, `升级会以执行账户运行 `, el("code", {}, result.upgrade.command), "，输出会显示在这里。") : null);
       const dialog = modal({ title: `当前 Codex 不支持 ${model}`, size: "sm", body, actions });
       dialog.closed.then(() => resolve(answer));

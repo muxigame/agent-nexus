@@ -33,13 +33,21 @@ const FILES = {
   "/srv": ["ci", "artifacts", "www"], "/srv/ci": ["pipelines", "cache"], "/home/user": ["src", ".cache"],
 };
 
+const CODEX_MODELS = [
+  { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", desc: "最新", efforts: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }, { id: "max", desc: "最慢" }], default_effort: "medium" },
+  { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", desc: "默认", default: true, efforts: ["low", "medium", "high", "xhigh"].map((id) => ({ id })), default_effort: "medium" },
+  { id: "gpt-6-luna", label: "GPT-6 Luna", desc: "快", efforts: [{ id: "low" }, { id: "medium" }] },
+  { id: "gpt-reserve", label: "GPT Reserve", hidden: true },
+];
+
 function agentsFor(device) {
   return [
     // §16.7: models {flag, protocol, hints}: a model chip when the CLI takes one by flag or over ACP
     { kind: "claude", label: "Claude Code", installed: true, path: `${HOME}/.local/bin/claude`, version: "2.1.3 (Claude Code)", login: "ok", gateway_mcp: true, supports: { resume: true, relocate: true, approvals: true, stream: true },
-      models: { flag: true, protocol: false, hints: [{ id: "sonnet", label: "Sonnet", desc: "日常编码" }, { id: "opus", label: "Opus", desc: "更强，更慢" }, { id: "haiku", label: "Haiku", desc: "最快" }, { id: "opusplan", label: "Opus Plan", desc: "规划用 Opus，执行用 Sonnet" }] } },
-    { kind: "codex", label: "Codex", installed: true, path: device === "dev-win" ? "C:\\Users\\you\\AppData\\Roaming\\npm\\codex.cmd" : "/opt/homebrew/bin/codex", version: "codex-cli 0.172.0", login: "ok", gateway_mcp: false, supports: { resume: true, relocate: true, approvals: false, stream: true },
-      models: { flag: true, protocol: false, hints: [] } },
+      models: { flag: true, protocol: false, hints: [{ id: "sonnet", label: "Sonnet", desc: "日常编码" }, { id: "opus", label: "Opus", desc: "更强，更慢" }, { id: "haiku", label: "Haiku", desc: "最快" }, { id: "opusplan", label: "Opus Plan", desc: "规划用 Opus，执行用 Sonnet" }], effort: true } },
+    { kind: "codex", label: "Codex", installed: true, path: device === "dev-win" ? "C:\\Users\\you\\AppData\\Roaming\\npm\\codex.cmd" : "/Applications/Codex.app/Contents/Resources/codex", version: "codex-cli 0.172.0", login: "ok", gateway_mcp: false, supports: { resume: true, relocate: true, approvals: false, stream: true },
+      models: { flag: true, protocol: false, hints: [], effort: true },
+      binary: { chosen: "newest", source: "app", candidates: [{ path: "/usr/local/bin/codex", source: "npm", version: "0.164.0" }, { path: "/Applications/Codex.app/Contents/Resources/codex", source: "app", version: "0.172.0" }] } },
     { kind: "dsh", label: "DeepSeek Harness", installed: false, path: null, version: null, login: "unknown", install: null, supports: { resume: true, approvals: true, stream: true },
       models: { flag: false, protocol: true, hints: [] } },
     { kind: "gemini", label: "Gemini CLI", installed: true, path: "/opt/homebrew/bin/gemini", version: "0.9.1", login: params.get("gemini") === "ok" ? "ok" : "missing", supports: { resume: true, approvals: true, stream: true },
@@ -374,7 +382,7 @@ export function createFakeApi({ activeRun = true } = {}) {
     agent_session_read: ({ id }) => { if (!HISTORY[id]) return { events: [{ type: "user", text: SESSIONS.find((s) => s.id === id)?.title || "" }, { type: "message", role: "assistant", text: "（演示数据：这个会话只有标题。）" }, { type: "status", state: "done" }] }; return { events: HISTORY[id], address: "claude-agent-nexus@林的 MacBook Pro" }; },
     agent_session_meta: (p) => { const { kind, id, delete_file, ...rest } = p; if (delete_file) { const i = SESSIONS.findIndex((s) => s.id === id); if (i >= 0) SESSIONS.splice(i, 1); } else meta.set(id, { ...(meta.get(id) || {}), ...rest }); return { ok: true }; },
     agent_run_list: () => ({ runs: [...runs.values()].filter((r) => r.state !== "closed").map(({ rid, kind, session_id, workdir, state, started_at, address }) => ({ rid, kind, session_id, workdir, state, started_at, address })) }),
-    agent_run_open: ({ kind, workdir, resume_id, prompt, model, attachments, stage }) => {
+    agent_run_open: ({ kind, workdir, resume_id, prompt, model, effort, attachments, stage }) => {
       const bad = attachOk(attachments);
       if (bad) return bad;
       const session = resume_id ? SESSIONS.find((x) => x.id === resume_id) : null;
@@ -388,26 +396,36 @@ export function createFakeApi({ activeRun = true } = {}) {
       const run = newRun(kind, resume_id || `n-${Date.now()}`, workdir, [], "starting");
       if (stage) { runs.delete(run.rid); run.rid = stage; runs.set(stage, run); }   // the stage folder is the run's
       run.model = model || "";
+      run.effort = effort || "";
       push(run, { type: "status", state: "starting" });
       if (model) push(run, { type: "model", model });
       push(run, userEvent(prompt, attachments));
       script(run, demoReply(prompt, run.model, attachments));
-      return { rid: run.rid, session_id: run.session_id, address: run.address, model: model || null, ...(moved ? { moved_from: moved } : {}) };
+      return { rid: run.rid, session_id: run.session_id, address: run.address, model: model || null, effort: effort || null, ...(moved ? { moved_from: moved } : {}) };
     },
-    agent_run_send: ({ rid, prompt, model, attachments }) => {
+    agent_run_send: ({ rid, prompt, model, effort, attachments }) => {
       const run = runs.get(rid);
       if (!run) return { error: "对话已结束", code: "not_found" };
       const bad = attachOk(attachments);
       if (bad) return bad;
       if (model !== undefined && model !== run.model) { run.model = model; push(run, { type: "model", model: model || null }); }
+      if (effort !== undefined && effort !== run.effort) { run.effort = effort; push(run, { type: "effort", effort: effort || null }); }
       push(run, userEvent(prompt, attachments));
       script(run, demoReply(prompt, run.model, attachments));
       return { ok: true, model: run.model || null };
     },
-    // §16.7: what the model menu offers (Codex asks its app-server: model/list)
+    // §16.7: what the model menu offers (Codex asks its app-server: model/list, efforts per model; Claude: --effort)
     agent_models: ({ kind }) => kind === "codex"
-      ? { kind, models: [{ id: "gpt-6.1-sol", label: "GPT-6.1 Sol", desc: "最新", default: true }, { id: "gpt-6-astra", label: "GPT-6 Astra" }, { id: "gpt-5.6-terra", label: "GPT-5.6 Terra" }], default: "gpt-6.1-sol", source: "cli" }
-      : { kind, models: agentsFor().find((a) => a.kind === kind)?.models?.hints || [], default: kind === "claude" ? "sonnet" : "", source: "hints" },
+      ? { kind, models: CODEX_MODELS, default: "", default_effort: "", source: "saved", stale: false, cli_version: "0.172.0", effort: true, efforts: [],
+          binary: { path: "/Applications/Codex.app/Contents/Resources/codex", version: "0.172.0", source: "app", chosen: "newest" } }
+      : { kind, models: agentsFor().find((a) => a.kind === kind)?.models?.hints || [], default: kind === "claude" ? "sonnet" : "", source: "hints",
+          effort: kind === "claude", efforts: kind === "claude" ? ["low", "medium", "high", "xhigh", "max"].map((id) => ({ id })) : [] },
+    // §16.7: a model the Codex in use does not list (the mockup's: anything with "6.3" in it)
+    agent_model_check: ({ kind, model }) => kind !== "codex" || !/6\.3/.test(model) ? { ok: true, known: kind === "codex" ? true : null, model }
+      : { ok: false, known: false, model, cli_version: "0.172.0", binary: { path: "/Applications/Codex.app/Contents/Resources/codex" },
+          message: `当前 Codex 0.172.0 不支持 ${model}：这个账户用这个版本的 Codex 能用的模型里没有它（新模型往往只对较新版本的 Codex 开放）。npm 上的 Codex CLI 最新是 0.173.0（这台设备用 npm 装的是 0.164.0），可以点「升级 Codex CLI」，升级后再试。`,
+          upgrade: { method: "npm", current: "0.164.0", latest: "0.173.0", command: "npm install -g @openai/codex@latest" } },
+    agent_binary_use: ({ kind, path }) => ({ ok: true, kind, path: path || null }),
     agent_run_read: async ({ rid, cursor = 0, wait: w = 20 }) => {
       const run = runs.get(rid);
       if (!run) return { error: "对话已结束", code: "not_found" };
