@@ -742,7 +742,7 @@ async def _messages(reader, writer, seconds, log=None):
     while _time.monotonic() < end:
         try:
             kind = (await asyncio.wait_for(reader.readexactly(1), max(0.01, end - _time.monotonic())))[0]
-        except asyncio.TimeoutError:
+        except TimeoutError:
             break
         if kind == 0:
             sizes = []
@@ -849,6 +849,7 @@ def test_the_idle_poll_and_the_rechecks_after_input(monkeypatch):
 
 def test_a_poke_cuts_the_idle_wait_short(monkeypatch):
     import time as _time
+
     from agent_nexus import vnc
     monkeypatch.setattr(vnc, "IDLE_POLL_STILL", 5.0)
 

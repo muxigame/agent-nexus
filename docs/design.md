@@ -1961,7 +1961,7 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **输入后端** `make_input()`：Windows `SendInput`、macOS 有 `vnc_mac.MacInput` 时用它、其余 XTEST；都没有就只读（和以前一样）。
 - **拒绝码**：`vnc.available()` 返回 `(ok, why, code)`，`code` 是短 ASCII 名（`missing_dependency`、`no_display`、`no_desktop`；macOS 由 `vnc_mac.available()` 给，如 `mac_screen_permission`）。`DesktopService.serve` 的 ERROR 帧带 `{"error": "...", "code": "..."}`；会话助手（`session_helper.SessionRegistry`）的拒绝也带码：`no_desktop_user`、`no_session_helper`、`session_helper_timeout`。`vnc.GRANTABLE`（`mac_screen_permission`、`mac_accessibility_permission`）是主人在那台机器上就能修好的原因：web.py 照样提供桌面服务，让查看端拿到码和指引，而不是根本没有“远程桌面”。
 - **关闭原因**：`remote.desktop_close_reason(error, code)` 把拒绝变成 WebSocket 关闭码 4404 的 reason：`code:<x> <中文说明>`，ASCII 码在前，整体按 UTF-8 截到 123 字节以内（RFC 6455；一个汉字 3 字节，以前按字符截 120 个会超长），在字符边界截断。查看端按 `code:` 自己显示中文指引（Track B）。
-- **协议常量**（私有负数伪编码，旧主机只做成员判断，收到也无害）：`ANX_FPS_BASE = -0x414E5000`，查看端发 `ANX_FPS_BASE - fps`（1..`ANX_FPS_MAX`=240；0 或不发为“自动”）；`ANX_KEEPALIVE = ANX_FPS_BASE + 1` 表示要静止时的心跳。这一版只解析到会话的 `fps`、`keepalive` 字段，行为在后续（Track C）实现。
+- **协议常量**（私有负数伪编码，旧主机只做成员判断，收到也无害）：`ANX_FPS_BASE = -0x414E5000`，查看端发 `ANX_FPS_BASE - fps`（1..`ANX_FPS_MAX`=240；0 或不发为“自动”）；`ANX_KEEPALIVE = ANX_FPS_BASE + 1` 表示要静止时的心跳。会话解析成 `fps`、`keepalive` 字段，行为见 22.2（主机循环）。
 - **特性**：能处理这些的主机宣告 `desktop/3`（web.py、`features.AGENT_OPTIONAL_FEATURES`）；设备列表多一个 `desktop_fps`（对端有 `desktop/3`），查看端据此决定是否提供 60 以上的帧率。
 - 测试：`tests/test_desktop_video.py`——再导出、`open_screen` 的选择与退回、macOS 输入分派、`available` 的码与 macOS 委托、ERROR 帧带码且关闭原因不超过 123 字节、帧率/心跳伪编码的解析、后端 `changed` 取代字节比较、刷新率（假的 user32/gdi32）、`desktop/3` → `desktop_fps`。
 
@@ -1991,3 +1991,22 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **包**：`desktop/src-tauri/Info.plist`（Tauri 自动并入 App 的 Info.plist）提供 `NSScreenCaptureUsageDescription`、`NSAppleEventsUsageDescription`（macOS 弹窗里显示的理由）。`scripts/build_desktop.py`：没有 Developer ID（`APPLE_SIGNING_IDENTITY`）时给 Tauri 加 `bundle.macOS.signingIdentity = "-"`，由 Tauri 在打 dmg 和更新包**之前**对整个 .app 做 ad-hoc 签名（标识就是 bundle identifier `io.github.muxigame.agentnexus`，并封住 Info.plist）；事后再对 .app 签名到不了已经打好的 dmg 和更新包，所以不用计划里那条事后 `codesign --deep` 命令。构建结束用 `codesign --verify --deep --strict` 和 `codesign --display` 检查签名有效且标识正确（`check_mac_signature`）。核心用的 CPython 不在 .app 里（它在可执行文件内嵌的运行时压缩包里，首次启动才解开），由 App 作为负责进程承担 TCC 身份。ad-hoc 签名和这次构建的代码绑定：每次更新授权都可能失效，直到有 Developer ID（发布任务，代码之外）；查看端的指引里写了“用 − 删掉再 + 加回，然后重启 App”。
 - 测试：`tests/test_desktop_mac.py`（权限闸门与码、拒绝帧/关闭原因/会话不开始/只请求一次、兜底的纯色判断、每版本一次的状态文件、经 App 的动词、像素/点/缩放/去填充/退回 mss、Retina 会话端到端（帧缓冲是像素尺寸，点击落在点坐标）、鼠标拖动/双击/滚轮、键盘修饰键/美式键位/Unicode、无辅助功能时只读、设备块→设备列表、本机接口）；`tests/test_build_pipeline.py`（ad-hoc 签名覆盖、签名检查、Info.plist）；Rust `macos.rs`（操作解析与 vnc_mac.py 一致、只请求缺的、窗格、非 macOS 不支持、Info.plist）、`verbs.rs`（`--mac-permissions`）、`window_shell.rs`（桥接里的 `permissions`）。
 - 尚未做：ScreenCaptureKit（`SCStream`，帧状态给出 `changed`、`wait_change`）与 VideoToolbox（Track E）；Developer ID 签名与公证；在 roc-macmini 上实测（授权前看到指引而非黑屏、授权后方差与输入、更新后授权是否保留）。
+
+### 22.2 主机循环：输入唤醒、保温心跳、帧率与采集流水线（Track C）
+
+`vnc.Session` / `vnc.Flow`。目标：画面静止很久之后，第一下鼠标键盘也立刻有反应；静止时查看端看到“静止”而不是断线；帧率可以由查看端选。
+
+- **输入唤醒采集**：KeyEvent / PointerEvent 注入以后（`_touched`）记下时间，置 `poke` 事件，并把快速轮询延长到 `HOT_SECONDS`（2 秒）之后。静止时两次截屏之间的等待（`_idle_wait`）不再是 `asyncio.sleep`，而是等 `poke`，最多等一个轮询间隔：输入一来就醒，在输入之后 `INPUT_RECHECKS` = 4 / 12 / 25 毫秒各看一次（第一次给应用重绘的时间，后两次接住慢一点的重绘），即使还没看到变化。以前静止 2 秒后每 50 毫秒才看一次（Windows 上约 62 毫秒），输入不会叫醒它，第一下要等一整个轮询再加一次截屏。
+- **静止轮询** `IDLE_POLL_STILL` 从 50 降到 33 毫秒。后端有 `wait_change(timeout)`（DXGI、ScreenCaptureKit）时完全不轮询：采集线程上等变化（`wait_change` 返回 False 表示超时、没变，这次就不截屏），每 `IDLE_POLL_STILL` 回到事件循环一趟，处理心跳、关键帧请求和指针形状。
+- **Windows 1 毫秒计时器**：会话期间 `timeBeginPeriod(1)`（`_timer_resolution`，ctypes winmm），结束时在 `finally` 里 `timeEndPeriod(1)`；不然每个 asyncio 等待至少 15.6 毫秒。代价是有人在看时整机的计时器频率和功耗高一点。
+- **采集流水线**（取代 `_prefetch`）：截屏都在会话的采集线程上（mss 的句柄按线程），一次采集（`_capture_job`）在线程里用 `time.sleep` 睡到它的时刻、截屏、再判断“有没有变”——后端给了 `changed` 就用它，否则和上一张**编码过的**画面比一次字节（大画面的 memcmp 不再在事件循环上，也只比一次）。画面在动时，下一张在本帧编码、发送的同时就排进采集线程（时刻 = 本次采集 + 帧间隔 − 采集耗时），一次只排一张，结果就是最新的画面；拿到时已经太旧（> max(50 ms, 2 个帧间隔)）就重截，旧那张的“有变化”带过去不丢。编码在会话自己的编码线程上（按顺序，同一个编码器不会同时被两个线程用；会话结束时编码器也在这个线程上关闭）。指针形状的查询先于下一次采集排进采集线程，和编码同时进行，不挡在帧前面；编码器这一帧没出数据时指针形状单独发，不再丢。
+- **补充帧只给会压帧的编码器**：变化之后的重复帧（`SETTLE_FRAMES`，最多 4 帧）只在 `encoder.holds` 为真时发（Track E 的探测给出；没有这个属性按“会压帧”算，和以前一样）；有 `SETTLE_OUTPUTS` = 2 帧补充帧出了数据就停（压一两帧的编码器这时已经把变化吐出来了）。不压帧的编码器（NVENC、x264 等）变化之后一帧都不多发。
+- **保温**（查看端在 SetEncodings 里带了 `ANX_KEEPALIVE`，且回应 Fence）：画面静止时每 `KEEPALIVE_INTERVAL` = 200 毫秒发一个单独的 ServerFence（约 20 字节，未回应的不超过 4 个），回应是新的往返时间样本（不算投递速率样本：没带字节），让网络统计、Wi-Fi、NAT 和隧道保持热身，查看端也知道主机还在（显示“静止”）。可选的解码器保温：`REPEAT_HZ`（默认 0，关）> 0 时，静止 `REPEAT_AFTER` 秒后按这个频率重编上一张画面，一旦某次重复帧 ≥ `REPEAT_MAX_BYTES`（2 KB，x264 还在细化）就停到下次变化；默认关，因为它会让查看端的帧率不为 0。
+- **Flow 不用旧数据**：`rtt_min`、`rtt_recent`、`rate` 取值前先按时间丢掉窗口外的样本（以前只在收到回应时才清，静止很久以后还在用几分钟前的数字）；`_control` 只在最新的往返样本不超过 `FRESH_SAMPLE` = 1 秒时才把码率 ×1.5。
+- **帧率**（`ANX_FPS_BASE - fps`）：
+  - 选了帧率：帧间隔 = 1 / min(fps, 显示器刷新率 `screen.refresh_hz`)；码率上限 = `H264_BITRATE[画质] × min(2, fps/60)`（每帧的比特数大致不变）；编码器的 `context.framerate` 也是这个值。
+  - 自动：和以前一样按码率 60/30/15；显示器 ≥ 90 Hz 且链路干净（有 Fence、最新样本新鲜、目标码率已到上限、没被窗口挡住）时到显示器的刷新率。都不超过刷新率。
+  - 编码器：`H264Encoder(width, height, bitrate, fps=...)`——构造函数接受 `fps`（或 `**kwargs`）时才传，旧的和测试的假编码器照旧三个参数。编码器有 `fps` 属性且和会话要的不同时：有 `set_fps(fps) -> bool` 就用，否则重开（带关键帧）。
+  - 新的帧率和码率上限在下一次采集前生效（不会在编码中途改编码器）；日志记一行所选帧率和显示器刷新率（超过刷新率时说明按刷新率封顶）。
+- 测试（`tests/test_desktop_video.py`）：静止 1.5 秒后（静止轮询改成 1 秒）的鼠标事件在 150 毫秒内出帧，包括 10 毫秒后才重绘的情况；轮询间隔与输入后的复查时刻（假时钟）；`poke` 立即结束等待；心跳只在提供了 `ANX_KEEPALIVE` 时发、频率对；保温重复帧变贵后停止；帧率改变帧间隔、码率上限、编码器的帧率，并按刷新率封顶；不压帧的编码器没有补充帧、会压帧的最多到第 2 次输出；每次采集最多比一次字节且在采集线程上；有 `wait_change` 的后端静止时不截屏、变化后立即出帧；旧的往返样本不提高码率、过期样本被清掉；心跳的回应不算速率样本；Windows 计时器（假 winmm）。原有的节奏、画质、压帧编码器测试不变。
+- 尚未做：主机把采集上限（刷新率、GDI 的实际帧率）报给查看端（“主机上限 N fps”需要一个字段或伪矩形）；在 roc-desktop 上用回环查看端测“空闲后输入 → 第一帧”的延迟。

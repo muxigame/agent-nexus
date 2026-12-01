@@ -161,7 +161,9 @@ class Screen:
       grab (DXGI's accumulated frames, ScreenCaptureKit's frame status), None when it does not -- the
       session compares the bytes itself. (A two-item result counts as ``changed=None``.)
     - ``wait_change(timeout) -> bool`` (optional): block, on the capture thread, until the screen
-      changes or ``timeout`` seconds pass; a backend without it is polled.
+      changes or ``timeout`` seconds pass; False: nothing changed (the session then skips the grab),
+      True/None: grab. A backend without it is polled (every IDLE_POLL_STILL on a still screen, and right
+      after input).
     - ``refresh_hz``: the monitor's refresh rate, the most frames per second worth capturing.
     - ``point_scale``: capture pixels per input coordinate unit (2.0 on a Retina Mac, whose input
       goes in in points; 1.0 elsewhere). The input backend divides by it.
@@ -763,6 +765,7 @@ class Session:
         self.repeat_at = 0.0
         self.repeat_ok = True
         self.last_size = (0, 0)
+        self.rerate = False
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -874,7 +877,7 @@ class Session:
                     self.fps = fps
                     self._announce_fps()
                     self.target = min(max(self.target, START_BITRATE), self._cap())
-                    self._apply_rate()
+                    self.rerate = True  # applied before the next capture, never during an encode
                 levels = [v for v in values if QUALITY_BASE <= v <= QUALITY_BASE + 9]
                 if levels and levels[0] - QUALITY_BASE != self.quality:
                     self.quality = levels[0] - QUALITY_BASE
@@ -987,6 +990,9 @@ class Session:
         await self.pending.wait()
         await self.flow.wait()
         self._control()
+        if self.rerate:
+            self.rerate = False
+            self._apply_rate()
         # The interval counts from the last capture: a capture (~25 ms with GDI) and the encode are part
         # of it, not added to it.
         wait = self._interval() - (time.monotonic() - self.last_capture)
@@ -1177,7 +1183,7 @@ class Session:
             self.poke.clear()
             try:
                 await asyncio.wait_for(self.poke.wait(), due - now)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return 0.0
             # an input event: the next look is due a repaint after it (_recheck)
 
