@@ -229,3 +229,24 @@ test("the console page routes to the terminal and loads xterm from /console/ onl
   assert.match(local, /"\/terminal\/:device"/);
   assert.match(local, /CLIENT_TERMINAL_API/);
 });
+
+test("中转设置 saves the mode, the allow list and the limits; both device pages offer it", () => {
+  // relay.js imports /ui/ paths node cannot load: take the pure parts out of it
+  const source = fs.readFileSync(path.join(STATIC, "ui/relay.js"), "utf8");
+  const modes = source.match(/const MODES = [^\n]+\n/)[0];
+  const pick = (name) => source.match(new RegExp(`export function ${name}\\(.*\\) \\{\\n[\\s\\S]*?\\n\\}\\n`))[0].replace("export ", "");
+  const { relayChanges, relayStatus } = new Function(`${modes}${pick("relayChanges")}${pick("relayStatus")}; return { relayChanges, relayStatus };`)();
+  assert.deepEqual(relayChanges({ mode: "on", restrict: true, allow: new Set(["b", "a"]), maxStreams: " 8 ", maxMembers: "" }),
+    { mode: "on", allow: ["a", "b"], max_streams: 8, max_members: null });
+  assert.deepEqual(relayChanges({ mode: "bogus", restrict: false, allow: new Set(["a"]), maxStreams: "0", maxMembers: "-3" }),
+    { mode: "auto", allow: null, max_streams: null, max_members: null });
+  assert.equal(relayStatus({ relay_on: false }), "现在没有中转");
+  assert.equal(relayStatus({ relay_on: true, relay_load: { streams: 2, members: ["a", "b"] } }, (id) => id.toUpperCase()),
+    "正在中转：常驻为 A、B 中转，2 条流");
+  // no reasons for a device the automatic pick left out: the dialog says what it does, nothing more
+  assert.ok(!/不符合|不满足/.test(source));
+  const gateway = fs.readFileSync(path.join(STATIC, "console/pages.js"), "utf8");
+  const local = fs.readFileSync(path.join(STATIC, "local/devices.js"), "utf8");
+  assert.match(gateway, /body: \{ relay \}/);
+  assert.match(local, /\/relay`, \{ method: "PUT", body: \{ relay \} \}/);
+});

@@ -126,6 +126,29 @@ def child_env(exe: str, base: dict | None = None, *, platform: str | None = None
     return env
 
 
+#: what the tunnel agent logs after probing its NAT (PunchService.Publish, NatProfile.Describe)
+NAT_LOG_PREFIX = "本机 NAT 类型："
+NAT_LOG_TAIL = 256 * 1024
+
+
+def nat_label(log_file: Path | None) -> str | None:
+    """This device's NAT type as the tunnel agent last logged it (``NAT3 端口限制锥形``), or None."""
+    if log_file is None:
+        return None
+    try:
+        with open(log_file, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - NAT_LOG_TAIL))
+            text = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    at = text.rfind(NAT_LOG_PREFIX)
+    if at < 0:
+        return None
+    label = text[at + len(NAT_LOG_PREFIX):].split("\n", 1)[0].strip()
+    return label[:80] or None
+
+
 class AgentSidecar:
     """Keeps ``muxi-p2p-agent`` running for this device while the gateway link is up."""
 

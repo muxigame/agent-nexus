@@ -4,6 +4,7 @@ import { el, mount, icon, iconHTML, fetchJSON, toast, modal, confirmDialog, empt
 import { osMark } from "/ui/os-icons.js";
 import { openFiles } from "/local/files.js";
 import { topology, topologySignature, localEdges, loadWorld, linkText } from "/ui/topology.js";
+import { relayDialog, relayEditable, relayTag } from "/ui/relay.js";
 
 const warmedAt = new Map();
 /** The pointer is on a 终端 / 远程桌面 button: the client fetches the ticket and starts the
@@ -167,9 +168,12 @@ export async function devicesPage(ctx) {
         el("div", { class: "banner-body" }, el("div", { class: "banner-title" }, "网关版本较旧"),
           el("div", { class: "muted" }, "网关升级到 0.4.0 以上后，才能从客户端打开其他设备的终端。"))) : null,
       me ? el("section", { class: "card" }, el("div", { class: "card-body row", style: { gap: "12px" } }, avatar(me),
-        el("div", { class: "stack grow", style: { gap: 0 } }, el("span", { class: "title" }, me.display_name, el("span", { class: "tag", style: { marginLeft: "8px" } }, "本机")),
+        el("div", { class: "stack grow", style: { gap: 0 } }, el("span", { class: "title" }, me.display_name, el("span", { class: "tag", style: { marginLeft: "8px" } }, "本机"),
+          relayTag(me) ? el("span", { style: { marginLeft: "6px" } }, relayTag(me)) : null),
           el("span", { class: "sub mono" }, me.device_id)),
-        presencePill(me, conns.gateway?.rtt_ms), pill(locked ? "revoked" : "online", locked ? "已锁定" : "未锁定"))) : null,
+        presencePill(me, conns.gateway?.rtt_ms), pill(locked ? "revoked" : "online", locked ? "已锁定" : "未锁定"),
+        relayEditable(me) ? el("button", { class: "btn btn-ghost btn-sm btn-icon", type: "button", "aria-label": "中转设置", title: locked ? "这台设备已锁定" : "中转设置",
+          disabled: locked || null, html: iconHTML("network", { size: 16 }), onclick: () => editRelay(me) }) : null)) : null,
       others.length ? el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center" } },
         el("span", { class: "muted" }, meshSummary(conns)), switcher()) : null,
       scope === "global" && network?.error && view !== "list" ? el("div", { class: "banner info" }, icon("info", { size: 18 }),
@@ -238,7 +242,8 @@ export async function devicesPage(ctx) {
     return el("div", { class: "list-item", dataset: { device: device.device_id } },
       avatar(device),
       el("div", { class: "stack grow", style: { gap: 0, minWidth: 0 } },
-        el("span", { class: "title truncate" }, device.display_name, device.locked ? el("span", { class: "tag", style: { marginLeft: "8px" } }, icon("lock", { size: 11 }), "已锁定") : null),
+        el("span", { class: "title truncate" }, device.display_name, device.locked ? el("span", { class: "tag", style: { marginLeft: "8px" } }, icon("lock", { size: 11 }), "已锁定") : null,
+          relayTag(device) ? el("span", { style: { marginLeft: "6px" } }, relayTag(device)) : null),
         el("span", { class: "sub truncate" }, el("span", { class: "mono" }, device.device_id), device.os ? ` · ${device.os}` : "",
           !device.online && device.last_connected_at ? ` · ${relTime(device.last_seen_at)}在线` : "")),
       el("div", { class: "meta row", style: { gap: "6px" } },
@@ -261,9 +266,16 @@ export async function devicesPage(ctx) {
               onClick: () => { location.hash = `#/terminal/${encodeURIComponent(device.device_id)}?run=codex`; } },
             { label: "在本机终端打开", icon: "external-link", disabled: !canTerminal, onClick: () => external(device) },
             { label: "预先建立连接", icon: "plug", disabled: !canTerminal, onClick: () => connect(device) },
+            ...(relayEditable(device) ? [{ label: "中转设置", icon: "network", disabled: locked, onClick: () => editRelay(device) }] : []),
             { label: device.revoked ? "已吊销" : "吊销", icon: "circle-x", danger: true, disabled: locked || device.revoked, onClick: () => revoke(device) },
             { label: "删除", icon: "trash", danger: true, disabled: locked || device.online, onClick: () => remove(device) },
           ]) })));
+  }
+
+  function editRelay(device) {
+    relayDialog(device, last?.devices || [], {
+      save: (relay) => fetchJSON(`/api/devices/${encodeURIComponent(device.device_id)}/relay`, { method: "PUT", body: { relay } }),
+      onSaved: load });
   }
 
   async function external(device) {

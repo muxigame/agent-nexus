@@ -83,6 +83,17 @@ class MeshManager:
                 await self.task
         self._pin(set())
 
+    def set_role(self, is_relay: bool) -> None:
+        """The gateway made this device a relay, or a member again: start over in the new role."""
+        if bool(is_relay) == self.is_relay:
+            return
+        log.info("mesh: this device is now a %s", "relay" if is_relay else "member")
+        self.is_relay = bool(is_relay)
+        self.home = []
+        self.warmed.clear()
+        self._pin(set())
+        self.wake()
+
     def wake(self) -> None:
         """The network changed (or a link broke): retry everything now."""
         self.backoff.clear()

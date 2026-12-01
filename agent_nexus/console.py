@@ -369,10 +369,13 @@ class Console:
                 return self._json({"error": text, "code": code}, 404 if code == "unknown_device" else 409)
             return self._json({"deleted": agent_id})
         body = await self._body(request)
-        if body is None or ("alias" not in body and "location" not in body):
-            return self._json({"error": "body must be an object with an alias (string or null) or a location"}, 400)
+        if body is None or not any(key in body for key in ("alias", "location", "relay")):
+            return self._json({"error": "body must be an object with an alias (string or null), a location or relay"}, 400)
         try:
-            if "location" in body:  # the 拓扑 map: dragged to a place, or null for ip2region again
+            if "relay" in body:  # 中转设置: 自动 / 开启 / 关闭, who may use it, its limits
+                device = self.facade.devices.set_relay(request.path_params["device_id"], body["relay"])
+                self.facade.relay_push()
+            elif "location" in body:  # the 拓扑 map: dragged to a place, or null for ip2region again
                 device = self.facade.devices.set_location(request.path_params["device_id"], body["location"])
             else:
                 device = self.facade.devices.set_alias(request.path_params["device_id"], body["alias"])

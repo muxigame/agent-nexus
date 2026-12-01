@@ -8,6 +8,7 @@ import { osMark } from "/ui/os-icons.js";
 import { ubuntuServerJoinCommand } from "/console/install-commands.js";
 import { chatCard } from "/ui/chat-page.js";
 import { cloudAgentApi } from "/ui/agent-wire.js";
+import { relayDialog, relayEditable, relayTag } from "/ui/relay.js";
 
 // ---------------------------------------------------------------- shared bits
 
@@ -207,7 +208,7 @@ export async function devicesPage(ctx, route) {
           el("div", { class: "stack", style: { gap: 0 } }, el("span", { class: "title" }, device.display_name),
             el("span", { class: "sub" }, device.hostname ? ["主机名 ", el("span", { class: "mono" }, device.hostname)] : "未上报主机名",
               device.os ? ` · ${device.os}` : "")))),
-        el("td", { "data-label": "状态" }, pill(deviceState(device))),
+        el("td", { "data-label": "状态" }, el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap" } }, pill(deviceState(device)), relayTag(device))),
         el("td", { "data-label": "设备 ID" }, el("span", { class: "mono" }, device.device_id)),
         el("td", { "data-label": "版本" }, el("span", { class: "mono" }, device.version || "—")),
         el("td", { "data-label": "入网方式" }, el("span", { class: "tag" }, ENROLLED[device.enrolled_via] || device.enrolled_via || "—")),
@@ -221,6 +222,9 @@ export async function devicesPage(ctx, route) {
               { label: "复制设备 ID", icon: "copy", onClick: () => copy(device.device_id) },
               ...(device.online && device.terminal ? [{ label: "启动 Codex", icon: "zap",
                 onClick: () => { location.hash = `#/terminal/${encodeURIComponent(device.device_id)}?run=codex`; } }] : []),
+              ...(relayEditable(device) ? [{ label: "中转设置", icon: "network", onClick: () => relayDialog(device, devices, {
+                save: (relay) => fetchJSON(`/api/devices/${encodeURIComponent(device.device_id)}`, { method: "PUT", body: { relay } }),
+                onSaved: reload }) }] : []),
               { separator: true },
               { label: device.revoked ? "已吊销" : "吊销", icon: "circle-x", danger: true, onClick: () => revoke(device, reload) },
               ...(device.online ? [] : [{ label: "删除", icon: "trash", danger: true, onClick: () => removeDevice(device, reload) }]),

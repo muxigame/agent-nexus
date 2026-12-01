@@ -206,6 +206,8 @@ class RemoteHub:
         #: set on a relay device: keep a standing tunnel to a member that chose us (``warm``)
         self.relay_warm: Callable[[str], Awaitable[None]] | None = None
         self.relaying = 0
+        #: streams relayed at once (the gateway may set another limit: relay_role)
+        self.relay_max_streams = RELAY_MAX_STREAMS
         self.tickets: dict[str, tuple[float, str, str]] = {}  # ticket -> (expires, service, caller)
         self.server: asyncio.base_events.Server | None = None
         self.port = 0
@@ -307,7 +309,7 @@ class RemoteHub:
             writer.write(frame(READY, {"warm": target}))
             await writer.drain()
             return
-        if self.relaying >= RELAY_MAX_STREAMS:
+        if self.relaying >= self.relay_max_streams:
             writer.write(frame(ERROR, {"error": "relay: busy"}))
             await writer.drain()
             return

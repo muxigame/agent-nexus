@@ -76,6 +76,9 @@ class Peer:
     links: list = field(default_factory=list)
     links_at: float = 0.0
     gateway_rtt_ms: float | None = None
+    #: ``links_report``'s ``relay`` (relay/2): its own relay.mode, NAT type, memory, and as a relay
+    #: its current streams and members (relay_policy.py)
+    relay_facts: dict | None = None
     _closed: bool = field(default=False, init=False, repr=False)
     _socket_close_task: asyncio.Task | None = field(default=None, init=False, repr=False)
 

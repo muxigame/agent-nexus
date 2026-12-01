@@ -711,6 +711,26 @@ class Gateway:
             self._background.add(task)
             task.add_done_callback(self._background.discard)
 
+    def relay_push(self) -> None:
+        """Tell every relay/2 device whose relay role or limits changed (the owner's 中转 setting, or the
+        automatic pick moving), in the background. The next ``links_report`` reply would tell it too."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for peer, payload in self.devices.relays.changed():
+            task = loop.create_task(self._relay_tell(peer, payload))
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
+
+    async def _relay_tell(self, peer: Peer, payload: dict) -> None:
+        try:
+            await asyncio.wait_for(peer.call("relay_role", payload), 15)
+        except Exception as exc:  # noqa: BLE001 -- it learns it from its next links_report reply
+            log.info("relay_role to %s failed: %s", peer.agent_id, exc)
+            return
+        self.devices.relays.told[peer.agent_id] = payload
+
     def notify_device(self, peer: Peer, payload: dict) -> None:
         """One toast (or plain notify) on one device, in the background."""
         try:
@@ -1360,14 +1380,19 @@ class Gateway:
             return {"locked": peer.locked}
         if op == "links_report":
             # How this device reaches the others right now; the console's 拓扑 draws all of them.
-            return self.devices.links_report(peer, args)
+            # A relay/2 device also says what decides its relay role, and the reply gives it.
+            result = self.devices.links_report(peer, args)
+            self.relay_push()  # someone else's role may have moved with it (a relay went offline...)
+            return result
         if op == "device_admin":
             action = args.get("op")
             if action not in ("list", "topology") and getattr(peer, "locked", False):
                 raise RoutingError("locked: 这台设备已锁定，解锁后才能操作其他设备")
             if action == "list":
                 if self.enrollment is not None:
-                    return {"devices": self.devices.console_list(), "gateway": {"geo": self.devices.gateway_geo()}}
+                    # ``relay``: the relays that serve this device (relay_policy.py)
+                    return {"devices": self.devices.console_list(viewer=peer.agent_id),
+                            "gateway": {"geo": self.devices.gateway_geo()}}
                 return {"devices": self.devices.list(include_offline=bool(args.get("include_offline", True)))}
             if action == "topology":
                 return self.devices.topology()
@@ -1375,6 +1400,10 @@ class Gateway:
                 return {"device": self.devices.set_alias(args.get("device_id"), args.get("alias"))}
             if action == "set_location":
                 return {"device": self.devices.set_location(args.get("device_id"), args.get("location"))}
+            if action == "set_relay":
+                device = self.devices.set_relay(args.get("device_id"), args.get("relay"))
+                self.relay_push()
+                return {"device": device}
             if action == "delete":
                 return {"deleted": self.devices.delete(args.get("device_id"))}
             if action in ("revoke", "invite_create", "invite_list", "invite_revoke") and self.enrollment is not None:

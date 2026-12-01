@@ -69,6 +69,10 @@ FILES2 = "files/2"
 FXJOB = "fxjob/1"
 #: ``relay/1`` (device): forwards other devices' remote-hub streams (docs/relay-mesh.md).
 RELAY = "relay/1"
+#: ``relay/2`` (device): the gateway decides whether it relays (docs/relay-mesh.md): it reports its own
+#: ``relay.mode``, NAT type and memory in ``links_report`` and takes its role from the reply and from
+#: ``relay_role`` calls. ``relay/1`` is still announced when its own mode is on (older gateways).
+RELAY2 = "relay/2"
 #: ``links/1``: devices report how they reach each other (``hub_call links_report``) and the
 #: gateway console draws everyone's reports as one network (docs/relay-mesh.md).
 LINKS = "links/1"
@@ -76,7 +80,7 @@ LINKS = "links/1"
 #: manager unless ``agents.enabled`` is false.
 AGENTS = "agents/1"
 AGENT_OPTIONAL_FEATURES: tuple[str, ...] = (PLUGIN_REPO, TERM, TERM_PIPELINED, "remote-hub/1", "desktop/1", "desktop/2", FILES, RELAY, AGENTS,
-                                                FILES2, FXJOB)
+                                                FILES2, FXJOB, RELAY2)
 ASK = "ask/1"
 INBOX = "inbox/1"
 WAKE = "wake/1"

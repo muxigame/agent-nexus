@@ -751,6 +751,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     async def relay_warm(member: str) -> None:
         """A member chose this relay: a standing tunnel back to it, kept while it keeps asking."""
         import time as _time
+        most = relay_state["max_members"]
+        if member not in relay_members and most and len(relay_members) >= most:
+            raise ConnectionError(f"this relay already serves {most} devices")
         await tunnel_port(member)
         connector = p2p_state["connector"]
         relay_members[member] = _time.monotonic()
@@ -761,6 +764,62 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 relay_members.pop(member, None)
                 connector.unpin(member)
         asyncio.get_running_loop().call_later(RELAY_MEMBER_TTL_S, expire)
+
+    #: this device's relay role (relay_policy.py): its own relay.mode, what the gateway decided, the
+    #: limit on members it keeps tunnels to, and the NAT type the tunnel agent last logged
+    relay_state: dict[str, Any] = {"local": getattr(sup.cfg, "relay", "auto"), "on": False,
+                                   "max_members": None, "nat": None, "memory_mb": None}
+
+    def apply_relay_role(payload: Any) -> bool:
+        """Relay for the other devices, or stop: the gateway's decision (``relay_role``, the
+        ``links_report`` reply). This device's own ``relay.mode: off`` always wins."""
+        from .remote_hub import RELAY_MAX_STREAMS
+        payload = payload if isinstance(payload, dict) else {}
+        remote_hub = p2p_state.get("hub")
+        if remote_hub is None:
+            return False
+        on = bool(payload.get("relay")) and relay_state["local"] != "off"
+        streams, members = payload.get("max_streams"), payload.get("max_members")
+        remote_hub.relay_max_streams = streams if isinstance(streams, int) and streams > 0 else RELAY_MAX_STREAMS
+        relay_state["max_members"] = members if isinstance(members, int) and members > 0 else None
+        if on != relay_state["on"]:
+            relay_state["on"] = on
+            remote_hub.relay = (lambda target, via, caller: relay_connect(target, via, caller)) if on else None
+            remote_hub.relay_warm = (lambda member: relay_warm(member)) if on else None
+            if not on:  # the standing tunnels back to members go with the role (streams in flight finish)
+                connector = p2p_state.get("connector")
+                for member in list(relay_members):
+                    relay_members.pop(member, None)
+                    if connector is not None:
+                        connector.unpin(member)
+            mesh = p2p_state.get("mesh")
+            if mesh is not None:
+                mesh.set_role(on)
+            log.info("relay: %s", "forwarding other devices' streams" if on else "not relaying for other devices")
+        return on
+
+    async def relay_role_call(params: dict) -> dict:
+        """``relay_role`` from the gateway (relay/2): the owner changed something, or the pick moved."""
+        return {"relay": apply_relay_role(params)}
+
+    def relay_report() -> dict:
+        """What decides this device's relay role (``links_report``'s ``relay``): its own mode, NAT
+        type and memory; as a relay, its streams and members too."""
+        if relay_state["memory_mb"] is None:
+            try:
+                import psutil
+                relay_state["memory_mb"] = int(psutil.virtual_memory().total // (1024 * 1024))
+            except Exception:  # noqa: BLE001
+                relay_state["memory_mb"] = 0
+        sidecar = p2p_state.get("sidecar")
+        relay_state["nat"] = p2p_mod.nat_label(getattr(sidecar, "log_file", None)) or relay_state["nat"]
+        remote_hub = p2p_state.get("hub")
+        report = {"mode": relay_state["local"], "memory_mb": relay_state["memory_mb"],
+                  "streams": getattr(remote_hub, "relaying", 0) if relay_state["on"] else 0,
+                  "members": sorted(relay_members) if relay_state["on"] else []}
+        if relay_state["nat"]:
+            report["nat"] = relay_state["nat"]
+        return report
 
     async def mesh_warm(relay_id: str) -> None:
         """Member side: ask a home relay to keep a tunnel back to us."""
@@ -1224,6 +1283,18 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         return await device_admin({"op": "set_location", "device_id": request.path_params["device_id"],
                                    "location": body["location"]})
 
+    async def put_device_relay(request: Request) -> JSONResponse:
+        """中转设置 for a device ({"relay": {"mode", "allow", "max_streams", "max_members"}}), kept by the gateway."""
+        body = await json_body(request)
+        if not isinstance(body, dict) or not isinstance(body.get("relay"), dict):
+            return JSONResponse({"error": "body must be an object with a relay object"}, status_code=400)
+        try:
+            lock.require_unlocked()
+        except LockError as exc:
+            return lock_error(exc)
+        return await device_admin({"op": "set_relay", "device_id": request.path_params["device_id"],
+                                   "relay": body["relay"]})
+
     # -- the inbox page and asks (decision D11, design §8.12), served by the gateway --
     async def gateway_call(op: str, args: dict, feature: str) -> JSONResponse:
         from .federation import RoutingError
@@ -1623,18 +1694,19 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 desktop_service = vnc.DesktopService(joining.local_hostname())
         if desktop_service is None:
             log.info("remote desktop not offered here: %s", desktop_why or "turned off")
-        relay_on = getattr(sup.cfg, "relay", "auto") == "on"
-        remote_hub = RemoteHub(terminals, desktop=desktop_service, files=file_share,
-                               relay=(lambda target, via, caller: relay_connect(target, via, caller)) if relay_on else None)
-        if relay_on:
-            remote_hub.relay_warm = lambda member: relay_warm(member)
-            from .features import RELAY as RELAY_FEATURE
+        remote_hub = RemoteHub(terminals, desktop=desktop_service, files=file_share)
+        # relay/2: the gateway decides whether this device relays (relay_policy.py, docs/relay-mesh.md);
+        # relay/1 as well when its own relay.mode is on, for a gateway older than that
+        from .features import RELAY as RELAY_FEATURE, RELAY2 as RELAY2_FEATURE
+        hub.extra_features = (*hub.extra_features, RELAY2_FEATURE)
+        if relay_state["local"] == "on":
             hub.extra_features = (*hub.extra_features, RELAY_FEATURE)
-            log.info("relay: forwarding other devices' streams (relay.mode = on)")
         if desktop_service is not None:
             hub.extra_features = (*hub.extra_features, "desktop/1", "desktop/2")
         p2p_state["hub"] = remote_hub
+        apply_relay_role({"relay": relay_state["local"] == "on"})  # until the gateway says otherwise
         hub.handlers.update(remote_hub.handlers())
+        hub.handlers["relay_role"] = relay_role_call
         hub.extra_features = (*hub.extra_features, REMOTE_HUB_FEATURE)
         from .lifecycle import log_path as sidecar_log_path
         p2p_state["sidecar"] = p2p_mod.AgentSidecar(
@@ -1675,7 +1747,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         from .mesh import MeshManager
         p2p_state["mesh"] = MeshManager(
             me=lambda: joining.cloud_config(sup.cfg.root).get("agent_id") or "",
-            is_relay=getattr(sup.cfg, "relay", "auto") == "on",
+            is_relay=relay_state["on"],
             list_devices=mesh_devices, tunnel_port=tunnel_port, warm=mesh_warm,
             connector=p2p_state["connector"])
 
@@ -1705,9 +1777,14 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                     links = [{"peer": peer, "kind": link["state"], "via": link.get("via_id") or "",
                               "rtt_ms": link.get("rtt_ms"), "pinned": bool(link.get("pinned"))}
                              for peer, link in (await connection_snapshot()).items()]
+                    args: dict[str, Any] = {"links": links, "gateway_rtt_ms": gateway_rtt["ms"]}
+                    if p2p_state.get("hub") is not None:
+                        args["relay"] = await asyncio.to_thread(relay_report)  # reads the tunnel agent's log
                     started = _time.monotonic()
-                    await hub.call("links_report", {"links": links, "gateway_rtt_ms": gateway_rtt["ms"]}, timeout=10)
+                    reply = await hub.call("links_report", args, timeout=10)
                     gateway_rtt["ms"] = (_time.monotonic() - started) * 1000
+                    if isinstance(reply, dict) and isinstance(reply.get("relay_role"), dict):
+                        apply_relay_role(reply["relay_role"])
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1773,7 +1850,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         return JSONResponse({"me": joining.cloud_config(sup.cfg.root).get("agent_id"),
                              "gateway": {"origin": origin, "online": hub.available,
                                          "rtt_ms": round(rtt) if rtt is not None else None},
-                             "relay": getattr(sup.cfg, "relay", "auto") == "on",
+                             "relay": relay_state["on"],
                              "mesh": mesh.status() if mesh is not None else None,
                              "devices": devices})
 
@@ -2062,6 +2139,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/topology", network_topology),
         Route("/api/devices/{device_id}/alias", put_device_alias, methods=["PUT"]),
         Route("/api/devices/{device_id}/location", put_device_location, methods=["PUT"]),
+        Route("/api/devices/{device_id}/relay", put_device_relay, methods=["PUT"]),
         Route("/api/devices/{device_id}/revoke", revoke_device, methods=["POST"]),
         Route("/api/devices/{device_id}", delete_device, methods=["DELETE"]),
         Route("/api/invites", invites_api, methods=["GET", "POST"]),

@@ -13,6 +13,7 @@ from typing import Any
 
 from .federation import Hub, Peer, RoutingError
 from .osinfo import family
+from .relay_policy import RelayPolicy, clean_report
 from .store import GatewayStore, clean_hostname
 
 
@@ -30,6 +31,8 @@ class Devices:
     def __init__(self, hub: Hub, store: GatewayStore):
         self.hub = hub
         self.store = store
+        #: who relays for whom (relay_policy.py, docs/relay-mesh.md)
+        self.relays = RelayPolicy(hub, store)
 
     # -- names --------------------------------------------------------------
     def _known(self) -> dict[str, dict]:
@@ -184,7 +187,19 @@ class Devices:
         if active:
             raise RoutingError("not_revoked: 这台设备的凭据仍然有效；先吊销再删除")
         self.store.delete_device(agent_id)
+        self.relays.forget(agent_id)
         return agent_id
+
+    def set_relay(self, value: Any, changes: Any) -> dict:
+        """The owner's 中转 setting for a device (自动 / 开启 / 关闭, who may use it, its limits)."""
+        agent_id = self.resolve(value)
+        if agent_id not in self.hub.peers and (self.store is None or self.store.device(agent_id) is None):
+            raise RoutingError(f"unknown device {agent_id}; it must have connected at least once")
+        try:
+            self.relays.set(agent_id, changes)
+        except ValueError as exc:
+            raise RoutingError(str(exc)) from None
+        return self.console_describe(agent_id)
 
     # -- the console's device table (docs/ui-spec.md §3.2) ------------------------
     #: ``devices.enrolled_via`` as the console shows it.
@@ -226,9 +241,18 @@ class Devices:
         except Exception:
             return None
 
-    def console_describe(self, agent_id: str, row: dict | None = None) -> dict:
-        """:meth:`describe` plus what the owner's device table shows (version, enrolment, revocation)."""
+    def console_describe(self, agent_id: str, row: dict | None = None, *, roles: dict | None = None,
+                         settings: dict | None = None, viewer: str | None = None) -> dict:
+        """:meth:`describe` plus what the owner's device table shows (version, enrolment, revocation).
+
+        ``relay`` is whether it relays now -- for a ``viewer`` device, whether it relays *for it* (the
+        list a device routes by); ``relay_on`` and the other ``relay_*`` fields are the same for everyone.
+        """
         row = row or self._known().get(agent_id) or {"agent_id": agent_id, "online": False}
+        if settings is None:
+            settings = self.relays.settings()
+        if roles is None:
+            roles = self.relays.roles(settings)
         stored = self.store.device(agent_id) or {}
         entry = self.describe(agent_id, row)
         peer: Peer | None = self.hub.peers.get(agent_id)
@@ -257,8 +281,9 @@ class Devices:
             files=bool(peer is not None and "files/1" in getattr(peer, "features", ())),
             # agents/1: the agent chat runs CLIs there (docs/agent-chat.md); the chat's 运行设备 list.
             agents=bool(peer is not None and "agents/1" in getattr(peer, "features", ())),
-            # relay/1: forwards other devices' streams (docs/relay-mesh.md).
-            relay=bool(peer is not None and "relay/1" in getattr(peer, "features", ())),
+            # it forwards other devices' streams now (docs/relay-mesh.md): the gateway's decision
+            relay=bool(roles.get(agent_id)) and (viewer is None or self.relays.allowed(agent_id, viewer, settings)),
+            **self.relays.describe(agent_id, peer, roles, settings),
             # roughly where it is (the 设备 page's map): set by hand, else from its egress address
             geo=self._geo(agent_id, stored),
             # its round trip to the gateway (links/1), shown next to 在线
@@ -294,7 +319,17 @@ class Devices:
         rtt = args.get("gateway_rtt_ms")
         if isinstance(rtt, (int, float)) and 0 <= rtt < 600000:
             peer.gateway_rtt_ms = float(rtt)
-        return {"links": len(links)}
+        result: dict = {"links": len(links)}
+        if self.relays.managed(peer):
+            # relay/2: what it says about itself decides its role; the reply tells it
+            facts = clean_report(args.get("relay"))
+            if facts is not None:
+                peer.relay_facts = facts
+            settings = self.relays.settings()
+            result["relay_role"] = self.relays.payload(peer.agent_id, self.relays.roles(settings).get(peer.agent_id, False),
+                                                       settings)
+            self.relays.told[peer.agent_id] = result["relay_role"]
+        return result
 
     def topology(self) -> dict:
         """Every device and every live link between them, merged from both ends' reports.
@@ -328,6 +363,9 @@ class Devices:
         result.sort(key=lambda e: (e["a"], e["b"], e["kind"]))
         return {"devices": self.console_list(), "edges": result, "gateway": {"geo": self.gateway_geo()}}
 
-    def console_list(self) -> list[dict]:
+    def console_list(self, viewer: str | None = None) -> list[dict]:
         known = self._known()
-        return [self.console_describe(agent_id, known[agent_id]) for agent_id in sorted(known)]
+        settings = self.relays.settings()
+        roles = self.relays.roles(settings)
+        return [self.console_describe(agent_id, known[agent_id], roles=roles, settings=settings, viewer=viewer)
+                for agent_id in sorted(known)]

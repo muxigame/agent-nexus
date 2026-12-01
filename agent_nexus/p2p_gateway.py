@@ -47,6 +47,8 @@ class P2PGateway:
         self.path = Path(state_dir) / "p2p-tokens.json"
         self.hub, self.store = hub, store
         self.device_credential, self.owner = device_credential, owner
+        #: (relay device, caller) -> why no relay ticket, or None; set by build_cloud_app (relay_policy.py)
+        self.relay_check = None
         self._lock = threading.Lock()
         self._reflector = None
         self._reflector_lock = asyncio.Lock()
@@ -167,6 +169,11 @@ class P2PGateway:
         target_id = str(args.get("device_id") or "")
         service = str(args.get("service") or "")
         peer = self.hub.peer(target_id)
+        if service == "relay" and self.relay_check is not None:
+            # only through a device that relays now, and serves this caller (relay_policy.py)
+            refused = self.relay_check(target_id, caller.agent_id)
+            if refused:
+                raise RoutingError(refused)
         from .remote_hub import FEATURE as HUB
         if HUB not in getattr(peer, "features", ()):
             raise RoutingError("unsupported: 对方客户端版本不支持直连（需要 0.5.0 以上）")
