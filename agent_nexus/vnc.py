@@ -56,7 +56,8 @@ INPUT_RECHECKS = (0.004, 0.012, 0.025)
 #: frame or two (``H264Encoder.holds``, measured by the probe; without the attribute an encoder counts as
 #: holding) releases the last change only when more frames come in -- without these the picture stayed on
 #: an old frame until the screen changed again; and every encoder refines a big change over the next
-#: frames (the tight VBV makes the first frame after one blurry: ~15 dB PSNR). Settling stops at the first
+#: frames (its rate-control buffer caps that first frame: ~33 dB with the 0.5 s buffer, ~19 with a 1.5-frame
+#: one -- measured on NVENC, 1440p text, vnc_h264.VBV_SECONDS). Settling stops at the first
 #: small output (under SETTLE_SMALL: the picture is as good as it gets), for a holding encoder only once
 #: SETTLE_OUTPUTS settle frames produced output (by then it has let the change out); a change whose own
 #: frame is already small gets none from an encoder that holds nothing.
@@ -74,8 +75,9 @@ REPEAT_AFTER = 1.0
 REPEAT_MAX_BYTES = 2048
 #: 自动 goes above 60 fps (to a 90 Hz+ monitor's rate) only after the link was clean (:meth:`Session._clean`)
 #: for FAST_AFTER control steps (seconds) in a row, and back after FAST_DROP unclean ones: the encoder is
-#: told the rate (its VBV is sized per frame), and each change of it is a ``set_fps`` (an IDR on NVENC) or
-#: a reopen -- not something to flip every second
+#: told the rate (``set_fps``: nothing to redo with the buffer in seconds, the default; a reconfiguration
+#: -- an IDR on NVENC -- with the buffer in frames, or a reopen on a fixed-rate encoder) -- not something to
+#: flip every second
 FAST_AFTER = 3
 FAST_DROP = 2
 #: a round-trip sample older than this says nothing about the link now: no raising the bit rate on it
@@ -246,6 +248,25 @@ def _refresh_hz(user32=None, gdi32=None) -> int:
         return hz if 1 < hz <= 1000 else DEFAULT_REFRESH_HZ
     except Exception:
         return DEFAULT_REFRESH_HZ
+
+
+def capture_hz(platform: str | None = None) -> int:
+    """The most frames per second worth capturing on this device -- the main monitor's refresh rate, the
+    same number a session's backend reports as ``refresh_hz`` -- without opening a capture: the device
+    block's ``desktop_hz`` (agent.py), which the viewer shows as 主机上限 N fps. Windows: GetDeviceCaps;
+    macOS: the main display's mode (vnc_mac); elsewhere DEFAULT_REFRESH_HZ (an X11/mss capture)."""
+    platform = platform or sys.platform
+    if platform == "win32":
+        return _refresh_hz()
+    if platform == "darwin":
+        mac = _backend("vnc_mac")
+        try:
+            quartz = mac.Quartz()
+            hz = quartz.mode(quartz.main_display())[2]
+            return int(round(hz)) if 1 < hz <= 1000 else DEFAULT_REFRESH_HZ
+        except Exception:
+            return DEFAULT_REFRESH_HZ
+    return DEFAULT_REFRESH_HZ
 
 
 def open_screen(platform: str | None = None):
@@ -1422,6 +1443,8 @@ class Session:
             await loop.run_in_executor(self.capture, self.screen.close)
         with contextlib.suppress(Exception):
             self.screen = await loop.run_in_executor(self.capture, open_screen)
+        if self.input is not None and hasattr(self.input, "screen"):
+            self.input.screen = self.screen  # input maps onto the new capture (its origin, Retina scale)
         self.full = True
 
     def _cursor_query(self) -> asyncio.Future | None:

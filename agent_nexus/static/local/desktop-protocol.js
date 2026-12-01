@@ -43,6 +43,27 @@ export function fpsEncodings(fps, device) {
   return rate > 0 ? [ANX_FPS_BASE - rate, ANX_KEEPALIVE] : [ANX_KEEPALIVE];
 }
 
+/** The host's capture limit (device.desktop_hz, its monitor's refresh rate), or 0 when it does not say. */
+export function hostLimit(device) {
+  const hz = Number(device?.desktop_hz);
+  return Number.isInteger(hz) && hz > 1 ? hz : 0;
+}
+
+/** The 帧率 control's tooltip for the rate that applies (0 = 自动): with 主机上限 N fps when the host's
+ *  monitor refreshes slower than asked (no more pictures than that; the faster rate still cuts latency). */
+export function fpsTitle(shown, device) {
+  const limit = hostLimit(device);
+  const cap = limit ? `主机上限 ${limit} fps（对方显示器刷新率）` : "";
+  if (!shown) {
+    if (!limit) return "自动：按网速在 15–60 fps 之间调整";
+    return limit >= 90 ? `自动：按网速在 15–60 fps 之间调整，网络一直很好时到 ${limit} fps（${cap}）`
+      : `自动：按网速在 15–${Math.min(LEGACY_FPS_MAX, limit)} fps 之间调整（${cap}）`;
+  }
+  if (device && !device.desktop_fps) return "对方客户端版本较旧，最高 60 fps（升级后可选 90–144）";
+  if (limit && shown > limit) return `${cap}：选 ${shown} fps 不会多出画面，主要是降低延迟；码率随帧率提高`;
+  return shown > LEGACY_FPS_MAX ? `${shown} fps：码率随帧率提高` : `最高 ${shown} fps`;
+}
+
 /** How often pointer moves go out: noVNC's 17 ms up to 60 fps; faster above, to match the frames. */
 export function mouseDelay(fps) {
   return fps > LEGACY_FPS_MAX ? Math.max(4, Math.floor(1000 / fps)) : MOUSE_MOVE_DELAY;

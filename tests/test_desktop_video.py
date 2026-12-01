@@ -722,6 +722,31 @@ def test_the_refresh_rate_comes_from_the_display(monkeypatch):
     assert vnc._refresh_hz() == vnc.DEFAULT_REFRESH_HZ
 
 
+def test_the_capture_limit_the_viewer_shows(monkeypatch):
+    """vnc.capture_hz -> the device block's desktop_hz -> /api/devices (主机上限 N fps), without a capture."""
+    from agent_nexus import vnc_mac
+    from agent_nexus.devices import _desktop_hz
+    monkeypatch.setattr(vnc, "_refresh_hz", lambda: 144)
+    assert vnc.capture_hz("win32") == 144
+    assert vnc.capture_hz("linux") == vnc.DEFAULT_REFRESH_HZ
+
+    class Quartz:
+        def main_display(self):
+            return 7
+
+        def mode(self, display):
+            assert display == 7
+            return 3024, 1964, self.hz
+
+    for hz, want in ((120.0, 120), (0.0, vnc.DEFAULT_REFRESH_HZ)):  # 0: the panel does not say
+        Quartz.hz = hz
+        monkeypatch.setattr(vnc_mac, "Quartz", Quartz)
+        assert vnc.capture_hz("darwin") == want
+    monkeypatch.setattr(vnc_mac, "Quartz", lambda: (_ for _ in ()).throw(OSError("no CoreGraphics")))
+    assert vnc.capture_hz("darwin") == vnc.DEFAULT_REFRESH_HZ
+    assert [_desktop_hz(v) for v in (144, 60, 0, 1, True, "60", None, 5000)] == [144, 60, None, None, None, None, None, None]
+
+
 def test_desktop_3_is_announced_and_described(tmp_path, monkeypatch):
     from starlette.testclient import TestClient
 

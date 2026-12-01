@@ -6,7 +6,7 @@
 import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
 import { ENCODING_H264, withH264 } from "/local/desktop-rfb.js";
-import { closeOutcome, effectiveFps, fpsChoices, macPermissionGaps, macPermissionText, statsText } from "/local/desktop-protocol.js";
+import { closeOutcome, effectiveFps, fpsChoices, fpsTitle, hostLimit, macPermissionGaps, macPermissionText, statsText } from "/local/desktop-protocol.js";
 
 export { ENCODING_H264 };
 /** the quality levels offered (noVNC 0..9; the server maps them to a bit-rate ceiling and a size) */
@@ -18,12 +18,6 @@ export const QUALITIES = [
   [1, "极省", "码率上限 2 Mbps，适合很差的网络"],
 ];
 const DEFAULT_QUALITY = 8;
-/** 帧率 hints (0 = 自动) */
-const FPS_HINT = {
-  0: "自动：按网速在 15–60 fps 之间调整",
-  high: "高于对方显示器的刷新率时不会多出画面，主要是降低延迟；码率随帧率提高",
-  legacy: "对方客户端版本较旧，最高 60 fps（升级后可选 90–144）",
-};
 const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 15000];
 
 /** WebCodecs can decode H.264 here (hardware where the GPU allows). noVNC's own probe also
@@ -153,7 +147,12 @@ export async function desktopPage(ctx, { params }) {
   /** A phone's bar has no room for "画质 · " / "帧率 · ": the options read 自动画质 / 原画 / 120 fps there. */
   const narrow = window.matchMedia?.("(max-width: 768px)");
   const qualityLabel = (v, label) => (narrow?.matches ? (v === DEFAULT_QUALITY ? "自动画质" : label) : `画质 · ${label}`);
-  const fpsLabel = (v) => (narrow?.matches ? (v ? `${v} fps` : "自动帧率") : `帧率 · ${v || "自动"}`);
+  // a rate above the host's monitor (device.desktop_hz) says so: 帧率 · 144 · 主机上限 60
+  const fpsLabel = (v) => {
+    const limit = hostLimit(device);
+    const capped = limit && v > limit ? (narrow?.matches ? `（≤${limit}）` : ` · 主机上限 ${limit}`) : "";
+    return (narrow?.matches ? (v ? `${v} fps` : "自动帧率") : `帧率 · ${v || "自动"}`) + capped;
+  };
   const quality = el("select", { class: "desktop-select", "aria-label": "画质", title: "画质",
     onchange: () => {
       prefs.quality = Number(quality.value);
@@ -174,14 +173,13 @@ export async function desktopPage(ctx, { params }) {
   function drawFps() {
     const shown = effectiveFps(prefs.fps, device);
     const choices = fpsChoices(device);
-    const key = choices.join(",");
+    const key = `${choices.join(",")}/${hostLimit(device)}`;
     if (fpsSelect.dataset.choices !== key) {
       fpsSelect.dataset.choices = key;
       mount(fpsSelect, choices.map((v) => el("option", { value: v }, fpsLabel(v))));
     }
     fpsSelect.value = String(choices.includes(shown) ? shown : 0);
-    fpsSelect.title = !shown ? FPS_HINT[0] : device && !device.desktop_fps ? FPS_HINT.legacy
-      : shown > 60 ? `${shown} fps：${FPS_HINT.high}` : `最高 ${shown} fps`;
+    fpsSelect.title = fpsTitle(shown, device);  // with 主机上限 N fps (device.desktop_hz) when it applies
     rfb?.anxSetFps(prefs.fps, device);
   }
   function relabel() {

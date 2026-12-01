@@ -579,6 +579,7 @@ def test_the_device_block_and_the_device_list_carry_the_permissions(tmp_path, mo
     block = agent_mod.LocalGateway.device_descriptor.__get__(type("G", (), {
         "cloud": {"hostname": "mac"}, "root": tmp_path, "resolve_mcp": lambda self, name: name})())()
     assert block["desktop_permissions"] == {"screen": False, "accessibility": True}
+    assert block["desktop_hz"] == 60  # vnc.capture_hz: no CoreGraphics here, the default
     monkeypatch.undo()
     assert _mac_permissions({"screen": True, "accessibility": "yes"}) == {"screen": True, "accessibility": None,
                                                                           "flat": False}
@@ -596,6 +597,7 @@ def test_the_device_block_and_the_device_list_carry_the_permissions(tmp_path, mo
             listed = client.get("/api/devices", headers=auth).json()["devices"][0]
             assert listed["desktop_mac_permissions"] == {"screen": False, "accessibility": True,
                                                          "flat": False}
+            assert listed["desktop_hz"] == 60  # the viewer's 主机上限 N fps
         finally:
             ws.__exit__(None, None, None)
 

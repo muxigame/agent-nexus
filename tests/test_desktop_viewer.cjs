@@ -166,6 +166,23 @@ test("帧率: 90 and above only from a desktop/3 host; an older host is sent not
   assert.deepEqual(fpsEncodings(30, fresh), [ANX_FPS_BASE - 30, ANX_KEEPALIVE]);
 });
 
+test("帧率 says 主机上限 N fps when the host's monitor is slower than asked", async () => {
+  const { fpsTitle, hostLimit } = await load("local/desktop-protocol.js");
+  const at60 = { desktop_fps: true, desktop_hz: 60 };
+  const at144 = { desktop_fps: true, desktop_hz: 144 };
+  assert.equal(hostLimit(at60), 60);
+  assert.equal(hostLimit({ desktop_fps: true }), 0, "an older host does not say");
+  assert.equal(hostLimit({ desktop_hz: "60" }), 60);
+  assert.equal(hostLimit({ desktop_hz: 1 }), 0);
+  assert.match(fpsTitle(120, at60), /主机上限 60 fps/);
+  assert.doesNotMatch(fpsTitle(120, at144), /主机上限/);
+  assert.doesNotMatch(fpsTitle(60, at60), /主机上限/);
+  assert.match(fpsTitle(0, at60), /主机上限 60 fps/);
+  assert.match(fpsTitle(0, { desktop_fps: true }), /^自动：按网速在 15–60 fps/);
+  assert.match(fpsTitle(120, { desktop_auto: true }), /较旧/);
+  assert.equal(fpsTitle(30, at60), "最高 30 fps");
+});
+
 test("pointer moves keep up with the frame rate above 60", async () => {
   const { mouseDelay } = await load("local/desktop-protocol.js");
   assert.equal(mouseDelay(0), 17);

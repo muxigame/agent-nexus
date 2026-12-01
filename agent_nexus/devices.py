@@ -33,6 +33,11 @@ def _mac_permissions(value: Any) -> dict | None:
     return kept
 
 
+def _desktop_hz(value: Any) -> int | None:
+    """A device block's ``desktop_hz`` (the host's capture limit), when it is a plausible refresh rate."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and 1 < value <= 1000 else None
+
+
 def catalog_hostname(catalog: Any) -> str | None:
     return clean_hostname(device_block(catalog).get("hostname"))
 
@@ -289,6 +294,8 @@ class Devices:
             desktop_auto=bool(peer is not None and "desktop/2" in getattr(peer, "features", ())),
             # desktop/3: the viewer's 帧率 setting (above 60 only here), heartbeats, refusal codes
             desktop_fps=bool(peer is not None and "desktop/3" in getattr(peer, "features", ())),
+            # its monitor's refresh rate (vnc.capture_hz): the most frames per second its capture gives
+            desktop_hz=_desktop_hz(block.get("desktop_hz")),
             # a Mac's remote-desktop permissions ({"screen", "accessibility": bool, "flat": hint}; vnc_mac):
             # the viewer shows the 屏幕录制 guidance / 只能查看 before it connects; None elsewhere
             desktop_mac_permissions=_mac_permissions(block.get("desktop_permissions")),

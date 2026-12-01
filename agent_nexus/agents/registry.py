@@ -43,11 +43,23 @@ _KIND = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 #: leading "-" (it must not read as an option), no spaces, quotes, ``%`` or ``!`` (cmd.exe shims).
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+=\[\]-]{0,99}")
 MODEL_ERROR = "模型名只能包含字母、数字和 . _ - : / @ [ ] + =，最长 100 个字符"
+#: A reasoning effort (思考强度, §16.7): ``low`` / ``medium`` / ``high`` / ``xhigh`` / ``max`` / ``ultra`` ... as the CLI
+#: names it; lower-case, its own argv item or a TOML string without quotes to escape.
+EFFORT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+EFFORT_ERROR = "思考强度只能是小写字母、数字、_ 和 -，最长 32 个字符"
+#: How long a failed ``--version`` / ``--help`` of a binary is not asked again (a good answer is kept while the
+#: file's size and mtime stay the same).
+VERSION_RETRY_S = 60.0
 
 
 def model_ok(value: Any) -> bool:
     """``value`` is a model name :data:`MODEL_RE` accepts."""
     return isinstance(value, str) and bool(MODEL_RE.fullmatch(value))
+
+
+def effort_ok(value: Any) -> bool:
+    """``value`` is a reasoning effort :data:`EFFORT_RE` accepts."""
+    return isinstance(value, str) and bool(EFFORT_RE.fullmatch(value))
 
 
 def os_key(platform: str | None = None) -> str:
@@ -102,6 +114,16 @@ class AgentDef:
     #: the menu offers before the CLI tells (``[{id, label?, desc?}]``).
     model_args: list[str] = field(default_factory=list)
     model_hints: list[dict] = field(default_factory=list)
+    #: How a reasoning effort (思考强度) is chosen: template pieces with ``{effort}``, inserted at ``{options...}`` only
+    #: when the run asks for one (empty: the CLI cannot). ``effort_help``: a flag the binary's ``--help`` must name
+    #: before ``effort_args`` are used (an older CLI would refuse it); ``efforts``: the levels when the CLI does not
+    #: say them per model (Codex lists them per model in ``model/list``).
+    effort_args: list[str] = field(default_factory=list)
+    effort_help: str = ""
+    efforts: list[str] = field(default_factory=list)
+    #: Several installs of the CLI (npm, the desktop app's own copy, a standalone install): use the one with the
+    #: highest ``--version`` (the account's model catalog depends on the client version, §16.7). Off: the first found.
+    newest_binary: bool = False
 
     def supports(self) -> dict[str, bool]:
         return {"resume": self.resume, "relocate": self.relocate and self.resume, "approvals": self.approvals,
@@ -110,7 +132,7 @@ class AgentDef:
     def models(self) -> dict[str, Any]:
         """``{flag, protocol, hints}``: whether a model can be chosen by flag or over the CLI's protocol (ACP)."""
         return {"flag": bool(self.model_args), "protocol": self.adapter == "acp",
-                "hints": [dict(h) for h in self.model_hints]}
+                "hints": [dict(h) for h in self.model_hints], "effort": bool(self.effort_args)}
 
     def view(self) -> dict[str, Any]:
         """What the console shows about the definition itself (no probing)."""
@@ -161,6 +183,9 @@ def builtin_definitions() -> dict[str, AgentDef]:
         login_command=["claude", "auth", "login"],
         docs_url="https://docs.anthropic.com/en/docs/claude-code",
         model_args=["--model", "{model}"],
+        # `claude --effort <level>` (seen in 2.1.333: "low, medium, high, xhigh, max"); only when --help names it
+        effort_args=["--effort", "{effort}"], effort_help="--effort",
+        efforts=["low", "medium", "high", "xhigh", "max"],
         model_hints=[{"id": "sonnet", "label": "Sonnet", "desc": "日常编码"},
                      {"id": "opus", "label": "Opus", "desc": "更强，更慢"},
                      {"id": "haiku", "label": "Haiku", "desc": "最快"},
@@ -193,6 +218,11 @@ def builtin_definitions() -> dict[str, AgentDef]:
         docs_url="https://github.com/openai/codex",
         # placed before `resume` by the template; the models come from the CLI itself (agent_models)
         model_args=["-m", "{model}"],
+        # the config key of codex-cli 0.164 - 0.172 (`model_reasoning_effort`); the levels come per model from
+        # `model/list` (supportedReasoningEfforts), so `efforts` stays empty
+        effort_args=["-c", 'model_reasoning_effort="{effort}"'],
+        # npm's CLI, the Codex desktop app's own codex(.exe), a standalone install: the newest one (§16.7)
+        newest_binary=True,
     )
     dsh = AgentDef(
         kind="dsh", label="DeepSeek Harness", binaries=("dsh",),
@@ -278,7 +308,7 @@ def _apply(base: AgentDef, spec: dict) -> AgentDef:
     for key, value in spec.items():
         if key not in names:
             continue
-        if key in ("label", "install_hint", "npm_package", "path", "docs_url"):
+        if key in ("label", "install_hint", "npm_package", "path", "docs_url", "effort_help"):
             if isinstance(value, str):
                 changes[key] = value.strip()
         elif key in ("binaries", "version_args"):
@@ -296,8 +326,11 @@ def _apply(base: AgentDef, spec: dict) -> AgentDef:
                         hints.append({k: str(item[k])[:200] for k in ("id", "label", "desc")
                                       if isinstance(item.get(k), str) and item[k]})
                 changes[key] = hints
+        elif key == "efforts":
+            if isinstance(value, list):
+                changes[key] = [v for v in value if effort_ok(v)]
         elif key in ("command", "resume_command", "fork_command", "system_prompt_args", "fallback_command",
-                     "session_globs", "login_command", "model_args"):
+                     "session_globs", "login_command", "model_args", "effort_args"):
             items = value if isinstance(value, list) and all(isinstance(v, str) for v in value) else None
             if items is not None:
                 changes[key] = list(items)
@@ -309,7 +342,7 @@ def _apply(base: AgentDef, spec: dict) -> AgentDef:
             allowed = ADAPTERS if base.builtin else CUSTOM_ADAPTERS
             if value in allowed:
                 changes[key] = value
-        elif key in ("resume", "relocate", "approvals", "stream"):
+        elif key in ("resume", "relocate", "approvals", "stream", "newest_binary"):
             if isinstance(value, bool):
                 changes[key] = value
         elif key == "node_min":
@@ -366,13 +399,15 @@ def command_argv(d: AgentDef, binary: str, *, permission: str = "ask", values: d
                  template: str = "command") -> list[str]:
     """Fill a template (``command`` / ``resume_command`` / ``fork_command`` / ``fallback_command``). ``{options...}`` becomes the
     permission flags, :attr:`AgentDef.model_args` when ``values["model"]`` is set, and, when ``values["system_prompt"]``
-    is not empty, :attr:`AgentDef.system_prompt_args`.
+    is not empty, :attr:`AgentDef.system_prompt_args`; :attr:`AgentDef.effort_args` when ``values["effort"]`` is set.
     Placeholders without a value are left for the caller (``{approval_tool}``)."""
     values = {key: "" if value is None else str(value) for key, value in (values or {}).items()}
     base = getattr(d, template, None) or d.command
     options: list[str] = list(d.permission_flags.get(permission, []))
     if values.get("model"):
         options += d.model_args
+    if values.get("effort") and effort_ok(values["effort"]):
+        options += d.effort_args
     if values.get("system_prompt"):
         options += d.system_prompt_args
     argv: list[str] = []
@@ -590,33 +625,193 @@ def _newest_glob(pattern: str) -> list[str]:
     return [os.path.normpath(p) for p in sorted(glob.glob(pattern), key=_version_key, reverse=True)]
 
 
-def locate(d: AgentDef, env: dict) -> str | None:
-    """The binary of ``d`` for the user of ``env``, or None."""
-    if d.path:
-        path = os.path.expanduser(d.path)
-        return path if _usable(path) else None
+def _npm_source(path: str, d: AgentDef) -> bool:
+    """Whether ``path`` is the command shim of ``d``'s npm package (``npm i -g``): the package sits next to it
+    (``<prefix>/node_modules/<pkg>`` on Windows, ``<prefix>/lib/node_modules/<pkg>`` elsewhere) or the shim
+    resolves into it."""
+    if not d.npm_package:
+        return False
+    package = os.path.join(*d.npm_package.split("/"))
+    folder = os.path.dirname(path)
+    try:
+        if os.path.isdir(os.path.join(folder, "node_modules", package)) or \
+                os.path.isdir(os.path.join(folder, os.pardir, "lib", "node_modules", package)):
+            return True
+        return f"node_modules{os.sep}{package}" in os.path.realpath(path)
+    except (OSError, ValueError):
+        return False
+
+
+def _walk_candidates(d: AgentDef, env: dict):
+    """(path, source) of every usable binary of ``d`` for the user of ``env``, most likely first: the PATH, the
+    places installers put it (``agent_cli.candidates``), :attr:`AgentDef.extra_paths`, npm's global prefix (only
+    when nothing else was found). The same file reached twice (a symlink, two PATH entries) is listed once."""
+    seen: set[str] = set()
+
+    def fresh(path: str) -> bool:
+        try:
+            key = os.path.normcase(os.path.realpath(path))
+        except (OSError, ValueError):
+            key = os.path.normcase(path)
+        if key in seen:
+            return False
+        seen.add(key)
+        return True
+
+    any_found = False
     for name in d.binaries:
-        found = agent_cli.find(name, env)
-        if found.get("available") and found.get("path"):
-            return str(found["path"])
+        path = shutil.which(name, path=_path_of(env) or os.defpath)
+        if path and _usable(path) and fresh(path):
+            any_found = True
+            yield path, "npm" if _npm_source(path, d) else "path"
     for name in d.binaries:
-        found_generic = find_tool(name, env)
-        if found_generic:
-            return found_generic
+        for path, source in agent_cli.candidates(name, env):
+            if _usable(path) and fresh(path):
+                any_found = True
+                yield path, "npm" if source != "app" and _npm_source(path, d) else source
     for template in d.extra_paths.get(os_key(), []):
         path = expand(template, env)
         for candidate in (_newest_glob(path) if path and "*" in path else [path]):
-            if candidate and _usable(candidate):
-                return candidate
+            if candidate and _usable(candidate) and fresh(candidate):
+                any_found = True
+                yield candidate, "app"
+    if any_found:
+        return
     prefix = npm_prefix(env)
     if prefix:
         folder = prefix_bin(prefix)
         for name in d.binaries:
             for candidate in ([f"{name}.cmd", f"{name}.exe", f"{name}.ps1"] if WINDOWS else [name]):
                 path = os.path.join(folder, candidate)
-                if not candidate.endswith(".ps1") and _usable(path):
-                    return path
-    return None
+                if not candidate.endswith(".ps1") and _usable(path) and fresh(path):
+                    yield path, "npm"
+
+
+def locate_all(d: AgentDef, env: dict) -> list[dict]:
+    """``[{path, source}]`` of every install of ``d`` (source: path / npm / native / app / ...)."""
+    return [{"path": path, "source": source} for path, source in _walk_candidates(d, env)]
+
+
+_version_cache: dict[tuple, tuple[float, str | None, str | None]] = {}
+_version_lock = threading.Lock()
+
+
+def version_key(version: str | None) -> tuple:
+    """``0.171.0-alpha.13.2`` -> (0, 171, 0, 0, 13, 2), ``0.164.0`` -> (0, 164, 0, 1): ordered like versions (a
+    pre-release before its release); () for nothing."""
+    match = re.match(r"\s*v?(\d+)\.(\d+)(?:\.(\d+))?(.*)", version or "")
+    if not match:
+        return ()
+    core = tuple(int(part or 0) for part in match.groups()[:3])
+    rest = match.group(4) or ""
+    pre = rest[1:].split("+", 1)[0] if rest.startswith("-") else ""
+    return (*core, 0 if pre else 1, *(int(n) for n in re.findall(r"\d+", pre)))
+
+
+def binary_version(path: str, env: dict, *, run_as: dict | None = None, version_args: tuple[str, ...] = ("--version",),
+                   timeout: float = 6.0, fresh: bool = False) -> tuple[str | None, str | None]:
+    """(version, error) of ``path --version`` as the run-as user. Asked once per file (its size and mtime): a good
+    answer stays until the file changes, a failure (it did not run / could not be read by the run-as user) is
+    asked again after :data:`VERSION_RETRY_S` (``fresh``: at once)."""
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        return None, str(exc)
+    key = (os.path.normcase(path), info.st_mtime_ns, info.st_size, tuple(version_args),
+           (run_as or {}).get("user"), (run_as or {}).get("session"))
+    with _version_lock:
+        hit = _version_cache.get(key)
+    if hit and (hit[1] is not None or (not fresh and time.monotonic() - hit[0] < VERSION_RETRY_S)):
+        return hit[1], hit[2]
+    try:
+        code, text = run_capture(runnable(path, list(version_args)), env, timeout=timeout, run_as=run_as)
+    except Exception as exc:  # noqa: BLE001 - a launcher runnable() refuses
+        code, text = None, str(exc)
+    version = parse_version(text) if code is not None else None
+    error = None if version else ("版本检测超时" if text == "timeout" else "无法运行")
+    with _version_lock:
+        if len(_version_cache) > 256:
+            _version_cache.clear()
+        _version_cache[key] = (time.monotonic(), version, error)
+    return version, error
+
+
+_help_cache: dict[tuple, tuple[float, str | None]] = {}
+
+
+def cli_efforts(d: AgentDef, binary: str | None, env: dict, *, run_as: dict | None = None) -> list[str] | None:
+    """The reasoning efforts ``binary`` takes by flag (None: it cannot choose one). With
+    :attr:`AgentDef.effort_help` the binary's ``--help`` must name that flag (asked once per file); the levels are
+    the ones it lists after the flag (``--effort <level>  ... (low, medium, high, xhigh, max)``), else
+    :attr:`AgentDef.efforts`. Without it: :attr:`AgentDef.efforts` (Codex: per model, from ``model/list``)."""
+    if not d.effort_args:
+        return None
+    if not d.effort_help:
+        return list(d.efforts)
+    if not binary:
+        return None
+    try:
+        info = os.stat(binary)
+    except OSError:
+        return None
+    key = (os.path.normcase(binary), info.st_mtime_ns, info.st_size, d.effort_help, (run_as or {}).get("user"))
+    with _version_lock:
+        hit = _help_cache.get(key)
+    if hit and (hit[1] is not None or time.monotonic() - hit[0] < VERSION_RETRY_S):
+        text = hit[1]
+    else:
+        try:
+            code, out = run_capture(runnable(binary, ["--help"]), env, timeout=10.0, run_as=run_as)
+        except Exception:  # noqa: BLE001
+            code, out = None, ""
+        text = out if code is not None else None
+        with _version_lock:
+            _help_cache[key] = (time.monotonic(), text)
+    if not text:
+        return None
+    match = re.search(re.escape(d.effort_help) + r"(?![\w-])(.{0,240})", text, re.DOTALL)
+    if not match:
+        return None
+    listed = re.search(r"\(([a-z][a-z0-9_-]*(?:\s*,\s*[a-z][a-z0-9_-]*)+)\)", match.group(1))
+    levels = [v.strip() for v in listed.group(1).split(",")] if listed else list(d.efforts)
+    return [v for v in levels if effort_ok(v)]
+
+
+def locate_detail(d: AgentDef, env: dict, *, run_as: dict | None = None, fresh: bool = False) -> dict:
+    """``{path, version, version_error, source, chosen, candidates}``: the binary of ``d`` and why it is the one.
+    ``chosen``: ``explicit`` (``agents.custom.<kind>.path``), ``newest`` (:attr:`AgentDef.newest_binary`: the
+    highest ``--version`` of all installs; each install is asked once per file), ``first`` (the first found).
+    ``candidates``: every install with its version (only when they were compared)."""
+    if d.path:
+        path = os.path.expanduser(d.path)
+        return {"path": path if _usable(path) else None, "version": None, "source": "config", "chosen": "explicit",
+                "candidates": []}
+    walk = _walk_candidates(d, env)
+    if not d.newest_binary:
+        first = next(walk, None)
+        return {"path": first[0] if first else None, "version": None, "source": first[1] if first else None,
+                "chosen": "first", "candidates": []}
+    found = [{"path": path, "source": source} for path, source in walk]
+    if not found:
+        return {"path": None, "version": None, "source": None, "chosen": "newest", "candidates": []}
+    for item in found:
+        item["version"], error = binary_version(item["path"], env, run_as=run_as, version_args=d.version_args,
+                                                fresh=fresh)
+        if error:
+            item["error"] = error
+    runnable_ones = [item for item in found if item["version"]]
+    if runnable_ones:
+        # the highest version; among equals, the first found (the PATH's)
+        best = max(runnable_ones, key=lambda item: (version_key(item["version"]), -found.index(item)))
+    else:
+        best = found[0]
+    return {"path": best["path"], "version": best.get("version"), "source": best["source"], "chosen": "newest",
+            "candidates": found}
+
+
+def locate(d: AgentDef, env: dict, *, run_as: dict | None = None) -> str | None:
+    """The binary of ``d`` for the user of ``env``, or None (:func:`locate_detail`)."""
+    return locate_detail(d, env, run_as=run_as)["path"]
 
 
 # -- probing -------------------------------------------------------------------------------------------------
@@ -757,7 +952,7 @@ def probe(d: AgentDef, env: dict, *, timeout: float = 6, fresh: bool = False, ru
             if hit and time.monotonic() - hit[0] < PROBE_TTL:
                 return dict(hit[1])
     try:
-        result = _probe(d, env, timeout, run_as)
+        result = _probe(d, env, timeout, run_as, fresh)
     except Exception as exc:  # noqa: BLE001
         result = {"installed": False, "path": None, "version": None, "login": "unknown",
                   "login_detail": f"检测失败：{exc}"}
@@ -782,16 +977,19 @@ def _login_without_command(spec: dict, env: dict) -> tuple[str, str]:
     return "missing", "没有找到登录凭据"
 
 
-def _probe(d: AgentDef, env: dict, timeout: float, run_as: dict | None) -> dict:
-    binary = locate(d, env)
+def _probe(d: AgentDef, env: dict, timeout: float, run_as: dict | None, fresh: bool = False) -> dict:
+    found = locate_detail(d, env, run_as=run_as, fresh=fresh)
+    binary = found["path"]
     if not binary:
         return {"installed": False, "path": None, "version": None, "login": "unknown", "login_detail": "未安装"}
     out: dict[str, Any] = {}
 
     def version() -> None:
-        code, text = run_capture(runnable(binary, list(d.version_args)), env, timeout=timeout, run_as=run_as)
-        out["version"] = parse_version(text) if code is not None else None
-        out["version_error"] = None if code is not None else ("版本检测超时" if text == "timeout" else "无法运行")
+        if found.get("version"):
+            out["version"] = found["version"]
+            return
+        out["version"], out["version_error"] = binary_version(binary, env, run_as=run_as, version_args=d.version_args,
+                                                              timeout=timeout, fresh=fresh)
 
     def login() -> None:
         out["login"] = login_state(d, binary, env, timeout=timeout, run_as=run_as)
@@ -910,4 +1108,4 @@ def info(d: AgentDef, probed: dict, install: dict | None = None) -> dict:
             "adapter": d.adapter, "builtin": d.builtin, "login_command": list(d.login_command),
             "install_hint": d.install_hint,
             "permissions": [mode for mode in PERMISSION_MODES if mode in d.permission_flags],
-            "models": d.models()}
+            "models": d.models(), "binary": probed.get("binary")}

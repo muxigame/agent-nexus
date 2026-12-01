@@ -342,9 +342,11 @@ def _codex_scan(value: Any, gateway_host: str, stale: set | None = None) -> list
 
 
 def codex_rpc(binary: str, env: dict, run_as: dict | None, calls: list[tuple[str, dict]], *,
-              timeout: float = CODEX_PROBE_TIMEOUT_S, done: Any = None) -> dict:
+              timeout: float = CODEX_PROBE_TIMEOUT_S, done: Any = None, more: Any = None) -> dict:
     """``calls`` to ``codex app-server`` (stdio JSON-RPC) after its ``initialize``: ``{"answers": {index: message},
-    "initialized": bool}`` or ``{"error": ...}``. ``done(answers)`` may end the wait early. Never raises."""
+    "initialized": bool}`` or ``{"error": ...}``. ``done(answers)`` may end the wait early; ``more(index, answer)``
+    may return one more ``(method, params)`` to send in the same session (the next page of a list). Never raises."""
+    calls = list(calls)
     from .. import __version__
     requests = [{"id": 1, "method": "initialize",
                  "params": {"clientInfo": {"name": "agent-nexus", "title": "Agent Nexus", "version": __version__}}},
@@ -402,6 +404,11 @@ def codex_rpc(binary: str, env: dict, run_as: dict | None, calls: list[tuple[str
                 for request in requests[1:]:
                     write(request)
                 sent = True
+            elif message["id"] >= 10 and more is not None:
+                follow = more(message["id"] - 10, message)
+                if follow:
+                    calls.append(follow)
+                    write({"id": 10 + len(calls) - 1, "method": follow[0], "params": follow[1]})
             answers = {i - 10: m for i, m in raw_answers.items() if i >= 10}
             if len(answers) == len(calls) or (done is not None and done(answers)):
                 break
@@ -443,33 +450,83 @@ def probe_codex(binary: str, env: dict, run_as: dict | None, gateway_host: str,
             "connectors": [{"name": name, "prefix": "", "stale": name in stale} for name in connectors]}
 
 
+#: ``model/list`` pages asked at most (100 models each)
+CODEX_MODEL_PAGES = 10
+
+
+def _efforts(value: Any) -> list[dict]:
+    """``supportedReasoningEfforts`` (``[{reasoningEffort, description?}]`` or plain strings; models_cache.json:
+    ``supported_reasoning_levels`` ``[{effort, description}]``) -> ``[{id, desc?}]``, each level once."""
+    out: list[dict] = []
+    for item in value if isinstance(value, list) else []:
+        if isinstance(item, dict):
+            level = item.get("reasoningEffort") or item.get("reasoning_effort") or item.get("effort") or \
+                item.get("value") or item.get("id")
+            desc = item.get("description") or item.get("desc")
+        else:
+            level, desc = item, None
+        if registry.effort_ok(level) and all(e["id"] != level for e in out):
+            out.append({"id": level, **({"desc": str(desc)[:200]} if isinstance(desc, str) and desc else {})})
+    return out
+
+
+def codex_model_entry(item: Any) -> dict | None:
+    """One ``model/list`` item (or a models_cache.json one) -> ``{id, label, desc, efforts, default_effort?,
+    default?, hidden?}``; None when it names no usable model."""
+    if not isinstance(item, dict):
+        return None
+    model_id = str(item.get("model") or item.get("slug") or item.get("id") or "")
+    if not registry.model_ok(model_id):
+        return None
+    entry: dict[str, Any] = {
+        "id": model_id, "label": str(item.get("displayName") or item.get("display_name") or model_id),
+        "desc": str(item.get("description") or ""),
+        "efforts": _efforts(item.get("supportedReasoningEfforts") if "supportedReasoningEfforts" in item
+                            else item.get("supported_reasoning_levels") or item.get("supported_reasoning_efforts"))}
+    default_effort = item.get("defaultReasoningEffort") or item.get("default_reasoning_level") or \
+        item.get("default_reasoning_effort")
+    if registry.effort_ok(default_effort):
+        entry["default_effort"] = default_effort
+    if item.get("isDefault") or item.get("is_default"):
+        entry["default"] = True
+    if item.get("hidden") or item.get("visibility") in ("hide", "hidden"):
+        entry["hidden"] = True
+    return entry
+
+
 def codex_models(binary: str, env: dict, run_as: dict | None, timeout: float = CODEX_PROBE_TIMEOUT_S) -> dict:
-    """The models this Codex account may use (``codex app-server`` ``model/list``, §16.7):
-    ``{"models": [{id, label, desc, default?}], "source": "cli"}`` or ``{"error": ...}``."""
-    out = codex_rpc(binary, env, run_as, [("model/list", {"includeHidden": False, "limit": 100})], timeout=timeout)
+    """The models this Codex account may use with this binary (``codex app-server`` ``model/list``, §16.7), every
+    page (``nextCursor``) in one app-server session, hidden ones flagged (a model typed by hand may be one):
+    ``{"models": [{id, label, desc, efforts, default_effort?, default?, hidden?}], "source": "cli"}`` or
+    ``{"error": ...}``."""
+    def page(cursor: str | None) -> tuple[str, dict]:
+        return ("model/list", {"includeHidden": True, "limit": 100, **({"cursor": cursor} if cursor else {})})
+
+    def more(index: int, answer: dict) -> tuple[str, dict] | None:
+        result = answer.get("result") if isinstance(answer.get("result"), dict) else {}
+        cursor = result.get("nextCursor") or result.get("next_cursor")
+        return page(str(cursor)) if isinstance(cursor, str) and cursor and index + 1 < CODEX_MODEL_PAGES else None
+
+    out = codex_rpc(binary, env, run_as, [page(None)], timeout=timeout, more=more)
     if "error" in out:
         return {"error": out["error"]}
-    answer = out["answers"].get(0) or {}
-    result = answer.get("result") if isinstance(answer.get("result"), dict) else None
-    if result is None:
+    answers = out["answers"]
+    first = answers.get(0) or {}
+    if not isinstance(first.get("result"), dict):
         return {"error": "codex app-server 没有回答" if not out["initialized"] else "codex app-server 不支持列出模型"}
-    models = []
-    for item in result.get("data") or []:
-        if not isinstance(item, dict) or item.get("hidden"):
-            continue
-        model_id = str(item.get("model") or item.get("id") or "")
-        if not registry.model_ok(model_id):
-            continue
-        entry = {"id": model_id, "label": str(item.get("displayName") or model_id),
-                 "desc": str(item.get("description") or "")}
-        if item.get("isDefault"):
-            entry["default"] = True
-        models.append(entry)
+    models: list[dict] = []
+    for index in sorted(answers):
+        result = answers[index].get("result") if isinstance(answers[index].get("result"), dict) else {}
+        for item in result.get("data") or result.get("models") or []:
+            entry = codex_model_entry(item)
+            if entry is not None and all(m["id"] != entry["id"] for m in models):
+                models.append(entry)
     return {"models": models, "source": "cli"}
 
 
 def codex_models_cache(home: Path, env: dict) -> list[dict]:
-    """Codex's own ``models_cache.json`` (CODEX_HOME, not a credential), read leniently: ``[{id, label, desc}]``."""
+    """Codex's own ``models_cache.json`` (CODEX_HOME, not a credential), read leniently: ``[{id, label, desc,
+    efforts, default_effort?}]`` without the hidden ones."""
     base = Path(env.get("CODEX_HOME") or Path(home) / ".codex")
     try:
         data = json.loads((base / "models_cache.json").read_text(encoding="utf-8-sig"))
@@ -480,12 +537,9 @@ def codex_models_cache(home: Path, env: dict) -> list[dict]:
         items = items.get("data") or items.get("models")
     out = []
     for item in items if isinstance(items, list) else []:
-        if not isinstance(item, dict) or item.get("hidden") or item.get("visibility") in ("hide", "hidden"):
-            continue
-        model_id = str(item.get("slug") or item.get("model") or item.get("id") or "")
-        if registry.model_ok(model_id) and all(m["id"] != model_id for m in out):
-            out.append({"id": model_id, "label": str(item.get("display_name") or item.get("displayName") or model_id),
-                        "desc": str(item.get("description") or "")})
+        entry = codex_model_entry(item)
+        if entry is not None and not entry.get("hidden") and all(m["id"] != entry["id"] for m in out):
+            out.append(entry)
     return out
 
 
