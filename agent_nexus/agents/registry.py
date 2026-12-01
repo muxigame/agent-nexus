@@ -699,15 +699,19 @@ _version_lock = threading.Lock()
 
 
 def version_key(version: str | None) -> tuple:
-    """``0.171.0-alpha.13.2`` -> (0, 171, 0, 0, 13, 2), ``0.164.0`` -> (0, 164, 0, 1): ordered like versions (a
-    pre-release before its release); () for nothing."""
+    """Ordered like semver: ``0.164.0`` -> (0, 164, 0, 1); ``0.171.0-alpha.13.2`` -> (0, 171, 0, 0, (1, 0, "alpha"),
+    (0, 13, ""), (0, 2, "")) -- a pre-release before its release, its identifiers compared one by one (numbers as
+    numbers, before words: alpha < beta < rc); () for nothing."""
     match = re.match(r"\s*v?(\d+)\.(\d+)(?:\.(\d+))?(.*)", version or "")
     if not match:
         return ()
     core = tuple(int(part or 0) for part in match.groups()[:3])
-    rest = match.group(4) or ""
+    rest = (match.group(4) or "").strip()
     pre = rest[1:].split("+", 1)[0] if rest.startswith("-") else ""
-    return (*core, 0 if pre else 1, *(int(n) for n in re.findall(r"\d+", pre)))
+    if not pre:
+        return (*core, 1)
+    ids = [(0, int(part), "") if part.isdigit() else (1, 0, part.lower()) for part in pre.split(".") if part]
+    return (*core, 0, *ids)
 
 
 def binary_version(path: str, env: dict, *, run_as: dict | None = None, version_args: tuple[str, ...] = ("--version",),
@@ -777,7 +781,9 @@ def cli_efforts(d: AgentDef, binary: str | None, env: dict, *, run_as: dict | No
     match = re.search(re.escape(d.effort_help) + r"(?![\w-])(.{0,240})", text, re.DOTALL)
     if not match:
         return None
-    listed = re.search(r"\(([a-z][a-z0-9_-]*(?:\s*,\s*[a-z][a-z0-9_-]*)+)\)", match.group(1))
+    # only the flag's own description: up to the next line that starts an option (its choices are not the levels)
+    window = re.split(r"\n\s*-", match.group(1), maxsplit=1)[0]
+    listed = re.search(r"\(([a-z][a-z0-9_-]*(?:\s*,\s*[a-z][a-z0-9_-]*)+)\)", window)
     levels = [v.strip() for v in listed.group(1).split(",")] if listed else list(d.efforts)
     return [v for v in levels if effort_ok(v)]
 
@@ -786,11 +792,20 @@ def locate_detail(d: AgentDef, env: dict, *, run_as: dict | None = None, fresh: 
     """``{path, version, version_error, source, chosen, candidates}``: the binary of ``d`` and why it is the one.
     ``chosen``: ``explicit`` (``agents.custom.<kind>.path``), ``newest`` (:attr:`AgentDef.newest_binary`: the
     highest ``--version`` of all installs; each install is asked once per file), ``first`` (the first found).
-    ``candidates``: every install with its version (only when they were compared)."""
+    ``candidates``: every install with its version (only when they were compared). ``choice_missing``: the path
+    chosen in the console that is gone (the automatic choice is used meanwhile)."""
+    missing = None
     if d.path:
         path = os.path.expanduser(d.path)
-        return {"path": path if _usable(path) else None, "version": None, "source": d.path_source or "config",
-                "chosen": "explicit", "candidates": []}
+        if _usable(path) or d.path_source != "console":
+            return {"path": path if _usable(path) else None, "version": None, "source": d.path_source or "config",
+                    "chosen": "explicit", "candidates": []}
+        # chosen in the console but gone (the Store replaced the desktop app's versioned folder, npm moved to
+        # another prefix): the automatic choice, with a note -- not "未安装" until the owner resets it
+        missing = path
+    if missing:
+        detail = locate_detail(replace(d, path="", path_source=""), env, run_as=run_as, fresh=fresh)
+        return {**detail, "choice_missing": missing}
     walk = _walk_candidates(d, env)
     if not d.newest_binary:
         first = next(walk, None)
@@ -1023,6 +1038,8 @@ def _probe(d: AgentDef, env: dict, timeout: float, run_as: dict | None, fresh: b
               "binary": {"chosen": found["chosen"], "source": found.get("source"),
                          "candidates": [{k: c[k] for k in ("path", "source", "version", "error") if c.get(k) is not None}
                                         for c in found["candidates"]]}}
+    if found.get("choice_missing"):
+        result["binary"]["choice_missing"] = found["choice_missing"]
     if out.get("version_error"):
         result["version_error"] = out["version_error"]
     return result

@@ -650,10 +650,14 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
   **服务端按客户端版本决定账户能用哪些模型**：真机上 npm 的 codex-cli 0.164.0 的 `model/list` 没有 gpt-6.2-sol / gpt-6.2-astra，桌面版自带的
   0.171.0-alpha.13.2 有；用旧 CLI 跑 `-m gpt-6.2-sol` 先警告 “Model metadata for `gpt-6.2-sol` not found”，再 400
   `model_not_found` / `model_not_in_accessible_catalog`。所以 Codex 不再用“先找到的那份”，而是把所有安装（PATH、`agent_cli.candidates`、
-  `extra_paths`；都没有时 npm 全局目录）都以执行账户跑一次 `--version`，用版本最高的（预发布版排在同号正式版之前，同版本取先找到的）。
+  `extra_paths`；都没有时 npm 全局目录）都以执行账户跑一次 `--version`，用版本最高的（按 semver 比较：预发布版排在同号正式版之前，
+预发布标识逐段比，数字按数值、数字段在单词段之前，alpha < beta < rc；同版本取先找到的）。
   `--version` 按「路径 + 大小 + mtime + 执行账户」缓存：文件不变不再问，跑不起来的（执行账户读不了、不能执行）60 秒后再试，不会被选中；
   「重新检测」（`fresh`）重问。`agents.custom.codex.path` 指定的路径永远优先（不比较版本）；在模型检查或 Agent 页“其他安装”里点“使用”
-  （`agent_binary_use {kind, path|null}`，只接受这台设备找到的安装，存在 `<root>/.anx/agent-binaries.json`）又优先于它，“恢复自动选择”清掉。
+  （`agent_binary_use {kind, path|null}`，只接受这台设备找到的安装，存在 `<root>/.anx/agent-binaries.json`，按文件 mtime 缓存解析结果，
+读改写在一把锁里）又优先于它，“恢复自动选择”清掉。控制台选的路径**不在了**（应用商店更新桌面版会删掉带版本号的
+`OpenAI.Codex_*` 目录，npm 换了前缀）时不报“未安装”，而是暂用自动选择，`binary.choice_missing` 带那个旧路径，Agent 页写
+“手动选择的 … 已不存在，暂用自动选择”并给“恢复自动选择”；`agents.custom.codex.path` 是主人写进配置的，不在了照旧算未安装。
   `agent_info` 每个 CLI 带 `binary: {chosen: explicit|newest|first, source: path|npm|native|app|config|console, candidates: [{path, source, version|error}]}`，
   Agent 页的 CLI 行显示“来源”（如“桌面版自带 · 找到 2 个，用版本最新的”）和其他安装的版本。Windows 服务里探测照旧以 SYSTEM 带用户 env 运行，
   对话本身以用户会话运行（§2）。
@@ -662,10 +666,16 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
   Codex 以执行账户启动所用那份 codex 的 `app-server` 调 `model/list`（`includeHidden: true, limit: 100`，按 `nextCursor` 在同一个 app-server
   里翻页，最多 10 页；隐藏模型带 `hidden`，菜单不列，但手填它不算“不支持”）。每个模型保留 `supportedReasoningEfforts`（`[{reasoningEffort, description?}]`
   或字符串）和 `defaultReasoningEffort`。**目录存盘**：最后一次成功的列表按「账户 | kind | CLI 版本」存在 `<root>/.anx/model-catalog.json`
-  （每个账户 + kind 最多留 4 个版本）。有这个版本的存档就立即用它回答（`source: saved`），超过 10 分钟的标 `stale` 并在后台重问
+  （每个账户 + kind 最多留 4 个版本）。“账户”是执行账户名加上 **Codex 登录的指纹**（`model_catalog.login_fingerprint`：
+`CODEX_HOME/auth.json` 里的 auth_mode、ChatGPT 账户 / 工作区 id、套餐、API key 的摘要做 sha256 取 12 位，从不存令牌本身；读不到时为空），
+所以 `codex logout` / 换一个 ChatGPT 账户、Plus 换 Pro、改用 API key 后会重新询问，不会拿上一个登录的列表回答或检查。
+翻页没翻完（还有 `nextCursor` 但下一页没回答：超时、app-server 退出、到了 10 页）时结果带 `partial`：照样显示，但**不存盘**、
+只在内存里留 60 秒，模型检查把它当“无法事先确认”（`known: null`）。有这个版本的存档就立即用它回答（`source: saved`），超过 10 分钟的标 `stale` 并在后台重问
   （stale-while-revalidate，同一个键同时只问一次），`fresh` 且距上次询问超过 60 秒时当场重问；没有存档才当场问（同一账户和版本同时只起一个
   app-server，其他调用等它——app-server 会顺带启动用户配置的 stdio MCP；失败 60 秒内不重问）。问失败时**绝不退回空列表**：先用同一账户别的
-  CLI 版本的存档（`stale`，`catalog_version`、`note` 说明），再用 `~/.codex/models_cache.json`（也读 `supported_reasoning_levels`），最后才是
+  CLI 版本的存档（`stale`，`catalog_version`、`note` 说明；优先取**不高于**所用版本里最高的那个，只有更新版本的存档时才用它并带
+  `catalog_newer`——那份列表里可能有当前版本用不了的模型和级别，思考强度菜单这时只给 low / medium / high，免得旧版 Codex 读配置时
+  不认 max / ultra），再用 `~/.codex/models_cache.json`（也读 `supported_reasoning_levels`），最后才是
   提示列表。以前只有内存缓存，重启后 app-server 慢或失败一次，菜单就只剩“默认模型 / 其他模型”（“选项有时候就会消失”）；界面也不再用空列表顶替
   已有的列表（`mergeModelList`）。ACP 代理用正在运行的会话报告的列表；其他用定义里的提示。
   `default` 是 CLI 自己设置里的模型（Codex `config.toml` 的 `model`、Claude `~/.claude/settings.json` 的 `model`），`default_effort` 同理
@@ -683,12 +693,15 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 - **模型检查**（`agent_model_check {kind, model}` → `{ok, known: true|false|null, model, cli_version, binary, message?, alternative?, upgrade?}`）：
   发送前，所选模型（手填的）不在所用 Codex 这个版本的目录里（只认 `cli` / `saved` 的同版本目录；提示列表、别的版本的存档都不能说“没有”）时，
   界面先问设备：`message` 是“当前 Codex 0.164.0 不支持 gpt-6.2-sol：这个账户用这个版本的 Codex 能用的模型里没有它……”；这台设备上有更高版本的
-  另一份 Codex（只在手动指定了路径时才会出现）且它的目录有这个模型时给 `alternative`，界面的“改用 Codex X”调 `agent_binary_use`；有 npm 装的
+  另一份 Codex（只在手动指定了路径时才会出现）且它的目录有这个模型时给 `alternative`，界面的“改用 Codex X”调 `agent_binary_use`（已有运行中的对话时先
+`agent_run_close` 那个 run——它的进程参数里还是旧的 codex——再发送，新 run 续接同一个会话 id，用新的 codex）；有 npm 装的
   Codex 且 `npm view @openai/codex version`（执行账户，缓存 1 小时）比所用版本新时给 `upgrade: {method: "npm", current, latest, command}`，
   界面的“升级 Codex CLI”调 `agent_install {kind, method: "npm", update: true}`（`npm install -g @openai/codex@latest`，以执行账户运行，
   进度和输出显示在对话框里）——**只在主人点这个按钮时运行，从不自动升级**。对话框还有“仍然发送”和“取消”。Agent 页的“更新”按钮同样装 `@latest`。
-  运行时 Codex 拒绝模型（`turn.failed` / `error` 里的 `model_not_in_accessible_catalog`、“model is not supported when using Codex”、
-  “Model metadata for X not found” 警告）由 `model_catalog.codex_model_error` 改写成同样的中文说明（带所用版本，原文在 `detail`），
+  运行时 Codex 拒绝模型（`turn.failed` / `error` 里的 `model_not_in_accessible_catalog`、“model is not supported when using Codex with a
+  ChatGPT account”；单独的 `model_not_found` 不算——自定义 `model_provider` 打错名字也是它）由 `model_catalog.codex_model_error` 改写成
+  同样的中文说明（带所用版本，原文在 `detail`）。之前那条 “Model metadata for X not found” 警告保持原文：Codex 对所有没有内置元数据的模型都这样
+  警告，包括自定义 provider（OSS / Azure / OpenRouter）能正常用的模型。
   `code: model_unsupported`、`action: model_check`，错误下面有“检查可用的 Codex”按钮，打开同一个对话框。
 - **事件**：`{"type":"model","model":X|null,"options"?:[{id,label,desc}]}`：换模型**确定之后**才发（每轮一个进程的 Codex、还没启动的进程：
   立即；活着的 Claude / ACP 进程：CLI 回答成功后），ACP 会话开始时也发；界面在消息流里画一行“模型：X”，有 `options` 时更新菜单。
@@ -697,8 +710,8 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 - **界面**：模型标签只在选了模型时显示模型名；没选时只有一个芯片图标（提示文字仍是“模型：默认模型”），手机上不把目录和权限标签挤出屏幕。
   模型标签右边是**思考强度**标签（大脑图标）：所选模型（没选时是 CLI 的默认模型）有可选级别时才显示；没选时只有图标，选了显示中文名
   （低 / 中 / 高 / 超高 xhigh / 极高 max / 极限 ultra，最低 minimal，关闭 none，不认识的原样显示），原值在菜单说明和悬停提示里。
-  菜单第一项“默认（中）”写出默认是什么（CLI 设置，否则模型的默认）。按“设备:CLI”记在控制台存储的 `effortBy` 里；接上一个运行中的对话时
-  标签取那个 run 的强度；已有对话里改了，下一次 `agent_run_send` 带上新的 `effort`（“下一轮起思考强度：高”）。模型标签第一次显示时就静默
+  菜单第一项“默认（中）”写出默认是什么（CLI 设置，否则模型的默认）。按“设备:CLI”记在控制台存储的 `effortBy` 里，**只有主人在菜单里选才改**；打开一个会话（元数据里的强度）或接上一个运行中的对话（那个
+  run 的强度）只设这个会话自己的 `sessionEffort`，标签显示它，关掉 / 新建对话就回到设备记住的级别，看一眼旧会话不会改掉以后新对话的强度；已有对话里改了，下一次 `agent_run_send` 带上新的 `effort`（“下一轮起思考强度：高”）。模型标签第一次显示时就静默
   取一次模型列表（级别随列表来）；列表 `stale` 时再次打开菜单会重新取。模型菜单顶部写明列表来自哪个版本（“Codex 0.172.0 的模型”，
   暂用别的版本的存档、正在刷新时注明）。
   菜单：默认模型（“使用 {CLI} 自己的设置（X）”）、列出的模型（标签和 id 只差大小写时不重复写 id）、手动填过的、“这个会话上次用的”

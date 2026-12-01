@@ -107,6 +107,9 @@ test("思考强度: the chosen model's levels, Chinese names with the raw value,
   assert.deepEqual(effortChoices(claude, "my-claude-model").efforts.map((e) => e.id), ["low", "high", "max"]);
   assert.deepEqual(effortChoices({ models: codex.models }, "").efforts, [], "no effort flag from the device");
   assert.deepEqual(effortChoices(undefined, "").efforts, []);
+  // a list borrowed from a newer Codex (this version's could not be read): only the levels every version takes
+  assert.deepEqual(effortChoices({ ...codex, catalog_version: "0.171.0", catalog_newer: true }, "gpt-6-luna").efforts.map((e) => e.id), ["low"]);
+  assert.deepEqual(effortChoices({ ...codex, catalog_version: "0.160.0" }, "gpt-6-luna").efforts.map((e) => e.id), ["low", "max", "ultra"]);
   const items = effortMenuItems(effortChoices(codex, ""), "xhigh");
   assert.deepEqual(items.map((i) => [i.id, i.label]), [["", "默认（中）"], ["low", "低"], ["medium", "中"], ["xhigh", "超高"]]);
   assert.equal(items.find((i) => i.checked).id, "xhigh");
@@ -141,6 +144,13 @@ test("the chat checks a model the CLI does not list before sending, and sends th
   assert.match(chat, /effort: effort \|\| undefined,/, "agent_run_open carries the effort");
   assert.match(chat, /sendParams\.effort = effort/, "agent_run_send carries a changed effort");
   assert.match(chat, /store\.write\(\{ effortBy: S\.effortBy \}\)/, "remembered per device and kind");
+  // viewing a session / attaching to a run sets only that session's level, never the device's remembered one
+  assert.equal((chat.match(/setEffort\([^)]*\{ quiet: true, session: true \}\)/g) || []).length, 2);
+  assert.doesNotMatch(chat, /setEffort\([^)]*\{ quiet: true \}\)/);
+  assert.match(chat, /runModel: null, runEffort: null, sessionEffort: null/, "reset with the run's model");
+  // 改用 another Codex while a run is open: that run is closed so the send resumes the session on the new binary
+  assert.match(chat, /call\("agent_run_close", \{ rid \}\)/);
+  assert.match(chat, /list\.partial \|\| modelListed\(list, model\)/, "a partial list proves nothing");
   assert.match(chat, /call\("agent_install", \{ kind, method: "npm", update: true \}\)/, "the upgrade runs only from its button");
   assert.match(chat, /ev\.action === "model_check"/);
   assert.match(chat, /case "effort": \{/);
@@ -156,4 +166,5 @@ test("the Agent page says which install of a CLI runs", async () => {
   assert.equal(binaryNote({ chosen: "newest", source: "npm", candidates: [{}] }), "npm");
   assert.equal(binaryNote({ chosen: "explicit", source: "config", candidates: [] }), "配置文件指定");
   assert.equal(binaryNote({ chosen: "explicit", source: "console", candidates: [] }), "手动选择");
+  assert.match(binaryNote({ chosen: "newest", source: "npm", candidates: [{}], choice_missing: "/gone/codex" }), /手动选择的 \/gone\/codex 已不存在，暂用自动选择/);
 });

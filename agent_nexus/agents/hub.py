@@ -399,6 +399,11 @@ class AgentHub:
         self.catalog = model_catalog.Catalog(self.root)
         #: (account, kind, version) -> (asked at, error): a failed ``model/list`` is not asked again for MODELS_RETRY_S
         self._models_tried: dict[tuple, tuple[float, str]] = {}
+        #: (account, kind, version) -> (asked at, entry): a ``model/list`` that answered only some pages
+        self._models_partial: dict[tuple, tuple[float, dict]] = {}
+        #: agent-binaries.json: parsed once per change, written one change at a time
+        self._choices_cache: tuple | None = None
+        self._choices_lock = asyncio.Lock()
         self._models_locks: dict[tuple, asyncio.Lock] = {}
         self._models_refresh: dict[tuple, asyncio.Task] = {}
         #: (kind, resume id) -> [lock, users]: opens of one session take turns, so a second one (two tabs, the cloud
@@ -423,12 +428,25 @@ class AgentHub:
         return defs
 
     def _binary_choices(self) -> dict:
+        """``{kind: path}`` chosen in the console (``<root>/.anx/agent-binaries.json``), parsed again only when the
+        file changes (definitions() asks on almost every op)."""
+        path = self.root / ".anx" / BINARY_CHOICE_FILE
+        try:
+            info = path.stat()
+            stamp = (info.st_mtime_ns, info.st_size)
+        except OSError:
+            return {}
+        cached = getattr(self, "_choices_cache", None)
+        if cached is not None and cached[0] == stamp:
+            return dict(cached[1])
         try:
             import json
-            data = json.loads((self.root / ".anx" / BINARY_CHOICE_FILE).read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        return data if isinstance(data, dict) else {}
+        data = data if isinstance(data, dict) else {}
+        self._choices_cache = (stamp, data)
+        return dict(data)
 
     def _account(self) -> Any:
         try:
@@ -1596,6 +1614,10 @@ class AgentHub:
         else the catalog saved for another version of the CLI (``stale``, ``catalog_version``) -- never an empty list
         when a previous one exists."""
         name = getattr(account, "name", None) or ""
+        # per Codex login too: another ChatGPT account / plan / an API key under the same OS user has its own list
+        login = await asyncio.to_thread(model_catalog.login_fingerprint, self._home(account, env), env)
+        if login:
+            name = f"{name}#{login}"
         popen = self._popen(account)
         detail: dict = {"path": binary, "version": version, "chosen": "given", "source": None}
         if binary is None:
@@ -1610,7 +1632,8 @@ class AgentHub:
 
         def answer(entry: dict, source: str, stale: bool, **extra: Any) -> dict:
             return {**base, "models": entry["models"], "source": source, "stale": stale,
-                    "checked_at": entry.get("checked_at"), **extra}
+                    "checked_at": entry.get("checked_at"), **({"partial": True} if entry.get("partial") else {}),
+                    **extra}
 
         saved = await asyncio.to_thread(self.catalog.get, name, d.kind, version)
         if saved is not None:
@@ -1628,11 +1651,17 @@ class AgentHub:
             if asked.get("models"):
                 return answer(asked, "cli", False)
             error = asked.get("error") or "Codex 没有列出模型"
-        latest = await asyncio.to_thread(self.catalog.latest, name, d.kind)
+        latest = await asyncio.to_thread(self.catalog.latest, name, d.kind, version)
         if latest is not None:
             other, entry = latest
+            # a newer CLI's list may hold models and 思考强度 levels the one in use does not know (the menu then
+            # offers only the levels every Codex takes)
+            newer = not registry.version_key(version) or registry.version_key(other) > registry.version_key(version)
             note = f"没能向 Codex {version or ''} 取得模型列表（{error}），先显示 Codex {other} 时保存的列表".replace("  ", " ")
-            return answer(entry, "saved", True, catalog_version=other, note=note, error=error)
+            if newer:
+                note += "（那个版本更新，其中有些模型当前版本可能用不了）"
+            return answer(entry, "saved", True, catalog_version=other, note=note, error=error,
+                          **({"catalog_newer": True} if newer else {}))
         return {**base, "error": error}
 
     async def _ask_models(self, key: tuple, d: registry.AgentDef, binary: str, env: dict, popen: Any) -> dict:
@@ -1647,9 +1676,19 @@ class AgentHub:
             tried = self._models_tried.get(key)
             if tried and time.monotonic() - tried[0] < MODELS_RETRY_S:
                 return {"error": tried[1]}
+            partial = self._models_partial.get(key)
+            if partial and time.monotonic() - partial[0] < MODELS_RETRY_S:
+                return partial[1]
             found = await asyncio.to_thread(codex_models, binary, env, popen)
+            if found.get("models") and found.get("partial"):
+                # some pages only: shown (better than nothing) but never saved as the catalog, and kept in memory
+                # for MODELS_RETRY_S so the next menu does not start another app-server at once
+                entry = {"models": found["models"], "checked_at": time.time(), "binary": binary, "partial": True}
+                self._models_partial[key] = (time.monotonic(), entry)
+                return entry
             if found.get("models"):
                 self._models_tried.pop(key, None)
+                self._models_partial.pop(key, None)
                 return await asyncio.to_thread(self.catalog.put, key[0], key[1], None if key[2] == "?" else key[2],
                                                found["models"], binary=binary)
             error = found.get("error") or "Codex 没有列出模型"
@@ -1700,7 +1739,7 @@ class AgentHub:
         version = found.get("cli_version")
         result: dict[str, Any] = {"ok": True, "known": None, "model": model, "cli_version": version,
                                   "binary": found.get("binary")}
-        if not found.get("models") or found.get("catalog_version"):
+        if not found.get("models") or found.get("catalog_version") or found.get("partial"):
             return {**result, "note": "没能取得这个版本 Codex 的模型列表，无法事先确认"}
         if model_catalog.has_model(found["models"], model):
             return {**result, "known": True}
@@ -1743,10 +1782,7 @@ class AgentHub:
         if kind not in defs:
             return _error(f"不认识的 Agent：{kind or '（未选择）'}", "unknown_kind")
         path = params.get("path")
-        choices = self._binary_choices()
-        if path is None or path == "":
-            choices.pop(kind, None)
-        else:
+        if path is not None and path != "":
             if not isinstance(path, str):
                 return _error("路径不对", "bad_path")
             account = self._account()
@@ -1756,16 +1792,23 @@ class AgentHub:
             wanted = os.path.normcase(os.path.realpath(path))
             if not any(os.path.normcase(os.path.realpath(c["path"])) == wanted for c in found):
                 return _error("只能选这台设备上找到的安装", "unknown_binary")
-            choices[kind] = path
-        try:
-            import json
-            folder = self.root / ".anx"
-            folder.mkdir(parents=True, exist_ok=True)
-            temp = folder / (BINARY_CHOICE_FILE + ".tmp")
-            temp.write_text(json.dumps(choices, ensure_ascii=False, indent=1), encoding="utf-8")
-            os.replace(temp, folder / BINARY_CHOICE_FILE)
-        except OSError as exc:
-            return _error(f"没能保存：{exc}", "io_error")
+        # read-modify-write in one step: two clicks (two tabs) never drop each other's choice
+        async with self._choices_lock:
+            choices = self._binary_choices()
+            if path is None or path == "":
+                choices.pop(kind, None)
+            else:
+                choices[kind] = path
+            try:
+                import json
+                folder = self.root / ".anx"
+                folder.mkdir(parents=True, exist_ok=True)
+                temp = folder / (BINARY_CHOICE_FILE + ".tmp")
+                temp.write_text(json.dumps(choices, ensure_ascii=False, indent=1), encoding="utf-8")
+                os.replace(temp, folder / BINARY_CHOICE_FILE)
+            except OSError as exc:
+                return _error(f"没能保存：{exc}", "io_error")
+            self._choices_cache = None
         registry.invalidate(kind)
         return {"ok": True, "kind": kind, "path": choices.get(kind)}
 

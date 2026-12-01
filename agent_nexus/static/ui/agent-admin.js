@@ -178,7 +178,8 @@ export function binaryNote(binary) {
   const source = BINARY_SOURCE[binary.source] || binary.source || "";
   const why = binary.chosen === "explicit" ? (binary.source === "console" ? "手动选择" : "配置文件指定")
     : binary.chosen === "newest" && (binary.candidates || []).length > 1 ? `找到 ${binary.candidates.length} 个，用版本最新的` : "";
-  return [binary.chosen === "explicit" ? "" : source, why].filter(Boolean).join(" · ");
+  const gone = binary.choice_missing ? `手动选择的 ${shortPath(binary.choice_missing)} 已不存在，暂用自动选择` : "";
+  return [binary.chosen === "explicit" ? "" : source, why, gone].filter(Boolean).join(" · ");
 }
 
 function shortPath(path) {
@@ -353,7 +354,7 @@ export function mountCliManager(container, api, { device = null, onLogin = null 
       el("dt", {}, "版本"), el("dd", {}, info.version ? shortVersion(info.version) : "—"),
       el("dt", {}, "路径"), el("dd", { class: "mono truncate", title: info.path || "" }, info.path ? shortPath(info.path) : "—"),
       note ? [el("dt", {}, "来源"), el("dd", { class: "aa-cli-source" }, el("span", {}, note),
-        info.binary?.source === "console" ? el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => useBinary(kind, null) }, "恢复自动选择") : null)] : null,
+        info.binary?.source === "console" || info.binary?.choice_missing ? el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => useBinary(kind, null) }, "恢复自动选择") : null)] : null,
       others.length ? [el("dt", {}, "其他安装"), el("dd", { class: "aa-cli-others" }, others.map((c) => el("div", { class: "row aa-cli-other" },
         el("span", { class: "mono truncate grow", title: c.path }, `${shortPath(c.path)}`),
         el("span", { class: "faint xs" }, c.version ? `v${shortVersion(c.version)}` : c.error || "无法运行"),

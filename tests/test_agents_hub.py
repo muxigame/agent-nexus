@@ -18,7 +18,7 @@ import pytest
 
 from agent_nexus import agent_cli
 from agent_nexus.agents import hub as hub_mod
-from agent_nexus.agents import registry, sessions
+from agent_nexus.agents import model_catalog, registry, sessions
 from agent_nexus.agents.hub import OPS, AgentHub
 
 FAKES = Path(__file__).parent / "fixtures" / "fake_agents"
@@ -968,6 +968,102 @@ async def test_codex_catalog_is_kept_on_disk_per_cli_version_and_never_lost(box,
     cached = await hub.handlers()["agent_models"]({"kind": "codex"})
     assert cached["source"] == "cache" and cached["models"][0]["id"] == "from-cache" and cached["note"] == "boom"
     hub.close()
+
+
+def write_codex_login(home: Path, account_id: str, plan: str = "plus", api_key: str | None = None) -> None:
+    import base64
+    claims = {"sub": "user-1", "https://api.openai.com/auth": {"chatgpt_account_id": account_id,
+                                                                "chatgpt_plan_type": plan}}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    (home / ".codex").mkdir(exist_ok=True)
+    (home / ".codex" / "auth.json").write_text(json.dumps({
+        "OPENAI_API_KEY": api_key, "tokens": {"id_token": f"e30.{payload}.sig", "access_token": "secret-token",
+                                              "account_id": account_id}}))
+
+
+async def test_codex_catalog_follows_the_codex_login(box, monkeypatch):
+    """Another ChatGPT account / plan / an API key under the same OS user is asked again, never answered with the
+    previous login's models; the token itself is never part of the key."""
+    from agent_nexus.agents import hub as hub_module
+    calls = []
+    lists = {"acct-a": [{"id": "gpt-6.1-terra"}], "acct-b": [{"id": "gpt-6.1-terra"}, {"id": "gpt-6.2-sol"}]}
+    login = {"now": "acct-a"}
+    monkeypatch.setattr(hub_module, "codex_models",
+                        lambda binary, env, popen: calls.append(login["now"]) or {"models": lists[login["now"]]})
+    write_codex_login(box["home"], "acct-a")
+    hub = make_hub(box)
+    handlers = hub.handlers()
+    try:
+        assert [m["id"] for m in (await handlers["agent_models"]({"kind": "codex"}))["models"]] == ["gpt-6.1-terra"]
+        assert (await handlers["agent_model_check"]({"kind": "codex", "model": "gpt-6.2-sol"}))["known"] is False
+        login["now"] = "acct-b"
+        write_codex_login(box["home"], "acct-b", plan="pro")
+        assert (await handlers["agent_model_check"]({"kind": "codex", "model": "gpt-6.2-sol"}))["known"] is True
+        assert calls == ["acct-a", "acct-b"]
+        raw = hub.catalog.path.read_text()
+        assert "secret-token" not in raw and "acct-b" not in raw and len(json.loads(raw)) == 2
+        # back to the first login: its saved list, no app-server
+        login["now"] = "acct-a"
+        write_codex_login(box["home"], "acct-a")
+        again = await handlers["agent_models"]({"kind": "codex"})
+        assert again["source"] == "saved" and len(calls) == 2
+    finally:
+        hub.close()
+    fp = model_catalog.login_fingerprint
+    assert fp(box["home"], {}) != fp(box["home"], {"CODEX_HOME": str(box["tmp"] / "nowhere")}) == ""
+    write_codex_login(box["home"], "acct-a", api_key="sk-1")
+    with_key = fp(box["home"], {})
+    write_codex_login(box["home"], "acct-a", api_key="sk-2")
+    assert fp(box["home"], {}) != with_key
+
+
+async def test_a_partial_model_list_is_shown_but_never_saved_or_trusted(box, monkeypatch):
+    from agent_nexus.agents import hub as hub_module
+    calls = []
+    monkeypatch.setattr(hub_module, "codex_models", lambda binary, env, popen: calls.append(binary) or {
+        "models": [{"id": "gpt-6.1-terra"}], "source": "cli", "partial": True})
+    hub = make_hub(box)
+    handlers = hub.handlers()
+    try:
+        listed = await handlers["agent_models"]({"kind": "codex"})
+        assert listed["partial"] is True and listed["models"][0]["id"] == "gpt-6.1-terra"
+        assert not hub.catalog.path.exists()
+        checked = await handlers["agent_model_check"]({"kind": "codex", "model": "gpt-6.2-sol"})
+        assert checked["known"] is None and checked["ok"] is True
+        assert len(calls) == 1   # kept in memory for MODELS_RETRY_S: no second app-server
+    finally:
+        hub.close()
+
+
+async def test_a_borrowed_catalog_of_a_newer_codex_is_flagged(box, monkeypatch):
+    from agent_nexus.agents import hub as hub_module
+    monkeypatch.setattr(hub_module, "codex_models", lambda binary, env, popen: {"error": "boom"})
+    hub = make_hub(box)
+    try:
+        hub.catalog.put("", "codex", "9.0.0", [{"id": "gpt-6.2-sol", "efforts": [{"id": "ultra"}]}])
+        listed = await hub.handlers()["agent_models"]({"kind": "codex"})
+        assert listed["catalog_version"] == "9.0.0" and listed["catalog_newer"] is True and "更新" in listed["note"]
+        hub.catalog.put("", "codex", "1.0.0", [{"id": "gpt-5"}])
+        hub._models_tried.clear()
+        older = await hub.handlers()["agent_models"]({"kind": "codex"})
+        assert older["catalog_version"] == "1.0.0" and "catalog_newer" not in older
+    finally:
+        hub.close()
+
+
+async def test_binary_choices_are_read_once_per_change(box):
+    hub = make_hub(box)
+    try:
+        old = str(box["bin"] / "codex")
+        handlers = hub.handlers()
+        await asyncio.gather(handlers["agent_binary_use"]({"kind": "codex", "path": old}),
+                             handlers["agent_binary_use"]({"kind": "claude", "path": str(box["bin"] / "claude")}))
+        assert hub._binary_choices() == {"codex": old, "claude": str(box["bin"] / "claude")}
+        stamp = hub._choices_cache[0]
+        hub._binary_choices()
+        assert hub._choices_cache[0] == stamp
+    finally:
+        hub.close()
 
 
 async def test_model_check_says_so_and_offers_a_newer_install_or_an_npm_upgrade(box, monkeypatch):

@@ -48,6 +48,11 @@ def test_version_order_puts_a_prerelease_before_its_release():
     assert key("0.171.0-alpha.13.2") > key("0.164.0") and key("0.172.0") > key("0.171.0-alpha.13.2")
     assert key("0.171.0") > key("0.171.0-alpha.13.2") > key("0.171.0-alpha.2")
     assert key("1.10.0") > key("1.9.9") and key("v2.1") == key("2.1.0") and key(None) == ()
+    # pre-release identifiers per semver: alpha < beta < rc < release, numbers compared as numbers
+    order = ["0.171.0-alpha.2", "0.171.0-alpha.13", "0.171.0-alpha.13.2", "0.171.0-beta.1", "0.171.0-rc.1",
+             "0.171.0-rc.10", "0.171.0"]
+    shuffled = [order[i] for i in (6, 3, 0, 5, 2, 4, 1)]
+    assert sorted(shuffled, key=key) == order
 
 
 @posix
@@ -89,6 +94,24 @@ def test_an_explicit_path_wins_over_the_automatic_choice(installs_box):
 
 
 @posix
+def test_a_console_choice_that_is_gone_falls_back_to_the_newest(installs_box, tmp_path):
+    # the desktop app's versioned Store folder disappears with an app update
+    gone = fake_cli(tmp_path / "OpenAI.Codex_26.1120" / "codex", "0.171.0")
+    console = registry.replace(DEFS["codex"], path=gone, path_source="console")
+    assert registry.locate_detail(console, installs_box["env"])["chosen"] == "explicit"
+    Path(gone).unlink()
+    detail = registry.locate_detail(console, installs_box["env"])
+    assert detail["path"] == installs_box["app"] and detail["chosen"] == "newest" and detail["choice_missing"] == gone
+    probed = registry.probe(console, installs_box["env"], fresh=True)
+    assert probed["installed"] and probed["binary"]["choice_missing"] == gone
+    assert model_catalog.binary_view(detail)["choice_missing"] == gone
+    # agents.custom's own path stays explicit (the owner's config): missing is missing
+    configured = registry.replace(DEFS["codex"], path=gone, path_source="")
+    assert registry.locate_detail(configured, installs_box["env"]) == {
+        "path": None, "version": None, "source": "config", "chosen": "explicit", "candidates": []}
+
+
+@posix
 def test_an_install_the_run_as_user_cannot_run_is_not_chosen(installs_box, tmp_path, monkeypatch):
     broken = tmp_path / "broken" / "codex"
     broken.parent.mkdir()
@@ -116,6 +139,12 @@ def test_claude_effort_only_when_its_help_names_the_flag(tmp_path):
     assert registry.cli_efforts(DEFS["claude"], str(old), env) is None
     assert registry.cli_efforts(DEFS["codex"], str(old), env) == []   # per model, from model/list
     assert registry.cli_efforts(DEFS["gemini"], str(old), env) is None
+    # --effort without its own list: the next option's choices are not taken for levels
+    plain = tmp_path / "plain-claude"
+    plain.write_text('#!/bin/sh\necho "  --effort <level>   Effort level for the current session"\n'
+                     'echo "  --output-format <format>  Output format (text, json, stream-json)"\n')
+    plain.chmod(0o755)
+    assert registry.cli_efforts(DEFS["claude"], str(plain), env) == list(DEFS["claude"].efforts)
 
 
 # ---------------------------------------------------------------------------------------------- 思考强度 argv
@@ -215,6 +244,20 @@ def test_model_list_follows_next_cursor_in_one_app_server_and_keeps_efforts(tmp_
     assert reserve["hidden"] is True
 
 
+@posix
+def test_a_model_list_cut_short_is_marked_partial(tmp_path):
+    script = tmp_path / "codex"
+    # the second page is never answered: the app-server exits after the first one
+    script.write_text(f"#!{sys.executable}\n" + FAKE_APP_SERVER.replace("    print(json.dumps(out), flush=True)",
+                                                                     "    if cursor == 'p2': sys.exit(0)\n"
+                                                                     "    print(json.dumps(out), flush=True)")
+                      .replace("    if msg[\"method\"] == \"initialize\":", "    cursor = None\n"
+                               "    if msg[\"method\"] == \"initialize\":"))
+    script.chmod(0o755)
+    found = mcp_probe.codex_models(str(script), {"HOME": str(tmp_path), "PATH": ""}, None, timeout=10)
+    assert [m["id"] for m in found["models"]] == ["gpt-6.1-terra"] and found["partial"] is True
+
+
 def test_models_cache_json_keeps_efforts_and_drops_hidden_models(tmp_path):
     (tmp_path / ".codex").mkdir()
     (tmp_path / ".codex" / "models_cache.json").write_text(json.dumps({"models": [
@@ -236,6 +279,9 @@ def test_catalog_keeps_the_newest_versions_and_answers_the_latest(tmp_path):
     assert catalog.get("u", "codex", "0.165.0")["models"] == [{"id": "m5"}]
     assert catalog.get("u", "codex", "0.160.0") is None and catalog.get("other", "codex", "0.165.0") is None
     assert catalog.latest("u", "codex")[0] == "0.165.0"
+    # borrowed for another version: the highest one not newer than the version in use
+    assert catalog.latest("u", "codex", "0.164.5")[0] == "0.164.0"
+    assert catalog.latest("u", "codex", "0.100.0")[0] == "0.165.0"   # only newer ones: the last checked
     catalog.put("u", "codex", None, [{"id": "x"}])
     assert catalog.get("u", "codex", None)["models"] == [{"id": "x"}]
     assert model_catalog.has_model([{"id": "GPT-6.2-Sol"}], "gpt-6.2-sol")
@@ -255,8 +301,12 @@ def test_codex_refusing_the_model_is_explained_with_the_version_in_use():
     found = model_catalog.codex_model_error(REFUSED, "gpt-6.2-sol", "0.164.0")
     assert found["code"] == "model_unsupported" and found["model"] == "gpt-6.2-sol" and "level" not in found
     assert found["text"].startswith("当前 Codex 0.164.0 不支持 gpt-6.2-sol")
-    warn = model_catalog.codex_model_error(METADATA, None, "0.164.0")
-    assert warn["level"] == "warn" and warn["model"] == "gpt-6.2-sol" and "多半会被拒绝" in warn["text"]
+    # the metadata warning alone stays as Codex wrote it (custom providers get it for models that work)
+    assert model_catalog.codex_model_error(METADATA, None, "0.164.0") is None
+    both = model_catalog.codex_model_error(METADATA + " model_not_in_accessible_catalog", None, "0.164.0")
+    assert both["model"] == "gpt-6.2-sol"
+    # a bare model_not_found (a custom provider's typo) is not this
+    assert model_catalog.codex_model_error('{"code":"model_not_found","message":"no such model"}', "m", None) is None
     assert model_catalog.codex_model_error("ignoring 1 unrecognized configuration setting", "m", None) is None
     assert model_catalog.unsupported_text("Codex", None, "x").startswith("当前 Codex 不支持 x")
 
@@ -269,7 +319,7 @@ def test_codex_adapter_maps_the_warning_and_the_refused_turn():
     held = adapter.feed(json.dumps({"type": "error", "message": METADATA}))
     assert held == []  # held one line (a failure with the same text would replace it)
     events = adapter.feed(json.dumps({"type": "error", "message": REFUSED}))
-    assert events[0]["level"] == "warn" and "多半会被拒绝" in events[0]["text"]
+    assert events[0] == {"type": "error", "level": "warn", "text": METADATA}
     events = adapter.feed(json.dumps({"type": "turn.failed", "error": {"message": REFUSED}}))
     errors = [e for e in events if e["type"] == "error"]
     assert len(errors) == 1 and errors[0]["code"] == "model_unsupported" and errors[0]["action"] == "model_check"

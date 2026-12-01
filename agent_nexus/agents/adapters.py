@@ -962,8 +962,8 @@ class CodexExec(Adapter):
         return [{"type": "error", "level": "notice" if _codex_config_notice(text) else "warn", "text": text}]
 
     def _model_error(self, text: str) -> dict | None:
-        """Codex refusing the model (``400 model_not_in_accessible_catalog``, or its "Model metadata for X not found"
-        warning before it) in plain Chinese, with the version in use and ``action: model_check`` (the console
+        """Codex refusing the model (``400 model_not_in_accessible_catalog``; its "Model metadata for X not found"
+        warning before it stays as Codex wrote it: custom providers get it too) in plain Chinese, with the version in use and ``action: model_check`` (the console
         offers to look for a newer Codex, §16.7)."""
         found = model_catalog.codex_model_error(text, self.opts.model or None, self.opts.cli_version or None)
         if found is None:

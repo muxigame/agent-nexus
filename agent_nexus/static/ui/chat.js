@@ -202,13 +202,17 @@ export function effortLabel(id) { return EFFORT_LABELS[id] || String(id || ""); 
  * The levels the chosen model takes: its own (Codex lists them per model), else the CLI's (Claude's --effort);
  * `def` is what the CLI uses when none is chosen (its config, else the model's default). Empty: no 思考强度 chip.
  */
+const BASIC_EFFORTS = ["low", "medium", "high"];
 export function effortChoices(list = {}, model = "") {
   if (!list || !list.effort) return { efforts: [], def: "" };
   const models = list.models || [];
   const id = model || list.default || "";
   const hit = (id && models.find((m) => String(m.id).toLowerCase() === String(id).toLowerCase())) || (!model ? models.find((m) => m.default) : null);
   const raw = hit?.efforts?.length ? hit.efforts : list.efforts || [];   // Codex: per model; Claude: the CLI's
-  const efforts = raw.map((e) => (typeof e === "string" ? { id: e } : e)).filter((e) => e && typeof e.id === "string" && e.id);
+  let efforts = raw.map((e) => (typeof e === "string" ? { id: e } : e)).filter((e) => e && typeof e.id === "string" && e.id);
+  // a list saved for a newer CLI version (this one's could not be read): only the levels every version takes, an
+  // older CLI may refuse a newer one (max / ultra) when it loads its config
+  if (list.catalog_newer) efforts = efforts.filter((e) => BASIC_EFFORTS.includes(e.id));
   return { efforts, def: list.default_effort || hit?.default_effort || "" };
 }
 /** The 思考强度 menu: 默认 (with what that is when known), then each level (Chinese name, its raw value and description). */
@@ -526,8 +530,9 @@ export function mountChat(container, api, opts = {}) {
     deviceError: "", loading: true, gen: 0, alive: true, usage: null,
     // the model per CLI kind (aliases are the same everywhere, so not per device); modelLists: per "device:kind"; runModel: what the open run uses
     modelByKind: {}, modelLists: {}, runModel: null,
-    // 思考强度 per "device:kind" ("" = the CLI's default); runEffort: what the open run uses
-    effortBy: {}, runEffort: null,
+    // 思考强度 per "device:kind" ("" = the CLI's default), changed only when the owner picks one; sessionEffort: the
+    // open session's / run's own level (shown while it is open, never written to effortBy); runEffort: what the run uses
+    effortBy: {}, sessionEffort: null, runEffort: null,
     // caps: what the device's AgentHub can do beyond the first agents/1 ops (agent_info.caps: attachments, relocate);
     // relocateTo: the folder a session whose own folder is gone will be continued in (§19)
     caps: null, relocateTo: null,
@@ -1001,7 +1006,7 @@ export function mountChat(container, api, opts = {}) {
     S.device = id;
     store.write({ device: id });
     Object.assign(S, { agents: [], policy: null, caps: null, dirs: null, presets: [], runs: [], sessions: [], sessionsState: "loading", deviceError: "", loading: true,
-      session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, relocateTo: null });
+      session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, sessionEffort: null, relocateTo: null });
     clearAtts();
     for (const entry of installs.values()) entry.watch?.stop();
     installs.clear();
@@ -1380,13 +1385,17 @@ export function mountChat(container, api, opts = {}) {
   function currentModel() { return (S.kind && S.modelByKind[S.kind]) || ""; }
   // 思考强度 per device and kind; a level the chosen model does not take counts as 默认 (nothing is sent)
   function currentEffort(choices) {
-    const value = (S.kind && S.effortBy[modelKey(S.kind)]) || "";
+    const value = (S.sessionEffort !== null && S.sessionEffort !== undefined ? S.sessionEffort : S.kind && S.effortBy[modelKey(S.kind)]) || "";
     const list = choices || effortChoices(S.modelLists[modelKey(S.kind)], currentModel());
     return list.efforts.some((e) => e.id === value) ? value : "";
   }
-  function setEffort(kind, id, { quiet = false } = {}) {
+  // the owner's pick: this device's level for the kind (and the open session's); `session`: only the open session's
+  // level (opening a session / attaching to a run), so viewing one never changes what later new chats use
+  function setEffort(kind, id, { quiet = false, session = false } = {}) {
+    if (session) { S.sessionEffort = id || ""; renderBar(); return; }
     S.effortBy = { ...S.effortBy, [modelKey(kind)]: id || "" };
     store.write({ effortBy: S.effortBy });
+    if (S.sessionEffort !== null && S.sessionEffort !== undefined) S.sessionEffort = id || "";
     renderBar();
     if (!quiet && S.rid && kind === S.kind && (id || "") !== (S.runEffort || "")) toast(`下一轮起思考强度：${id ? effortLabel(id) : "默认"}`, { type: "info", timeout: 2200 });
   }
@@ -2755,7 +2764,7 @@ export function mountChat(container, api, opts = {}) {
     let list = S.modelLists[modelKey(kind)];
     if (!list) { try { list = await loadModels(kind); } catch { return true; } }
     // only a catalog of the CLI version in use can say "not there" (Codex); a hint list or another version's cannot
-    if (!list || !["cli", "saved"].includes(list.source) || list.catalog_version || modelListed(list, model)) return true;
+    if (!list || !["cli", "saved"].includes(list.source) || list.catalog_version || list.partial || modelListed(list, model)) return true;
     let result;
     try { result = await call("agent_model_check", { kind, model }); } catch { return true; }   // an older device
     if (!result || result.ok !== false) { modelChecked.add(key); return true; }
@@ -2773,8 +2782,20 @@ export function mountChat(container, api, opts = {}) {
           try { await call("agent_binary_use", { kind, path: result.alternative.path }); } catch (error) { toast(`没能切换：${error.message}`, { type: "bad" }); return false; }
           delete S.modelLists[modelKey(kind)];
           modelsAsked.delete(modelKey(kind));
-          toast(`已改用 ${result.alternative.path}（Codex ${result.alternative.version}）`, { type: "ok", timeout: 3200 });
           refreshAgents();
+          if (S.rid && kind === S.kind) {
+            // the open run keeps the binary it started with (sending into it would fail the same way): close it, so
+            // the send opens a new run on the new binary that resumes this session (same session id)
+            const rid = S.rid;
+            try { await call("agent_run_close", { rid }); } catch { /* the next open attaches to it otherwise */ }
+            if (S.rid === rid) Object.assign(S, { rid: null, cursor: 0, runState: "idle", runModel: null, runEffort: null });
+            refreshRuns();
+            renderBar(); renderComposer();
+            toast(`已改用 Codex ${result.alternative.version}（${shortPath(result.alternative.path)}），这个会话${after ? "下次发送时" : "现在"}用它续接`, { type: "ok", timeout: 3600 });
+            answer = !after;
+            return true;
+          }
+          toast(`已改用 ${result.alternative.path}（Codex ${result.alternative.version}）`, { type: "ok", timeout: 3200 });
           answer = !after;
           return true;
         } });
@@ -3152,7 +3173,7 @@ export function mountChat(container, api, opts = {}) {
     S.gen += 1;
     stopConversation();
     if (S.rid || S.session) clearAtts();   // uploaded for that conversation; a fresh chat stages its own
-    Object.assign(S, { session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, relocateTo: null });
+    Object.assign(S, { session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, sessionEffort: null, relocateTo: null });
     persist();
     clearStream();
     toggleSide(false);
@@ -3165,7 +3186,7 @@ export function mountChat(container, api, opts = {}) {
     const gen = S.gen;
     stopConversation();
     if (S.rid || S.session?.id !== s.id) clearAtts();
-    Object.assign(S, { session: s, rid: null, cursor: 0, runState: "idle", sessionId: s.id, address: s.address || null, kind: s.kind || S.kind, lastModel: "", runModel: null, relocateTo: null });
+    Object.assign(S, { session: s, rid: null, cursor: 0, runState: "idle", sessionId: s.id, address: s.address || null, kind: s.kind || S.kind, lastModel: "", runModel: null, runEffort: null, sessionEffort: null, relocateTo: null });
     // the session's context comes back with it: a gateway session works on its device's folder again (its cwd is
     // only the run device's base then), a direct one on its folder -- a dead folder never becomes the next chat's
     adoptContext(s.context);
@@ -3186,7 +3207,7 @@ export function mountChat(container, api, opts = {}) {
       events = listOf(result, "events");
       if (result.address) S.address = result.address;
       S.lastModel = result.model || "";   // the model the console last asked for in this session (§16.7)
-      if (result.effort && result.kind) setEffort(result.kind, result.effort, { quiet: true });   // and its 思考强度
+      if (result.effort && result.kind) setEffort(result.kind, result.effort, { quiet: true, session: true });   // and its 思考强度
     } catch (error) {
       if (gen !== S.gen) return;
       if (restoring && error.code === "not_found") {
@@ -3231,7 +3252,7 @@ export function mountChat(container, api, opts = {}) {
     Object.assign(S, { rid: run.rid, cursor: 0, runState: run.state || "running", kind: run.kind || S.kind, address: run.address || S.address,
       runModel: run.model !== undefined ? run.model || "" : null, runEffort: run.effort !== undefined ? run.effort || "" : null });
     // the open run's 思考强度 is the one the chip shows (a change applies from its next turn)
-    if (run.effort !== undefined && S.kind) setEffort(S.kind, run.effort || "", { quiet: true });
+    if (run.effort !== undefined && S.kind) setEffort(S.kind, run.effort || "", { quiet: true, session: true });
     if (run.context) adoptContext({ ...run.context, name: run.context.name || run.context_device });
     else if (run.mode === "direct") adoptContext(null);
     else if (run.mode === "gateway") {

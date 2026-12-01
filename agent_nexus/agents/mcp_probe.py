@@ -497,8 +497,9 @@ def codex_model_entry(item: Any) -> dict | None:
 def codex_models(binary: str, env: dict, run_as: dict | None, timeout: float = CODEX_PROBE_TIMEOUT_S) -> dict:
     """The models this Codex account may use with this binary (``codex app-server`` ``model/list``, §16.7), every
     page (``nextCursor``) in one app-server session, hidden ones flagged (a model typed by hand may be one):
-    ``{"models": [{id, label, desc, efforts, default_effort?, default?, hidden?}], "source": "cli"}`` or
-    ``{"error": ...}``."""
+    ``{"models": [{id, label, desc, efforts, default_effort?, default?, hidden?}], "source": "cli", "partial"?}`` or
+    ``{"error": ...}``. ``partial``: a page with a ``nextCursor`` whose next page never answered -- not the whole
+    catalog (never saved as one, and not proof that a model is missing)."""
     def page(cursor: str | None) -> tuple[str, dict]:
         return ("model/list", {"includeHidden": True, "limit": 100, **({"cursor": cursor} if cursor else {})})
 
@@ -515,13 +516,20 @@ def codex_models(binary: str, env: dict, run_as: dict | None, timeout: float = C
     if not isinstance(first.get("result"), dict):
         return {"error": "codex app-server 没有回答" if not out["initialized"] else "codex app-server 不支持列出模型"}
     models: list[dict] = []
-    for index in sorted(answers):
+    partial = False
+    index = 0
+    while index in answers:  # the pages in order: a page that never answered ends the list
         result = answers[index].get("result") if isinstance(answers[index].get("result"), dict) else {}
         for item in result.get("data") or result.get("models") or []:
             entry = codex_model_entry(item)
             if entry is not None and all(m["id"] != entry["id"] for m in models):
                 models.append(entry)
-    return {"models": models, "source": "cli"}
+        cursor = result.get("nextCursor") or result.get("next_cursor")
+        if isinstance(cursor, str) and cursor and index + 1 not in answers:
+            # more pages, but the next one never came (the deadline, the app-server exited, the page limit)
+            partial = True
+        index += 1
+    return {"models": models, "source": "cli", **({"partial": True} if partial else {})}
 
 
 def codex_models_cache(home: Path, env: dict) -> list[dict]:
