@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged by Tauri into the app's own Info.plist (docs/design.md §22.1): why the remote desktop asks for its
+     macOS privacy permissions. macOS shows these strings in its request dialogs. -->
+<plist version="1.0">
+<dict>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Agent Nexus 需要“屏幕录制”权限，才能把这台 Mac 的画面通过远程桌面共享给你自己的其他设备。</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Agent Nexus 需要控制这台 Mac，才能在远程桌面里替你操作鼠标和键盘。</string>
+</dict>
+</plist>

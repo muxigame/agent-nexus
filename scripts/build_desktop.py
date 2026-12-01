@@ -13,6 +13,10 @@ On macOS the public edition is ``cargo tauri build --bundles app,dmg``: the
 ``.app.tar.gz.sig``, published as ``agent-nexus_<version>_<arch>.dmg`` and
 ``agent-nexus_<version>_<arch>.app.tar.gz`` (arch ``aarch64`` or ``x64``; one
 build per architecture, since the runtime carries native Python and packages).
+Without a Developer ID (``APPLE_SIGNING_IDENTITY``) the bundle is signed ad hoc
+(:func:`mac_signing`), never left with only the linker's signature: macOS keeps
+the remote desktop's 屏幕录制 / 辅助功能 grants for a signed bundle with a stable
+identifier (docs/design.md section 22.1).
 """
 from __future__ import annotations
 
@@ -57,6 +61,36 @@ def mac_arch(triple=None):
     if triple:
         return "aarch64" if triple.startswith("aarch64") else "x64"
     return "aarch64" if platform.machine() == "arm64" else "x64"
+
+
+#: The bundle's identifier (tauri.conf.json ``identifier``): what macOS files the privacy grants under.
+MAC_BUNDLE_ID = "io.github.muxigame.agentnexus"
+
+
+def mac_signing(env):
+    """``bundle.macOS`` overrides for the signature: none with a Developer ID (Tauri signs and notarizes
+    with ``APPLE_SIGNING_IDENTITY``); otherwise ad hoc (``signingIdentity: "-"``), so Tauri signs the whole
+    bundle -- sealing Info.plist with its usage descriptions, under the bundle identifier -- *before* it packs
+    the disk image and the updater archive (signing the .app afterwards would not reach either). The core's
+    CPython is not in the bundle (it is the runtime archive inside the executable, unpacked at the first
+    start); macOS attributes the core's capture and input to this app, its responsible process. An ad hoc
+    signature is tied to this build's code: an update loses the grants until there is a Developer ID."""
+    if env.get("APPLE_SIGNING_IDENTITY"):
+        return {}
+    return {"signingIdentity": "-"}
+
+
+def check_mac_signature(app, run=subprocess.run):
+    """The built ``.app`` verifies (``codesign --verify --deep --strict``) and is signed as
+    :data:`MAC_BUNDLE_ID`; RuntimeError otherwise."""
+    verify = run(["codesign", "--verify", "--deep", "--strict", str(app)], capture_output=True, text=True)
+    if verify.returncode != 0:
+        raise RuntimeError(f"{app} is not validly signed: {(verify.stderr or '').strip()}")
+    details = run(["codesign", "--display", "--verbose=2", str(app)], capture_output=True, text=True)
+    text = (details.stdout or "") + (details.stderr or "")  # codesign prints the details on stderr
+    if f"Identifier={MAC_BUNDLE_ID}" not in text.splitlines():
+        raise RuntimeError(f"{app} is not signed as {MAC_BUNDLE_ID}")
+    return "adhoc" if "Signature=adhoc" in text.splitlines() else "developer-id"
 
 
 def mac_names(version, arch):
@@ -211,6 +245,10 @@ def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", targe
             target.mkdir(parents=True, exist_ok=True)
             icons = json.loads((ROOT / TAURI_DIR / "tauri.conf.json").read_text(encoding="utf-8"))["bundle"]["icon"]
             overrides["icon"] = [*icons, str(mac_icon(target))]
+            if mac_signing(env):
+                print("warning: no Apple Developer ID; signing the app ad hoc (privacy grants do not survive updates)", flush=True)
+                # merged into tauri.conf.json's bundle.macOS (minimumSystemVersion stays)
+                overrides["macOS"] = mac_signing(env)
         if not signed:
             print(f"warning: {SIGNING_KEY_ENV} is not set; building the installer without updater artifacts", flush=True)
             overrides["createUpdaterArtifacts"] = False
@@ -234,6 +272,10 @@ def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", targe
         publish(source, destination, private)
         print("artifact:", destination, flush=True)
         if bundle:
+            apps = sorted((binary_dir / "release" / "bundle" / "macos").glob("*.app"))
+            if len(apps) != 1:
+                raise RuntimeError(f"Expected exactly one .app in {binary_dir / 'release' / 'bundle' / 'macos'}, found {len(apps)}")
+            print("signature:", check_mac_signature(apps[0]), flush=True)
             for path in collect_macos(binary_dir, out, desktop_version(), mac_arch(triple), signed):
                 print("artifact:", path, flush=True)
         return destination

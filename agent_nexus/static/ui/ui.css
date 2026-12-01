@@ -737,6 +737,8 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .desktop-chip { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 11px; font-size: 11.5px;
   white-space: nowrap; color: var(--desk-dim); background: #20232a; border: 1px solid var(--desk-line); }
 .desktop-chip.is-p2p { color: #7ee2a8; border-color: #1f4d35; background: #12271c; }
+.desktop-chip.is-warn { color: #ffd38a; border-color: #5a4419; background: #2a2010; }
+.desktop-chip[hidden] { display: none; }
 .desktop-select, .desktop-btn { height: 30px; border-radius: 7px; border: 1px solid var(--desk-line); background: #1d2026;
   color: var(--desk-text); font: inherit; font-size: 12.5px; }
 .desktop-select { padding: 0 8px; cursor: pointer; }
@@ -760,7 +762,12 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .desktop-overlay[hidden] { display: none; }
 .desktop-overlay-text { font-size: 15px; font-weight: 600; }
 .desktop-overlay-hint { font-size: 12.5px; color: var(--desk-dim); max-width: 520px; text-wrap: pretty; }
-.desktop-overlay-hint:empty, .desktop-overlay-action:empty { display: none; }
+.desktop-overlay-hint:empty, .desktop-overlay-action:empty, .desktop-overlay-steps:empty { display: none; }
+/* a refusal's guidance (desktop-protocol.js REFUSALS): numbered steps, then notes */
+.desktop-overlay-steps { max-width: 560px; font-size: 13px; line-height: 1.6; text-align: left; color: var(--desk-text); }
+.desktop-overlay-steps ol { margin: 0 0 6px; padding-left: 22px; }
+.desktop-overlay-steps li + li { margin-top: 3px; }
+.desktop-overlay-steps p { margin: 6px 0 0; font-size: 12px; color: var(--desk-dim); text-wrap: pretty; }
 .desktop-spinner { display: inline-flex; color: var(--desk-dim); animation: desk-spin 1s linear infinite; }
 .desktop-spinner[hidden] { display: none; }
 @keyframes desk-spin { to { transform: rotate(360deg); } }
@@ -775,6 +782,9 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 @media (max-width: 768px) {
   .desktop-shell { height: calc(100dvh - var(--winbar-h) - 52px - var(--tabbar-h, 0px) - env(safe-area-inset-bottom, 0px)); }
   .desktop-bar .label, .desktop-id, .desktop-status { display: none; }
+  /* 画质 + 帧率 + five buttons do not fit a phone's width: the right group wraps */
+  .desktop-bar-right { flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }
+  .desktop-select { padding: 0 4px; }
   .desktop-name { max-width: 150px; }
   .desktop-bar-left { flex-basis: auto; }
 }

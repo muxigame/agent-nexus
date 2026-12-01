@@ -488,3 +488,31 @@ class MacosBuildTests(unittest.TestCase):
                 desktop.collect_macos(base / "target", out, "1.2.3", "aarch64", signed=True)
             self.assertEqual(desktop.mac_arch("x86_64-apple-darwin"), "x64")
             self.assertEqual(desktop.mac_arch("aarch64-apple-darwin"), "aarch64")
+
+    def test_without_a_developer_id_the_bundle_is_signed_ad_hoc_and_checked(self):
+        # Tauri signs ad hoc before it packs the disk image and the updater archive; a Developer ID signs instead
+        self.assertEqual(desktop.mac_signing({}), {"signingIdentity": "-"})
+        self.assertEqual(desktop.mac_signing({"APPLE_SIGNING_IDENTITY": "Developer ID Application: X"}), {})
+        conf = json.loads((SOURCE / "desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+        self.assertEqual(conf["identifier"], desktop.MAC_BUNDLE_ID)
+        plist = (SOURCE / "desktop/src-tauri/Info.plist").read_text(encoding="utf-8")
+        self.assertIn("<key>NSScreenCaptureUsageDescription</key>", plist)
+        self.assertIn("<key>NSAppleEventsUsageDescription</key>", plist)
+        calls = []
+
+        def run(identifier, verified=0, adhoc=True):
+            def fake(command, **_):
+                calls.append(command[:2])
+                if command[1] == "--verify":
+                    return types.SimpleNamespace(returncode=verified, stdout="", stderr="" if not verified else "invalid")
+                details = f"Executable=/x\nIdentifier={identifier}\n" + ("Signature=adhoc\n" if adhoc else "Authority=Developer ID\n")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr=details)
+            return fake
+
+        self.assertEqual(desktop.check_mac_signature("A.app", run(desktop.MAC_BUNDLE_ID)), "adhoc")
+        self.assertEqual(desktop.check_mac_signature("A.app", run(desktop.MAC_BUNDLE_ID, adhoc=False)), "developer-id")
+        self.assertEqual(calls[0], ["codesign", "--verify"])
+        with self.assertRaisesRegex(RuntimeError, "not signed as"):
+            desktop.check_mac_signature("A.app", run("agent-nexus"))
+        with self.assertRaisesRegex(RuntimeError, "not validly signed"):
+            desktop.check_mac_signature("A.app", run(desktop.MAC_BUNDLE_ID, verified=1))

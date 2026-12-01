@@ -471,3 +471,642 @@ def test_a_fixed_rate_encoder_climbs_back_to_the_ceiling_after_a_dip(monkeypatch
     for _ in range(40):
         second()
     assert session.encoder.bitrate == cap, "back at the ceiling once the link is clear"
+
+
+# --------------------------------------------------------------------------- capture/input backends, refusal codes, protocol
+
+def test_the_encoder_module_is_re_exported():
+    from agent_nexus import vnc, vnc_h264
+    assert vnc.H264Encoder is vnc_h264.H264Encoder
+    assert vnc.h264_available is vnc_h264.h264_available and vnc.encoded_size is vnc_h264.encoded_size
+
+
+def _fake_backend(monkeypatch, name, **attrs):
+    import sys
+    import types
+    module = types.ModuleType(f"agent_nexus.{name}")
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    monkeypatch.setitem(sys.modules, f"agent_nexus.{name}", module)
+    return module
+
+
+def test_open_screen_falls_back_to_the_mss_screen(monkeypatch):
+    import sys
+    from agent_nexus import vnc
+
+    class Gdi(FakeScreen):
+        pass
+
+    monkeypatch.setattr(vnc, "Screen", Gdi)
+    monkeypatch.delenv("ANX_DESKTOP_CAPTURE", raising=False)
+    # no backend module shipped (an import of it fails): the mss capture on every platform
+    for name in ("vnc_mac", "vnc_dxgi"):
+        monkeypatch.setitem(sys.modules, f"agent_nexus.{name}", None)
+    for platform in ("linux", "darwin", "win32"):
+        assert type(vnc.open_screen(platform)) is Gdi
+
+    class Mac(FakeScreen):
+        pass
+
+    class Broken:
+        def __init__(self):
+            raise OSError("no duplication on this desktop")
+
+    _fake_backend(monkeypatch, "vnc_mac", MacScreen=Mac)
+    assert type(vnc.open_screen("darwin")) is Mac
+    assert type(vnc.open_screen("linux")) is Gdi
+    monkeypatch.setenv("ANX_DESKTOP_CAPTURE", "gdi")  # pinned
+    assert type(vnc.open_screen("darwin")) is Gdi
+    monkeypatch.delenv("ANX_DESKTOP_CAPTURE")
+
+    class Dxgi(FakeScreen):
+        pass
+
+    dxgi = _fake_backend(monkeypatch, "vnc_dxgi", DxgiScreen=Dxgi)
+    assert type(vnc.open_screen("win32")) is Gdi  # not on by default (until measured)
+    monkeypatch.setenv("ANX_DESKTOP_CAPTURE", "dxgi")
+    assert type(vnc.open_screen("win32")) is Dxgi
+    monkeypatch.delenv("ANX_DESKTOP_CAPTURE")
+    dxgi.DEFAULT = True
+    assert type(vnc.open_screen("win32")) is Dxgi
+    dxgi.DxgiScreen = Broken  # it does not open here: GDI for this session
+    assert type(vnc.open_screen("win32")) is Gdi
+
+
+def test_make_input_dispatches_to_the_mac_backend(monkeypatch):
+    import sys
+    from agent_nexus import vnc
+    monkeypatch.setitem(sys.modules, "agent_nexus.vnc_mac", None)
+    assert vnc.make_input(FakeScreen(), "darwin") is None  # view only, as before
+
+    class MacInput:
+        def __init__(self, screen):
+            self.screen = screen
+
+    _fake_backend(monkeypatch, "vnc_mac", MacInput=MacInput)
+    screen = FakeScreen()
+    made = vnc.make_input(screen, "darwin")
+    assert isinstance(made, MacInput) and made.screen is screen
+
+
+def test_available_gives_a_code_and_macos_delegates(monkeypatch):
+    from agent_nexus import vnc
+    monkeypatch.setattr(vnc.sys, "platform", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    assert vnc.available()[::2] == (False, "no_display")
+    monkeypatch.setattr(vnc.sys, "platform", "darwin")
+    _fake_backend(monkeypatch, "vnc_mac", available=lambda: (False, "macOS 未授予屏幕录制权限", "mac_screen_permission"))
+    ok, why, code = vnc.available()
+    assert (ok, code) == (False, "mac_screen_permission") and code in vnc.GRANTABLE
+
+
+def test_the_refusal_carries_its_code_and_fits_the_close_reason(monkeypatch):
+    from agent_nexus import remote, remote_hub as rh, vnc
+    monkeypatch.setattr(vnc, "available", lambda: (False, "macOS 未授予屏幕录制权限", "mac_screen_permission"))
+
+    class Writer:
+        def __init__(self):
+            self.data = b""
+
+        def write(self, data):
+            self.data += data
+
+        async def drain(self):
+            pass
+
+    async def scenario():
+        writer = Writer()
+        await vnc.DesktopService("host").serve({}, None, writer)
+        reader = asyncio.StreamReader()
+        reader.feed_data(writer.data)
+        reader.feed_eof()
+        return await rh.read_frame(reader)
+
+    kind, payload = asyncio.run(scenario())
+    body = json.loads(payload)
+    assert kind == rh.ERROR and body["code"] == "mac_screen_permission" and "屏幕录制" in body["error"]
+    reason = remote.desktop_close_reason(body["error"] * 20, body["code"])
+    assert reason.startswith("code:mac_screen_permission ") and len(reason.encode()) <= 123
+    assert remote.desktop_close_reason("拒绝" * 100).encode() == ("拒绝" * 100).encode()[:123 // 3 * 3]
+    assert remote.desktop_close_reason("no", "bad code;é") == "code:badcode no"
+
+
+def test_the_frame_rate_and_keepalive_pseudo_encodings_are_parsed(monkeypatch):
+    vnc = _push_session(monkeypatch, FakeScreen)
+    seen = {}
+
+    async def scenario():
+        async def serve(reader, writer):
+            session = vnc.Session(reader, writer, "host")
+            seen["session"] = session
+            with pytest.raises((asyncio.IncompleteReadError, ConnectionError)):
+                await session.run()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+        await _handshake(reader, writer)
+
+        async def send(encodings):
+            writer.write(struct.pack(">BxH", 2, len(encodings)) + struct.pack(f">{len(encodings)}i", *encodings))
+            await writer.drain()
+            await asyncio.sleep(0.2)
+            return seen["session"]
+
+        session = await send([vnc.H264, vnc.QUALITY_BASE + 6, vnc.ANX_FPS_BASE - 120, vnc.ANX_KEEPALIVE])
+        assert (session.fps, session.keepalive, session.quality) == (120, True, 6)
+        session = await send([vnc.H264, vnc.QUALITY_BASE + 6, vnc.ANX_FPS_BASE])  # 自动
+        assert (session.fps, session.keepalive) == (0, False)
+        session = await send([vnc.H264, vnc.QUALITY_BASE + 3])  # an older viewer
+        assert (session.fps, session.keepalive, session.quality) == (0, False, 3)
+        writer.close()
+        server.close()
+
+    asyncio.run(scenario())
+
+
+class HintScreen(FakeScreen):
+    """A backend that knows whether the screen changed (grab_raw's third item)."""
+
+    def __init__(self, changed, noisy):
+        self.n, self.changed, self.noisy = 0, changed, noisy
+
+    def grab_raw(self):
+        self.n += 1
+        return bytes([self.n % 256 if self.noisy else 1]) * (64 * 48 * 4), (64, 48), self.changed
+
+    def cursor(self, known=None):
+        return None
+
+
+@pytest.mark.parametrize("changed,noisy,moving", [(True, False, True), (False, True, False), (None, True, True)])
+def test_the_backends_changed_flag_replaces_the_byte_compare(monkeypatch, changed, noisy, moving):
+    vnc = _push_session(monkeypatch, lambda: HintScreen(changed, noisy))
+    monkeypatch.setattr(vnc, "FRAME_INTERVAL", 1 / 30)
+
+    async def scenario():
+        async def serve(reader, writer):
+            with pytest.raises((asyncio.IncompleteReadError, ConnectionError)):
+                await vnc.Session(reader, writer, "host").run()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+        await _handshake(reader, writer)
+        encodings = [vnc.H264, vnc.CONTINUOUS_UPDATES, vnc.QUALITY_BASE + 9]
+        writer.write(struct.pack(">BxH", 2, len(encodings)) + struct.pack(f">{len(encodings)}i", *encodings))
+        assert await asyncio.wait_for(reader.readexactly(1), 5) == b"\x96"
+        writer.write(struct.pack(">BBHHHH", 150, 1, 0, 0, 64, 48))
+        await _frames(reader, 0.5)  # the key frame and the settle frames
+        count = await _frames(reader, 0.6)
+        assert count >= 8 if moving else count == 0, count
+        writer.close()
+        server.close()
+
+    asyncio.run(scenario())
+
+
+def test_the_refresh_rate_comes_from_the_display(monkeypatch):
+    from agent_nexus import vnc
+
+    class User32:
+        def GetDC(self, _):
+            return 5
+
+        def ReleaseDC(self, *_):
+            self.released = True
+
+    class Gdi32:
+        def __init__(self, hz):
+            self.hz = hz
+
+        def GetDeviceCaps(self, dc, index):
+            assert (dc, index) == (5, 116)
+            return self.hz
+
+    user32 = User32()
+    assert vnc._refresh_hz(user32, Gdi32(144)) == 144 and user32.released
+    assert vnc._refresh_hz(User32(), Gdi32(1)) == vnc.DEFAULT_REFRESH_HZ  # "the hardware default"
+    monkeypatch.setattr(vnc.sys, "platform", "linux")
+    assert vnc._refresh_hz() == vnc.DEFAULT_REFRESH_HZ
+
+
+def test_desktop_3_is_announced_and_described(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    from agent_nexus.cloud import build_cloud_app
+    from agent_nexus.features import AGENT_OPTIONAL_FEATURES, agent_anx
+    from test_console_m16 import ORIGIN, SERVER_TOKEN, bearer_config
+    from test_terminal import connect_device
+    assert "desktop/3" in AGENT_OPTIONAL_FEATURES and "desktop/3" in agent_anx(("desktop/3",))["features"]
+    auth = {"Authorization": f"Bearer {SERVER_TOKEN}"}
+    for n, (features, fps) in enumerate(((["remote-hub/1", "desktop/1", "desktop/2"], False),
+                                         (["remote-hub/1", "desktop/1", "desktop/2", "desktop/3"], True))):
+        root = tmp_path / str(n)
+        root.mkdir()
+        with TestClient(build_cloud_app(bearer_config(root, monkeypatch), root), base_url=ORIGIN) as client:
+            ws = connect_device(client, features)
+            try:
+                listed = client.get("/api/devices", headers=auth).json()["devices"][0]
+                assert (listed["desktop"], listed["desktop_auto"], listed["desktop_fps"]) == (True, True, fps)
+            finally:
+                ws.__exit__(None, None, None)
+
+
+# --------------------------------------------------------------------------- host loop (Track C): input, keep-warm, frame rate
+
+async def _session_pair(vnc, encodings, *, holder=None):
+    """A served session and a viewer connected to it, past the handshake and SetEncodings."""
+    async def serve(reader, writer):
+        session = vnc.Session(reader, writer, "host")
+        if holder is not None:
+            holder["session"] = session
+        with pytest.raises((asyncio.IncompleteReadError, ConnectionError)):
+            await session.run()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+    await _handshake(reader, writer)
+    writer.write(struct.pack(">BxH", 2, len(encodings)) + struct.pack(f">{len(encodings)}i", *encodings))
+    if vnc.CONTINUOUS_UPDATES in encodings:
+        assert await asyncio.wait_for(reader.readexactly(1), 5) == b"\x96"
+        writer.write(struct.pack(">BBHHHH", 150, 1, 0, 0, 64, 48))
+    return server, reader, writer
+
+
+async def _messages(reader, writer, seconds, log=None):
+    """Read server messages for ``seconds``, answering fences: (FramebufferUpdates, fences) and, in
+    ``log``, (time, kind, payload sizes) of each."""
+    import time as _time
+    updates = fences = 0
+    end = _time.monotonic() + seconds
+    while _time.monotonic() < end:
+        try:
+            kind = (await asyncio.wait_for(reader.readexactly(1), max(0.01, end - _time.monotonic())))[0]
+        except asyncio.TimeoutError:
+            break
+        if kind == 0:
+            sizes = []
+            for _ in range(struct.unpack(">xH", await reader.readexactly(3))[0]):
+                _x, _y, w, h, encoding = struct.unpack(">HHHHi", await reader.readexactly(12))
+                if encoding == 50:
+                    length, _flags = struct.unpack(">II", await reader.readexactly(8))
+                    sizes.append(len(await reader.readexactly(length)))
+                elif encoding == -239:
+                    await reader.readexactly(w * h * 4 + ((w + 7) // 8) * h)
+            updates += 1
+            if log is not None:
+                log.append((_time.monotonic(), "update", sizes))
+        elif kind == 248:
+            _flags, length = struct.unpack(">xxxIB", await reader.readexactly(8))
+            payload = await reader.readexactly(length)
+            writer.write(struct.pack(">BxxxIB", 248, 0, len(payload)) + payload)  # the answer
+            fences += 1
+            if log is not None:
+                log.append((_time.monotonic(), "fence", []))
+        else:
+            raise AssertionError(f"unexpected message {kind}")
+    return updates, fences
+
+
+class TouchScreen(FakeScreen):
+    """Still until an input event; the app then repaints ``repaint`` seconds later."""
+
+    def __init__(self, repaint=0.0):
+        self.n, self.touched, self.repaint, self.grabs = 0, None, repaint, 0
+
+    def grab_raw(self):
+        import time as _time
+        self.grabs += 1
+        if self.touched is not None and _time.monotonic() - self.touched >= self.repaint:
+            self.touched, self.n = None, self.n + 1
+        return bytes([self.n % 256]) * (64 * 48 * 4), (64, 48)
+
+    def cursor(self, known=None):
+        return None
+
+
+class TouchInput:
+    def __init__(self, screen):
+        self.screen = screen
+
+    def pointer(self, mask, x, y):
+        import time as _time
+        self.screen.touched = _time.monotonic()
+
+    def key(self, down, keysym):
+        self.pointer(0, 0, 0)
+
+
+@pytest.mark.parametrize("repaint", [0.0, 0.010])
+def test_input_after_a_long_still_screen_is_seen_at_once(monkeypatch, repaint):
+    """The first move after a pause: the input wakes the look at the screen (a 1 s still poll here) and
+    a slow repaint is caught by the re-checks after it."""
+    import time as _time
+    screens = []
+    vnc = _push_session(monkeypatch, lambda: screens.append(TouchScreen(repaint)) or screens[-1])
+    monkeypatch.setattr(vnc, "make_input", TouchInput)
+    monkeypatch.setattr(vnc, "IDLE_POLL_STILL", 1.0)
+    monkeypatch.setattr(vnc, "HOT_SECONDS", 0.2)
+
+    async def scenario():
+        server, reader, writer = await _session_pair(vnc, [vnc.H264, vnc.CONTINUOUS_UPDATES, vnc.QUALITY_BASE + 9])
+        await _messages(reader, writer, 1.5)  # the key frame, its settle frames; then still (polled each 1 s)
+        latencies = []
+        for _ in range(3):
+            sent = _time.monotonic()
+            writer.write(struct.pack(">BBHH", 5, 0, 10, 10))  # PointerEvent
+            log = []
+            await _messages(reader, writer, 0.3, log)
+            assert log, "no frame after the input"
+            latencies.append(log[0][0] - sent)
+            await _messages(reader, writer, 0.5)  # settle; still again
+        assert max(latencies) < 0.15, latencies  # not the 1 s poll
+        writer.close()
+        server.close()
+
+    asyncio.run(scenario())
+
+
+def test_the_idle_poll_and_the_rechecks_after_input(monkeypatch):
+    from agent_nexus import vnc
+    clock = [1000.0]
+    monkeypatch.setattr(vnc.time, "monotonic", lambda: clock[0])
+    session = vnc.Session(None, None, "host")
+    session.changed_at = clock[0] - 3.0  # still for 3 s
+    session.last_capture = clock[0] - 0.01
+    assert vnc.IDLE_POLL_STILL <= 0.033 and session._idle_poll() == vnc.IDLE_POLL_STILL
+    assert session._recheck() is None
+    session._touched()  # an input event
+    assert session.poke.is_set() and session._idle_poll() == vnc.IDLE_POLL
+    assert session._recheck() == pytest.approx(clock[0] + vnc.INPUT_RECHECKS[0])
+    session.last_capture = clock[0] + 0.005  # looked once (nothing yet): the next re-check
+    assert session._recheck() == pytest.approx(clock[0] + vnc.INPUT_RECHECKS[1])
+    session.last_capture = clock[0] + 0.03
+    assert session._recheck() is None
+    clock[0] += vnc.HOT_SECONDS + 0.1
+    assert session._idle_poll() == vnc.IDLE_POLL_STILL
+
+
+def test_a_poke_cuts_the_idle_wait_short(monkeypatch):
+    import time as _time
+    from agent_nexus import vnc
+    monkeypatch.setattr(vnc, "IDLE_POLL_STILL", 5.0)
+
+    async def scenario():
+        session = vnc.Session(None, None, "host")
+        session.screen = FakeScreen()
+        session.last_capture = _time.monotonic()
+        waiting = asyncio.ensure_future(session._idle_wait())
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+        started = _time.monotonic()
+        session._touched()
+        assert await asyncio.wait_for(waiting, 1) == 0.0
+        return _time.monotonic() - started
+
+    assert asyncio.run(scenario()) < 0.1
+
+
+@pytest.mark.parametrize("keepalive", [True, False])
+def test_heartbeat_fences_while_still_only_when_offered(monkeypatch, keepalive):
+    vnc = _push_session(monkeypatch, FakeScreen)
+
+    async def scenario():
+        encodings = [vnc.H264, vnc.CONTINUOUS_UPDATES, vnc.FENCE, vnc.QUALITY_BASE + 6]
+        if keepalive:
+            encodings.append(vnc.ANX_KEEPALIVE)
+        server, reader, writer = await _session_pair(vnc, encodings)
+        await _messages(reader, writer, 0.8)  # the pictures and their settle frames
+        updates, fences = await _messages(reader, writer, 1.0)
+        writer.close()
+        server.close()
+        return updates, fences
+
+    updates, fences = asyncio.run(scenario())
+    assert updates == 0
+    assert 3 <= fences <= 7 if keepalive else fences == 0, fences
+
+
+def test_keep_warm_repeats_stop_when_they_are_not_cheap(monkeypatch):
+    sizes = {"n": 10}
+
+    class Sized(FakeEncoder):
+        def encode(self, raw, size, keyframe=False):
+            return b"\x00\x00\x00\x01\x41" + b"x" * sizes["n"]
+
+    vnc = _push_session(monkeypatch, FakeScreen)
+    monkeypatch.setattr(vnc, "H264Encoder", Sized)
+    monkeypatch.setattr(vnc, "REPEAT_HZ", 10)
+    monkeypatch.setattr(vnc, "REPEAT_AFTER", 0.2)
+
+    async def scenario():
+        encodings = [vnc.H264, vnc.CONTINUOUS_UPDATES, vnc.FENCE, vnc.ANX_KEEPALIVE, vnc.QUALITY_BASE + 6]
+        server, reader, writer = await _session_pair(vnc, encodings)
+        await _messages(reader, writer, 0.8)
+        cheap, _ = await _messages(reader, writer, 1.0)
+        sizes["n"] = 4000  # a repeat that costs: no more of them until the screen changes
+        await _messages(reader, writer, 0.3)
+        costly, _ = await _messages(reader, writer, 1.0)
+        writer.close()
+        server.close()
+        return cheap, costly
+
+    cheap, costly = asyncio.run(scenario())
+    assert 6 <= cheap <= 12 and costly == 0, (cheap, costly)
+
+
+def test_the_viewers_frame_rate_sets_the_interval_the_ceiling_and_the_encoder(monkeypatch):
+    from agent_nexus import vnc
+    monkeypatch.setattr(vnc, "h264_available", lambda: (True, ""))
+
+    class Monitor:
+        refresh_hz = 144
+
+    session = vnc.Session(None, None, "host")
+    session.screen, session.encodings, session.quality = Monitor(), [vnc.H264], 6
+    cap = vnc.H264_BITRATE[6]
+    assert (session._interval(), session._cap()) == (vnc.FRAME_INTERVAL, cap)  # 自动: as before
+    session.fps = 30
+    assert session._interval() == pytest.approx(1 / 30) and session._cap() == cap // 2
+    session.fps = 120
+    assert session._interval() == pytest.approx(1 / 120) and session._cap() == cap * 2
+    assert session._encoder_fps() == 120
+    session.fps = 240  # above the monitor: held to it (the ceiling still doubles, no more)
+    assert session._interval() == pytest.approx(1 / 144) and session._cap() == cap * 2
+    Monitor.refresh_hz = 60
+    session.fps = 120
+    assert session._interval() == pytest.approx(1 / 60) and session._encoder_fps() == 60
+
+    # end to end: the encoder is opened at the scaled ceiling and told the frame rate
+    encoders = []
+
+    class Rated(FakeEncoder):
+        def __init__(self, width, height, bitrate, fps=60):
+            super().__init__(width, height, bitrate)
+            self.fps = fps
+            encoders.append(self)
+
+    vnc = _push_session(monkeypatch, FakeScreen)
+    monkeypatch.setattr(vnc, "H264Encoder", Rated)
+
+    async def scenario():
+        encodings = [vnc.H264, vnc.QUALITY_BASE + 6, vnc.ANX_FPS_BASE - 30]
+        server, reader, writer = await _session_pair(vnc, encodings)
+        writer.write(struct.pack(">BBHHHH", 3, 0, 0, 0, 64, 48))
+        await _messages(reader, writer, 0.6)
+        writer.close()
+        server.close()
+
+    asyncio.run(scenario())
+    assert (encoders[-1].fps, encoders[-1].bitrate) == (30, vnc.H264_BITRATE[6] // 2)
+
+
+@pytest.mark.parametrize("holds,expected", [(False, 2), (True, 2 + 2)])
+def test_settle_frames_only_for_an_encoder_that_holds_frames(monkeypatch, holds, expected):
+    class Encoder(FakeEncoder):
+        pass
+
+    Encoder.holds = holds
+    vnc = _push_session(monkeypatch, FakeScreen)
+    monkeypatch.setattr(vnc, "H264Encoder", Encoder)
+    assert vnc.SETTLE_OUTPUTS == 2
+
+    async def scenario():
+        server, reader, writer = await _session_pair(vnc, [vnc.H264, vnc.CONTINUOUS_UPDATES, vnc.QUALITY_BASE + 9])
+        updates, _ = await _messages(reader, writer, 1.0)  # the first picture, the change, (settle frames)
+        writer.close()
+        server.close()
+        return updates
+
+    assert asyncio.run(scenario()) == expected
+
+
+def test_the_picture_is_compared_once_per_capture_off_the_event_loop(monkeypatch):
+    import threading
+    calls = {"compares": 0, "grabs": 0, "threads": set()}
+
+    class Counted(bytes):
+        def __ne__(self, other):
+            calls["compares"] += 1
+            calls["threads"].add(threading.current_thread().name)
+            return bytes.__ne__(self, other)
+
+        __eq__ = None  # only != is used
+
+    class Screen(NoisyScreen):
+        def grab_raw(self):
+            calls["grabs"] += 1
+            self.n += 1
+            return Counted(bytes([self.n // 3 % 256]) * (64 * 48 * 4)), (64, 48)  # changes every 3rd capture
+
+    vnc = _push_session(monkeypatch, Screen)
+
+    async def scenario():
+        server, reader, writer = await _session_pair(vnc, [vnc.H264, vnc.CONTINUOUS_UPDATES, vnc.QUALITY_BASE + 9])
+        updates, _ = await _messages(reader, writer, 1.0)
+        writer.close()
+        server.close()
+        return updates
+
+    assert asyncio.run(scenario()) >= 5
+    assert 0 < calls["compares"] <= calls["grabs"], calls
+    assert calls["threads"] and all(name.startswith("anx-vnc") for name in calls["threads"]), calls["threads"]
+
+
+def test_a_backend_that_waits_for_changes_is_not_polled(monkeypatch):
+    import threading
+    import time as _time
+    state = {"grabs": 0, "waits": 0, "change": threading.Event()}
+
+    class Waiting(FakeScreen):
+        def __init__(self):
+            self.n = 0
+
+        def wait_change(self, timeout):
+            state["waits"] += 1
+            if state["change"].wait(timeout):
+                state["change"].clear()
+                return True
+            return False
+
+        def grab_raw(self):
+            state["grabs"] += 1
+            return bytes([self.n]) * (64 * 48 * 4), (64, 48), state["grabs"] <= 1 or self.n > 0
+
+        def cursor(self, known=None):
+            return None
+
+    screens = []
+    vnc = _push_session(monkeypatch, lambda: screens.append(Waiting()) or screens[-1])
+
+    async def scenario():
+        server, reader, writer = await _session_pair(vnc, [vnc.H264, vnc.CONTINUOUS_UPDATES, vnc.QUALITY_BASE + 9])
+        await _messages(reader, writer, 0.6)
+        grabs = state["grabs"]
+        await _messages(reader, writer, 0.5)  # still: waited on, not captured
+        assert state["grabs"] == grabs and state["waits"] >= 5, state
+        screens[0].n = 1
+        sent = _time.monotonic()
+        state["change"].set()
+        log = []
+        await _messages(reader, writer, 0.3, log)
+        assert log and log[0][0] - sent < 0.1
+        writer.close()
+        server.close()
+
+    asyncio.run(scenario())
+
+
+def test_stale_round_trips_do_not_raise_the_bit_rate(monkeypatch):
+    from agent_nexus import vnc
+    clock = [1000.0]
+    monkeypatch.setattr(vnc.time, "monotonic", lambda: clock[0])
+    session = vnc.Session(None, None, "host")
+    session.flow.enabled = True
+    session.target = 4_000_000
+    session.flow.rtts.append((clock[0] - 5.0, 0.02))  # the last answer: 5 s ago (an idle screen)
+    clock[0] += 1.0
+    session._control()
+    assert session.target == 4_000_000
+    clock[0] += vnc.RTT_WINDOW  # samples past their window are forgotten without a new answer
+    assert session.flow.rtt_min() == 0.1 and not session.flow.rtts
+    session.flow.rtts.append((clock[0], 0.02))  # a fresh one (a heartbeat's answer)
+    clock[0] += 1.0
+    session._control()
+    assert session.target == 6_000_000
+
+
+def test_heartbeat_answers_are_no_delivery_rate_samples(monkeypatch):
+    from agent_nexus import vnc
+    flow = vnc.Flow()
+    fence = flow.fence(0)
+    flow.ack(fence[9:])
+    assert len(flow.rtts) == 1 and not flow.acked
+
+
+def test_one_millisecond_timers_on_windows_for_the_session(monkeypatch):
+    from agent_nexus import vnc
+
+    class Winmm:
+        def __init__(self, result=0):
+            self.calls, self.result = [], result
+
+        def timeBeginPeriod(self, ms):
+            self.calls.append(("begin", ms))
+            return self.result
+
+        def timeEndPeriod(self, ms):
+            self.calls.append(("end", ms))
+            return 0
+
+    winmm = Winmm()
+    with vnc._timer_resolution("win32", winmm) as took:
+        assert took and winmm.calls == [("begin", 1)]
+    assert winmm.calls == [("begin", 1), ("end", 1)]
+    refused = Winmm(result=97)  # TIMERR_NOCANDO: nothing to undo
+    with vnc._timer_resolution("win32", refused) as took:
+        assert not took
+    assert refused.calls == [("begin", 1)]
+    with vnc._timer_resolution("linux", winmm) as took:
+        assert not took
+    assert len(winmm.calls) == 2

@@ -1312,6 +1312,16 @@ pub fn open_console(app: &AppHandle) { launch(app, &[], false); }
 /// plugin from a second `agent-nexus.exe` (section 9.2).
 fn launch(app: &AppHandle, args: &[String], primary: bool) {
     let verbs = verbs::parse(args);
+    if let Some(op) = &verbs.mac_permissions {
+        // The core asks for the remote desktop's macOS permissions (macos.rs): from this app, so the dialog and
+        // the 系统设置 entry are Agent Nexus'. A first instance that only ran this ends right after.
+        match crate::macos::Op::parse(op) {
+            Ok(op) => { crate::macos::perform(op); }
+            Err(error) => eprintln!("--mac-permissions: {error}"),
+        }
+        if primary { app.exit(0); }
+        return;
+    }
     if verbs.one_shot() {
         let root = match resolve_root() { Ok(root) => root, Err(_) => { if primary { app.exit(1); } return; } };
         if let Some(on) = verbs.set_autostart {
@@ -1502,7 +1512,7 @@ pub fn run() {
         .on_menu_event(|app, event| crate::app_menu::on_event(app, event.id().as_ref()));
     let app = builder.manage(StartupState::default()).manage(ConsoleWindowState::with_chrome(crate::window_shell::chrome()))
         .manage(crate::window_shell::ConsoleAcl::default())
-        .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell])
+        .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell, crate::macos::macos_permissions])
         .plugin(tauri_plugin_single_instance::init(|app, args, _| launch(app, &args, false)))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))

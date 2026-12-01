@@ -23,6 +23,13 @@ def device_block(catalog: Any) -> dict:
     return block if isinstance(block, dict) else {}
 
 
+def _mac_permissions(value: Any) -> dict | None:
+    """A device block's ``desktop_permissions``, kept to its two booleans (None: not a Mac, or unknown)."""
+    if not isinstance(value, dict):
+        return None
+    return {key: value[key] if isinstance(value.get(key), bool) else None for key in ("screen", "accessibility")}
+
+
 def catalog_hostname(catalog: Any) -> str | None:
     return clean_hostname(device_block(catalog).get("hostname"))
 
@@ -277,6 +284,11 @@ class Devices:
             desktop=bool(peer is not None and "desktop/1" in getattr(peer, "features", ())),
             # desktop/2: flow control, an adaptive bit rate and scaling (the viewer's 自动 quality)
             desktop_auto=bool(peer is not None and "desktop/2" in getattr(peer, "features", ())),
+            # desktop/3: the viewer's 帧率 setting (above 60 only here), heartbeats, refusal codes
+            desktop_fps=bool(peer is not None and "desktop/3" in getattr(peer, "features", ())),
+            # a Mac's remote-desktop permissions ({"screen": bool, "accessibility": bool}; vnc_mac.permissions):
+            # the viewer shows the 屏幕录制 guidance / 只能查看 before it connects; None elsewhere
+            desktop_mac_permissions=_mac_permissions(block.get("desktop_permissions")),
             # files/1: send and fetch files (P2P, else relayed by the gateway).
             files=bool(peer is not None and "files/1" in getattr(peer, "features", ())),
             # agents/1: the agent chat runs CLIs there (docs/agent-chat.md); the chat's 运行设备 list.

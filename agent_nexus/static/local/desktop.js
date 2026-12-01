@@ -1,9 +1,13 @@
 // The client's 远程桌面: noVNC over the P2P tunnel to another device's built-in VNC (agent_nexus/vnc.py).
 // The page fills the content area: a slim bar (device, route, live frame rate and bit rate, quality,
-// view, keys, full screen) over the remote screen. A dropped connection reconnects by itself.
+// frame rate, view, keys, full screen) over the remote screen. A dropped connection reconnects by itself;
+// a host that refuses (4404 + "code:<x>", e.g. a Mac without the screen-recording permission) gets its
+// guidance and a 重试 button instead (desktop-protocol.js).
 import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
 import { SteadyH264Decoder } from "/local/desktop-h264.js";
+import { CLOSE_REFUSED, MOUSE_MOVE_DELAY, effectiveFps, fpsChoices, fpsEncodings, macPermissionGaps, macPermissionText,
+  mouseDelay, refusalInfo, statsText } from "/local/desktop-protocol.js";
 
 export const ENCODING_H264 = 50;
 /** the quality levels offered (noVNC 0..9; the server maps them to a bit-rate ceiling and a size) */
@@ -15,6 +19,12 @@ export const QUALITIES = [
   [1, "极省", "码率上限 2 Mbps，适合很差的网络"],
 ];
 const DEFAULT_QUALITY = 8;
+/** 帧率 hints (0 = 自动) */
+const FPS_HINT = {
+  0: "自动：按网速在 15–60 fps 之间调整",
+  high: "高于对方显示器的刷新率时不会多出画面，主要是降低延迟；码率随帧率提高",
+  legacy: "对方客户端版本较旧，最高 60 fps（升级后可选 90–144）",
+};
 const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 15000];
 
 /** WebCodecs can decode H.264 here (hardware where the GPU allows). noVNC's own probe also
@@ -50,6 +60,12 @@ function withH264(RFB, Parser) {
       super(...args);
       this.anxStats = { updates: 0 };
       this.anxEvents = {};
+      /** pseudo-encodings added to SetEncodings (the 帧率 and heartbeats: anxSetFps) */
+      this.anxExtra = [];
+      /** pointer moves go out at most this often (noVNC's MOUSE_MOVE_DELAY is a module constant) */
+      this.anxMouseDelay = MOUSE_MOVE_DELAY;
+      /** the socket's close event ({ code, reason }): a refusal is 4404 + "code:<x> ..." */
+      this.anxClose = null;
       if ("VideoDecoder" in window) {
         this.anxDecoder = new SteadyH264Decoder({ Parser, VideoDecoder: window.VideoDecoder, EncodedVideoChunk: window.EncodedVideoChunk }, {
           keyFrame: () => this.anxRequestKeyFrame(),
@@ -78,12 +94,44 @@ function withH264(RFB, Parser) {
     _sendEncodings() {
       const original = RFB.messages.clientEncodings;
       const offer = this.anxH264;
+      const extra = this.anxExtra;
       RFB.messages.clientEncodings = (sock, encodings) => {
         if (offer && !encodings.includes(ENCODING_H264)) encodings.splice(1, 0, ENCODING_H264);
         if (!offer) encodings = encodings.filter((e) => e !== ENCODING_H264);
+        encodings = [...encodings, ...extra.filter((e) => !encodings.includes(e))];
         return original.call(RFB.messages, sock, encodings);
       };
       try { super._sendEncodings(); } finally { RFB.messages.clientEncodings = original; }
+    }
+
+    /** The 帧率 for this device: its pseudo-encodings (sent now when connected -- the host switches
+     *  without a reconnect, as for 画质) and the pointer rate that goes with it. */
+    anxSetFps(fps, device) {
+      const extra = fpsEncodings(fps, device);
+      this.anxMouseDelay = mouseDelay(effectiveFps(fps, device));
+      const same = extra.length === this.anxExtra.length && extra.every((e, i) => e === this.anxExtra[i]);
+      this.anxExtra = extra;
+      if (!same && this._rfbConnectionState === "connected") this._sendEncodings();
+    }
+
+    /** noVNC's _handleMouseMove with anxMouseDelay in place of its fixed 17 ms (60 Hz), so pointer moves
+     *  keep up with 90-144 fps. Mirrors vendor/novnc/core/rfb.js -- check it on a noVNC update. */
+    _handleMouseMove(x, y) {
+      this._mousePos = { x, y };
+      if (this._mouseMoveTimer != null) return;
+      const delay = this.anxMouseDelay;
+      const since = Date.now() - this._mouseLastMoveTime;
+      if (since > delay) {
+        this._sendMouse(x, y, this._mouseButtonMask);
+        this._mouseLastMoveTime = Date.now();
+      } else {
+        this._mouseMoveTimer = setTimeout(() => this._handleDelayedMouseMove(), delay - since);
+      }
+    }
+
+    _socketClose(event) {
+      this.anxClose = { code: event?.code || 0, reason: event?.reason || "" };
+      return super._socketClose(event);
     }
 
     disconnect() {
@@ -135,7 +183,7 @@ export async function desktopPage(ctx, { params }) {
   let preparing = fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/prepare`, { method: "POST", quiet: true, keepCache: true })
     .catch((error) => ({ failed: error }));
   const h264Check = canDecodeH264();
-  const prefs = { quality: DEFAULT_QUALITY, fit: true, ...loadPrefs(deviceId) };
+  const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, ...loadPrefs(deviceId) };
   /** 自动 (8) needs a device of this release (desktop/2: flow control, adaptive rate, scaling); an older
    *  one would take 8 as a fixed 14 Mbps at full size, so it gets 均衡 (6), as the old viewer sent. */
   const sentQuality = () => (prefs.quality === DEFAULT_QUALITY && !device?.desktop_auto ? 6 : prefs.quality);
@@ -146,6 +194,8 @@ export async function desktopPage(ctx, { params }) {
     nameNode.textContent = device?.display_name || deviceId;
     drawMark();
     if (rfb) rfb.qualityLevel = sentQuality();
+    drawFps();
+    drawPermissions();
     const why = refusal(list, findDevice(list));
     if (why && !connected && !leaving) fail(new Error(why));
   }, () => { /* the connection says what is wrong */ });
@@ -180,6 +230,15 @@ export async function desktopPage(ctx, { params }) {
   const status = el("span", { class: "desktop-status" }, pill("connecting", "正在直连"));
   const routeTag = el("span", { class: "desktop-chip", hidden: true });
   const statsTag = el("span", { class: "desktop-chip mono", hidden: true, title: "画面帧率与码率（每秒刷新）" });
+  /** a Mac without 辅助功能 streams but takes no input (vnc_mac): say so in the bar, from the device list */
+  const permTag = el("span", { class: "desktop-chip is-warn", hidden: true });
+  function drawPermissions() {
+    const gaps = macPermissionGaps(device);
+    permTag.hidden = !gaps.length;
+    permTag.textContent = gaps.some((g) => g.kind === "screen") ? "Mac 未授权录屏" : "只能查看";
+    permTag.title = macPermissionText(gaps);
+  }
+  drawPermissions();
   const quality = el("select", { class: "desktop-select", "aria-label": "画质", title: "画质",
     onchange: () => {
       prefs.quality = Number(quality.value);
@@ -189,6 +248,27 @@ export async function desktopPage(ctx, { params }) {
     } },
   QUALITIES.map(([v, label, hint]) => el("option", { value: v, selected: v === prefs.quality, title: hint }, `画质 · ${label}`)));
   quality.title = QUALITIES.find(([v]) => v === prefs.quality)?.[2] || "画质";
+  /** 帧率: kept per device like 画质; 90+ only for a desktop/3 host (an older one stays at 60 and is
+   *  sent nothing). A change goes out at once (rfb.anxSetFps -> SetEncodings), no reconnect. */
+  const fpsSelect = el("select", { class: "desktop-select", "aria-label": "帧率",
+    onchange: () => {
+      prefs.fps = Number(fpsSelect.value);
+      savePrefs(deviceId, prefs);
+      drawFps();
+    } });
+  function drawFps() {
+    const shown = effectiveFps(prefs.fps, device);
+    const choices = fpsChoices(device);
+    const key = choices.join(",");
+    if (fpsSelect.dataset.choices !== key) {
+      fpsSelect.dataset.choices = key;
+      mount(fpsSelect, choices.map((v) => el("option", { value: v }, `帧率 · ${v || "自动"}`)));
+    }
+    fpsSelect.value = String(choices.includes(shown) ? shown : 0);
+    fpsSelect.title = !shown ? FPS_HINT[0] : device && !device.desktop_fps ? FPS_HINT.legacy
+      : shown > 60 ? `${shown} fps：${FPS_HINT.high}` : `最高 ${shown} fps`;
+    rfb?.anxSetFps(prefs.fps, device);
+  }
   const fitButton = el("button", { class: "desktop-btn", type: "button", onclick: () => {
     prefs.fit = !prefs.fit;
     savePrefs(deviceId, prefs);
@@ -218,8 +298,8 @@ export async function desktopPage(ctx, { params }) {
   const bar = el("div", { class: "desktop-bar" },
     el("div", { class: "desktop-bar-left" }, markNode,
       el("div", { class: "desktop-titles" }, nameNode, el("span", { class: "desktop-id mono truncate" }, deviceId)),
-      status, routeTag, statsTag),
-    el("div", { class: "desktop-bar-right" }, quality, fitButton,
+      status, routeTag, statsTag, permTag),
+    el("div", { class: "desktop-bar-right" }, quality, fpsSelect, fitButton,
       el("div", { class: "desktop-keys" }, keysButton, keysMenu),
       el("button", { class: "desktop-btn", type: "button", title: "重新连接", onclick: () => { attempts = 0; connect(); } },
         icon("refresh-cw", { size: 15 }), el("span", { class: "label" }, "重连")),
@@ -235,18 +315,21 @@ export async function desktopPage(ctx, { params }) {
   const screen = el("div", { class: "desktop-screen" });
   const overlayText = el("div", { class: "desktop-overlay-text" });
   const overlayHint = el("div", { class: "desktop-overlay-hint" });
+  const overlaySteps = el("div", { class: "desktop-overlay-steps" });
   const overlayAction = el("div", { class: "desktop-overlay-action" });
   const spinner = el("span", { class: "desktop-spinner" }, icon("loader-circle", { size: 22 }));
-  const overlay = el("div", { class: "desktop-overlay" }, spinner, overlayText, overlayHint, overlayAction);
+  const overlay = el("div", { class: "desktop-overlay" }, spinner, overlayText, overlayHint, overlaySteps, overlayAction);
   const reveal = el("div", { class: "desktop-reveal", "aria-hidden": "true" });
   const shell = el("div", { class: "desktop-shell" }, reveal, bar, el("div", { class: "desktop-stage" }, screen, overlay));
   mount(page, shell);
 
-  function showOverlay(text, { hint = "", busy = true, action = null } = {}) {
+  function showOverlay(text, { hint = "", busy = true, action = null, steps = [], notes = [] } = {}) {
     overlay.hidden = false;
     spinner.hidden = !busy;
     overlayText.textContent = text;
     overlayHint.textContent = hint;
+    mount(overlaySteps, steps.length ? el("ol", {}, steps.map((step) => el("li", {}, step))) : null,
+      notes.map((note) => el("p", {}, note)));
     mount(overlayAction, action);
   }
   function hideOverlay() { overlay.hidden = true; }
@@ -259,6 +342,7 @@ export async function desktopPage(ctx, { params }) {
     if (rfb) { rfb.scaleViewport = prefs.fit; rfb.clipViewport = false; }
   }
   applyFit();
+  drawFps();
   const fullscreenChanged = () => {
     const on = document.fullscreenElement === shell;
     mount(fullButton, icon(on ? "minimize" : "maximize", { size: 15 }));
@@ -281,7 +365,10 @@ export async function desktopPage(ctx, { params }) {
       const fps = Math.round(((h264 ? decoded - sample.decoded : updates - sample.updates)) / seconds);
       const bits = ((bytes - sample.bytes) * 8) / seconds;
       statsTag.hidden = false;
-      statsTag.textContent = `${h264 ? (rfb.anxDecoder?.software ? "H.264 软解" : "H.264") : "JPEG"} · ${fps} fps · ${bitrateLabel(bits)}`;
+      // a still screen is 静止 (heartbeats keep the bit rate above 0); 连接中断？ only when a host that
+      // sends heartbeats (desktop/3) sent nothing at all for a while
+      statsTag.textContent = statsText({ codec: h264 ? (rfb.anxDecoder?.software ? "H.264 软解" : "H.264") : "JPEG", fps, bits,
+        silentMs: now - (rfb.anxLastByte || now), heartbeats: Boolean(device?.desktop_fps) }, bitrateLabel);
     }
     sample = { at: now, bytes, updates, decoded };
   }
@@ -310,6 +397,16 @@ export async function desktopPage(ctx, { params }) {
   }
 
   function setStatus(state, label) { mount(status, pill(state, label)); }
+
+  /** A refusal's guidance (desktop-protocol.js refusalInfo), with 重试; no reconnecting by itself. */
+  function refused(info) {
+    attempts = 0;
+    clearTimeout(retryTimer);
+    setStatus(info.grantable ? "needs_login" : "error", info.grantable ? "需要授权" : "无法共享");
+    showOverlay(info.title, { busy: false, hint: info.hint, steps: info.steps, notes: info.notes,
+      action: el("button", { class: "btn btn-primary", type: "button", onclick: () => { attempts = 0; connect(); } },
+        icon("refresh-cw", { size: 14 }), "重试") });
+  }
 
   async function connect() {
     const turn = ++connecting;
@@ -351,6 +448,7 @@ export async function desktopPage(ctx, { params }) {
     session.qualityLevel = sentQuality();
     session.compressionLevel = 2;
     session.focusOnClick = true;
+    session.anxSetFps(prefs.fps, device);
     session.background = "#000";
     session.anxEvents.software = () => toast("这台电脑的硬件解码出错，已改用软件解码", { type: "warn" });
     session.anxEvents.giveUp = () => {
@@ -367,7 +465,11 @@ export async function desktopPage(ctx, { params }) {
       showOverlay("等待第一帧画面…");
       const socket = session._sock?._websocket;
       session.anxBytes = 0;
-      socket?.addEventListener("message", (event) => { session.anxBytes += event.data?.byteLength || 0; });
+      session.anxLastByte = performance.now();
+      socket?.addEventListener("message", (event) => {
+        session.anxBytes += event.data?.byteLength || 0;
+        session.anxLastByte = performance.now();
+      });
       statsTimer = setInterval(() => {
         readStats();
         if (!firstPicture && session.anxStats.updates > 0) {
@@ -383,6 +485,12 @@ export async function desktopPage(ctx, { params }) {
       clearInterval(statsTimer);
       connected = false;
       statsTag.hidden = true;
+      // The host refused (4404, "code:<x> <text>"): say why and wait for 重试 -- reconnecting by itself
+      // would only be refused again (a macOS permission is granted in person at that Mac).
+      if (session.anxClose?.code === CLOSE_REFUSED && session.anxClose.reason) {
+        refused(refusalInfo(session.anxClose.reason));
+        return;
+      }
       if (event.detail?.clean) {
         setStatus("offline", "已断开");
         showOverlay("远程桌面已断开", { busy: false,

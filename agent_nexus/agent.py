@@ -383,6 +383,14 @@ class LocalGateway:
                                         if item.get(name) is not None}
                 runtimes[key] = entry
             block["agent_runtimes"] = runtimes
+        if sys.platform == "darwin":
+            # the remote desktop's 屏幕录制 / 辅助功能 permissions (vnc_mac.py): a viewer shows the guidance,
+            # or "只能查看", before connecting; refreshed with the catalog (every 30 s)
+            try:
+                from .vnc_mac import permissions as mac_permissions
+                block["desktop_permissions"] = mac_permissions()
+            except Exception:
+                pass
         if isinstance(self.cloud.get("agent_id"), str):
             block["id"] = self.cloud["agent_id"]
         return block

@@ -1,19 +1,21 @@
 """A small built-in VNC (RFB 3.8) server for remote desktop over the P2P tunnel.
 
 It serves one viewer per stream that :class:`~agent_nexus.remote_hub.RemoteHub` hands it after
-the ticket check, so it needs no VNC password ("None" security). The screen is captured with
-``mss`` (Windows, X11). The pointer is never drawn into the picture -- the viewer shows its
+the ticket check, so it needs no VNC password ("None" security). The screen is captured by the
+platform's backend (:func:`open_screen`: ``vnc_mac`` / ``vnc_dxgi`` when shipped), else with ``mss``
+(Windows GDI, X11). The pointer is never drawn into the picture -- the viewer shows its
 own, local pointer at once, and the server only sends the pointer's *shape* (RFB Cursor
 pseudo-encoding) when it changes on this machine (arrow, I-beam, hand...).
 
 Video: H.264 (RFB encoding 50, noVNC decodes it with WebCodecs -- in hardware) from the first
 encoder that works here: NVENC, Quick Sync, AMF, Media Foundation (Windows), VAAPI (Linux),
 then libx264 -- all low latency (no B-frames, zero-latency tuning, no periodic key frames), a
-frame only when the screen or the pointer changed. Fences pace the frames to what the link carries
+frame only when the screen or the pointer changed (the encoder is in :mod:`agent_nexus.vnc_h264`). Fences pace the frames to what the link carries
 and the bit rate follows it (:class:`Flow`); below the best quality a large screen is scaled to
 about 1920x1200. A viewer without H.264 gets Tight/JPEG of the changed area, or
-Raw. Input goes in with ``SendInput`` on Windows and XTEST on X11 (``python-xlib``); without
-an input backend the session is view-only.
+Raw. Input goes in with ``SendInput`` on Windows, Quartz events on macOS (``vnc_mac``, which also
+gates on the 屏幕录制 / 辅助功能 permissions) and XTEST on X11 (``python-xlib``); without an input
+backend the session is view-only.
 """
 from __future__ import annotations
 
@@ -27,6 +29,9 @@ import sys
 import time
 from collections import deque
 
+# The encoder lives in vnc_h264; these names stay importable (and patchable) here.
+from .vnc_h264 import MAX_SCALED_PIXELS, H264Encoder, encoded_size, h264_available  # noqa: F401
+
 log = logging.getLogger(__name__)
 RAW, TIGHT, H264 = 0, 7, 50
 DESKTOP_SIZE = -223
@@ -39,12 +44,33 @@ JPEG_QUALITY = {0: 30, 1: 40, 2: 50, 3: 60, 4: 65, 5: 70, 6: 75, 7: 80, 8: 85, 9
 QUALITY_BASE = -32
 FRAME_INTERVAL = 1 / 60
 IDLE_POLL = 0.016
-#: a screen that has not changed for a while is looked at less often
-IDLE_POLL_STILL = 0.05
-#: After a change, this many more frames of the same picture: encoders that keep a frame or two
-#: (Media Foundation, Quick Sync, AMF) only release the last change when more frames come in --
-#: without these the picture stayed on an old frame until the screen changed again.
+#: a screen that has not changed for a while is looked at less often (but at least ~30 times a second:
+#: at 50 ms the first move after a pause waited a whole poll, ~62 ms with Windows' 15.6 ms timer)
+IDLE_POLL_STILL = 0.033
+#: the fast poll lasts this long after the last change, or after the last input
+HOT_SECONDS = 2.0
+#: after an input event, look at the screen again this long after it even when nothing changed yet:
+#: the first is the app's repaint delay, the later ones catch a slow repaint (a menu, a caret blink)
+INPUT_RECHECKS = (0.004, 0.012, 0.025)
+#: After a change, at most this many more frames of the same picture, for encoders that keep a frame
+#: or two (Media Foundation, Quick Sync, AMF: ``H264Encoder.holds``, measured by the probe; without the
+#: attribute an encoder counts as holding) -- they release the last change only when more frames come
+#: in, and without these the picture stayed on an old frame until the screen changed again. Settling
+#: stops once SETTLE_OUTPUTS of them produced output (an encoder holding a frame or two has let the change
+#: out by then); an encoder that holds nothing gets none.
 SETTLE_FRAMES = 4
+SETTLE_OUTPUTS = 2
+#: keep-warm (the viewer offered ANX_KEEPALIVE): a lone fence this often while the screen is still --
+#: ~20 bytes that keep the round-trip/rate samples fresh and Wi-Fi, NAT and the tunnel awake
+KEEPALIVE_INTERVAL = 0.2
+#: optional decoder keep-warm: after REPEAT_AFTER seconds still, the last picture again REPEAT_HZ times a
+#: second while a repeat stays under REPEAT_MAX_BYTES (a settled picture's P frame is tens of bytes; x264's
+#: "refinement" of a fresh one is 20-38 KB). 0 = off: the viewer then shows 静止 rather than a frame rate.
+REPEAT_HZ = 0
+REPEAT_AFTER = 1.0
+REPEAT_MAX_BYTES = 2048
+#: a round-trip sample older than this says nothing about the link now: no raising the bit rate on it
+FRESH_SAMPLE = 1.0
 #: RFB Fence (flow control, :class:`Flow`): pseudo-encoding, and the "request" flag
 FENCE = -312
 FENCE_REQUEST = 1 << 31
@@ -61,36 +87,90 @@ STALL_TIMEOUT = 20.0
 START_BITRATE = 3_000_000
 MIN_BITRATE = 400_000
 DEFAULT_QUALITY = 6
-#: below the best quality the picture is sent at no more than about 1920x1200
-MAX_SCALED_PIXELS = 1920 * 1200
+#: Agent Nexus' own pseudo-encodings (private, negative, far from every registered one; an older host
+#: ignores them: SetEncodings only tests membership). The viewer asks for a frame rate by sending
+#: ``ANX_FPS_BASE - fps`` (fps 1..ANX_FPS_MAX; 0, or none sent, is 自动), and opts into idle
+#: heartbeats (a lone fence while the screen is still) with ``ANX_KEEPALIVE``. Hosts that understand
+#: them announce ``desktop/3``.
+ANX_FPS_BASE = -0x414E5000
+ANX_FPS_MAX = 240
+ANX_KEEPALIVE = ANX_FPS_BASE + 1
 #: H.264 bitrate (bits/s) per noVNC quality level 0..9
 H264_BITRATE = {0: 1_500_000, 1: 2_000_000, 2: 3_000_000, 3: 4_000_000, 4: 5_000_000, 5: 6_000_000,
                 6: 8_000_000, 7: 10_000_000, 8: 14_000_000, 9: 20_000_000}
 
 
-def available() -> tuple[bool, str]:
-    """Whether this device has a desktop to share (and why not)."""
+def available() -> tuple[bool, str, str]:
+    """Whether this device has a desktop to share: (ok, why not, code).
+
+    ``code`` is a short ASCII name of the reason (empty when ok): it goes to the viewer with the
+    refusal (the ERROR frame's ``code``, then the WebSocket close reason ``code:<x>``, which is
+    limited to 123 bytes -- too short for the Chinese text), and the viewer words it itself. On macOS
+    the backend module (``vnc_mac``, when shipped) decides: the screen-recording permission."""
     try:
         import mss  # noqa: F401
         from PIL import Image  # noqa: F401
     except ImportError as exc:
-        return False, f"missing {exc.name}"
+        return False, f"missing {exc.name}", "missing_dependency"
     if sys.platform.startswith("linux"):
         if not os.environ.get("DISPLAY"):
-            return False, "no X11 display (a server without a desktop offers the shell only)"
+            return False, "no X11 display (a server without a desktop offers the shell only)", "no_display"
     if sys.platform == "win32":
         try:
             import ctypes
             if ctypes.windll.user32.GetDesktopWindow() == 0:
-                return False, "no interactive desktop"
+                return False, "no interactive desktop", "no_desktop"
         except Exception:
-            return False, "no interactive desktop"
-    return True, ""
+            return False, "no interactive desktop", "no_desktop"
+    if sys.platform == "darwin":
+        mac = _backend("vnc_mac")
+        if mac is not None and hasattr(mac, "available"):
+            return mac.available()
+    return True, "", ""
+
+
+#: refusals the owner fixes at the machine itself (a macOS privacy permission): the desktop service is
+#: still offered, so a viewer gets the code and its guidance instead of no 远程桌面 at all
+GRANTABLE = frozenset({"mac_screen_permission", "mac_accessibility_permission"})
+
+
+def _backend(name: str):
+    """``agent_nexus.<name>`` (a platform capture/input module), or None when it is not shipped or does
+    not import here (a missing pyobjc, comtypes...): imported only when a session needs it."""
+    import importlib
+    try:
+        return importlib.import_module(f"{__package__ or 'agent_nexus'}.{name}")
+    except ImportError as exc:
+        if getattr(exc, "name", None) != f"{__package__ or 'agent_nexus'}.{name}":
+            log.warning("remote desktop: %s does not load here (%s)", name, exc)
+        return None
 
 
 # --------------------------------------------------------------------------- capture
 
 class Screen:
+    """The ``mss`` capture (GDI BitBlt on Windows, XGetImage on X11): the fallback of every platform.
+
+    The capture interface a session uses (:func:`open_screen` picks the backend; ``vnc_mac.MacScreen``
+    and ``vnc_dxgi.DxgiScreen`` implement the same):
+
+    - ``left``, ``top``, ``width``, ``height``: the shared monitor, in the coordinates input goes in
+      with; ``width``/``height`` become the captured pixel size after the first ``grab_raw``.
+    - ``grab_raw() -> (bytes | buffer, (w, h), changed)``: BGRA rows of exactly ``w * 4`` bytes.
+      ``changed`` is True/False when the backend knows whether anything changed since its previous
+      grab (DXGI's accumulated frames, ScreenCaptureKit's frame status), None when it does not -- the
+      session compares the bytes itself. (A two-item result counts as ``changed=None``.)
+    - ``wait_change(timeout) -> bool`` (optional): block, on the capture thread, until the screen
+      changes or ``timeout`` seconds pass; a backend without it is polled.
+    - ``refresh_hz``: the monitor's refresh rate, the most frames per second worth capturing.
+    - ``point_scale``: capture pixels per input coordinate unit (2.0 on a Retina Mac, whose input
+      goes in in points; 1.0 elsewhere). The input backend divides by it.
+    - ``grab()`` (an RGB image, the JPEG path), ``cursor(known)``, ``close()``.
+    """
+
+    #: input goes in in captured pixels (and there is no wait_change(): mss knows of a change only by looking)
+    point_scale = 1.0
+
     def __init__(self):
         import mss
         self.mss = mss.mss()
@@ -98,6 +178,7 @@ class Screen:
         self.monitor = monitors[1] if len(monitors) > 1 else monitors[0]
         self.left, self.top = self.monitor["left"], self.monitor["top"]
         self.width, self.height = self.monitor["width"], self.monitor["height"]
+        self.refresh_hz = _refresh_hz()
 
     def grab(self):
         from PIL import Image
@@ -105,9 +186,10 @@ class Screen:
         return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
     def grab_raw(self):
-        """(BGRA bytes, (w, h)) -- comparing bytes is far cheaper than comparing images."""
+        """(BGRA bytes, (w, h), None) -- comparing bytes is far cheaper than comparing images, and the
+        session does that (mss cannot tell a change)."""
         shot = self.mss.grab(self.monitor)
-        return shot.bgra, shot.size
+        return shot.bgra, shot.size, None
 
     def close(self):
         with contextlib.suppress(Exception):
@@ -124,6 +206,69 @@ class Screen:
             return _x11_cursor(self)
         except Exception:
             return None
+
+
+#: the refresh rate assumed when the system does not say (and the most a GDI/X11 capture keeps up with)
+DEFAULT_REFRESH_HZ = 60
+
+
+def _refresh_hz(user32=None, gdi32=None) -> int:
+    """The primary monitor's refresh rate (Windows: GetDeviceCaps VREFRESH); DEFAULT_REFRESH_HZ when
+    unknown. ``user32``/``gdi32`` are for tests (fakes); otherwise loaded here, on Windows only."""
+    if user32 is None and sys.platform != "win32":
+        return DEFAULT_REFRESH_HZ
+    try:
+        if user32 is None:
+            import ctypes
+            from ctypes import wintypes
+            user32, gdi32 = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+            user32.GetDC.argtypes, user32.GetDC.restype = [wintypes.HANDLE], wintypes.HANDLE
+            user32.ReleaseDC.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            gdi32.GetDeviceCaps.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        dc = user32.GetDC(None)
+        if not dc:
+            return DEFAULT_REFRESH_HZ
+        try:
+            hz = int(gdi32.GetDeviceCaps(dc, 116))  # VREFRESH; 0 or 1: "the hardware's default"
+        finally:
+            user32.ReleaseDC(None, dc)
+        return hz if 1 < hz <= 1000 else DEFAULT_REFRESH_HZ
+    except Exception:
+        return DEFAULT_REFRESH_HZ
+
+
+def open_screen(platform: str | None = None):
+    """The capture backend for this platform (see :class:`Screen` for the interface).
+
+    macOS: ``vnc_mac.MacScreen`` when that module is shipped (the permission check, points vs
+    pixels). Windows: ``vnc_dxgi.DxgiScreen`` (Desktop Duplication) when shipped and turned on --
+    ``ANX_DESKTOP_CAPTURE=dxgi``, or the module's own ``DEFAULT`` -- with the GDI :class:`Screen` as
+    the fallback when it does not open. ``ANX_DESKTOP_CAPTURE=gdi`` pins the ``mss`` capture
+    everywhere. Runs on the session's capture thread (mss keeps per-thread handles)."""
+    platform = platform or sys.platform
+    choice = os.environ.get("ANX_DESKTOP_CAPTURE", "").strip().lower()
+    candidate = None
+    if choice not in ("gdi", "mss"):
+        if platform == "darwin":
+            candidate = ("vnc_mac", "MacScreen", True)
+        elif platform == "win32":
+            candidate = ("vnc_dxgi", "DxgiScreen", choice == "dxgi")
+    if candidate is not None:
+        name, cls, wanted = candidate
+        module = _backend(name)
+        if module is not None and hasattr(module, cls) and (wanted or getattr(module, "DEFAULT", False)):
+            try:
+                return getattr(module, cls)()
+            except Exception as exc:  # no duplication here (RDP, a secure desktop), no permission...
+                log.warning("remote desktop: %s.%s unavailable (%s); using the mss capture", name, cls, exc)
+    return Screen()
+
+
+def _changed_hint(picture) -> tuple:
+    """A backend's ``grab_raw`` result as (raw, size, changed): an older two-item one has changed=None."""
+    if len(picture) == 2:
+        return picture[0], picture[1], None
+    return picture
 
 
 def _windows_cursor(known=None):
@@ -229,154 +374,6 @@ def _x11_cursor(screen):
     for argb in image.cursor_image[: width * height]:
         data += bytes(((argb >> 16) & 255, (argb >> 8) & 255, argb & 255, (argb >> 24) & 255))
     return image.cursor_serial, (image.xhot, image.yhot), Image.frombytes("RGBA", (width, height), bytes(data))
-
-
-class H264Encoder:
-    """PyAV (FFmpeg) H.264, the first encoder that opens here; Annex B access units out.
-
-    ``width``/``height`` are the encoded size: the screen is scaled to it in the same pass that
-    converts BGRA to the encoder's pixel format. The encoder that worked is remembered for the
-    process, so the next session opens it once, without trying the others first."""
-
-    CANDIDATES = {
-        "win32": ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264"),
-        "linux": ("h264_nvenc", "h264_vaapi", "h264_qsv", "libx264"),
-    }
-    OPTIONS = {
-        "h264_nvenc": {"preset": "p1", "tune": "ull", "zerolatency": "1", "rc": "cbr", "delay": "0", "forced-idr": "1"},
-        "h264_qsv": {"preset": "veryfast", "async_depth": "1", "look_ahead": "0", "forced_idr": "1"},
-        "h264_amf": {"usage": "ultralowlatency", "quality": "speed", "rc": "cbr", "forced_idr": "1"},
-        "h264_mf": {"scenario": "display_remoting", "rate_control": "cbr", "hw_encoding": "1"},
-        "h264_vaapi": {"rc_mode": "CBR"},
-        "libx264": {"preset": "ultrafast", "tune": "zerolatency"},
-    }
-    #: these follow a new ``bit_rate`` on the next frame (FFmpeg reconfigures them); the others reopen
-    DYNAMIC_BITRATE = frozenset({"h264_nvenc", "libx264"})
-    #: the encoder that worked in this process (tried first, and without a probe)
-    working: str | None = None
-
-    def __init__(self, width: int, height: int, bitrate: int):
-        import av
-        self.av = av
-        self.width, self.height = width - width % 2, height - height % 2
-        self.bitrate = bitrate
-        self.context = None
-        self.name = None
-        self._source = None  # the reused BGRA frame
-        platform = "win32" if sys.platform == "win32" else "linux"
-        errors = []
-        # ANX_DESKTOP_ENCODER=h264_mf (etc.) pins one encoder: troubleshooting, or a driver to avoid.
-        pinned = os.environ.get("ANX_DESKTOP_ENCODER", "").strip()
-        names = [pinned] if pinned else list(self.CANDIDATES[platform])
-        known = type(self).working
-        if known in names:
-            names.remove(known)
-            names.insert(0, known)
-        for name in names:
-            try:
-                if name != known:
-                    self.context = self._open(name)
-                    self._probe()
-                    # The probe used up the stream's first IDR frame: start the real stream fresh,
-                    # so the viewer's decoder gets a key frame first.
-                self.context = self._open(name)
-                self.name = name
-                type(self).working = name
-                break
-            except Exception as exc:  # no such GPU / driver: try the next one
-                errors.append(f"{name}: {type(exc).__name__}")
-                self.context = None
-                if name == known:
-                    type(self).working = None
-        if self.context is None:
-            raise RuntimeError("no H.264 encoder: " + ", ".join(errors))
-        self.started = time.monotonic()
-        self.pts = -1
-
-    def _open(self, name: str):
-        context = self.av.CodecContext.create(name, "w")
-        context.width, context.height = self.width, self.height
-        context.pix_fmt = "yuv420p" if name == "libx264" else "nv12"
-        context.time_base = __import__("fractions").Fraction(1, 1000)
-        context.framerate = 60
-        context.bit_rate = self.bitrate
-        if name == "libx264":
-            # x264 takes a new rate at run time only with VBV on from the start (plain ABR ignores it)
-            context.max_bit_rate = self.bitrate
-            context.rc_buffer_size = max(1, self.bitrate // 2)
-        # no periodic key frames: the stream is reliable, a viewer that needs one asks (a full request)
-        context.gop_size = 100000
-        context.max_b_frames = 0
-        context.options = dict(self.OPTIONS.get(name, {}))
-        context.open()
-        return context
-
-    def _probe(self) -> None:
-        frame = self.av.VideoFrame(self.width, self.height, self.context.pix_fmt)
-        for plane in frame.planes:
-            plane.update(bytes(plane.buffer_size))
-        frame.pts = 0
-        list(self.context.encode(frame))
-
-    def _frame(self, raw: bytes, size: tuple[int, int]):
-        """The screen's BGRA bytes as a frame of the encoder's format and size (scaled if need be)."""
-        width, height = size
-        source = self._source
-        if source is None or (source.width, source.height) != (width, height):
-            source = self._source = self.av.VideoFrame(width, height, "bgra")
-        plane = source.planes[0]
-        if plane.line_size == width * 4 and plane.buffer_size == len(raw):
-            plane.update(raw)
-        else:  # padded rows: through PIL
-            from PIL import Image
-            image = Image.frombytes("RGB", size, raw, "raw", "BGRX")
-            source = self.av.VideoFrame.from_image(image)
-        return source.reformat(width=self.width, height=self.height, format=self.context.pix_fmt,
-                               interpolation="BILINEAR" if (width, height) != (self.width, self.height) else None)
-
-    def encode(self, raw: bytes, size: tuple[int, int], keyframe: bool = False) -> bytes:
-        frame = self._frame(raw, size)
-        # real time stamps: the rate control spends the bits over real time, whatever the frame rate
-        self.pts = max(self.pts + 1, int((time.monotonic() - self.started) * 1000))
-        frame.pts = self.pts
-        if keyframe:
-            frame.pict_type = self.av.video.frame.PictureType.I
-        return b"".join(bytes(packet) for packet in self.context.encode(frame))
-
-    def set_bitrate(self, bitrate: int) -> bool:
-        """Change the bit rate in place; False when this encoder must be reopened for it."""
-        if self.name not in self.DYNAMIC_BITRATE:
-            return False
-        self.bitrate = bitrate
-        self.context.bit_rate = bitrate
-        if self.name == "libx264":
-            self.context.max_bit_rate = bitrate
-            self.context.rc_buffer_size = max(1, bitrate // 2)
-        return True
-
-    def close(self) -> None:
-        context, self.context = self.context, None
-        close = getattr(context, "close", None)  # PyAV >= 14 frees the encoder with the object
-        if close is not None:
-            with contextlib.suppress(Exception):
-                close()
-
-
-def h264_available() -> tuple[bool, str]:
-    try:
-        import av  # noqa: F401
-    except ImportError:
-        return False, "PyAV not installed"
-    return True, ""
-
-
-def encoded_size(width: int, height: int, quality: int) -> tuple[int, int]:
-    """The size the picture is sent at: the screen's, down to about 1920x1200 below the best quality
-    (a 4K screen is four times the bits, and the viewer scales it down to its window anyway)."""
-    if quality < 9 and width * height > MAX_SCALED_PIXELS:
-        factor = (MAX_SCALED_PIXELS / (width * height)) ** 0.5
-        width, height = round(width * factor), round(height * factor)
-    return max(2, width - width % 2), max(2, height - height % 2)
 
 
 # --------------------------------------------------------------------------- input
@@ -506,10 +503,18 @@ class X11Input:
             self.display.sync()
 
 
-def make_input(screen: Screen):
+def make_input(screen: Screen, platform: str | None = None):
+    """The input backend for this platform (``vnc_mac.MacInput`` on macOS, when shipped), or None:
+    the session is view-only."""
+    platform = platform or sys.platform
     try:
-        if sys.platform == "win32":
+        if platform == "win32":
             return WindowsInput(screen)
+        if platform == "darwin":
+            mac = _backend("vnc_mac")
+            if mac is None or not hasattr(mac, "MacInput"):
+                raise RuntimeError("no macOS input backend in this build")
+            return mac.MacInput(screen)
         return X11Input(screen)
     except Exception as exc:
         log.warning("remote desktop input unavailable (%s); view only", exc)
@@ -602,26 +607,40 @@ class Flow:
         while self.inflight:
             done, size, sent = self.inflight.popleft()
             self.bytes -= size
-            self.acked.append((now, size))
+            if size:  # a heartbeat (a lone fence) carried no bytes: it is no delivery-rate sample
+                self.acked.append((now, size))
             if done == seq:
                 self.rtts.append((now, now - sent))
                 break
         self.last_ack = now
+        self._prune(now)
+        self.event.set()
+
+    def _prune(self, now: float | None = None) -> None:
+        """Forget samples older than their windows -- also when no answer came in for a while (an idle
+        screen sends nothing): the numbers then describe the link of seconds ago."""
+        now = time.monotonic() if now is None else now
         while self.rtts and now - self.rtts[0][0] > RTT_WINDOW:
             self.rtts.popleft()
         while self.acked and now - self.acked[0][0] > RATE_WINDOW:
             self.acked.popleft()
-        self.event.set()
+
+    def fresh(self, age: float = FRESH_SAMPLE) -> bool:
+        """The newest round trip was measured within ``age`` seconds."""
+        return bool(self.rtts) and time.monotonic() - self.rtts[-1][0] <= age
 
     def rtt_min(self) -> float:
+        self._prune()
         return min((rtt for _, rtt in self.rtts), default=0.1)
 
     def rtt_recent(self) -> float:
+        self._prune()
         recent = [rtt for _, rtt in list(self.rtts)[-4:]]
         return sum(recent) / len(recent) if recent else 0.1
 
     def rate(self) -> float | None:
         """Bytes per second the viewer took in over the last RATE_WINDOW (None: too few answers)."""
+        self._prune()
         if len(self.acked) < 4:
             return None
         span = self.acked[-1][0] - self.acked[0][0]
@@ -652,10 +671,47 @@ class Flow:
                 self.blocked += time.monotonic() - now
 
 
+@contextlib.contextmanager
+def _timer_resolution(platform: str | None = None, winmm=None):
+    """1 ms system timers for a session's lifetime on Windows (``timeBeginPeriod(1)``, undone with
+    ``timeEndPeriod`` when it ends): the default 15.6 ms tick made every asyncio sleep and wait (the frame
+    pacing, the idle poll, a wait after input) 15.6 ms long at least. It raises the whole system's timer
+    rate -- and power use -- only while someone watches. ``winmm`` is for tests (a fake). Yields whether
+    it took effect."""
+    platform = platform or sys.platform
+    took = False
+    if platform == "win32":
+        try:
+            if winmm is None:
+                import ctypes
+                winmm = ctypes.WinDLL("winmm")
+            took = winmm.timeBeginPeriod(1) == 0  # TIMERR_NOERROR
+        except Exception:
+            took = False
+    try:
+        yield took
+    finally:
+        if took:
+            with contextlib.suppress(Exception):
+                winmm.timeEndPeriod(1)
+
+
+def _takes_fps(factory) -> bool:
+    """Whether an encoder class takes the session's frame rate (``fps=``, for ``context.framerate`` and
+    its rate-control buffer); an older one, or a test's fake, is opened without it."""
+    import inspect
+    try:
+        params = inspect.signature(factory).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "fps" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
 class Session:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, name: str):
         self.reader, self.writer, self.name = reader, writer, name
-        # mss keeps per-thread handles: every capture call runs on this one thread.
+        # mss keeps per-thread handles: every capture call runs on this one thread (the capture thread:
+        # it also sleeps to each capture's deadline and compares the picture, off the event loop).
         from concurrent.futures import ThreadPoolExecutor
         self.capture = ThreadPoolExecutor(max_workers=1, thread_name_prefix="anx-vnc")
         self.screen = None
@@ -673,6 +729,9 @@ class Session:
         self.cursor_key = None
         self.announced = set()
         self.continuous = False
+        #: the viewer's frame rate (ANX_FPS_BASE - n; 0: 自动) and whether it wants idle heartbeats
+        self.fps = 0
+        self.keepalive = False
         self.settle = 0
         self.encode_failures = 0
         self.flow = Flow()
@@ -686,21 +745,37 @@ class Session:
         self.last_sent = 0.0
         self.last_capture = 0.0
         self.changed_at = 0.0
-        #: the next picture, captured while the current one is encoded and sent: (started at, future)
-        self.prefetch: tuple[float, asyncio.Future] | None = None
-        #: how long a capture takes (moving average): a prefetch starts that much before the frame is due
+        #: the next picture, captured on the capture thread while the current one is encoded and sent
+        #: (the pipeline, :meth:`_schedule`): a future of :meth:`_capture_job`'s result
+        self.ahead: asyncio.Future | None = None
+        #: how long a capture takes (moving average): the next capture starts that much before it is due
         self.capture_cost = 0.02
+        #: H.264 encodes run on their own thread, in order (never two at once on one encoder)
+        self.encoding = ThreadPoolExecutor(max_workers=1, thread_name_prefix="anx-vnc-enc")
+        #: input wakes the idle look at the screen (:meth:`_idle_wait`): when it came, and the fast poll
+        #: lasts until hot_until
+        self.poke = asyncio.Event()
+        self.input_at = 0.0
+        self.hot_until = 0.0
+        #: settle frames that produced output since the last change; the last heartbeat; keep-warm repeats
+        self.settle_outputs = 0
+        self.beat_at = 0.0
+        self.repeat_at = 0.0
+        self.repeat_ok = True
+        self.last_size = (0, 0)
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
-        self.screen = await loop.run_in_executor(self.capture, Screen)
+        self.screen = await loop.run_in_executor(self.capture, open_screen)
         self.input = make_input(self.screen)
         self.fb = encoded_size(self.screen.width, self.screen.height, self.quality)
         if h264_available()[0]:
             # Opening a hardware encoder takes a few hundred ms: meanwhile the handshake runs.
             # at the start rate (a viewer of this release answers fences); one without them gets a reopen
-            self.warm = loop.run_in_executor(None, H264Encoder, *self.fb, START_BITRATE)
+            self.warm = loop.run_in_executor(None, self._new_encoder, *self.fb, START_BITRATE)
             self.warm.add_done_callback(lambda f: f.cancelled() or f.exception())
+        timers = _timer_resolution()
+        timers.__enter__()  # 1 ms timers on Windows while the session lasts (asyncio sleeps, the pacing)
         try:
             await self._handshake()
             sender = asyncio.create_task(self._updates())
@@ -719,12 +794,15 @@ class Session:
                     with contextlib.suppress(BaseException):
                         await task
         finally:
-            if self.prefetch is not None:
-                self.prefetch[1].cancel()
+            timers.__exit__(None, None, None)
+            if self.ahead is not None:
+                self.ahead.cancel()
             if self.warm is not None:
                 self.warm.add_done_callback(lambda f: f.cancelled() or f.exception() or f.result().close())
-            if self.encoder is not None:
-                self.encoder.close()
+            if self.encoder is not None:  # after an encode still running on its thread, never during it
+                with contextlib.suppress(Exception):
+                    self.encoding.submit(self.encoder.close)
+            self.encoding.shutdown(wait=False)
             with contextlib.suppress(Exception):
                 await loop.run_in_executor(self.capture, self.screen.close)
             self.capture.shutdown(wait=False)
@@ -758,10 +836,16 @@ class Session:
         w.write(struct.pack(">HH", *self.fb) + self.format.pack() + struct.pack(">I", len(name)) + name)
         await w.drain()
 
+    def _cap(self) -> int:
+        """The quality's bit-rate ceiling, scaled with a frame rate the viewer chose (×fps/60, at most ×2:
+        about the same bits per frame); 自动 keeps the quality's own."""
+        cap = H264_BITRATE.get(self.quality, 8_000_000)
+        return int(cap * min(2.0, self.fps / 60)) if self.fps else cap
+
     def _bitrate(self) -> int:
         """The bit rate to encode at: the quality's ceiling, held down to what the link carries
         when the viewer answers fences (without them there is nothing to measure)."""
-        cap = H264_BITRATE.get(self.quality, 8_000_000)
+        cap = self._cap()
         return int(min(self.target, cap)) if self.flow.enabled else cap
 
     def _screen_point(self, x: int, y: int) -> tuple[int, int]:
@@ -784,13 +868,21 @@ class Session:
                 count = struct.unpack(">H", head[1:3])[0]
                 values = struct.unpack(f">{count}i", await r.readexactly(4 * count))
                 self.encodings = list(values)
+                rates = [ANX_FPS_BASE - v for v in values if ANX_FPS_BASE - ANX_FPS_MAX <= v <= ANX_FPS_BASE]
+                fps = rates[0] if rates else 0
+                if fps != self.fps:  # a new frame rate: its pacing and bit-rate ceiling from the next frame
+                    self.fps = fps
+                    self._announce_fps()
+                    self.target = min(max(self.target, START_BITRATE), self._cap())
+                    self._apply_rate()
                 levels = [v for v in values if QUALITY_BASE <= v <= QUALITY_BASE + 9]
                 if levels and levels[0] - QUALITY_BASE != self.quality:
                     self.quality = levels[0] - QUALITY_BASE
-                    self.target = min(max(self.target, START_BITRATE), H264_BITRATE.get(self.quality, 8_000_000))
+                    self.target = min(max(self.target, START_BITRATE), self._cap())
                     self.relayout = True
                     self.pending.set()
                 self.flow.enabled = FENCE in values
+                self.keepalive = ANX_KEEPALIVE in values
                 if CONTINUOUS_UPDATES in values and "continuous" not in self.announced:
                     self.announced.add("continuous")
                     self.writer.write(b"\x96")  # EndOfContinuousUpdates: "this server can push"
@@ -804,10 +896,12 @@ class Session:
                 down, _, keysym = struct.unpack(">BHI", await r.readexactly(7))
                 if self.input is not None:
                     await asyncio.to_thread(self.input.key, bool(down), keysym)
+                    self._touched()
             elif kind == 5:  # PointerEvent
                 mask, x, y = struct.unpack(">BHH", await r.readexactly(5))
                 if self.input is not None:
                     await asyncio.to_thread(self.input.pointer, mask, *self._screen_point(x, y))
+                    self._touched()
             elif kind == 150:  # EnableContinuousUpdates
                 enable, *_ = struct.unpack(">BHHHH", await r.readexactly(9))
                 self.continuous = bool(enable)
@@ -826,15 +920,58 @@ class Session:
             else:
                 raise ValueError(f"unknown RFB message {kind}")
 
+    def _touched(self) -> None:
+        """An input event went in: wake the idle look at the screen (the app repaints in a few ms -- the
+        first move after a pause no longer waits for the next poll), and poll fast for a while."""
+        now = time.monotonic()
+        self.input_at = now
+        self.hot_until = now + HOT_SECONDS
+        self.poke.set()
+
     def _want_h264(self) -> bool:
         return H264 in self.encodings and not self.encoder_failed and h264_available()[0]
 
+    def _refresh_hz(self) -> int:
+        """The most frames per second worth capturing: the monitor's refresh rate (the backend's)."""
+        hz = getattr(self.screen, "refresh_hz", None) or DEFAULT_REFRESH_HZ
+        return max(1, min(ANX_FPS_MAX, int(hz)))
+
+    def _clean(self) -> bool:
+        """The link carries the quality's full ceiling, measured just now (自动 may go above 60 fps)."""
+        return self.flow.enabled and self.flow.fresh() and self.target >= self._cap() and self.flow.blocked < 0.05
+
     def _interval(self) -> float:
-        """Fewer, better frames on a thin link."""
+        """The frame interval: the viewer's frame rate, else (自动) fewer, better frames on a thin link --
+        up to 60 fps, up to the monitor's rate (90 Hz and more) on a clean link; never faster than the
+        monitor refreshes."""
+        hz = self._refresh_hz()
+        if self.fps:
+            return 1 / min(self.fps, hz)
         if not self._want_h264():
-            return FRAME_INTERVAL
+            return max(FRAME_INTERVAL, 1 / hz)
         bitrate = self.encoder.bitrate if self.encoder is not None else self._bitrate()
-        return FRAME_INTERVAL if bitrate >= 3_000_000 else 1 / 30 if bitrate >= 1_200_000 else 1 / 15
+        if bitrate < 3_000_000:
+            return 1 / 30 if bitrate >= 1_200_000 else 1 / 15
+        if hz >= 90 and self._clean():
+            return 1 / hz
+        return max(FRAME_INTERVAL, 1 / hz)
+
+    def _encoder_fps(self) -> int:
+        """The frame rate the encoder is told (``context.framerate``, its rate-control buffer)."""
+        return min(self.fps, self._refresh_hz()) if self.fps else min(self._refresh_hz(), round(1 / FRAME_INTERVAL))
+
+    def _announce_fps(self) -> None:
+        hz = self._refresh_hz()
+        if self.fps > hz:
+            log.info("remote desktop: %d fps asked; the monitor refreshes at %d Hz, so at most %d", self.fps, hz, hz)
+        else:
+            log.info("remote desktop: %s fps (the monitor: %d Hz)", self.fps or "自动", hz)
+
+    def _new_encoder(self, width: int, height: int, bitrate: int):
+        """An H264Encoder, told the frame rate when it takes one (on a worker thread: opening one takes time)."""
+        if _takes_fps(H264Encoder):
+            return H264Encoder(width, height, bitrate, fps=self._encoder_fps())
+        return H264Encoder(width, height, bitrate)
 
     async def _send(self, rects: list[bytes]) -> None:
         """One FramebufferUpdate (and the fence that tracks it)."""
@@ -902,15 +1039,16 @@ class Session:
             return
         blocked, self.flow.blocked = self.flow.blocked / span, 0.0
         self.control_at = now
-        cap = H264_BITRATE.get(self.quality, 8_000_000)
+        cap = self._cap()
         rate = self.flow.rate()
         queued = self.flow.rtt_recent() - self.flow.rtt_min()
         target = self.target
         congested = blocked > 0.3 or queued > max(0.1, self.flow.rtt_min())
         if congested and rate is not None:
             target = min(target, rate * 8 * 0.85)
-        elif self.flow.rtts and blocked < 0.05 and queued < max(0.04, self.flow.rtt_min() * 0.5) \
-                and now - self.raised_at > 2.0:  # (not before the first answer: nothing measured yet)
+        elif self.flow.fresh() and blocked < 0.05 and queued < max(0.04, self.flow.rtt_min() * 0.5) \
+                and now - self.raised_at > 2.0:  # (not before the first answer, nor on stale ones: an idle
+            # screen sent nothing to measure, and the link of a minute ago says nothing about now)
             target *= 1.5
             self.raised_at = now
         self.target = max(MIN_BITRATE, min(cap, target))
@@ -942,22 +1080,15 @@ class Session:
                     pass
             await self._jpeg_update()
 
-    async def _grab(self, raw: bool):
-        """The screen (BGRA bytes and size, or an image at the framebuffer size), retried until it works."""
+    async def _grab(self, raw: bool, wait: float = 0.0):
+        """The screen, retried until it works: ``raw`` -- (BGRA bytes, size, changed since the picture
+        last encoded), or (None, None, False) when ``wait`` seconds passed without a change (a backend
+        with ``wait_change``); else an image at the framebuffer size (the JPEG path)."""
         loop = asyncio.get_running_loop()
         while True:
             try:
                 if raw:
-                    prefetch, self.prefetch = self.prefetch, None
-                    if prefetch is not None:
-                        started, picture = await prefetch[1]
-                        if time.monotonic() - started <= max(0.05, 2 * self._interval()):
-                            self.last_capture = started
-                            return picture  # fresh enough: captured while the last frame was encoded
-                    self.last_capture = time.monotonic()
-                    picture = await loop.run_in_executor(self.capture, self.screen.grab_raw)
-                    self.capture_cost = 0.8 * self.capture_cost + 0.2 * (time.monotonic() - self.last_capture)
-                    return picture
+                    return await self._grab_raw(wait)
                 image = await loop.run_in_executor(self.capture, self.screen.grab)
                 if image.size != self.fb:
                     from PIL import Image
@@ -966,30 +1097,109 @@ class Session:
             except Exception as exc:  # lock screen / UAC (secure desktop), display change
                 await self._recapture(exc)
 
-    def _prefetch(self) -> None:
-        """Capture the next picture while this one is encoded and sent, timed for the next frame
-        (started at once it would pace from a capture a few ms old: frames in pairs, twice the CPU)."""
-        if self.prefetch is not None:
+    async def _grab_raw(self, wait: float):
+        ahead, self.ahead = self.ahead, None
+        carried = False
+        if ahead is not None:
+            started, picture, size, changed, cost = await ahead
+            if picture is not None:
+                self.capture_cost = 0.8 * self.capture_cost + 0.2 * cost
+                if time.monotonic() - started <= max(0.05, 2 * self._interval()):
+                    self.last_capture = started
+                    return picture, size, changed  # captured while the last frame was encoded and sent
+                carried = changed  # too old to show; its change is not lost with it
+        started, picture, size, changed, cost = await asyncio.get_running_loop().run_in_executor(
+            self.capture, self._capture_job, 0.0, 0.0, wait, self.last_raw)
+        if picture is None:
+            return None, None, False
+        self.last_capture = started
+        self.capture_cost = 0.8 * self.capture_cost + 0.2 * cost
+        return picture, size, changed or carried
+
+    def _capture_job(self, slot: float, due: float, wait: float, reference):
+        """On the capture thread: sleep to ``due`` (a precise ``time.sleep``, not the event loop's timer),
+        or with ``wait`` and a backend that can, wait there for a change (none: (.., None, None, False, 0));
+        grab; and decide ``changed`` -- the backend's own flag, else one byte compare against
+        ``reference`` (the picture last encoded), here rather than on the event loop.
+        -> (counts as captured at, raw, size, changed, seconds the grab took)."""
+        delay = due - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        screen = self.screen
+        if wait > 0 and hasattr(screen, "wait_change") and screen.wait_change(wait) is False:
+            return time.monotonic(), None, None, False, 0.0
+        started = time.monotonic()
+        raw, size, changed = _changed_hint(screen.grab_raw())
+        cost = time.monotonic() - started
+        if changed is None:
+            changed = reference is None or len(raw) != len(reference) or raw != reference
+        # a capture started early on purpose (by about one capture) counts as the frame of its slot
+        return max(started, slot), raw, size, bool(changed), cost
+
+    def _schedule(self) -> None:
+        """The pipeline: the next picture is captured on the capture thread while this one is encoded
+        (its own thread) and sent, timed for the next frame (captured at once it would pace from a capture
+        a few ms old: frames in pairs, twice the CPU). One at a time -- its result is the latest picture."""
+        if self.ahead is not None:
             return
         slot = self.last_capture + self._interval()  # when the next frame is due
-        due = slot - self.capture_cost
-
-        async def later():
-            delay = due - time.monotonic()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            started = time.monotonic()
-            picture = await asyncio.get_running_loop().run_in_executor(self.capture, self.screen.grab_raw)
-            # it counts as the frame of its slot: started early on purpose, by about one capture
-            return max(started, slot), picture
-
-        task = asyncio.ensure_future(later())
-        task.add_done_callback(lambda f: f.cancelled() or f.exception())
-        self.prefetch = (due, task)
+        future = asyncio.get_running_loop().run_in_executor(
+            self.capture, self._capture_job, slot, slot - self.capture_cost, 0.0, self.last_raw)
+        future.add_done_callback(lambda f: f.cancelled() or f.exception())
+        self.ahead = future
 
     def _idle_poll(self) -> float:
-        """Look again soon after a change; less often on a still screen (a capture costs ~20 ms of CPU)."""
-        return IDLE_POLL if time.monotonic() - self.changed_at < 2.0 else IDLE_POLL_STILL
+        """Look again soon after a change or an input; less often on a still screen (a capture costs ~20 ms
+        of CPU with GDI)."""
+        now = time.monotonic()
+        return IDLE_POLL if now - self.changed_at < HOT_SECONDS or now < self.hot_until else IDLE_POLL_STILL
+
+    def _recheck(self) -> float | None:
+        """When to look again because of the last input (INPUT_RECHECKS after it, each once), or None."""
+        if not self.input_at:
+            return None
+        return next((self.input_at + after for after in INPUT_RECHECKS
+                     if self.input_at + after > self.last_capture), None)
+
+    async def _idle_wait(self, waitable: bool = True) -> float:
+        """Between two looks at a still screen. A backend with ``wait_change`` (DXGI, ScreenCaptureKit)
+        waits for the change itself on the capture thread: the timeout for that comes back (the loop
+        still comes round for heartbeats, requests and the pointer's shape). Otherwise wait here, 0 back:
+        the poll interval, cut short by input -- the look then comes INPUT_RECHECKS after it."""
+        if waitable and hasattr(self.screen, "wait_change"):
+            return IDLE_POLL_STILL
+        deadline = time.monotonic() + self._idle_poll()
+        while True:
+            now = time.monotonic()
+            due = min(deadline, self._recheck() or deadline)
+            if due <= now:
+                return 0.0
+            self.poke.clear()
+            try:
+                await asyncio.wait_for(self.poke.wait(), due - now)
+            except asyncio.TimeoutError:
+                return 0.0
+            # an input event: the next look is due a repaint after it (_recheck)
+
+    async def _heartbeat(self) -> None:
+        """Keep-warm on a still screen, for a viewer that offered ANX_KEEPALIVE (and answers fences): a
+        lone fence every KEEPALIVE_INTERVAL. Its answer is a fresh round-trip sample (no rate sample: it
+        carried no bytes), the viewer sees the host is there (静止, not 连接中断), and Wi-Fi power saving,
+        NAT and the tunnel stay awake for the next frame."""
+        if not (self.keepalive and self.flow.enabled):
+            return
+        now = time.monotonic()
+        if now - max(self.last_sent, self.beat_at) < KEEPALIVE_INTERVAL or len(self.flow.inflight) >= MAX_INFLIGHT // 2:
+            return
+        self.beat_at = now
+        self.writer.write(self.flow.fence(0))
+        await self.writer.drain()
+
+    def _repeat_due(self) -> bool:
+        """The optional decoder keep-warm repeat (REPEAT_HZ) is due."""
+        now = time.monotonic()
+        return bool(REPEAT_HZ) and self.keepalive and self.repeat_ok and self.last_raw is not None \
+            and now - self.changed_at >= REPEAT_AFTER and now - self.repeat_at >= 1 / REPEAT_HZ
 
     async def _jpeg_update(self) -> None:
         from PIL import ImageChops
@@ -1006,7 +1216,8 @@ class Session:
             if self.relayout:
                 self.pending.set()
                 return
-            await asyncio.sleep(self._idle_poll())
+            await self._heartbeat()
+            await self._idle_wait(waitable=False)
         self.changed_at = time.monotonic()
         self.pending.clear()
         self.full = False
@@ -1022,6 +1233,12 @@ class Session:
 
     async def _encoder(self) -> H264Encoder:
         """The encoder for the current framebuffer: the one opened during the handshake, or a new one."""
+        if self.encoder is not None and getattr(self.encoder, "fps", None) not in (None, self._encoder_fps()):
+            # a new frame rate: an encoder that knows its own takes it, or is reopened (with a key frame)
+            setter = getattr(self.encoder, "set_fps", None)
+            if setter is None or not setter(self._encoder_fps()):
+                self.encoding.submit(self.encoder.close)
+                self.encoder = None
         if self.encoder is not None:
             return self.encoder
         loop = asyncio.get_running_loop()
@@ -1030,7 +1247,8 @@ class Session:
             warm, self.warm = self.warm, None
             with contextlib.suppress(Exception):
                 encoder = await warm
-            if encoder is not None and ((encoder.width, encoder.height) != self.fb):
+            if encoder is not None and ((encoder.width, encoder.height) != self.fb
+                                        or getattr(encoder, "fps", None) not in (None, self._encoder_fps())):
                 encoder.close()
                 encoder = None
         try:
@@ -1038,15 +1256,15 @@ class Session:
                 encoder.close()  # a fixed-rate encoder opened at another rate
                 encoder = None
             if encoder is None:
-                encoder = await loop.run_in_executor(None, H264Encoder, *self.fb, self._bitrate())
+                encoder = await loop.run_in_executor(None, self._new_encoder, *self.fb, self._bitrate())
         except Exception as exc:
             log.warning("remote desktop: H.264 unavailable (%s); using JPEG", exc)
             self.encoder_failed = True
             raise _NoH264() from None
         if "h264" not in self.announced:
             self.announced.add("h264")
-            log.info("remote desktop: H.264 with %s, %dx%d of %dx%d", encoder.name, *self.fb,
-                     self.screen.width, self.screen.height)
+            log.info("remote desktop: H.264 with %s, %dx%d of %dx%d, %s fps (monitor %d Hz)", encoder.name, *self.fb,
+                     self.screen.width, self.screen.height, self.fps or "自动", self._refresh_hz())
         self.encoder = encoder
         self.full = True
         return encoder
@@ -1056,35 +1274,55 @@ class Session:
         loop = asyncio.get_running_loop()
         await self._pace()
         encoder = await self._encoder()
+        wait, repeat = 0.0, False
         while True:
-            raw, size = await self._grab(raw=True)
-            if size != (self.screen.width, self.screen.height):
+            raw, size, changed = await self._grab(raw=True, wait=wait)
+            wait = 0.0
+            if raw is not None and size != (self.screen.width, self.screen.height):
                 self.screen.width, self.screen.height = size
                 return  # the next _pace() lays the new size out
             if self.relayout:
                 return  # a new quality: the next _pace() applies it, even on a still screen
-            cursor = await self._cursor_rect()
-            if self.full or raw != self.last_raw or self.settle > 0:
+            if raw is None:  # waited for a change (wait_change) and none came
+                if self.full:
+                    continue  # a key frame was asked for meanwhile: capture now
+            elif self.full or changed or self.settle > 0:
                 break
+            cursor = await self._cursor_rect()
             if cursor:  # only the pointer's shape changed
                 if not self.continuous:
                     self.pending.clear()
                 await self._send([cursor])
                 return
-            await asyncio.sleep(self._idle_poll())
-        changed = raw != self.last_raw
+            if self._repeat_due():
+                raw, size, changed, repeat = self.last_raw, self.last_size, False, True
+                break
+            await self._heartbeat()
+            wait = await self._idle_wait()
         keyframe = self.full
+        now = time.monotonic()
         if changed or self.full:
-            self.changed_at = time.monotonic()
-        self.settle = SETTLE_FRAMES if changed or self.full else self.settle - 1
+            self.changed_at = now
+            # settle frames only for an encoder that holds frames back (the probe says; unknown: holds)
+            self.settle = SETTLE_FRAMES if getattr(encoder, "holds", True) else 0
+            self.settle_outputs = 0
+            self.repeat_ok = True
+        elif repeat:
+            self.repeat_at = now
+        else:
+            self.settle -= 1
+        settling = not (changed or keyframe or repeat)
         self.pending.clear()
         self.full = False
-        self.last_raw = raw
+        self.last_raw, self.last_size = raw, size
+        # the pointer's shape is asked for on the capture thread before the next capture is queued there,
+        # and comes back while the frame is encoded -- not in its way
+        shape = self._cursor_query()
         if changed:
-            self._prefetch()  # the screen is moving: the next picture is likely needed soon
+            self._schedule()  # the screen is moving: the next picture is likely needed soon
 
         try:
-            data = await loop.run_in_executor(None, encoder.encode, raw, size, keyframe)
+            data = await loop.run_in_executor(self.encoding, encoder.encode, raw, size, keyframe)
             self.encode_failures = 0
         except Exception as exc:
             self.encode_failures += 1
@@ -1098,7 +1336,16 @@ class Session:
                 raise _NoH264() from None
             self.pending.set()
             return
+        cursor = await self._cursor_rect(shape)
+        if settling and data:
+            self.settle_outputs += 1
+            if self.settle_outputs >= SETTLE_OUTPUTS:
+                self.settle = 0  # the held change is out: no more repeats of the same picture
+        if repeat and len(data) >= REPEAT_MAX_BYTES:
+            self.repeat_ok = False  # not a cheap repeat (the encoder still refines): none until the next change
         if not data:  # the encoder kept this frame: the settle frames bring it out
+            if cursor:
+                await self._send([cursor])
             self.pending.set()
             return
         flags = 1 if keyframe else 0  # bit 0: reset the decoder context
@@ -1116,21 +1363,32 @@ class Session:
             self.announced.add("capture")
             log.warning("remote desktop: screen capture failed (%s); retrying", exc)
         await asyncio.sleep(0.5)
-        if self.prefetch is not None:
-            self.prefetch[1].cancel()
-            self.prefetch = None
+        if self.ahead is not None:
+            self.ahead.cancel()
+            self.ahead = None
         loop = asyncio.get_running_loop()
         with contextlib.suppress(Exception):
             await loop.run_in_executor(self.capture, self.screen.close)
         with contextlib.suppress(Exception):
-            self.screen = await loop.run_in_executor(self.capture, Screen)
+            self.screen = await loop.run_in_executor(self.capture, open_screen)
         self.full = True
 
-    async def _cursor_rect(self) -> bytes | None:
-        """A Cursor pseudo-rectangle when the pointer's shape changed (and the viewer wants them)."""
+    def _cursor_query(self) -> asyncio.Future | None:
+        """Ask the capture thread for the pointer's shape (None: the viewer takes no Cursor rects)."""
         if CURSOR not in self.encodings:
             return None
-        shape = await asyncio.get_running_loop().run_in_executor(self.capture, self.screen.cursor, self.cursor_key)
+        future = asyncio.get_running_loop().run_in_executor(self.capture, self.screen.cursor, self.cursor_key)
+        future.add_done_callback(lambda f: f.cancelled() or f.exception())
+        return future
+
+    async def _cursor_rect(self, query: asyncio.Future | None | bool = True) -> bytes | None:
+        """A Cursor pseudo-rectangle when the pointer's shape changed (and the viewer wants them): from
+        ``query`` (a :meth:`_cursor_query` already under way), or asked now."""
+        if query is True:
+            query = self._cursor_query()
+        if query is None:
+            return None
+        shape = await query
         if shape is None or shape[0] == self.cursor_key:
             return None
         self.cursor_key, (hot_x, hot_y), image = shape
@@ -1167,14 +1425,31 @@ class Session:
 class DesktopService:
     """The ``desktop`` service of the remote hub."""
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, root=None):
         self.name = name
+        if root is not None and sys.platform == "darwin":
+            mac = _backend("vnc_mac")
+            if mac is not None:
+                mac.state_root = root  # where "asked once in this version" is remembered
 
     async def serve(self, request: dict, reader, writer) -> None:
         from . import remote_hub as rh
-        ok, why = available()
+        ok, why, code = available()
+        mac = _backend("vnc_mac") if sys.platform == "darwin" else None
+        if ok and mac is not None and mac.screen_permission() is None \
+                and await asyncio.to_thread(mac.withheld):
+            # macOS gave no permission answer, and the first frames are one flat colour: refused as if
+            # it had said no (a placeholder picture would reach the viewer as a black screen)
+            ok, why, code = False, mac.SCREEN_WHY, mac.SCREEN_CODE
+        if not ok and code in GRANTABLE:
+            log.warning("remote desktop refused: %s (%s); the owner grants it at this Mac", why, code)
+            if mac is not None:  # the first refusal in this app version asks macOS once (vnc_mac.request_once)
+                kind = "screen" if code == mac.SCREEN_CODE else "accessibility"
+                asked = asyncio.get_running_loop().run_in_executor(None, mac.request_once, kind)
+                asked.add_done_callback(lambda f: f.cancelled() or f.exception())
         if not ok:
-            writer.write(rh.frame(rh.ERROR, {"error": f"这台设备不能共享桌面：{why}"}))
+            # ``code`` (ASCII) reaches the viewer as the close reason ``code:<x>`` (remote.p2p_desktop)
+            writer.write(rh.frame(rh.ERROR, {"error": f"这台设备不能共享桌面：{why}", "code": code}))
             await writer.drain()
             return
         writer.write(rh.frame(rh.READY, {"service": "desktop"}))
