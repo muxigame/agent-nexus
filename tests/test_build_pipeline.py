@@ -497,7 +497,7 @@ class MacosBuildTests(unittest.TestCase):
         self.assertEqual(conf["identifier"], desktop.MAC_BUNDLE_ID)
         plist = (SOURCE / "desktop/src-tauri/Info.plist").read_text(encoding="utf-8")
         self.assertIn("<key>NSScreenCaptureUsageDescription</key>", plist)
-        self.assertIn("<key>NSAppleEventsUsageDescription</key>", plist)
+        self.assertNotIn("<key>NSAppleEventsUsageDescription</key>", plist)  # nothing sends Apple Events
         calls = []
 
         def run(identifier, verified=0, adhoc=True):

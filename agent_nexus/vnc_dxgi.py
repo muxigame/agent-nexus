@@ -1,0 +1,924 @@
+"""Windows Desktop Duplication capture (DXGI 1.2) for the built-in VNC: :class:`DxgiScreen`.
+
+GDI (``mss``: BitBlt + GetDIBits) copies a 2560x1440 screen in 40-110 ms on the CPU -- about 26 frames
+a second at best, and every look at a still screen costs that much. Desktop Duplication hands over the
+compositor's own surface on the GPU: ``AcquireNextFrame`` blocks until the desktop presents a new
+frame (so it is both the "did anything change" answer and the frame clock -- no byte compare, no poll),
+and the copy to a CPU-readable staging texture plus ``Map`` takes a few ms.
+
+Pure ctypes (COM vtables called by index: no comtypes / pywin32 dependency); imported only on Windows
+when a session opens a screen (``vnc.open_screen``), on the session's capture thread -- every call
+here runs on that one thread (the D3D11 immediate context is not thread-safe, and the execution state
+below is per thread).
+
+Behaviour (the interface is :class:`agent_nexus.vnc.Screen`'s):
+
+- the output is the primary monitor's (desktop coordinates at 0,0 -- where input
+  coordinates start; the GDI fallback captures the same monitor), on a real adapter: software adapters (Microsoft Basic Render) are skipped and, when a virtual
+  display adapter (UU / GameViewer, IDDs) mirrors the primary, a known GPU vendor wins;
+- ``wait_change(timeout)``: AcquireNextFrame; a frame that only moved the pointer does not count (the
+  pointer is never in the picture) -- nor at a (re)open, where the first picture must come from a frame
+  that presented one (a new duplication's surface before that can be black). ``grab_raw()`` reads the frame ``wait_change`` got, or takes
+  whatever accumulated since (AcquireNextFrame(0)); ``changed`` comes from the frame info, never from
+  comparing bytes. Rows are copied tight (``RowPitch`` may be wider than ``width * 4``);
+- ``refresh_hz`` from the duplication's mode (``DXGI_OUTDUPL_DESC.ModeDesc.RefreshRate``);
+- ``DXGI_ERROR_ACCESS_LOST`` (a mode change, a full-screen app, a desktop switch): the duplication is
+  re-created at once on the same D3D11 device and output (``DuplicateOutput`` again: well under a ms;
+  the whole stack -- factory, adapters, device, ~0.2 s -- only after DEVICE_REMOVED / RESET, a failure
+  that is not passing, or DEVICE_REUSE_SECONDS of refusals); when that is refused (the secure desktop
+  of UAC / the lock screen) the GDI capture of the same monitor serves meanwhile and duplication is
+  tried again every RETRY_SECONDS. GDI cannot read the secure desktop either: then the last picture,
+  unchanged (the session keeps this backend instead of re-opening one every 0.5 s);
+- displays: for the session's lifetime ``SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)``
+  keeps the machine awake, and ``ES_DISPLAY_REQUIRED`` the monitors -- the latter only until nobody has
+  given any input (the viewer's or a local user's: ``GetLastInputInfo``) for DISPLAY_IDLE_SECONDS, so an
+  unattended host's display timeout, screen saver and the lock that hangs off it still come; the next
+  input asks for the display again. At connect (once per session: per capture thread) one zero-delta
+  ``SendInput`` mouse move wakes monitors that are already off (a duplication of a sleeping display
+  delivers nothing: a black screen). No first frame within FIRST_FRAME_TIMEOUT after connect: the GDI
+  capture, with NO_FRAME_RETRIES more tries (monitors take a second or three to light up after the wake;
+  measured on roc-desktop with its displays asleep: the duplication opens, then no frame at all); once
+  DXGI has delivered a picture in the session, no frame later (the displays went off) is passing. A
+  rotated output or a system that cannot duplicate (RDP, no D3D11): the GDI capture for the session;
+- on by default only once measured (``DEFAULT``); ``ANX_DESKTOP_CAPTURE=dxgi`` / ``gdi`` choose.
+"""
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import logging
+import threading
+import time
+import uuid
+
+log = logging.getLogger(__name__)
+
+#: ``vnc.open_screen`` uses DxgiScreen on Windows without ANX_DESKTOP_CAPTURE=dxgi when True
+DEFAULT = False
+#: no frame this long after the duplication opened (displays off and not waking, a protected
+#: desktop): the GDI capture for the session
+FIRST_FRAME_TIMEOUT = 0.5
+#: after a re-created duplication (a mode change): its first frame, at most this long
+REOPEN_FRAME_TIMEOUT = 0.15
+#: in a temporary GDI fallback (UAC, lock screen): try duplicating again this often
+RETRY_SECONDS = 2.0
+#: no first frame (displays off: the wake input lights them in a second or three): duplication is tried
+#: again this many times, RETRY_SECONDS apart, before the session stays on GDI (each try stalls the
+#: capture thread ~0.2 s for the device and REOPEN_FRAME_TIMEOUT for the frame)
+NO_FRAME_RETRIES = 2
+#: one wake input per capture thread (a session), and per this many seconds in the process at most
+WAKE_INTERVAL = 30.0
+#: a kept device whose duplication is refused (the secure desktop) is reused this long after it last
+#: worked or was built; then the whole stack is rebuilt once (an output that went away for good)
+DEVICE_REUSE_SECONDS = 60.0
+#: no input at all (the viewer's or a local user's) this long: the display is no longer held on
+DISPLAY_IDLE_SECONDS = 900.0
+#: how often the capture thread looks at the input idle time
+POWER_TICK = 5.0
+#: GDI failing too (the secure desktop): a new GDI capture is tried this often meanwhile
+GDI_RETRY_SECONDS = 0.5
+
+# HRESULTs (as unsigned)
+S_OK = 0
+E_ACCESSDENIED = 0x80070005
+DXGI_ERROR_INVALID_CALL = 0x887A0001
+DXGI_ERROR_NOT_FOUND = 0x887A0002
+DXGI_ERROR_UNSUPPORTED = 0x887A0004
+DXGI_ERROR_DEVICE_REMOVED = 0x887A0005
+DXGI_ERROR_DEVICE_RESET = 0x887A0007
+DXGI_ERROR_NOT_CURRENTLY_AVAILABLE = 0x887A0022
+DXGI_ERROR_ACCESS_LOST = 0x887A0026
+DXGI_ERROR_WAIT_TIMEOUT = 0x887A0027
+DXGI_ERROR_SESSION_DISCONNECTED = 0x887A0028
+#: failures that pass (a desktop switch, a mode change, another duplication for a moment): GDI
+#: meanwhile, duplication again later. Anything else keeps the session on GDI.
+TRANSIENT = frozenset({E_ACCESSDENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+                       DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+                       DXGI_ERROR_INVALID_CALL})
+#: passing, but the D3D11 device is gone (or in doubt) with it: the next try builds the whole stack
+NEW_DEVICE = frozenset({DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL})
+
+DXGI_FORMAT_B8G8R8A8_UNORM = 87
+DXGI_ADAPTER_FLAG_SOFTWARE = 2
+#: DXGI_MODE_ROTATION: UNSPECIFIED, IDENTITY -- the only ones read as is
+UPRIGHT = (0, 1)
+#: GPU vendors (PCI ids) preferred over a virtual display adapter showing the same desktop
+GPU_VENDORS = {0x10DE: "NVIDIA", 0x1002: "AMD", 0x1022: "AMD", 0x8086: "Intel"}
+#: Microsoft's Basic Render / Basic Display adapter
+MICROSOFT_VENDOR = 0x1414
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+
+
+class DxgiError(OSError):
+    """A failed DXGI / D3D11 call; ``hr`` is the HRESULT (unsigned)."""
+
+    def __init__(self, hr: int, what: str):
+        self.hr = hr & 0xFFFFFFFF
+        super().__init__(f"{what} failed (0x{self.hr:08X})")
+
+    @property
+    def transient(self) -> bool:
+        return self.hr in TRANSIENT
+
+
+class NoFrame(RuntimeError):
+    """The duplication opened but delivered no frame in time (displays off, a protected desktop)."""
+
+
+def _check(hr: int, what: str) -> None:
+    if hr < 0 or hr & 0x80000000:
+        raise DxgiError(hr, what)
+
+
+def is_permanent(exc: BaseException) -> bool:
+    """A failure that keeps the session on GDI: anything that does not say it passes (no frame passes)."""
+    return not isinstance(exc, NoFrame) and not getattr(exc, "transient", False)
+
+
+def keeps_device(exc: BaseException) -> bool:
+    """A failure after which the D3D11 device and output are reused for the next duplication."""
+    return isinstance(exc, NoFrame) or (isinstance(exc, DxgiError) and exc.transient and exc.hr not in NEW_DEVICE)
+
+
+# --------------------------------------------------------------------------- structures
+# Explicitly sized types (LONG/UINT/BOOL are 32-bit on Windows whatever the C compiler's long is).
+U32, I32, I64 = ctypes.c_uint32, ctypes.c_int32, ctypes.c_int64
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", I32), ("top", I32), ("right", I32), ("bottom", I32)]
+
+
+class _OUTPUT_DESC(ctypes.Structure):
+    _fields_ = [("DeviceName", ctypes.c_wchar * 32), ("DesktopCoordinates", _RECT), ("AttachedToDesktop", I32),
+                ("Rotation", U32), ("Monitor", ctypes.c_void_p)]
+
+
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", U32), ("HighPart", I32)]
+
+
+class _ADAPTER_DESC1(ctypes.Structure):
+    _fields_ = [("Description", ctypes.c_wchar * 128), ("VendorId", U32), ("DeviceId", U32), ("SubSysId", U32),
+                ("Revision", U32), ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t), ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", _LUID), ("Flags", U32)]
+
+
+class _RATIONAL(ctypes.Structure):
+    _fields_ = [("Numerator", U32), ("Denominator", U32)]
+
+
+class _MODE_DESC(ctypes.Structure):
+    _fields_ = [("Width", U32), ("Height", U32), ("RefreshRate", _RATIONAL), ("Format", U32),
+                ("ScanlineOrdering", U32), ("Scaling", U32)]
+
+
+class _OUTDUPL_DESC(ctypes.Structure):
+    _fields_ = [("ModeDesc", _MODE_DESC), ("Rotation", U32), ("DesktopImageInSystemMemory", I32)]
+
+
+class _POINTER_POSITION(ctypes.Structure):
+    _fields_ = [("x", I32), ("y", I32), ("Visible", I32)]
+
+
+class _FRAME_INFO(ctypes.Structure):
+    _fields_ = [("LastPresentTime", I64), ("LastMouseUpdateTime", I64), ("AccumulatedFrames", U32),
+                ("RectsCoalesced", I32), ("ProtectedContentMaskedOut", I32), ("PointerPosition", _POINTER_POSITION),
+                ("TotalMetadataBufferSize", U32), ("PointerShapeBufferSize", U32)]
+
+
+class _TEXTURE2D_DESC(ctypes.Structure):
+    _fields_ = [("Width", U32), ("Height", U32), ("MipLevels", U32), ("ArraySize", U32), ("Format", U32),
+                ("SampleCount", U32), ("SampleQuality", U32), ("Usage", U32), ("BindFlags", U32),
+                ("CPUAccessFlags", U32), ("MiscFlags", U32)]
+
+
+class _MAPPED_SUBRESOURCE(ctypes.Structure):
+    _fields_ = [("pData", ctypes.c_void_p), ("RowPitch", U32), ("DepthPitch", U32)]
+
+
+class _MAPPED_RECT(ctypes.Structure):
+    _fields_ = [("Pitch", I32), ("pBits", ctypes.c_void_p)]
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", U32), ("dwTime", U32)]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", I32), ("dy", I32), ("mouseData", U32), ("dwFlags", U32), ("time", U32),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _INPUT(ctypes.Structure):
+    # MOUSEINPUT is the union's largest member: the size SendInput checks (40 bytes on 64-bit)
+    _fields_ = [("type", U32), ("mi", _MOUSEINPUT)]
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", U32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+
+def _guid(text: str) -> _GUID:
+    return _GUID.from_buffer_copy(uuid.UUID(text).bytes_le)
+
+
+IID_IDXGIFactory1 = "770aae78-f26f-4dba-a829-253c83d1b387"
+IID_IDXGIOutput1 = "00cddea8-939b-4b83-a340-a685226666cc"
+IID_ID3D11Texture2D = "6f15aaf2-d208-4e89-9ab4-489535d34f9c"
+
+# vtable indices (IUnknown 0-2, IDXGIObject 3-6; checked against the SDK's C vtables)
+QUERY_INTERFACE, RELEASE = 0, 2
+FACTORY1_ENUM_ADAPTERS1 = 12
+ADAPTER_ENUM_OUTPUTS, ADAPTER1_GET_DESC1 = 7, 10
+OUTPUT_GET_DESC, OUTPUT1_DUPLICATE_OUTPUT = 7, 22
+DUPL_GET_DESC, DUPL_ACQUIRE, DUPL_MAP, DUPL_UNMAP, DUPL_RELEASE_FRAME = 7, 8, 12, 13, 14
+DEVICE_CREATE_TEXTURE2D = 5
+CONTEXT_MAP, CONTEXT_UNMAP, CONTEXT_COPY_RESOURCE = 14, 15, 47
+TEXTURE2D_GET_DESC = 10
+
+_PROTOTYPES: dict = {}
+#: stdcall on Windows (the same as cdecl on x64); CFUNCTYPE elsewhere, where only tests' fake vtables run
+_FUNCTYPE = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+
+
+def _call(ptr, index: int, argtypes: tuple, *args, restype=ctypes.c_long):
+    """Method ``index`` of the COM object at ``ptr`` (its vtable's ``index``-th entry), stdcall."""
+    key = (restype, argtypes)
+    proto = _PROTOTYPES.get(key)
+    if proto is None:
+        proto = _PROTOTYPES[key] = _FUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+    ptr = getattr(ptr, "value", ptr)
+    vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+    return proto(vtable[index])(ptr, *args)
+
+
+def _release(ptr) -> None:
+    ptr = getattr(ptr, "value", ptr)
+    if ptr:
+        with contextlib.suppress(Exception):
+            _call(ptr, RELEASE, (), restype=ctypes.c_ulong)
+
+
+def _query(ptr, iid: str):
+    out = ctypes.c_void_p()
+    _check(_call(ptr, QUERY_INTERFACE, (ctypes.c_void_p, ctypes.c_void_p), ctypes.byref(_guid(iid)),
+                 ctypes.byref(out)), "QueryInterface")
+    return out.value
+
+
+def pick_output(outputs: list[dict]) -> dict | None:
+    """The output to duplicate: the primary monitor's (attached, desktop rectangle at 0,0 -- where the input
+    coordinates start), on a hardware adapter; a known GPU vendor
+    over a virtual display adapter mirroring it (UU / GameViewer, indirect displays). Without a primary
+    among them, the first attached output of a hardware adapter. Each output: ``rect`` (l, t, r, b),
+    ``attached``, ``vendor``, ``flags`` (the adapter's)."""
+    usable = [o for o in outputs if o.get("attached") and not o.get("flags", 0) & DXGI_ADAPTER_FLAG_SOFTWARE
+              and o.get("vendor") != MICROSOFT_VENDOR]
+    primary = [o for o in usable if tuple(o["rect"][:2]) == (0, 0)] or usable
+    if not primary:
+        return None
+    return min(primary, key=lambda o: o.get("vendor") not in GPU_VENDORS)  # stable: the first of the best
+
+
+def tight_rows(pointer: int, pitch: int, width: int, height: int):
+    """The mapped picture's BGRA rows without their padding (``pitch`` may exceed ``width * 4``)."""
+    row = width * 4
+    if pitch == row:
+        return ctypes.string_at(pointer, row * height)
+    out = bytearray(row * height)
+    target = (ctypes.c_char * len(out)).from_buffer(out)
+    base = ctypes.addressof(target)
+    for y in range(height):
+        ctypes.memmove(base + y * row, pointer + y * pitch, row)
+    return out
+
+
+class Duplication:
+    """The primary output's D3D11 device and its IDXGIOutputDuplication, with a staging texture.
+
+    Built: the factory, the output (IDXGIOutput1) and a device on its adapter (~0.2 s), no duplication
+    yet. ``duplicate()`` (re-)creates the duplication on them -- well under a ms, so after ACCESS_LOST
+    or while the secure desktop refuses it nothing else is rebuilt -- and reads the output's rectangle
+    and mode; ``unduplicate()`` lets go of it and keeps the device. ``acquire(ms) -> None | bool``:
+    None on a timeout, else whether the frame presented a new desktop image (False: only the pointer
+    moved); the frame stays held until ``release()``. ``read()`` copies the held frame to CPU memory
+    (tight BGRA rows). ``left``/``top``/``width``/``height``, ``refresh_hz``, ``rotation``,
+    ``vendor_id``, ``adapter``, ``output_name``. Windows only (tests drive it through fake vtables)."""
+
+    def __init__(self):
+        self.factory = self.device = self.context = self.output = self.dup = self.staging = None
+        self.resource = None
+        self.left = self.top = self.width = self.height = self.refresh_hz = self.rotation = 0
+        self.in_system_memory = False
+        try:
+            self._open()
+        except BaseException:
+            self.close()
+            raise
+
+    def _open(self) -> None:
+        c_void_p, byref = ctypes.c_void_p, ctypes.byref
+        dxgi, d3d11 = ctypes.WinDLL("dxgi"), ctypes.WinDLL("d3d11")
+        dxgi.CreateDXGIFactory1.argtypes = [c_void_p, c_void_p]
+        dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+        factory = c_void_p()
+        _check(dxgi.CreateDXGIFactory1(byref(_guid(IID_IDXGIFactory1)), byref(factory)), "CreateDXGIFactory1")
+        self.factory = factory.value
+        adapters, outputs = [], []
+        try:
+            for i in range(64):
+                adapter = c_void_p()
+                hr = _call(self.factory, FACTORY1_ENUM_ADAPTERS1, (U32, c_void_p), i, byref(adapter))
+                if hr & 0xFFFFFFFF == DXGI_ERROR_NOT_FOUND:
+                    break
+                _check(hr, "EnumAdapters1")
+                adapters.append(adapter.value)
+                desc = _ADAPTER_DESC1()
+                _check(_call(adapter, ADAPTER1_GET_DESC1, (c_void_p,), byref(desc)), "GetDesc1")
+                for j in range(64):
+                    output = c_void_p()
+                    hr = _call(adapter, ADAPTER_ENUM_OUTPUTS, (U32, c_void_p), j, byref(output))
+                    if hr & 0xFFFFFFFF == DXGI_ERROR_NOT_FOUND:
+                        break
+                    _check(hr, "EnumOutputs")
+                    odesc = _OUTPUT_DESC()
+                    _call(output, OUTPUT_GET_DESC, (c_void_p,), byref(odesc))
+                    r = odesc.DesktopCoordinates
+                    outputs.append({"ptr": output.value, "adapter_ptr": adapter.value, "vendor": desc.VendorId,
+                                    "flags": desc.Flags, "adapter": desc.Description, "name": odesc.DeviceName,
+                                    "rect": (r.left, r.top, r.right, r.bottom),
+                                    "attached": bool(odesc.AttachedToDesktop), "rotation": odesc.Rotation})
+            chosen = pick_output(outputs)
+            if chosen is None:
+                raise DxgiError(DXGI_ERROR_NOT_FOUND, "no duplicable output (no attached primary on a GPU)")
+            self.output = _query(chosen["ptr"], IID_IDXGIOutput1)
+            device, context, level = c_void_p(), c_void_p(), U32()
+            d3d11.D3D11CreateDevice.argtypes = [c_void_p, U32, c_void_p, U32, c_void_p, U32, U32,
+                                                c_void_p, c_void_p, c_void_p]
+            d3d11.D3D11CreateDevice.restype = ctypes.c_long
+            # D3D_DRIVER_TYPE_UNKNOWN with the output's own adapter (duplication needs the owning adapter)
+            _check(d3d11.D3D11CreateDevice(chosen["adapter_ptr"], 0, None, 0, None, 0, 7, byref(device),
+                                           byref(level), byref(context)), "D3D11CreateDevice")
+            self.device, self.context = device.value, context.value
+        finally:
+            for item in outputs:
+                _release(item["ptr"])
+            for adapter in adapters:
+                _release(adapter)
+        self.vendor_id, self.adapter, self.output_name = chosen["vendor"], chosen["adapter"], chosen["name"]
+
+    def duplicate(self) -> None:
+        """A new duplication of the output on this device (the old one, if any, let go of first)."""
+        c_void_p, byref = ctypes.c_void_p, ctypes.byref
+        self.unduplicate()
+        odesc = _OUTPUT_DESC()  # again: a mode change moves and resizes it
+        _check(_call(self.output, OUTPUT_GET_DESC, (c_void_p,), byref(odesc)), "GetDesc")
+        dup = c_void_p()
+        _check(_call(self.output, OUTPUT1_DUPLICATE_OUTPUT, (c_void_p, c_void_p), self.device, byref(dup)),
+               "DuplicateOutput")
+        self.dup = dup.value
+        ddesc = _OUTDUPL_DESC()
+        _call(self.dup, DUPL_GET_DESC, (c_void_p,), byref(ddesc), restype=None)
+        r = odesc.DesktopCoordinates
+        self.left, self.top = r.left, r.top
+        self.width = ddesc.ModeDesc.Width or r.right - r.left
+        self.height = ddesc.ModeDesc.Height or r.bottom - r.top
+        rate = ddesc.ModeDesc.RefreshRate
+        self.refresh_hz = round(rate.Numerator / rate.Denominator) if rate.Denominator else 0
+        self.rotation = ddesc.Rotation
+        self.in_system_memory = bool(ddesc.DesktopImageInSystemMemory)
+
+    def acquire(self, timeout_ms: int):
+        info, resource = _FRAME_INFO(), ctypes.c_void_p()
+        hr = _call(self.dup, DUPL_ACQUIRE, (U32, ctypes.c_void_p, ctypes.c_void_p), max(0, int(timeout_ms)),
+                   ctypes.byref(info), ctypes.byref(resource))
+        if hr & 0xFFFFFFFF == DXGI_ERROR_WAIT_TIMEOUT:
+            return None
+        _check(hr, "AcquireNextFrame")
+        self.resource = resource.value
+        return bool(info.LastPresentTime) or info.AccumulatedFrames > 0
+
+    def read(self):
+        byref = ctypes.byref
+        if self.in_system_memory:  # the image is in system memory already: no GPU copy
+            rect = _MAPPED_RECT()
+            _check(_call(self.dup, DUPL_MAP, (ctypes.c_void_p,), byref(rect)), "MapDesktopSurface")
+            try:
+                return tight_rows(rect.pBits, rect.Pitch, self.width, self.height)
+            finally:
+                _call(self.dup, DUPL_UNMAP, ())
+        texture = _query(self.resource, IID_ID3D11Texture2D)
+        try:
+            if self.staging is None:
+                desc = _TEXTURE2D_DESC()
+                _call(texture, TEXTURE2D_GET_DESC, (ctypes.c_void_p,), byref(desc), restype=None)
+                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM:
+                    raise DxgiError(DXGI_ERROR_UNSUPPORTED, f"desktop format {desc.Format}")
+                self.width, self.height = desc.Width, desc.Height
+                desc.MipLevels = desc.ArraySize = desc.SampleCount = 1
+                desc.SampleQuality = desc.BindFlags = desc.MiscFlags = 0
+                desc.Usage, desc.CPUAccessFlags = 3, 0x20000  # D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ
+                staging = ctypes.c_void_p()
+                _check(_call(self.device, DEVICE_CREATE_TEXTURE2D, (ctypes.c_void_p,) * 3, byref(desc), None,
+                             byref(staging)), "CreateTexture2D")
+                self.staging = staging.value
+            _call(self.context, CONTEXT_COPY_RESOURCE, (ctypes.c_void_p,) * 2, self.staging, texture, restype=None)
+        finally:
+            _release(texture)
+        mapped = _MAPPED_SUBRESOURCE()
+        _check(_call(self.context, CONTEXT_MAP, (ctypes.c_void_p, U32, U32, U32, ctypes.c_void_p), self.staging,
+                     0, 1, 0, byref(mapped)), "Map")  # D3D11_MAP_READ: waits for the copy
+        try:
+            return tight_rows(mapped.pData, mapped.RowPitch, self.width, self.height)
+        finally:
+            _call(self.context, CONTEXT_UNMAP, (ctypes.c_void_p, U32), self.staging, 0, restype=None)
+
+    def release(self) -> None:
+        resource, self.resource = self.resource, None
+        if resource:
+            _release(resource)
+            with contextlib.suppress(Exception):
+                _call(self.dup, DUPL_RELEASE_FRAME, ())
+
+    def unduplicate(self) -> None:
+        """Let go of the duplication (and the staging texture: the next mode may differ); keep the device."""
+        self.release()
+        for name in ("staging", "dup"):
+            _release(getattr(self, name))
+            setattr(self, name, None)
+
+    def close(self) -> None:
+        self.unduplicate()
+        for name in ("context", "device", "output", "factory"):
+            _release(getattr(self, name))
+            setattr(self, name, None)
+
+
+class Power:
+    """Display and system power for a capture session (Windows; ``kernel32``/``user32`` fakes in tests).
+
+    ``keep_awake()``: ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED on the calling thread (the
+    capture thread) until ``release()`` or the thread ends. ``tick()`` (the capture thread, every
+    POWER_TICK): no input at all for DISPLAY_IDLE_SECONDS lets go of the display (the machine stays
+    awake), so an unattended host's display timeout, screen saver and the lock that hangs off it come as
+    without a viewer; input asks for it again. ``wake()``: one zero-delta relative mouse move (SendInput)
+    once per capture thread -- a session; ``_recapture`` re-opening the screen every 0.5 s on a secure
+    desktop does not inject again -- and once per WAKE_INTERVAL in the process: monitors already off come
+    back on (the pointer does not move). ``dpi_aware()``: per-monitor DPI awareness (as mss sets it), so
+    DXGI's output rectangle and the input's virtual-screen metrics are both in physical pixels."""
+
+    _woke_at = 0.0
+    _lock = threading.Lock()
+    _thread = threading.local()
+
+    def __init__(self, kernel32=None, user32=None):
+        self.kernel32, self.user32 = kernel32, user32
+        self.held = False
+        self.display = False  # ES_DISPLAY_REQUIRED is part of what is held
+
+    def _dlls(self):
+        if self.kernel32 is None:
+            self.kernel32, self.user32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
+            self.kernel32.SetThreadExecutionState.argtypes = [U32]
+            self.kernel32.SetThreadExecutionState.restype = U32
+            self.kernel32.GetTickCount.restype = U32
+        return self.kernel32, self.user32
+
+    def _hold(self, display: bool) -> bool:
+        kernel32, _ = self._dlls()
+        flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | (ES_DISPLAY_REQUIRED if display else 0)
+        return bool(kernel32.SetThreadExecutionState(flags))
+
+    def keep_awake(self) -> bool:
+        self.held = self.display = self._hold(True)
+        return self.held
+
+    def idle_seconds(self) -> float | None:
+        """Seconds since the last input of anyone (injected included: the viewer's), None if unknown."""
+        kernel32, user32 = self._dlls()
+        info = _LASTINPUTINFO(cbSize=ctypes.sizeof(_LASTINPUTINFO))
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        return ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
+
+    def tick(self) -> None:
+        if not self.held:
+            return
+        idle = self.idle_seconds()
+        display = idle is None or idle < DISPLAY_IDLE_SECONDS
+        if display != self.display and self._hold(display):
+            self.display = display
+            log.info("remote desktop: %s", "input again: displays held on" if display else
+                     f"no input for {idle:.0f} s: displays may sleep and lock as usual (the machine stays awake)")
+
+    def release(self) -> None:
+        if self.held:
+            self.held = self.display = False
+            with contextlib.suppress(Exception):
+                self._dlls()[0].SetThreadExecutionState(ES_CONTINUOUS)
+
+    def wake(self, now: float | None = None) -> bool:
+        if getattr(Power._thread, "woke", False):
+            return False  # this session woke them (or found them just woken) already
+        Power._thread.woke = True
+        now = time.monotonic() if now is None else now
+        with Power._lock:
+            if Power._woke_at and now - Power._woke_at < WAKE_INTERVAL:
+                return False
+            Power._woke_at = now
+        _, user32 = self._dlls()
+        item = _INPUT(type=0, mi=_MOUSEINPUT(0, 0, 0, 0x0001, 0, 0))  # INPUT_MOUSE, MOUSEEVENTF_MOVE by 0, 0
+        return bool(user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_INPUT)))
+
+    def dpi_aware(self) -> None:
+        _, user32 = self._dlls()
+        with contextlib.suppress(Exception):
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):  # PER_MONITOR_AWARE_V2
+                return
+        with contextlib.suppress(Exception):
+            ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)  # already set (by mss): fails harmlessly
+
+
+def pick_monitor(monitors: list[dict], rect=None) -> dict | None:
+    """The mss monitor that shows ``rect`` (left, top, width, height: the duplicated output), else the
+    one at its left/top, else the primary's at 0,0 -- Windows does not promise that EnumDisplayMonitors
+    (mss's ``monitors[1:]``) lists the primary first. ``monitors[0]`` (all of them) never counts."""
+    shown = list(monitors[1:])
+    if rect is not None:
+        for monitor in shown:
+            if (monitor["left"], monitor["top"], monitor["width"], monitor["height"]) == tuple(rect):
+                return monitor
+    for corner in ([tuple(rect[:2])] if rect is not None else []) + [(0, 0)]:
+        for monitor in shown:
+            if (monitor["left"], monitor["top"]) == corner:
+                return monitor
+    return None
+
+
+def _gdi_screen(rect=None):
+    """``vnc.Screen`` (mss) on the monitor DXGI duplicates (``rect``), not just mss's first."""
+    from .vnc import Screen
+    screen = Screen()
+    monitor = pick_monitor(screen.mss.monitors, rect)
+    if monitor is not None and monitor != screen.monitor:
+        screen.monitor = monitor
+        screen.left, screen.top = monitor["left"], monitor["top"]
+        screen.width, screen.height = monitor["width"], monitor["height"]
+    return screen
+
+
+class DxgiScreen:
+    """The capture backend on Desktop Duplication, with the GDI ``vnc.Screen`` behind it (see the module
+    docstring). ``duplication`` (a device-ready :class:`Duplication`: ``duplicate()`` starts it) and
+    ``gdi`` (called with the output's (left, top, width, height) or None) are factories and ``power`` a
+    :class:`Power` (fakes in tests); ``wake`` sends the connect-time wake input.
+
+    ``left``/``top``/``width``/``height`` follow what is captured (a mode change, DXGI <-> GDI): the
+    session lays a new size out from them (``Session._known_screen``) and from ``grab_raw``'s size."""
+
+    point_scale = 1.0
+
+    def __init__(self, duplication=None, gdi=None, power=None, wake: bool = True):
+        self._duplication = duplication or Duplication
+        self._gdi_factory = gdi or _gdi_screen
+        self.power = power if power is not None else Power()
+        self.dup = None           # the duplication in use (None: on GDI)
+        self.spare = None         # a device whose duplication went (ACCESS_LOST, refused): duplicated again next
+        self.device_at = 0.0      # when the spare's device last worked or was built
+        self.gdi = None
+        self.held = False         # a frame with a new picture is acquired, not read yet
+        self.fresh = False        # self.frame was read at a (re)open: the next grab hands it over (changed unknown)
+        self.pinned = False       # GDI for the rest of the session
+        self.framed = False       # DXGI gave a picture in this session: no frame later passes (displays off)
+        self.no_frame_left = NO_FRAME_RETRIES
+        self.retry_at = 0.0
+        self.gdi_retry_at = 0.0   # GDI failing too: when a new GDI capture is tried
+        self.gdi_failing = False
+        self.power_at = 0.0
+        self.output_rect = None   # (left, top, width, height) of the duplicated output: the GDI capture's monitor
+        self.closed = False
+        self.frame, self.size = b"", (0, 0)
+        self.left = self.top = self.width = self.height = 0
+        self.refresh_hz = 0
+        self.vendor_id = None
+        with contextlib.suppress(Exception):
+            self.power.dpi_aware()
+        with contextlib.suppress(Exception):
+            self.power.keep_awake()
+        if wake:
+            with contextlib.suppress(Exception):
+                self.power.wake()
+        try:
+            self._open(FIRST_FRAME_TIMEOUT)
+            log.info("remote desktop: DXGI capture of %s on %s, %dx%d at %d Hz", getattr(self.dup, "output_name", "?"),
+                     getattr(self.dup, "adapter", "?"), self.width, self.height, self.refresh_hz)
+        except Exception as exc:
+            try:
+                self._to_gdi(exc, permanent=is_permanent(exc))
+            except Exception:
+                self._drop()
+                self.power.release()
+                raise
+
+    # ---------------------------------------------------------------- state changes
+
+    def _device(self):
+        """A duplicating :class:`Duplication`: the spare device duplicated again (while it is recent
+        enough), else a new stack. A refusal that keeps the device leaves it the spare."""
+        spare, self.spare = self.spare, None
+        if spare is not None:
+            if time.monotonic() - self.device_at < DEVICE_REUSE_SECONDS:
+                try:
+                    spare.duplicate()
+                    return spare
+                except Exception as exc:
+                    if keeps_device(exc):
+                        self.spare = spare
+                        raise
+            with contextlib.suppress(Exception):
+                spare.close()
+        dup = self._duplication()
+        self.device_at = time.monotonic()
+        try:
+            dup.duplicate()
+        except Exception as exc:
+            self._shelve(dup, exc)
+            raise
+        return dup
+
+    def _shelve(self, dup, exc: BaseException) -> None:
+        """Done with ``dup``'s duplication after ``exc``: its device stays the spare when that leaves it
+        usable (and the session may duplicate again), else it is closed."""
+        if dup is None:
+            return
+        if keeps_device(exc) and not self.pinned and not self.closed:
+            kept = False
+            with contextlib.suppress(Exception):
+                dup.unduplicate()
+                kept = True
+            if kept:
+                if self.spare is not None and self.spare is not dup:
+                    with contextlib.suppress(Exception):
+                        self.spare.close()
+                self.spare = dup
+                return
+        with contextlib.suppress(Exception):
+            dup.close()
+
+    def _open(self, first_frame: float) -> None:
+        """A duplication and its first picture (read now: ``fresh``), else raise."""
+        dup = self._device()
+        try:
+            self.output_rect = (dup.left, dup.top, dup.width, dup.height)
+            if getattr(dup, "rotation", 1) not in UPRIGHT:
+                raise DxgiError(DXGI_ERROR_UNSUPPORTED, f"rotated output ({dup.rotation})")
+            deadline = time.monotonic() + first_frame
+            while True:
+                got = dup.acquire(max(0, int((deadline - time.monotonic()) * 1000)))
+                if got:
+                    break
+                if got is False:
+                    # only the pointer moved: no picture presented yet, and a new duplication's surface
+                    # can still be black -- taking it would leave a still screen black until a repaint
+                    dup.release()
+                if time.monotonic() >= deadline:
+                    raise NoFrame(f"no frame in {first_frame * 1000:.0f} ms (displays off?)")
+            try:
+                frame = dup.read()
+            finally:
+                dup.release()
+        except BaseException as exc:
+            self._shelve(dup, exc)
+            raise
+        self.framed = True
+        self.device_at = time.monotonic()
+        self.dup, self.held, self.fresh = dup, False, True
+        self.frame, self.size = frame, (dup.width, dup.height)
+        self.left, self.top, self.width, self.height = dup.left, dup.top, dup.width, dup.height
+        self.refresh_hz = dup.refresh_hz or self.refresh_hz or _default_hz()
+        self.vendor_id = getattr(dup, "vendor_id", None)
+        if self.gdi is not None or self.gdi_failing:
+            gdi, self.gdi, self.gdi_failing = self.gdi, None, False
+            if gdi is not None:
+                with contextlib.suppress(Exception):
+                    gdi.close()
+            log.info("remote desktop: DXGI capture again")
+
+    def _drop(self) -> None:
+        """Close the duplication and the spare device (the session ends, or stays on GDI)."""
+        dup, self.dup, self.held = self.dup, None, False
+        spare, self.spare = self.spare, None
+        for item in (dup, spare):
+            if item is not None:
+                with contextlib.suppress(Exception):
+                    item.close()
+
+    def _pin(self, why) -> None:
+        if not self.pinned:
+            self.pinned = True
+            log.warning("remote desktop: DXGI capture unavailable (%s); GDI capture for this session", why)
+        spare, self.spare = self.spare, None
+        if spare is not None:
+            with contextlib.suppress(Exception):
+                spare.close()
+
+    def _to_gdi(self, exc: Exception, permanent: bool) -> None:
+        """Serve from the GDI capture: for the session (``permanent``), or until a retry duplicates again.
+        GDI failing too (the secure desktop): the last picture meanwhile, or raise when there is none."""
+        if permanent:
+            self._pin(exc)
+        self.retry_at = time.monotonic() + RETRY_SECONDS
+        if self.gdi is None and not self.gdi_failing:
+            if not self.pinned:
+                log.warning("remote desktop: DXGI capture unavailable (%s); GDI capture until it is back", exc)
+            self._try_gdi()
+
+    def _try_gdi(self) -> bool:
+        """Open the GDI capture of the duplicated output's monitor; False (the last picture meanwhile) if it
+        does not open, raised when there is no picture at all."""
+        try:
+            gdi = self._gdi_factory(self.output_rect)
+        except Exception as exc:
+            if not self.frame:
+                raise
+            self._gdi_failed(exc)
+            return False
+        self.gdi = gdi
+        self.left, self.top, self.width, self.height = gdi.left, gdi.top, gdi.width, gdi.height
+        self.refresh_hz = self.refresh_hz or getattr(gdi, "refresh_hz", 0) or _default_hz()
+        return True
+
+    def _gdi_failed(self, exc: Exception) -> None:
+        gdi, self.gdi = self.gdi, None
+        if gdi is not None:
+            with contextlib.suppress(Exception):
+                gdi.close()
+        self.gdi_retry_at = time.monotonic() + GDI_RETRY_SECONDS
+        if not self.gdi_failing:
+            self.gdi_failing = True
+            log.warning("remote desktop: GDI capture failed too (%s; the secure desktop?); the last picture "
+                        "meanwhile", exc)
+
+    def _gdi_grab(self):
+        if self.gdi is None and (time.monotonic() < self.gdi_retry_at or not self._try_gdi()):
+            return self.frame, self.size, False
+        try:
+            raw, size = self.gdi.grab_raw()[:2]
+        except Exception as exc:
+            if not self.frame:
+                raise  # nothing to show instead: the session re-opens the capture
+            self._gdi_failed(exc)
+            return self.frame, self.size, False
+        if self.gdi_failing:
+            self.gdi_failing = False
+            log.info("remote desktop: GDI capture works again")
+        self.frame, self.size = raw, size
+        return raw, size, None
+
+    def _lost(self, exc: Exception) -> None:
+        """A failed acquire/read: duplicate again at once (a mode change, a full-screen app), else GDI
+        meanwhile (a desktop switch: UAC, the lock screen) or for good (anything not passing)."""
+        dup, self.dup, self.held = self.dup, None, False
+        self.device_at = time.monotonic()  # it worked until now
+        self._shelve(dup, exc)
+        if isinstance(exc, DxgiError) and exc.transient:
+            try:
+                self._open(REOPEN_FRAME_TIMEOUT)
+                return
+            except Exception as again:
+                exc = again
+        self._to_gdi(exc, permanent=is_permanent(exc))
+
+    def _retry(self) -> None:
+        if self.pinned or time.monotonic() < self.retry_at:
+            return
+        try:
+            self._open(REOPEN_FRAME_TIMEOUT)
+        except Exception as exc:
+            self.retry_at = time.monotonic() + RETRY_SECONDS
+            if isinstance(exc, NoFrame):
+                if not self.framed:  # never a picture since connect (the displays did not light up)
+                    self.no_frame_left -= 1
+                    if self.no_frame_left <= 0:
+                        self._pin(f"still no frame: {exc}")
+            elif is_permanent(exc):
+                self._pin(exc)
+
+    def _acquire(self, timeout_ms: int) -> bool:
+        """True: a frame with a new picture is held. False: nothing new (or the duplication went away)."""
+        try:
+            present = self.dup.acquire(timeout_ms)
+        except Exception as exc:
+            self._lost(exc)
+            return False
+        if present is None:
+            return False
+        if present:
+            self.held = True
+            return True
+        with contextlib.suppress(Exception):
+            self.dup.release()  # only the pointer moved: it is not in the picture
+        return False
+
+    def _power_tick(self) -> None:
+        now = time.monotonic()
+        if now < self.power_at:
+            return
+        self.power_at = now + POWER_TICK
+        tick = getattr(self.power, "tick", None)
+        if tick is not None:
+            with contextlib.suppress(Exception):
+                tick()
+
+    # ---------------------------------------------------------------- the Screen interface
+
+    @property
+    def wait_change(self):
+        """Only while duplicating: on the GDI fallback the session polls (and input cuts its poll short)."""
+        if self.dup is None:
+            raise AttributeError("wait_change")
+        return self._wait_change
+
+    def _wait_change(self, timeout: float) -> bool:
+        self._power_tick()
+        if self.dup is None or self.held or self.fresh:
+            return True
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._acquire(max(0, int((deadline - time.monotonic()) * 1000))):
+                return True
+            if self.dup is None or self.fresh:
+                return True  # re-opened or on GDI now: let the session look
+            if time.monotonic() >= deadline:
+                return False
+
+    def grab_raw(self):
+        if self.closed:
+            raise RuntimeError("capture closed")
+        self._power_tick()
+        if self.dup is None:
+            self._retry()
+        if self.dup is None:
+            return self._gdi_grab()
+        if not (self.held or self.fresh):
+            self._acquire(0)
+            if self.dup is None or self.fresh:
+                return self.grab_raw()
+        if self.fresh:
+            self.fresh = False
+            return self.frame, self.size, None
+        if not self.held:
+            return self.frame, self.size, False
+        dup, failed = self.dup, None
+        try:
+            frame = dup.read()
+        except Exception as exc:
+            failed = exc
+        finally:
+            self.held = False
+            with contextlib.suppress(Exception):
+                dup.release()  # as soon as it is read: DXGI collects the next changes meanwhile
+        if failed is not None:
+            self._lost(failed)
+            return self.grab_raw()
+        self.frame, self.size = frame, (dup.width, dup.height)
+        return frame, self.size, True
+
+    def grab(self):
+        from PIL import Image
+        raw, size, _ = self.grab_raw()
+        return Image.frombytes("RGB", size, bytes(raw), "raw", "BGRX")
+
+    def cursor(self, known=None):
+        if self.gdi is not None:
+            return self.gdi.cursor(known)
+        try:
+            from .vnc import _windows_cursor
+            return _windows_cursor(known)
+        except Exception:
+            return None
+
+    def close(self) -> None:
+        self.closed = True
+        if self.dup is not None and self.held:
+            with contextlib.suppress(Exception):
+                self.dup.release()
+        self._drop()
+        if self.gdi is not None:
+            with contextlib.suppress(Exception):
+                self.gdi.close()
+            self.gdi = None
+        self.power.release()
+
+
+def _default_hz() -> int:
+    try:
+        from .vnc import _refresh_hz
+        return _refresh_hz()
+    except Exception:
+        return 60

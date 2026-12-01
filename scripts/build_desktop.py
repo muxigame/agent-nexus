@@ -70,7 +70,7 @@ MAC_BUNDLE_ID = "io.github.muxigame.agentnexus"
 def mac_signing(env):
     """``bundle.macOS`` overrides for the signature: none with a Developer ID (Tauri signs and notarizes
     with ``APPLE_SIGNING_IDENTITY``); otherwise ad hoc (``signingIdentity: "-"``), so Tauri signs the whole
-    bundle -- sealing Info.plist with its usage descriptions, under the bundle identifier -- *before* it packs
+    bundle -- sealing Info.plist (its usage description), under the bundle identifier -- *before* it packs
     the disk image and the updater archive (signing the .app afterwards would not reach either). The core's
     CPython is not in the bundle (it is the runtime archive inside the executable, unpacked at the first
     start); macOS attributes the core's capture and input to this app, its responsible process. An ad hoc

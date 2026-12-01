@@ -108,9 +108,15 @@ mod system {
     use std::ffi::c_void;
     use std::process::Command;
 
-    /// CoreFoundation's dictionary callback tables: only their address is passed.
+    /// CFDictionaryKeyCallBacks (CFDictionary.h): a version and five callbacks (retain, release,
+    /// copyDescription, equal, hash); only the system's own table is passed, by address.
     #[repr(C)]
-    pub struct CallBacks { _opaque: [u8; 0] }
+    #[allow(dead_code)]
+    pub struct CFDictionaryKeyCallBacks { version: isize, callbacks: [*const c_void; 5] }
+    /// CFDictionaryValueCallBacks: a version and four callbacks (retain, release, copyDescription, equal).
+    #[repr(C)]
+    #[allow(dead_code)]
+    pub struct CFDictionaryValueCallBacks { version: isize, callbacks: [*const c_void; 4] }
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
@@ -126,10 +132,11 @@ mod system {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFBooleanTrue: *const c_void;
-        static kCFTypeDictionaryKeyCallBacks: CallBacks;
-        static kCFTypeDictionaryValueCallBacks: CallBacks;
+        static kCFTypeDictionaryKeyCallBacks: CFDictionaryKeyCallBacks;
+        static kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks;
         fn CFDictionaryCreate(allocator: *const c_void, keys: *const *const c_void, values: *const *const c_void,
-                              count: isize, key_callbacks: *const CallBacks, value_callbacks: *const CallBacks) -> *const c_void;
+                              count: isize, key_callbacks: *const CFDictionaryKeyCallBacks,
+                              value_callbacks: *const CFDictionaryValueCallBacks) -> *const c_void;
         fn CFRelease(object: *const c_void);
     }
 
@@ -222,11 +229,11 @@ mod tests {
     }
 
     #[test]
-    fn the_bundle_says_why_it_asks() {
+    fn the_bundle_says_why_it_records_the_screen() {
+        // (the TCC prompts themselves carry system text; nothing sends Apple Events, so no such key)
         let plist = include_str!("../Info.plist");
-        for key in ["NSScreenCaptureUsageDescription", "NSAppleEventsUsageDescription"] {
-            assert!(plist.contains(&format!("<key>{key}</key>")), "{key}");
-        }
+        assert!(plist.contains("<key>NSScreenCaptureUsageDescription</key>"));
+        assert!(!plist.contains("<key>NSAppleEventsUsageDescription</key>"));
         assert!(plist.contains("Agent Nexus"));
     }
 }

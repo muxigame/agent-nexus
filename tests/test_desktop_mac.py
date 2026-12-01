@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import struct
+import threading
 
 import pytest
 
@@ -16,8 +17,9 @@ W, H = 64, 48  # a "Retina" panel of 32x24 points
 class FakeQuartz:
     """CoreGraphics as MacScreen calls it: a 2x panel at (100, 50) in the global space."""
 
-    def __init__(self, frames=None, pixels=(W, H), points=(W // 2, H // 2), hz=120.0, fails=False):
-        self.pixels, self.points, self.hz, self.fails = pixels, points, hz, fails
+    def __init__(self, frames=None, pixels=(W, H), points=(W // 2, H // 2), hz=120.0, fails=False, blank=0):
+        # fails: a pixel format the session cannot take; blank: that many captures give no image (asleep)
+        self.pixels, self.points, self.hz, self.fails, self.blank = pixels, points, hz, fails, blank
         self.frames = frames or [bytes(range(256)) * (W * H * 4 // 256)]
         self.captures = 0
 
@@ -32,8 +34,12 @@ class FakeQuartz:
         return self.pixels[0], self.pixels[1], self.hz
 
     def capture(self, display):
+        from agent_nexus import vnc_mac
         if self.fails:
-            raise OSError("unsupported display pixel format (64 bpp)")
+            raise vnc_mac.Unsupported("unsupported display pixel format (64 bpp)")
+        if self.blank:
+            self.blank -= 1
+            raise OSError("CGDisplayCreateImage returned no image")
         self.captures += 1
         frame = self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
         return frame, self.pixels
@@ -72,7 +78,7 @@ def test_a_missing_screen_permission_refuses_with_its_code(monkeypatch):
     monkeypatch.undo()
     assert vnc_mac.screen_permission() in (None, True, False)
     if vnc.sys.platform != "darwin":
-        assert vnc_mac.permissions() == {"screen": None, "accessibility": None}
+        assert vnc_mac.permissions() == {"screen": None, "accessibility": None, "flat": False}
 
 
 class Writer:
@@ -86,19 +92,12 @@ class Writer:
         pass
 
 
-def _serve(monkeypatch, *, preflight, frames):
-    """DesktopService.serve on a "Mac" whose preflight says ``preflight`` and whose capture gives ``frames``:
-    (the first frame's kind and body, whether a session ran, the kinds asked for)."""
+def _serve(monkeypatch, *, preflight):
+    """DesktopService.serve on a "Mac" whose preflight says ``preflight``: (the first frame's kind and
+    body, whether a session ran, the kinds asked for). The picture is never looked at before a session."""
     from agent_nexus import remote_hub as rh, vnc, vnc_mac
     monkeypatch.setattr(vnc.sys, "platform", "darwin")
     monkeypatch.setattr(vnc_mac, "screen_permission", lambda: preflight)
-    real = getattr(vnc_mac.MacScreen, "real", vnc_mac.MacScreen)  # a test may serve more than once
-
-    def opened():
-        return real(FakeQuartz(frames=list(frames)))
-
-    opened.real = real
-    monkeypatch.setattr(vnc_mac, "MacScreen", opened)
     asked, ran = [], []
     monkeypatch.setattr(vnc_mac, "request_once", lambda kind, root=None: asked.append(kind) or True)
 
@@ -127,7 +126,7 @@ def _serve(monkeypatch, *, preflight, frames):
 def test_the_refusal_reaches_the_viewer_ends_the_session_and_asks_macos(monkeypatch, caplog):
     from agent_nexus import remote, remote_hub as rh
     caplog.set_level("WARNING")
-    kind, body, ran, asked = _serve(monkeypatch, preflight=False, frames=[flat_frame()])
+    kind, body, ran, asked = _serve(monkeypatch, preflight=False)
     assert kind == rh.ERROR and body["code"] == "mac_screen_permission" and "屏幕录制" in body["error"]
     assert not ran, "no session: nothing is streamed"
     assert asked == ["screen"]
@@ -135,17 +134,35 @@ def test_the_refusal_reaches_the_viewer_ends_the_session_and_asks_macos(monkeypa
     assert remote.desktop_close_reason(body["error"], body["code"]).startswith("code:mac_screen_permission ")
 
 
-def test_one_colour_frames_without_a_preflight_answer_are_refused_the_same_way(monkeypatch):
-    from agent_nexus import remote_hub as rh
-    # no answer from macOS, a flat placeholder picture: refused like a "no"
-    kind, body, ran, asked = _serve(monkeypatch, preflight=None, frames=[flat_frame()])
-    assert (kind, body["code"], ran, asked) == (rh.ERROR, "mac_screen_permission", False, ["screen"])
-    # no answer, but a real picture (one frame of five is enough): served
-    kind, _, ran, asked = _serve(monkeypatch, preflight=None, frames=[flat_frame()] * 3 + [flat_frame(0x31)[:-4] + b"\xff" * 4])
-    assert (kind, ran, asked) == (rh.READY, True, [])
-    # macOS says yes: never second-guessed by the picture (a sleeping panel is black too)
-    kind, _, ran, _ = _serve(monkeypatch, preflight=True, frames=[flat_frame()])
-    assert (kind, ran) == (rh.READY, True)
+def test_one_colour_frames_are_a_hint_never_a_refusal(monkeypatch):
+    from agent_nexus import remote_hub as rh, vnc_mac
+    # no answer from macOS (before 10.15: no such permission there) or a yes: served, never second-guessed
+    # by the picture (a sleeping panel is black too)
+    for preflight in (None, True):
+        kind, _, ran, asked = _serve(monkeypatch, preflight=preflight)
+        assert (kind, ran, asked) == (rh.READY, True, []), preflight
+    # a session whose first frames are all one colour although macOS said yes: the "flat" hint (a stale
+    # grant after an ad-hoc signed update), until a real picture comes
+    monkeypatch.setattr(vnc_mac, "flat_seen", False)
+    monkeypatch.setattr(vnc_mac, "screen_permission", lambda: True)
+    monkeypatch.setattr(vnc_mac, "accessibility_permission", lambda: True)
+    quartz = FakeQuartz(frames=[flat_frame()])
+    screen = vnc_mac.MacScreen(quartz)
+    for _ in range(vnc_mac.FLAT_FRAMES - 1):
+        screen.grab_raw()
+        assert not vnc_mac.permissions()["flat"]
+    screen.grab_raw()
+    assert vnc_mac.permissions() == {"screen": True, "accessibility": True, "flat": True}
+    quartz.frames = [bytes(range(256)) * (W * H * 4 // 256)]
+    screen.grab_raw()
+    assert not vnc_mac.permissions()["flat"], "the display woke: the hint goes"
+    # a new session showing a picture at once clears it too; a "no" never carries it
+    monkeypatch.setattr(vnc_mac, "flat_seen", True)
+    vnc_mac.MacScreen(FakeQuartz()).grab_raw()
+    assert vnc_mac.flat_seen is False
+    monkeypatch.setattr(vnc_mac, "flat_seen", True)
+    monkeypatch.setattr(vnc_mac, "screen_permission", lambda: False)
+    assert vnc_mac.permissions()["flat"] is False
 
 
 def test_flat_tells_a_placeholder_from_a_picture():
@@ -196,6 +213,10 @@ def test_the_request_goes_through_the_desktop_app_else_this_process(monkeypatch)
     monkeypatch.setattr(vnc_mac, "screen_permission", lambda: None)
     monkeypatch.setattr(vnc_mac, "accessibility_permission", lambda: None)
     assert vnc_mac.request("all") == ""
+    # a Mac where nothing asked for is missing: nothing to ask, and that is not a failure
+    monkeypatch.setattr(vnc_mac, "screen_permission", lambda: True)
+    monkeypatch.setattr(vnc_mac, "accessibility_permission", lambda: True)
+    assert vnc_mac.request("all") == "none" and vnc_mac.request("screen") == "none"
 
 
 # ------------------------------------------------------------------ capture: points vs pixels
@@ -244,9 +265,155 @@ def test_an_unusable_display_capture_falls_back_to_mss(monkeypatch):
     monkeypatch.setattr(vnc, "Screen", Mss)
     screen = vnc_mac.MacScreen(FakeQuartz(fails=True))
     assert screen.fallback is not None and screen.point_scale == 1.0 and (screen.width, screen.height) == (32, 24)
+    assert screen.retry_at == 0.0, "a pixel format it cannot take: mss for good"
     assert screen.grab_raw()[1] == (32, 24)
     screen.close()
     assert screen.fallback.closed
+
+
+def test_a_display_without_an_image_is_retried_and_input_follows_the_new_screen(monkeypatch):
+    """A NULL CGDisplayCreateImage (asleep, reconfiguring) is temporary: mss meanwhile, Quartz again after
+    RETRY_S. And when the session reopens its capture, the input maps clicks with the open screen's scale."""
+    from agent_nexus import vnc, vnc_mac
+
+    class Mss:
+        closed = False
+
+        def grab_raw(self):
+            return bytes(32 * 24 * 4), (32, 24), None
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(vnc, "Screen", Mss)
+    monkeypatch.setattr(vnc_mac, "_screens", __import__("weakref").WeakSet())  # none from other tests
+    clock = [1000.0]
+    monkeypatch.setattr(vnc_mac.time, "monotonic", lambda: clock[0])
+    quartz = FakeQuartz(blank=2)
+    screen = vnc_mac.MacScreen(quartz)  # the first capture gives nothing: mss meanwhile
+    mss = screen.fallback
+    assert mss is not None and screen.point_scale == 1.0 and screen.retry_at == 1000.0 + vnc_mac.RETRY_S
+    assert screen.grab_raw()[1] == (32, 24)
+    clock[0] += vnc_mac.RETRY_S
+    assert screen.grab_raw()[1] == (32, 24), "still nothing: mss again"
+    assert screen.retry_at == clock[0] + vnc_mac.RETRY_S
+    clock[0] += vnc_mac.RETRY_S
+    assert screen.grab_raw()[1] == (W, H), "the display is back: pixels again"
+    assert screen.fallback is None and mss.closed and screen.point_scale == 2.0
+
+    # the input was made for a screen the session then closed (vnc.Session._recapture): it follows the
+    # one open now instead of the closed one's scale
+    old = vnc_mac.MacScreen(FakeQuartz())
+    events = FakeEvents()
+    mouse = vnc_mac.MacInput(old, events=events)
+    assert mouse.point(40, 20) == (120.0, 60.0)
+    old.close()
+    screen.close()
+    flat = vnc_mac.MacScreen(FakeQuartz(pixels=(W // 2, H // 2)))  # 1 pixel a point now
+    assert mouse.point(40, 20) == (140.0, 70.0) and mouse.screen is flat
+    flat.close()
+
+
+def test_the_display_image_format_is_checked_and_copied_once():
+    """Quartz.capture with fake CoreGraphics: only 8-bit BGRA is taken (a 10-bit packed wide-gamut image is
+    32 bpp too), and padded rows come out as exact rows."""
+    import ctypes
+
+    from agent_nexus import vnc_mac
+    width, height, stride = 2, 2, 12
+    store = ctypes.create_string_buffer(b"".join(bytes([y]) * 8 + b"PADP" for y in range(height)), stride * height)
+    released = []
+
+    class CG:
+        info, bits, component = 0x2000 | 2, 32, 8
+
+        def CGDisplayCreateImage(self, display): return 11
+        def CGImageGetWidth(self, image): return width
+        def CGImageGetHeight(self, image): return height
+        def CGImageGetBitmapInfo(self, image): return self.info
+        def CGImageGetBitsPerPixel(self, image): return self.bits
+        def CGImageGetBitsPerComponent(self, image): return self.component
+        def CGImageGetBytesPerRow(self, image): return stride
+        def CGImageGetDataProvider(self, image): return 12
+        def CGDataProviderCopyData(self, provider): return 13
+
+    class CF:
+        def CFDataGetBytePtr(self, data): return ctypes.addressof(store)
+        def CFDataGetLength(self, data): return stride * height
+        def CFRelease(self, thing): released.append(thing)
+
+    quartz = object.__new__(vnc_mac.Quartz)
+    quartz.cg, quartz.cf = CG(), CF()
+    raw, size = quartz.capture(7)
+    assert (raw, size) == (b"\x00" * 8 + b"\x01" * 8, (2, 2)) and isinstance(raw, bytes)
+    assert sorted(released) == [11, 13]
+    for name, value in (("info", 0x2000 | 2 | 0x50000), ("component", 10), ("bits", 64), ("info", 0x1000 | 2)):
+        bad = CG()
+        setattr(bad, name, value)
+        quartz.cg = bad
+        with pytest.raises(vnc_mac.Unsupported):
+            quartz.capture(7)
+
+
+def test_the_pointer_shape_is_looked_at_cheaply_in_an_autorelease_pool(monkeypatch):
+    """MacScreen.cursor with a fake AppKit: every call inside an autorelease pool, at most every
+    CURSOR_EVERY_S, and the TIFF made only for a cursor object not seen last time."""
+    import contextlib
+    import io
+    import sys
+    import types
+
+    from PIL import Image
+
+    from agent_nexus import vnc_mac
+    buffer = io.BytesIO()
+    Image.new("RGBA", (16, 16), (255, 0, 0, 255)).save(buffer, "TIFF")
+    tiff = buffer.getvalue()
+    pools, tiffs = [], []
+
+    class Size:
+        width = height = 16
+
+    class Hot:
+        x, y = 3.0, 4.0
+
+    class Picture:
+        def TIFFRepresentation(self):
+            tiffs.append(1)
+            return tiff
+
+        def size(self):
+            return Size()
+
+    class Cursor:
+        def image(self):
+            return Picture()
+
+        def hotSpot(self):
+            return Hot()
+
+    arrow, beam = Cursor(), Cursor()
+    showing = [arrow]
+
+    @contextlib.contextmanager
+    def pool():
+        pools.append(1)
+        yield
+
+    monkeypatch.setitem(sys.modules, "objc", types.SimpleNamespace(autorelease_pool=pool))
+    monkeypatch.setitem(sys.modules, "AppKit", types.SimpleNamespace(
+        NSCursor=types.SimpleNamespace(currentSystemCursor=lambda: showing[0])))
+    clock = [50.0]
+    monkeypatch.setattr(vnc_mac.time, "monotonic", lambda: clock[0])
+    screen = vnc_mac.MacScreen(FakeQuartz())
+    key, hot, picture = screen.cursor(None)
+    assert hot == (6, 8) and picture.size == (32, 32) and len(tiffs) == 1 and pools == [1]
+    assert screen.cursor(key) == (key, None, None) and pools == [1], "within CURSOR_EVERY_S: not looked at"
+    clock[0] += vnc_mac.CURSOR_EVERY_S
+    assert screen.cursor(key) == (key, None, None) and len(pools) == 2 and len(tiffs) == 1, "the same object"
+    showing[0] = beam  # another cursor object: its TIFF, the same picture -> the same key
+    clock[0] += vnc_mac.CURSOR_EVERY_S
+    assert screen.cursor(key) == (key, None, None) and len(tiffs) == 2
 
 
 def test_a_retina_session_streams_pixels_and_clicks_in_points(monkeypatch):
@@ -356,6 +523,9 @@ def test_mac_input_keys_modifiers_and_text():
     keys.key(False, 0xFFE5)
     keys.key(True, 0xFFC9)  # F12
     keys.key(True, 0xFE50)  # a dead key nothing maps: ignored
+    keys.key(False, 0xFFE5)
+    keys.key(True, 0xFFE5)  # Caps Lock off again
+    keys.key(False, 0xFFE5)
     assert events.calls == [
         ("key", 0x37, True, m.FLAG_COMMAND, None), ("key", 0x08, True, m.FLAG_COMMAND, None),
         ("key", 0x08, False, m.FLAG_COMMAND, None), ("key", 0x37, False, 0, None),
@@ -364,7 +534,17 @@ def test_mac_input_keys_modifiers_and_text():
         ("key", 0x24, True, 0, None), ("key", 0, True, 0, "é"), ("key", 0, True, 0, "中"),
         ("key", 0x39, True, m.FLAG_CAPS, None), ("key", 0x39, False, m.FLAG_CAPS, None),
         ("key", 0x6F, True, m.FLAG_CAPS, None),
+        ("key", 0x39, False, m.FLAG_CAPS, None), ("key", 0x39, True, 0, None), ("key", 0x39, False, 0, None),
     ]
+    # left and right modifiers apart: Left Shift held, Right Shift pressed and let go -- still shifted
+    events.calls.clear()
+    keys.key(True, 0xFFE1)
+    keys.key(True, 0xFFE2)
+    keys.key(False, 0xFFE2)
+    keys.key(True, ord("a"))
+    keys.key(False, 0xFFE1)
+    keys.key(True, ord("a"))
+    assert [call[3] for call in events.calls] == [m.FLAG_SHIFT] * 4 + [0, 0]
     # every US character has a key
     for char in "abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;',./`!@#$%^&*()_+{}|:\"<>?~":
         assert m.keysym_key(ord(char)) is not None, char
@@ -377,7 +557,11 @@ def test_without_accessibility_the_session_is_view_only_and_macos_is_asked(monke
     monkeypatch.setattr(vnc_mac, "request_once", lambda kind, root=None: asked.append(kind) or True)
     with pytest.raises(PermissionError, match="辅助功能"):
         vnc_mac.MacInput(Retina())
-    assert vnc.make_input(Retina(), "darwin") is None and asked == ["accessibility", "accessibility"]
+    assert vnc.make_input(Retina(), "darwin") is None
+    # asked on a thread of its own (MacInput opens on the session's event loop)
+    for thread in [t for t in threading.enumerate() if t.name == "anx-mac-permission"]:
+        thread.join(2)
+    assert asked == ["accessibility", "accessibility"]
 
 
 # ------------------------------------------------------------------ what the console sees
@@ -396,7 +580,9 @@ def test_the_device_block_and_the_device_list_carry_the_permissions(tmp_path, mo
         "cloud": {"hostname": "mac"}, "root": tmp_path, "resolve_mcp": lambda self, name: name})())()
     assert block["desktop_permissions"] == {"screen": False, "accessibility": True}
     monkeypatch.undo()
-    assert _mac_permissions({"screen": True, "accessibility": "yes"}) == {"screen": True, "accessibility": None}
+    assert _mac_permissions({"screen": True, "accessibility": "yes"}) == {"screen": True, "accessibility": None,
+                                                                          "flat": False}
+    assert _mac_permissions({"screen": True, "accessibility": True, "flat": True})["flat"] is True
     assert _mac_permissions(None) is None
 
     auth = {"Authorization": f"Bearer {SERVER_TOKEN}"}
@@ -408,7 +594,8 @@ def test_the_device_block_and_the_device_list_carry_the_permissions(tmp_path, mo
                           "anx": {"version": "0.8.40", "features": ["remote-hub/1", "desktop/1", "desktop/3"]}})
             assert ws.receive_json()["method"] == "ready"
             listed = client.get("/api/devices", headers=auth).json()["devices"][0]
-            assert listed["desktop_mac_permissions"] == {"screen": False, "accessibility": True}
+            assert listed["desktop_mac_permissions"] == {"screen": False, "accessibility": True,
+                                                         "flat": False}
         finally:
             ws.__exit__(None, None, None)
 
@@ -435,5 +622,8 @@ def test_the_console_reads_and_asks_through_the_local_api(tmp_path, monkeypatch)
         assert answer.status_code == 200 and answer.json()["via"] in ("app", "pane"), action
     assert asked == ["all", "screen", "accessibility", "open screen", "open accessibility"]
     assert client.post("/api/desktop/permissions", headers=headers, json={"action": "grant"}).status_code == 400
+    monkeypatch.setattr(vnc_mac, "request", lambda kind: "none")  # granted already: not an error
+    answer = client.post("/api/desktop/permissions", headers=headers, json={"action": "request"})
+    assert answer.status_code == 200 and answer.json()["via"] == "none"
     monkeypatch.setattr(vnc_mac, "request", lambda kind: "")
     assert client.post("/api/desktop/permissions", headers=headers, json={"action": "request"}).status_code == 409

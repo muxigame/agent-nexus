@@ -96,9 +96,29 @@ export const REFUSALS = {
   no_desktop: { title: "这台设备现在没有可共享的桌面", hint: "Windows 的交互桌面不可用（服务模式或没有人登录）。" },
   no_desktop_user: { title: "这台设备现在没有人登录桌面", hint: "登录界面和锁屏前的画面不能共享：在那台设备上登录桌面后重试。" },
   no_session_helper: { title: "桌面会话里没有运行会话助手", hint: "在那台设备上注销并重新登录一次桌面，然后重试。" },
-  session_helper_timeout: { title: "那台设备的会话助手没有响应", hint: "稍后重试；一直这样就在那台设备上重新登录一次桌面。" },
+  session_helper_timeout: { transient: true, title: "那台设备的会话助手没有响应", hint: "稍后重试；一直这样就在那台设备上重新登录一次桌面。" },
   missing_dependency: { title: "那台设备缺少远程桌面组件", hint: "在那台设备上更新或重新安装 Agent Nexus。" },
 };
+
+/** What the viewer does with a socket that closed ({ code, reason }; ``attempts`` = reconnects so far):
+ *   { kind: "refused", info }  a host's refusal (a REFUSALS code): its guidance and 重试, no reconnecting
+ *                              by itself -- it would only be refused again;
+ *   { kind: "retry", hint }    reconnect with backoff, as for a dropped connection;
+ *   { kind: "failed", title, hint }  the first try failed: say so, with 重试;
+ *   null                       not a 4404 with a reason: the caller's usual clean-close / reconnect.
+ *  4404 is not only the host's: the local core closes with it too when the tunnel or the gateway fails
+ *  (web.py remote_desktop_socket: "code:p2p_failed 无法直连：…", timeout, gateway_unreachable, no_relay,
+ *  or an older core's plain text) -- passing failures, often right after a network drop, so a reason
+ *  that is no REFUSALS code (or a transient one) keeps the reconnect loop going. */
+export function closeOutcome(close, attempts = 0) {
+  if (close?.code !== CLOSE_REFUSED || !close.reason) return null;
+  const { code, text } = parseCloseReason(close.reason);
+  const known = REFUSALS[code];
+  if (known && !(known.transient && attempts > 0)) return { kind: "refused", info: refusalInfo(close.reason) };
+  const hint = known ? known.title : text;
+  if (attempts > 0) return { kind: "retry", hint };
+  return { kind: "failed", title: "无法连接这台设备的桌面", hint: hint || "对方没有说明原因" };
+}
 
 /** The overlay for a refusal: { code, title, hint, steps, notes, grantable }. An unknown code, or an
  *  older host's plain text, shows the host's own words. */

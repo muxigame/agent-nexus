@@ -782,11 +782,17 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 @media (max-width: 768px) {
   .desktop-shell { height: calc(100dvh - var(--winbar-h) - 52px - var(--tabbar-h, 0px) - env(safe-area-inset-bottom, 0px)); }
   .desktop-bar .label, .desktop-id, .desktop-status { display: none; }
-  /* 画质 + 帧率 + five buttons do not fit a phone's width: the right group wraps */
-  .desktop-bar-right { flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }
-  .desktop-select { padding: 0 4px; }
+  /* the device name keeps its room: the route chip goes (the stats chip stays), the options lose their
+     "画质 · " / "帧率 · " (desktop.js narrow), and the buttons tighten so the right group fits one row
+     at 390 px (it still wraps on narrower phones) */
+  .desktop-route { display: none !important; }
+  .desktop-bar { gap: 6px; padding: 5px 8px; }
+  .desktop-bar-left { flex-basis: auto; gap: 6px; }
+  .desktop-titles { flex: 1 1 auto; min-width: 72px; }
   .desktop-name { max-width: 150px; }
-  .desktop-bar-left { flex-basis: auto; }
+  .desktop-bar-right { flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; gap: 5px; }
+  .desktop-select { padding: 0 2px; }
+  .desktop-btn { padding: 0 8px; }
 }
 
 /* a row the topology view pointed at */

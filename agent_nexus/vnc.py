@@ -52,14 +52,17 @@ HOT_SECONDS = 2.0
 #: after an input event, look at the screen again this long after it even when nothing changed yet:
 #: the first is the app's repaint delay, the later ones catch a slow repaint (a menu, a caret blink)
 INPUT_RECHECKS = (0.004, 0.012, 0.025)
-#: After a change, at most this many more frames of the same picture, for encoders that keep a frame
-#: or two (Media Foundation, Quick Sync, AMF: ``H264Encoder.holds``, measured by the probe; without the
-#: attribute an encoder counts as holding) -- they release the last change only when more frames come
-#: in, and without these the picture stayed on an old frame until the screen changed again. Settling
-#: stops once SETTLE_OUTPUTS of them produced output (an encoder holding a frame or two has let the change
-#: out by then); an encoder that holds nothing gets none.
+#: After a change, at most this many more frames of the same picture. Two jobs: an encoder that keeps a
+#: frame or two (``H264Encoder.holds``, measured by the probe; without the attribute an encoder counts as
+#: holding) releases the last change only when more frames come in -- without these the picture stayed on
+#: an old frame until the screen changed again; and every encoder refines a big change over the next
+#: frames (the tight VBV makes the first frame after one blurry: ~15 dB PSNR). Settling stops at the first
+#: small output (under SETTLE_SMALL: the picture is as good as it gets), for a holding encoder only once
+#: SETTLE_OUTPUTS settle frames produced output (by then it has let the change out); a change whose own
+#: frame is already small gets none from an encoder that holds nothing.
 SETTLE_FRAMES = 4
 SETTLE_OUTPUTS = 2
+SETTLE_SMALL = 2048
 #: keep-warm (the viewer offered ANX_KEEPALIVE): a lone fence this often while the screen is still --
 #: ~20 bytes that keep the round-trip/rate samples fresh and Wi-Fi, NAT and the tunnel awake
 KEEPALIVE_INTERVAL = 0.2
@@ -69,6 +72,12 @@ KEEPALIVE_INTERVAL = 0.2
 REPEAT_HZ = 0
 REPEAT_AFTER = 1.0
 REPEAT_MAX_BYTES = 2048
+#: 自动 goes above 60 fps (to a 90 Hz+ monitor's rate) only after the link was clean (:meth:`Session._clean`)
+#: for FAST_AFTER control steps (seconds) in a row, and back after FAST_DROP unclean ones: the encoder is
+#: told the rate (its VBV is sized per frame), and each change of it is a ``set_fps`` (an IDR on NVENC) or
+#: a reopen -- not something to flip every second
+FAST_AFTER = 3
+FAST_DROP = 2
 #: a round-trip sample older than this says nothing about the link now: no raising the bit rate on it
 FRESH_SAMPLE = 1.0
 #: RFB Fence (flow control, :class:`Flow`): pseudo-encoding, and the "request" flag
@@ -745,8 +754,15 @@ class Session:
         self.raised_at = 0.0
         self.reopened_at = 0.0
         self.last_sent = 0.0
+        #: the pacing slot of the last capture (a pipelined one counts as captured at its slot)
         self.last_capture = 0.0
+        #: when the screen was last really looked at (a grab started; both paths): the input re-checks
+        #: (:meth:`_recheck`) count from it, not from the slot
+        self.looked_at = 0.0
         self.changed_at = 0.0
+        #: 自动 above 60 fps (FAST_AFTER / FAST_DROP): the decision, and the clean / unclean steps in a row
+        self.fast = False
+        self.fast_steps = 0
         #: the next picture, captured on the capture thread while the current one is encoded and sent
         #: (the pipeline, :meth:`_schedule`): a future of :meth:`_capture_job`'s result
         self.ahead: asyncio.Future | None = None
@@ -772,6 +788,9 @@ class Session:
         self.screen = await loop.run_in_executor(self.capture, open_screen)
         self.input = make_input(self.screen)
         self.fb = encoded_size(self.screen.width, self.screen.height, self.quality)
+        # the size laid out: a backend that changes its own width/height (DXGI <-> GDI, a mode change) or
+        # a re-opened capture of another size is laid out again by the next _pace()
+        self._known_screen = (self.screen.width, self.screen.height)
         if h264_available()[0]:
             # Opening a hardware encoder takes a few hundred ms: meanwhile the handshake runs.
             # at the start rate (a viewer of this release answers fences); one without them gets a reopen
@@ -952,16 +971,33 @@ class Session:
             return 1 / min(self.fps, hz)
         if not self._want_h264():
             return max(FRAME_INTERVAL, 1 / hz)
+        return 1 / self._auto_fps()
+
+    def _auto_fps(self) -> int:
+        """自动 on H.264: 60/30/15 by the encoder's bit rate; the monitor's rate (90 Hz and more) once the link
+        has stayed clean (``fast``, decided in :meth:`_control` with hysteresis); never above the monitor."""
+        hz = self._refresh_hz()
         bitrate = self.encoder.bitrate if self.encoder is not None else self._bitrate()
         if bitrate < 3_000_000:
-            return 1 / 30 if bitrate >= 1_200_000 else 1 / 15
-        if hz >= 90 and self._clean():
-            return 1 / hz
-        return max(FRAME_INTERVAL, 1 / hz)
+            return min(hz, 30 if bitrate >= 1_200_000 else 15)
+        if hz >= 90 and self.fast:
+            return hz
+        return min(hz, round(1 / FRAME_INTERVAL))
 
     def _encoder_fps(self) -> int:
-        """The frame rate the encoder is told (``context.framerate``, its rate-control buffer)."""
-        return min(self.fps, self._refresh_hz()) if self.fps else min(self._refresh_hz(), round(1 / FRAME_INTERVAL))
+        """The frame rate the encoder is told (``context.framerate``, its rate-control buffer): the one the
+        frames are paced at (:meth:`_interval`)."""
+        return min(self.fps, self._refresh_hz()) if self.fps else self._auto_fps()
+
+    def _follow_fast(self) -> None:
+        """Once per control step: 自动 above 60 fps after FAST_AFTER clean steps, back after FAST_DROP not."""
+        clean = self._clean()
+        if clean == self.fast:
+            self.fast_steps = 0
+            return
+        self.fast_steps += 1
+        if self.fast_steps >= (FAST_AFTER if clean else FAST_DROP):
+            self.fast, self.fast_steps = clean, 0
 
     def _announce_fps(self) -> None:
         hz = self._refresh_hz()
@@ -1058,6 +1094,7 @@ class Session:
             target *= 1.5
             self.raised_at = now
         self.target = max(MIN_BITRATE, min(cap, target))
+        self._follow_fast()
         encoder = self.encoder
         if encoder is None or abs(self._bitrate() - encoder.bitrate) < encoder.bitrate * 0.15:
             return
@@ -1095,6 +1132,7 @@ class Session:
             try:
                 if raw:
                     return await self._grab_raw(wait)
+                self.looked_at = time.monotonic()
                 image = await loop.run_in_executor(self.capture, self.screen.grab)
                 if image.size != self.fb:
                     from PIL import Image
@@ -1134,7 +1172,7 @@ class Session:
         screen = self.screen
         if wait > 0 and hasattr(screen, "wait_change") and screen.wait_change(wait) is False:
             return time.monotonic(), None, None, False, 0.0
-        started = time.monotonic()
+        started = self.looked_at = time.monotonic()
         raw, size, changed = _changed_hint(screen.grab_raw())
         cost = time.monotonic() - started
         if changed is None:
@@ -1161,11 +1199,12 @@ class Session:
         return IDLE_POLL if now - self.changed_at < HOT_SECONDS or now < self.hot_until else IDLE_POLL_STILL
 
     def _recheck(self) -> float | None:
-        """When to look again because of the last input (INPUT_RECHECKS after it, each once), or None."""
+        """When to look again because of the last input (INPUT_RECHECKS after it, each once), or None.
+        Counted from the last real look (``looked_at``), on both paths: the pacing slot is not one."""
         if not self.input_at:
             return None
         return next((self.input_at + after for after in INPUT_RECHECKS
-                     if self.input_at + after > self.last_capture), None)
+                     if self.input_at + after > self.looked_at), None)
 
     async def _idle_wait(self, waitable: bool = True) -> float:
         """Between two looks at a still screen. A backend with ``wait_change`` (DXGI, ScreenCaptureKit)
@@ -1253,13 +1292,18 @@ class Session:
             warm, self.warm = self.warm, None
             with contextlib.suppress(Exception):
                 encoder = await warm
-            if encoder is not None and ((encoder.width, encoder.height) != self.fb
-                                        or getattr(encoder, "fps", None) not in (None, self._encoder_fps())):
-                encoder.close()
+            if encoder is not None and getattr(encoder, "fps", None) not in (None, self._encoder_fps()):
+                # opened during the handshake at 自动's rate: one that knows its own takes the viewer's
+                setter = getattr(encoder, "set_fps", None)
+                if setter is None or (encoder.width, encoder.height) != self.fb or not setter(self._encoder_fps()):
+                    self.encoding.submit(encoder.close)
+                    encoder = None
+            if encoder is not None and (encoder.width, encoder.height) != self.fb:
+                self.encoding.submit(encoder.close)
                 encoder = None
         try:
             if encoder is not None and encoder.bitrate != self._bitrate() and not encoder.set_bitrate(self._bitrate()):
-                encoder.close()  # a fixed-rate encoder opened at another rate
+                self.encoding.submit(encoder.close)  # a fixed-rate encoder opened at another rate
                 encoder = None
             if encoder is None:
                 encoder = await loop.run_in_executor(None, self._new_encoder, *self.fb, self._bitrate())
@@ -1284,9 +1328,9 @@ class Session:
         while True:
             raw, size, changed = await self._grab(raw=True, wait=wait)
             wait = 0.0
-            if raw is not None and size != (self.screen.width, self.screen.height):
+            if raw is not None and size != self._screen_size:
                 self.screen.width, self.screen.height = size
-                return  # the next _pace() lays the new size out
+                return  # the next _pace() lays the new size out (not encoded into the old one)
             if self.relayout:
                 return  # a new quality: the next _pace() applies it, even on a still screen
             if raw is None:  # waited for a change (wait_change) and none came
@@ -1309,8 +1353,8 @@ class Session:
         now = time.monotonic()
         if changed or self.full:
             self.changed_at = now
-            # settle frames only for an encoder that holds frames back (the probe says; unknown: holds)
-            self.settle = SETTLE_FRAMES if getattr(encoder, "holds", True) else 0
+            # settle frames (refinement, and a held change let out): until an output is small
+            self.settle = SETTLE_FRAMES
             self.settle_outputs = 0
             self.repeat_ok = True
         elif repeat:
@@ -1345,8 +1389,9 @@ class Session:
         cursor = await self._cursor_rect(shape)
         if settling and data:
             self.settle_outputs += 1
-            if self.settle_outputs >= SETTLE_OUTPUTS:
-                self.settle = 0  # the held change is out: no more repeats of the same picture
+        if self.settle > 0 and data and len(data) < SETTLE_SMALL and not repeat \
+                and self.settle_outputs >= (SETTLE_OUTPUTS if getattr(encoder, "holds", True) else 0):
+            self.settle = 0  # refined (and a held change is out): no more frames of the same picture
         if repeat and len(data) >= REPEAT_MAX_BYTES:
             self.repeat_ok = False  # not a cheap repeat (the encoder still refines): none until the next change
         if not data:  # the encoder kept this frame: the settle frames bring it out
@@ -1442,11 +1487,6 @@ class DesktopService:
         from . import remote_hub as rh
         ok, why, code = available()
         mac = _backend("vnc_mac") if sys.platform == "darwin" else None
-        if ok and mac is not None and mac.screen_permission() is None \
-                and await asyncio.to_thread(mac.withheld):
-            # macOS gave no permission answer, and the first frames are one flat colour: refused as if
-            # it had said no (a placeholder picture would reach the viewer as a black screen)
-            ok, why, code = False, mac.SCREEN_WHY, mac.SCREEN_CODE
         if not ok and code in GRANTABLE:
             log.warning("remote desktop refused: %s (%s); the owner grants it at this Mac", why, code)
             if mac is not None:  # the first refusal in this app version asks macOS once (vnc_mac.request_once)

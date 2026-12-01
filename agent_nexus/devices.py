@@ -24,10 +24,13 @@ def device_block(catalog: Any) -> dict:
 
 
 def _mac_permissions(value: Any) -> dict | None:
-    """A device block's ``desktop_permissions``, kept to its two booleans (None: not a Mac, or unknown)."""
+    """A device block's ``desktop_permissions``, kept to its two booleans (None: not a Mac, or unknown) and
+    the ``flat`` hint (the last session's first frames were one colour although ``screen`` is true)."""
     if not isinstance(value, dict):
         return None
-    return {key: value[key] if isinstance(value.get(key), bool) else None for key in ("screen", "accessibility")}
+    kept = {key: value[key] if isinstance(value.get(key), bool) else None for key in ("screen", "accessibility")}
+    kept["flat"] = value.get("flat") is True
+    return kept
 
 
 def catalog_hostname(catalog: Any) -> str | None:
@@ -286,7 +289,7 @@ class Devices:
             desktop_auto=bool(peer is not None and "desktop/2" in getattr(peer, "features", ())),
             # desktop/3: the viewer's 帧率 setting (above 60 only here), heartbeats, refusal codes
             desktop_fps=bool(peer is not None and "desktop/3" in getattr(peer, "features", ())),
-            # a Mac's remote-desktop permissions ({"screen": bool, "accessibility": bool}; vnc_mac.permissions):
+            # a Mac's remote-desktop permissions ({"screen", "accessibility": bool, "flat": hint}; vnc_mac):
             # the viewer shows the 屏幕录制 guidance / 只能查看 before it connects; None elsewhere
             desktop_mac_permissions=_mac_permissions(block.get("desktop_permissions")),
             # files/1: send and fetch files (P2P, else relayed by the gateway).

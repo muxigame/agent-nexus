@@ -592,6 +592,38 @@ def test_the_refusal_carries_its_code_and_fits_the_close_reason(monkeypatch):
     assert remote.desktop_close_reason("no", "bad code;é") == "code:badcode no"
 
 
+def test_the_local_cores_own_desktop_failures_close_with_a_code_within_123_bytes(tmp_path, monkeypatch):
+    """web.py remote_desktop_socket: the tunnel / gateway failing closes with 4404 too, so the reason carries
+    the error's code (the viewer reconnects on those, desktop-protocol.js closeOutcome) and is cut by UTF-8
+    bytes -- a Chinese message cut by characters went past 123 bytes and failed the close (1006, no reason)."""
+    from starlette.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from agent_nexus import agent as agent_mod, remote
+    from agent_nexus.supervisor import Supervisor
+    from agent_nexus.web import build_app
+
+    sup = Supervisor(tmp_path)
+    host = f"127.0.0.1:{sup.cfg.port}"
+    client = TestClient(build_app(sup), base_url=f"http://{host}")
+
+    def close():
+        with pytest.raises(WebSocketDisconnect) as info:
+            with client.websocket_connect("/api/remote/devices/pc-x/desktop/ws", headers={"host": host}) as ws:
+                ws.receive_bytes()
+        return info.value.code, info.value.reason
+
+    code, reason = close()  # no gateway: a RoutingError
+    assert code == 4404 and reason.startswith("code:routing ")
+
+    async def failing(self, op, args=None, *, timeout=30.0):
+        raise remote.RemoteError(502, "无法直连：" + "对方的网络不允许打洞" * 20, "p2p_failed")
+
+    monkeypatch.setattr(agent_mod.HubLink, "call", failing)
+    code, reason = close()
+    assert code == 4404 and reason.startswith("code:p2p_failed 无法直连：") and len(reason.encode()) <= 123
+
+
 def test_the_frame_rate_and_keepalive_pseudo_encodings_are_parsed(monkeypatch):
     vnc = _push_session(monkeypatch, FakeScreen)
     seen = {}
@@ -833,18 +865,67 @@ def test_the_idle_poll_and_the_rechecks_after_input(monkeypatch):
     monkeypatch.setattr(vnc.time, "monotonic", lambda: clock[0])
     session = vnc.Session(None, None, "host")
     session.changed_at = clock[0] - 3.0  # still for 3 s
-    session.last_capture = clock[0] - 0.01
+    session.last_capture = session.looked_at = clock[0] - 0.01
     assert vnc.IDLE_POLL_STILL <= 0.033 and session._idle_poll() == vnc.IDLE_POLL_STILL
     assert session._recheck() is None
     session._touched()  # an input event
     assert session.poke.is_set() and session._idle_poll() == vnc.IDLE_POLL
     assert session._recheck() == pytest.approx(clock[0] + vnc.INPUT_RECHECKS[0])
-    session.last_capture = clock[0] + 0.005  # looked once (nothing yet): the next re-check
+    session.last_capture = clock[0] + 0.02  # a pipelined capture's slot is not a look: still the first
+    assert session._recheck() == pytest.approx(clock[0] + vnc.INPUT_RECHECKS[0])
+    session.looked_at = clock[0] + 0.005  # looked once (nothing yet): the next re-check
     assert session._recheck() == pytest.approx(clock[0] + vnc.INPUT_RECHECKS[1])
-    session.last_capture = clock[0] + 0.03
+    session.looked_at = clock[0] + 0.03
     assert session._recheck() is None
     clock[0] += vnc.HOT_SECONDS + 0.1
     assert session._idle_poll() == vnc.IDLE_POLL_STILL
+
+
+def test_the_jpeg_path_polls_a_still_screen_slowly_again_after_input(monkeypatch):
+    """No H.264 (JPEG/Raw): after an input and HOT_SECONDS, a still screen is looked at about once per
+    IDLE_POLL_STILL again -- not in a busy loop (the re-checks count from the last real look)."""
+    import time as _time
+    grabs = []
+
+    class Counted(FakeScreen):
+        def grab(self):
+            grabs.append(_time.monotonic())
+            return super().grab()
+
+    class Input:
+        def __init__(self, screen):
+            pass
+
+        def pointer(self, mask, x, y):
+            pass
+
+        def key(self, down, keysym):
+            pass
+
+    vnc = _push_session(monkeypatch, Counted)
+    monkeypatch.setattr(vnc, "make_input", Input)
+    monkeypatch.setattr(vnc, "HOT_SECONDS", 0.2)
+
+    async def scenario():
+        server, reader, writer = await _session_pair(vnc, [vnc.TIGHT, vnc.CONTINUOUS_UPDATES])
+
+        async def drain():
+            while await reader.read(65536):
+                pass
+
+        draining = asyncio.ensure_future(drain())
+        await asyncio.sleep(0.5)
+        writer.write(struct.pack(">BBHH", 5, 0, 10, 10))  # PointerEvent
+        await asyncio.sleep(0.5)  # past HOT_SECONDS
+        start = _time.monotonic()
+        await asyncio.sleep(1.0)
+        draining.cancel()
+        writer.close()
+        server.close()
+        return sum(1 for t in grabs if t >= start)
+
+    looks = asyncio.run(scenario())
+    assert 10 <= looks <= 1.5 / vnc.IDLE_POLL_STILL, looks
 
 
 def test_a_poke_cuts_the_idle_wait_short(monkeypatch):
@@ -938,6 +1019,29 @@ def test_the_viewers_frame_rate_sets_the_interval_the_ceiling_and_the_encoder(mo
     session.fps = 120
     assert session._interval() == pytest.approx(1 / 60) and session._encoder_fps() == 60
 
+    # 自动 on a 144 Hz monitor: above 60 only after FAST_AFTER clean control steps, back after FAST_DROP
+    # unclean ones -- and the encoder is told the rate the frames are paced at
+    Monitor.refresh_hz = 144
+    session.fps = 0
+    clean = [True]
+    session._clean = lambda: clean[0]
+    for _ in range(vnc.FAST_AFTER - 1):
+        session._follow_fast()
+        assert session._interval() == pytest.approx(1 / 60) and session._encoder_fps() == 60
+    session._follow_fast()
+    assert session._interval() == pytest.approx(1 / 144) and session._encoder_fps() == 144
+    clean[0] = False
+    session._follow_fast()
+    clean[0] = True
+    session._follow_fast()  # one unclean step in between: stays
+    assert session._encoder_fps() == 144
+    clean[0] = False
+    for _ in range(vnc.FAST_DROP):
+        session._follow_fast()
+    assert session._interval() == pytest.approx(1 / 60) and session._encoder_fps() == 60
+    session.flow.enabled, session.target = True, 1_500_000  # a thin link: 30 fps, and the encoder is told 30
+    assert session._interval() == pytest.approx(1 / 30) and session._encoder_fps() == 30
+
     # end to end: the encoder is opened at the scaled ceiling and told the frame rate
     encoders = []
 
@@ -960,6 +1064,65 @@ def test_the_viewers_frame_rate_sets_the_interval_the_ceiling_and_the_encoder(mo
 
     asyncio.run(scenario())
     assert (encoders[-1].fps, encoders[-1].bitrate) == (30, vnc.H264_BITRATE[6] // 2)
+
+
+def test_the_warm_encoder_takes_the_viewers_frame_rate_in_place(monkeypatch):
+    """Opened during the handshake at 自动's 60: one with set_fps takes the viewer's 30 (no second open)."""
+    encoders = []
+
+    class Rated(FakeEncoder):
+        def __init__(self, width, height, bitrate, fps=60):
+            super().__init__(width, height, bitrate)
+            self.fps, self.closed = fps, False
+            encoders.append(self)
+
+        def set_fps(self, fps):
+            self.fps = fps
+            return True
+
+        def close(self):
+            self.closed = True
+
+    vnc = _push_session(monkeypatch, FakeScreen)
+    monkeypatch.setattr(vnc, "H264Encoder", Rated)
+
+    async def scenario():
+        encodings = [vnc.H264, vnc.CONTINUOUS_UPDATES, vnc.QUALITY_BASE + 6, vnc.ANX_FPS_BASE - 30]
+        server, reader, writer = await _session_pair(vnc, encodings)
+        await _messages(reader, writer, 0.6)
+        writer.close()
+        server.close()
+
+    asyncio.run(scenario())
+    assert len(encoders) == 1 and encoders[0].fps == 30  # (closed when the session ends)
+
+
+def test_settle_frames_refine_until_the_output_is_small(monkeypatch):
+    """An encoder that holds nothing (NVENC, x264): after a big change the same picture again until an
+    output is small (the refinement the tight VBV leaves to the next frames), at most SETTLE_FRAMES."""
+    sizes = []
+    plan = [6000, 6000, 3000, 100, 50, 50]  # key frame, the change, two refinements, then small
+
+    class Shrinking(FakeEncoder):
+        holds = False
+
+        def encode(self, raw, size, keyframe=False):
+            n = plan.pop(0) if plan else 50
+            sizes.append(n)
+            return b"\x00\x00\x00\x01\x41" + b"x" * n
+
+    vnc = _push_session(monkeypatch, FakeScreen)
+    monkeypatch.setattr(vnc, "H264Encoder", Shrinking)
+
+    async def scenario():
+        server, reader, writer = await _session_pair(vnc, [vnc.H264, vnc.CONTINUOUS_UPDATES, vnc.QUALITY_BASE + 9])
+        updates, _ = await _messages(reader, writer, 1.0)
+        writer.close()
+        server.close()
+        return updates
+
+    # key frame (6000: refined by the next, also the change, 6000), 3000, 100: small -- stop
+    assert asyncio.run(scenario()) == 4 and sizes == [6000, 6000, 3000, 100]
 
 
 @pytest.mark.parametrize("holds,expected", [(False, 2), (True, 2 + 2)])

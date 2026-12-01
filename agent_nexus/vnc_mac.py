@@ -12,8 +12,10 @@ process and the entry reads "Agent Nexus"):
 
 - 屏幕录制: without it macOS hands out a placeholder picture (one flat colour, or only the wallpaper),
   which a viewer saw as a black screen. :func:`available` refuses with ``mac_screen_permission`` while
-  ``CGPreflightScreenCaptureAccess()`` says no; when that answer is missing, :func:`withheld` looks at the
-  first frames instead (one colour throughout: refused the same way).
+  ``CGPreflightScreenCaptureAccess()`` says no (macOS 10.15+, so every supported system answers). The
+  answer can still be wrong (a stale entry after an ad-hoc signed update): when a session's first frames
+  are one flat colour although macOS said yes, :class:`MacScreen` notes it and :func:`permissions` says
+  ``"flat": true`` -- a hint for the viewer, never a refusal (a sleeping display is one colour too).
 - 辅助功能: posting mouse and key events (``CGEventPost``). Without it :class:`MacInput` does not open and
   the session is view-only; the console learns it from the device's ``desktop_permissions``.
 
@@ -31,6 +33,7 @@ import math
 import subprocess
 import threading
 import time
+import weakref
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -55,9 +58,14 @@ REQUEST_VERBS = {"screen": "request_screen", "accessibility": "request_accessibi
 STATE_FILE = Path(".anx") / "mac-permissions.json"
 #: luminance variance (0..255 scale) under which a picture counts as one flat colour
 FLAT_VARIANCE = 2.0
-#: frames looked at before a session (no preflight answer) and at the start of every session (a warning)
+#: frames looked at at the start of every session (all flat: a warning and the ``"flat"`` hint)
 FLAT_FRAMES = 5
 DEFAULT_REFRESH_HZ = 60
+#: a display that gave no image (asleep, reconfiguring): the mss capture stands in meanwhile, and
+#: CGDisplayCreateImage is tried again this often (seconds)
+RETRY_S = 1.0
+#: how often the pointer's shape is looked at (seconds; the session asks after every frame)
+CURSOR_EVERY_S = 0.1
 
 _libs: dict[str, ctypes.CDLL] = {}
 _lock = threading.Lock()
@@ -65,6 +73,10 @@ _lock = threading.Lock()
 state_root: Path | None = None
 #: kinds asked in this process (when there is no data directory to remember them in)
 _asked_here: set[tuple[str, str]] = set()
+#: the last session's first frames were all one flat colour although macOS said yes (``"flat"``)
+flat_seen = False
+#: the MacScreens open now (an input follows the session's current one: :meth:`MacInput.point`)
+_screens: weakref.WeakSet[MacScreen] = weakref.WeakSet()
 
 
 def _lib(path: str) -> ctypes.CDLL:
@@ -99,9 +111,12 @@ def accessibility_permission() -> bool | None:
 
 
 def permissions() -> dict:
-    """``{"screen": bool|None, "accessibility": bool|None}``: the device's ``desktop_permissions`` and
-    ``GET /api/desktop/permissions``."""
-    return {"screen": screen_permission(), "accessibility": accessibility_permission()}
+    """``{"screen": bool|None, "accessibility": bool|None, "flat": bool}``: the device's
+    ``desktop_permissions`` and ``GET /api/desktop/permissions``. ``flat``: the last session's first
+    frames were one flat colour although ``screen`` is true -- the grant may be stale (remove and re-add
+    Agent Nexus in 屏幕录制), or the display was asleep; a hint, nothing is refused for it."""
+    screen = screen_permission()
+    return {"screen": screen, "accessibility": accessibility_permission(), "flat": bool(flat_seen and screen)}
 
 
 def available() -> tuple[bool, str, str]:
@@ -127,30 +142,6 @@ def flat(raw, size, samples: int = 4096) -> bool:
         values.append((data[at + 2] * 299 + data[at + 1] * 587 + data[at] * 114) / 1000)
     mean = sum(values) / len(values)
     return sum((value - mean) ** 2 for value in values) / len(values) < FLAT_VARIANCE
-
-
-def withheld(grab=None, frames: int = FLAT_FRAMES, gap: float = 0.04) -> bool:
-    """The backstop when :func:`screen_permission` has no answer: True when ``frames`` captures in a row
-    are each one flat colour (what macOS hands an app it does not let record). ``grab`` returns
-    ``(raw, (w, h), ...)``; by default a :class:`MacScreen` opened for this look only."""
-    screen = None
-    if grab is None:
-        screen = MacScreen()
-        grab = screen.grab_raw
-    try:
-        for index in range(frames):
-            picture = grab()
-            if not flat(picture[0], picture[1]):
-                return False
-            if index + 1 < frames:
-                time.sleep(gap)
-        return True
-    except Exception as exc:  # no picture at all: not this check's call
-        log.debug("remote desktop: the one-colour check could not capture (%s)", exc)
-        return False
-    finally:
-        if screen is not None:
-            screen.close()
 
 
 def _state_path(root=None) -> Path | None:
@@ -196,22 +187,27 @@ def request_once(kind: str, root=None, *, version: str | None = None, ask=None) 
 
 def request(kind: str = "all") -> str:
     """Show macOS's own request for ``kind`` ("screen", "accessibility", "all"): through the desktop app
-    ("app": the dialog and the 系统设置 entry are the app's), else from this process ("core"); "" when
-    nothing could ask. macOS shows the screen-recording dialog only once per app; afterwards the request
-    just makes sure Agent Nexus is listed in the pane."""
+    ("app": the dialog and the 系统设置 entry are the app's), else from this process ("core"); "none" when
+    there is no app and nothing asked for is missing (granted already), "" when nothing could ask (not
+    macOS). macOS shows the screen-recording dialog only once per app; afterwards the request just makes
+    sure Agent Nexus is listed in the pane."""
     from . import desktop
     if desktop.desktop_app() is not None and desktop.run_verb(f"--mac-permissions={REQUEST_VERBS[kind]}"):
         return "app"
-    asked = False
-    if kind in ("screen", "all") and screen_permission() is False:
-        ask = _lib(CORE_GRAPHICS).CGRequestScreenCaptureAccess
-        ask.argtypes, ask.restype = [], ctypes.c_bool
-        ask()
-        asked = True
-    if kind in ("accessibility", "all") and accessibility_permission() is False:
-        _accessibility_prompt()
-        asked = True
-    return "core" if asked else ""
+    states = []
+    if kind in ("screen", "all"):
+        states.append(state := screen_permission())
+        if state is False:
+            ask = _lib(CORE_GRAPHICS).CGRequestScreenCaptureAccess
+            ask.argtypes, ask.restype = [], ctypes.c_bool
+            ask()
+    if kind in ("accessibility", "all"):
+        states.append(state := accessibility_permission())
+        if state is False:
+            _accessibility_prompt()
+    if False in states:
+        return "core"
+    return "none" if states and all(states) else ""
 
 
 def _accessibility_prompt() -> None:
@@ -260,6 +256,13 @@ class CGPoint(ctypes.Structure):
 #: byte: B, G, R, A in memory) -- what a display image is, and what the session takes
 BYTE_ORDER_MASK, BYTE_ORDER_32_LITTLE = 0x7000, 0x2000
 ALPHA_FIRST = frozenset({2, 4, 6})  # premultiplied first, first, none-skip-first
+#: CGImagePixelFormatInfo (macOS 10.14+): 0 is packed 8-bit components; RGB555/565/101010/CIF10 are 16 or
+#: 32 bpp too, so a 10-bit wide-gamut panel's image passes the checks above and must be refused here
+PIXEL_FORMAT_MASK = 0xF0000
+
+
+class Unsupported(OSError):
+    """This display's image is in a pixel format the session cannot take: mss stands in for good."""
 
 
 class Quartz:
@@ -275,7 +278,8 @@ class Quartz:
             ("CGDisplayModeGetPixelHeight", [p], size), ("CGDisplayModeGetRefreshRate", [p], ctypes.c_double),
             ("CGDisplayModeRelease", [p], None), ("CGDisplayCreateImage", [u32], p),
             ("CGImageGetWidth", [p], size), ("CGImageGetHeight", [p], size), ("CGImageGetBytesPerRow", [p], size),
-            ("CGImageGetBitsPerPixel", [p], size), ("CGImageGetBitmapInfo", [p], u32),
+            ("CGImageGetBitsPerPixel", [p], size), ("CGImageGetBitsPerComponent", [p], size),
+            ("CGImageGetBitmapInfo", [p], u32),
             ("CGImageGetDataProvider", [p], p), ("CGDataProviderCopyData", [p], p),
         ):
             function = getattr(cg, name)
@@ -307,7 +311,8 @@ class Quartz:
 
     def capture(self, display: int) -> tuple[bytes, tuple[int, int]]:
         """``CGDisplayCreateImage``: the display in pixels (a Retina panel's full resolution), as BGRA rows
-        of exactly ``width * 4`` bytes."""
+        of exactly ``width * 4`` bytes. :class:`Unsupported` for a pixel format the session cannot take;
+        a plain OSError when the display gave no image (asleep, reconfiguring: worth another try)."""
         cg, cf = self.cg, self.cf
         image = cg.CGDisplayCreateImage(display)
         if not image:
@@ -316,26 +321,36 @@ class Quartz:
         try:
             width, height = int(cg.CGImageGetWidth(image)), int(cg.CGImageGetHeight(image))
             info, bits = int(cg.CGImageGetBitmapInfo(image)), int(cg.CGImageGetBitsPerPixel(image))
-            if bits != 32 or info & BYTE_ORDER_MASK != BYTE_ORDER_32_LITTLE or info & 0x1F not in ALPHA_FIRST:
-                raise OSError(f"unsupported display pixel format ({bits} bpp, bitmap info {info:#x})")
+            component = int(cg.CGImageGetBitsPerComponent(image))
+            if bits != 32 or component != 8 or info & PIXEL_FORMAT_MASK \
+                    or info & BYTE_ORDER_MASK != BYTE_ORDER_32_LITTLE or info & 0x1F not in ALPHA_FIRST:
+                raise Unsupported(f"unsupported display pixel format ({bits} bpp, {component} bpc, "
+                                  f"bitmap info {info:#x})")
             stride = int(cg.CGImageGetBytesPerRow(image))
             data = cg.CGDataProviderCopyData(cg.CGImageGetDataProvider(image))
             if not data:
                 raise OSError("the display image has no data")
-            raw = ctypes.string_at(cf.CFDataGetBytePtr(data), cf.CFDataGetLength(data))
+            length = int(cf.CFDataGetLength(data))
+            if length < stride * (height - 1) + width * 4:
+                raise OSError(f"the display image is short ({length} bytes)")
+            # one copy out of the CFData (released below): straight into the frame's rows
+            return unpad((ctypes.c_char * length).from_address(cf.CFDataGetBytePtr(data)), width, height,
+                         stride), (width, height)
         finally:
             if data:
                 cf.CFRelease(data)
             cf.CFRelease(image)
-        return unpad(raw, width, height, stride), (width, height)
 
 
-def unpad(raw: bytes, width: int, height: int, stride: int) -> bytes:
-    """Rows of ``stride`` bytes (CoreGraphics aligns them) -> rows of exactly ``width * 4``."""
+def unpad(raw, width: int, height: int, stride: int) -> bytes:
+    """Rows of ``stride`` bytes (CoreGraphics aligns them; any buffer) -> bytes, rows of exactly
+    ``width * 4``: one copy, none for ``bytes`` that already are."""
     row = width * 4
+    if stride == row and isinstance(raw, bytes) and len(raw) == row * height:
+        return raw
+    view = memoryview(raw).cast("B")
     if stride == row:
-        return raw[:row * height] if len(raw) > row * height else raw
-    view = memoryview(raw)
+        return bytes(view[:row * height])
     return b"".join(view[y * stride:y * stride + row] for y in range(height))
 
 
@@ -345,29 +360,45 @@ class MacScreen:
 
     Points vs pixels: the picture is in pixels (``width``/``height``: what is encoded), while input
     goes in in points, the global display coordinates (``left``/``top``). ``point_scale`` is pixels per
-    point (2.0 on a Retina panel), which :class:`MacInput` divides by. When this capture does not work
-    here (an unsupported pixel format, no such function), the ``mss`` capture stands in at the nominal
-    (point) resolution: ``point_scale`` then follows its size (1.0)."""
+    point (2.0 on a Retina panel), which :class:`MacInput` divides by. The ``mss`` capture stands in at
+    the nominal (point) resolution, ``point_scale`` following its size (1.0): for good when this display's
+    pixel format is not one the session takes (:class:`Unsupported`), and only meanwhile when the display
+    gave no image (asleep, reconfiguring) -- CGDisplayCreateImage is tried again every :data:`RETRY_S`."""
 
     def __init__(self, quartz=None):
         self.quartz = quartz if quartz is not None else Quartz()
         self.display = self.quartz.main_display()
         self.fallback = None
+        self.closed = False
+        #: when CGDisplayCreateImage is tried again (0: never, the fallback is for good)
+        self.retry_at = 0.0
         self._bounds()
         _, _, hz = self.quartz.mode(self.display)
         self.refresh_hz = int(round(hz)) if 1 < hz <= 1000 else DEFAULT_REFRESH_HZ
         try:
             _, size = self.quartz.capture(self.display)
         except Exception as exc:
-            from .vnc import Screen
-            log.warning("remote desktop: CGDisplayCreateImage does not work here (%s); using mss", exc)
-            self.fallback = Screen()
-            _, size, *_ = self.fallback.grab_raw()
+            size = self._stand_in(exc)
         self._size(size)
-        #: frames of this session checked for one flat colour (a warning, not a refusal: a sleeping
-        #: panel is black too)
+        #: frames of this session checked for one flat colour (a warning and the "flat" hint, not a
+        #: refusal: a sleeping panel is black too)
         self.flat_frames = 0
-        self.cursor_known = None
+        self._cursor = (0.0, None, None)  # (looked at, the NSCursor, its key)
+        _screens.add(self)
+
+    def _stand_in(self, exc: Exception):
+        """Capture with mss (see the class): the size it gives."""
+        from .vnc import Screen
+        if isinstance(exc, Unsupported):
+            log.warning("remote desktop: CGDisplayCreateImage does not work here (%s); using mss", exc)
+            self.retry_at = 0.0
+        else:
+            log.warning("remote desktop: the display gave no image (%s); mss meanwhile", exc)
+            self.retry_at = time.monotonic() + RETRY_S
+        if self.fallback is None:
+            self.fallback = Screen()
+        _, size, *_ = self.fallback.grab_raw()
+        return size
 
     def _bounds(self) -> None:
         x, y, width, height = self.quartz.bounds(self.display)
@@ -378,19 +409,40 @@ class MacScreen:
         self.width, self.height = int(size[0]), int(size[1])
         self.point_scale = self.width / self.points[0]
 
-    def grab_raw(self):
+    def _capture(self):
+        if self.fallback is not None and self.retry_at and time.monotonic() >= self.retry_at:
+            try:  # the display may be back: Quartz again, mss closed
+                picture = self.quartz.capture(self.display)
+            except Unsupported as exc:
+                self._stand_in(exc)
+            except Exception:
+                self.retry_at = time.monotonic() + RETRY_S
+            else:
+                log.info("remote desktop: the display gives images again; mss no longer stands in")
+                self.fallback.close()
+                self.fallback, self.retry_at = None, 0.0
+                return picture
         if self.fallback is not None:
             raw, size, *_ = self.fallback.grab_raw()
-        else:
-            raw, size = self.quartz.capture(self.display)
+            return raw, size
+        return self.quartz.capture(self.display)
+
+    def grab_raw(self):
+        global flat_seen
+        raw, size = self._capture()
         if tuple(size) != (self.width, self.height):  # a new resolution: points and scale change with it
             self._bounds()
             self._size(size)
-        if self.flat_frames < FLAT_FRAMES:
-            self.flat_frames = self.flat_frames + 1 if flat(raw, size) else FLAT_FRAMES + 1
-            if self.flat_frames == FLAT_FRAMES:
-                log.warning("remote desktop: the first %d frames are one flat colour (macOS withholding the "
-                            "picture -- 屏幕录制 -- or a sleeping display)", FLAT_FRAMES)
+        if self.flat_frames <= FLAT_FRAMES:
+            # the first frames, then (once they all were one colour) until a real picture comes
+            if not flat(raw, size):
+                self.flat_frames, flat_seen = FLAT_FRAMES + 1, False
+            elif self.flat_frames < FLAT_FRAMES:
+                self.flat_frames += 1
+                if self.flat_frames == FLAT_FRAMES:
+                    flat_seen = True
+                    log.warning("remote desktop: the first %d frames are one flat colour (macOS withholding "
+                                "the picture -- 屏幕录制 -- or a sleeping display)", FLAT_FRAMES)
         return raw, size, None
 
     def grab(self):
@@ -399,38 +451,62 @@ class MacScreen:
         return Image.frombytes("RGB", size, raw, "raw", "BGRX")
 
     def close(self) -> None:
+        self.closed = True
+        _screens.discard(self)
         if self.fallback is not None:
             self.fallback.close()
 
     def cursor(self, known=None):
         """(key, (hot_x, hot_y), RGBA image in capture pixels) of the system pointer, from
-        ``NSCursor.currentSystemCursor`` (AppKit, when pyobjc is there); None without it."""
+        ``NSCursor.currentSystemCursor`` (AppKit, when pyobjc is there); None without it; ``(known, None,
+        None)`` when it did not change. Looked at :data:`CURSOR_EVERY_S` at most (the session asks after
+        every frame, on the capture thread); the picture is made only for a cursor not seen last time."""
+        now = time.monotonic()
+        looked, last, key = self._cursor
+        if known is not None and known == key and now - looked < CURSOR_EVERY_S:
+            return known, None, None
         try:
-            from AppKit import NSCursor  # pyobjc-framework-Cocoa (pystray's dependency on macOS)
+            # pyobjc-framework-Cocoa (pystray's dependency on macOS)
+            import objc
+            from AppKit import NSCursor
         except Exception:
             return None
-        try:
-            current = NSCursor.currentSystemCursor()
-            if current is None:
+        # this thread (Python's) has no autorelease pool of its own: without one every NSCursor/NSImage/
+        # NSData the calls hand back would pile up until the thread ends
+        with objc.autorelease_pool():
+            try:
+                current = NSCursor.currentSystemCursor()
+                if current is None:
+                    return None
+                hot = current.hotSpot()
+                if current is last and key is not None and (hot.x, hot.y) == key[1:]:
+                    self._cursor = (now, last, key)  # the same object (held, so its identity is stable)
+                    return (key, None, None) if known == key else self._picture(current, key)
+                image = current.image()
+                tiff = bytes(image.TIFFRepresentation())
+                key = (hash(tiff), hot.x, hot.y)
+                self._cursor = (now, current, key)
+                if key == known:
+                    return key, None, None
+                return self._picture(current, key, tiff)
+            except Exception:
                 return None
-            image, hot = current.image(), current.hotSpot()
-            tiff = bytes(image.TIFFRepresentation())
-            key = hash((tiff, hot.x, hot.y))
-            if key == known:
-                return key, None, None
-            import io
-            from PIL import Image
-            picture = Image.open(io.BytesIO(tiff))
-            picture.load()
-            picture = picture.convert("RGBA")
-            points = image.size()
-            size = (max(1, round(points.width * self.point_scale)), max(1, round(points.height * self.point_scale)))
-            if picture.size != size:
-                picture = picture.resize(size, Image.LANCZOS)
-            return key, (min(size[0] - 1, round(hot.x * self.point_scale)),
-                         min(size[1] - 1, round(hot.y * self.point_scale))), picture
-        except Exception:
-            return None
+
+    def _picture(self, current, key, tiff=None):
+        import io
+
+        from PIL import Image
+        image, hot = current.image(), current.hotSpot()
+        tiff = tiff if tiff is not None else bytes(image.TIFFRepresentation())
+        picture = Image.open(io.BytesIO(tiff))
+        picture.load()
+        picture = picture.convert("RGBA")
+        points = image.size()
+        size = (max(1, round(points.width * self.point_scale)), max(1, round(points.height * self.point_scale)))
+        if picture.size != size:
+            picture = picture.resize(size, Image.LANCZOS)
+        return key, (min(size[0] - 1, round(hot.x * self.point_scale)),
+                     min(size[1] - 1, round(hot.y * self.point_scale))), picture
 
 
 # --------------------------------------------------------------------------- input
@@ -552,29 +628,55 @@ class Events:
         self._post(event, flags)
 
 
+def _open_screen() -> MacScreen | None:
+    """A MacScreen open now (any: they all capture the main display), or None."""
+    try:
+        return next(iter(list(_screens)), None)
+    except RuntimeError:  # another session's capture thread opened or closed one meanwhile
+        return None
+
+
 class MacInput:
     """Mouse and keys through Quartz events (``CGEventPost``), the macOS counterpart of
     ``vnc.WindowsInput``. Positions come in capture pixels and go out in points: ``left/top +
-    pixel / point_scale`` of the screen it was made for. It does not open without the 辅助功能
-    permission (macOS would drop every event): the session is view-only, and macOS is asked once."""
+    pixel / point_scale`` of the session's screen -- the one it was made for, or, once the session closed
+    that and opened another (a failed capture), the open one (:meth:`point`). It does not open without
+    the 辅助功能 permission (macOS would drop every event): the session is view-only, and macOS is asked
+    once (on a thread of its own: this runs on the session's event loop)."""
 
     def __init__(self, screen, events=None):
         if events is None:
             if accessibility_permission() is False:
-                request_once("accessibility")
+                threading.Thread(target=request_once, args=("accessibility",), daemon=True,
+                                 name="anx-mac-permission").start()
                 raise PermissionError(ACCESSIBILITY_WHY)
             events = Events()
         self.events = events
         self.screen = screen
         self.buttons = 0
-        self.flags = 0
+        #: modifier keysyms held now (left and right apart), and Caps Lock (toggled)
+        self.held: set[int] = set()
+        self.caps = 0
         self.position: tuple[float, float] | None = None
         #: per button: (time of the last press, its click count, where)
         self.presses: dict[int, tuple[float, int, tuple[float, float]]] = {}
 
+    @property
+    def flags(self) -> int:
+        """The modifier flags every event carries: a flag stays while any key giving it is held."""
+        flags = self.caps
+        for keysym in self.held:
+            flags |= MODIFIERS[keysym][1]
+        return flags
+
     def point(self, x: int, y: int) -> tuple[float, float]:
-        scale = getattr(self.screen, "point_scale", 1.0) or 1.0
-        return self.screen.left + x / scale, self.screen.top + y / scale
+        screen = self.screen
+        if getattr(screen, "closed", False):
+            # the session reopened its capture (vnc.Session._recapture replaces its screen, not this
+            # input's): follow the MacScreen open now -- the same main display, maybe a new scale
+            screen = self.screen = _open_screen() or screen
+        scale = getattr(screen, "point_scale", 1.0) or 1.0
+        return screen.left + x / scale, screen.top + y / scale
 
     def _clicks(self, button: int, where: tuple[float, float]) -> int:
         now = time.monotonic()
@@ -613,11 +715,11 @@ class MacInput:
             code, flag = modifier
             if flag == FLAG_CAPS:
                 if down:
-                    self.flags ^= FLAG_CAPS
+                    self.caps ^= FLAG_CAPS
             elif down:
-                self.flags |= flag
+                self.held.add(keysym)
             else:
-                self.flags &= ~flag
+                self.held.discard(keysym)
             self.events.key(code, down, self.flags)
             return
         code = keysym_key(keysym)

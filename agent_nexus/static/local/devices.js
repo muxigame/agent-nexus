@@ -90,6 +90,7 @@ export async function devicesPage(ctx) {
         pictured && scope === "global" ? fetchJSON("/api/topology", { quiet: true }).catch((error) => ({ error })) : null,
       ]);
       data = { ...devices, conns, network };
+      await freshMacPermissions(data.devices);
     } catch (error) {
       if (error.status === 409) {
         mount(holder, el("section", { class: "card" }, el("div", { class: "card-body" }, emptyState({
@@ -195,6 +196,18 @@ export async function devicesPage(ctx) {
           text: "在网关控制台或“连接云端”页生成邀请码，让其他电脑加入。", compact: true }))));
   }
 
+  /** The 本机 card's Mac permissions come from the gateway's presence, which the client refreshes with
+   *  its catalog (about every 30 s): while one is missing, ask this Mac itself (GET /api/desktop/permissions)
+   *  so a grant shows on the next refresh (10 s, or at once after a button) instead of up to a minute on. */
+  async function freshMacPermissions(devices = []) {
+    const me = devices.find((d) => d.self);
+    if (!macPermissionGaps(me).length) return;
+    try {
+      const local = await fetchJSON("/api/desktop/permissions", { quiet: true });
+      if (local?.supported) me.desktop_mac_permissions = { screen: local.screen ?? null, accessibility: local.accessibility ?? null };
+    } catch { /* the gateway's word stands */ }
+  }
+
   /** This Mac lacks 屏幕录制 / 辅助功能 for the remote desktop (vnc_mac.permissions): ask macOS from here
    *  (POST /api/desktop/permissions, through the desktop app so the entry is "Agent Nexus") or open the
    *  pane. Only on the 本机 card: macOS takes the grant only from someone at this Mac. */
@@ -212,8 +225,9 @@ export async function devicesPage(ctx) {
       el("button", { class: "btn btn-sm btn-primary", type: "button", title: macPermissionText(gaps),
         onclick: () => ask("request", () => "已请求授权：在弹出的窗口或 系统设置 → 隐私与安全性 里允许 Agent Nexus，然后重新打开它") },
       icon("shield-check", { size: 14 }), `授予${gaps.map((g) => g.label).join("/")}权限`),
-      el("button", { class: "btn btn-sm btn-ghost", type: "button", title: `打开 系统设置 → 隐私与安全性 → ${gaps[0].label}`,
-        onclick: () => ask(gaps[0].action, () => `已打开「${gaps[0].label}」设置`) }, "打开设置"));
+      // one 打开设置 per missing permission: each is its own pane
+      gaps.map((gap) => el("button", { class: "btn btn-sm btn-ghost", type: "button", title: `打开 系统设置 → 隐私与安全性 → ${gap.label}`,
+        onclick: () => ask(gap.action, () => `已打开「${gap.label}」设置`) }, gaps.length > 1 ? `打开${gap.label}设置` : "打开设置")));
   }
 
   function meshSummary(conns) {

@@ -5,11 +5,10 @@
 // guidance and a 重试 button instead (desktop-protocol.js).
 import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
-import { SteadyH264Decoder } from "/local/desktop-h264.js";
-import { CLOSE_REFUSED, MOUSE_MOVE_DELAY, effectiveFps, fpsChoices, fpsEncodings, macPermissionGaps, macPermissionText,
-  mouseDelay, refusalInfo, statsText } from "/local/desktop-protocol.js";
+import { ENCODING_H264, withH264 } from "/local/desktop-rfb.js";
+import { closeOutcome, effectiveFps, fpsChoices, macPermissionGaps, macPermissionText, statsText } from "/local/desktop-protocol.js";
 
-export const ENCODING_H264 = 50;
+export { ENCODING_H264 };
 /** the quality levels offered (noVNC 0..9; the server maps them to a bit-rate ceiling and a size) */
 export const QUALITIES = [
   [8, "自动", "清晰优先，网速不够时自动降低码率；大屏缩到约 1080p"],
@@ -51,94 +50,6 @@ export function loadNoVNC() {
     novnc.catch(() => { novnc = null; });
   }
   return novnc;
-}
-
-/** noVNC with H.264 offered whenever this client can decode it, our steady decoder, and counters. */
-function withH264(RFB, Parser) {
-  return class extends RFB {
-    constructor(...args) {
-      super(...args);
-      this.anxStats = { updates: 0 };
-      this.anxEvents = {};
-      /** pseudo-encodings added to SetEncodings (the 帧率 and heartbeats: anxSetFps) */
-      this.anxExtra = [];
-      /** pointer moves go out at most this often (noVNC's MOUSE_MOVE_DELAY is a module constant) */
-      this.anxMouseDelay = MOUSE_MOVE_DELAY;
-      /** the socket's close event ({ code, reason }): a refusal is 4404 + "code:<x> ..." */
-      this.anxClose = null;
-      if ("VideoDecoder" in window) {
-        this.anxDecoder = new SteadyH264Decoder({ Parser, VideoDecoder: window.VideoDecoder, EncodedVideoChunk: window.EncodedVideoChunk }, {
-          keyFrame: () => this.anxRequestKeyFrame(),
-          software: () => this.anxEvents.software?.(),
-          giveUp: () => this.anxEvents.giveUp?.(),
-        });
-        this._decoders[ENCODING_H264] = this.anxDecoder;
-      }
-    }
-
-    /** A full update request: the server answers with a key frame. */
-    anxRequestKeyFrame() {
-      try {
-        if (this._rfbConnectionState === "connected") {
-          RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
-        }
-      } catch { /* closing */ }
-    }
-
-    _framebufferUpdate() {
-      const done = super._framebufferUpdate();
-      if (done) this.anxStats.updates++;
-      return done;
-    }
-
-    _sendEncodings() {
-      const original = RFB.messages.clientEncodings;
-      const offer = this.anxH264;
-      const extra = this.anxExtra;
-      RFB.messages.clientEncodings = (sock, encodings) => {
-        if (offer && !encodings.includes(ENCODING_H264)) encodings.splice(1, 0, ENCODING_H264);
-        if (!offer) encodings = encodings.filter((e) => e !== ENCODING_H264);
-        encodings = [...encodings, ...extra.filter((e) => !encodings.includes(e))];
-        return original.call(RFB.messages, sock, encodings);
-      };
-      try { super._sendEncodings(); } finally { RFB.messages.clientEncodings = original; }
-    }
-
-    /** The 帧率 for this device: its pseudo-encodings (sent now when connected -- the host switches
-     *  without a reconnect, as for 画质) and the pointer rate that goes with it. */
-    anxSetFps(fps, device) {
-      const extra = fpsEncodings(fps, device);
-      this.anxMouseDelay = mouseDelay(effectiveFps(fps, device));
-      const same = extra.length === this.anxExtra.length && extra.every((e, i) => e === this.anxExtra[i]);
-      this.anxExtra = extra;
-      if (!same && this._rfbConnectionState === "connected") this._sendEncodings();
-    }
-
-    /** noVNC's _handleMouseMove with anxMouseDelay in place of its fixed 17 ms (60 Hz), so pointer moves
-     *  keep up with 90-144 fps. Mirrors vendor/novnc/core/rfb.js -- check it on a noVNC update. */
-    _handleMouseMove(x, y) {
-      this._mousePos = { x, y };
-      if (this._mouseMoveTimer != null) return;
-      const delay = this.anxMouseDelay;
-      const since = Date.now() - this._mouseLastMoveTime;
-      if (since > delay) {
-        this._sendMouse(x, y, this._mouseButtonMask);
-        this._mouseLastMoveTime = Date.now();
-      } else {
-        this._mouseMoveTimer = setTimeout(() => this._handleDelayedMouseMove(), delay - since);
-      }
-    }
-
-    _socketClose(event) {
-      this.anxClose = { code: event?.code || 0, reason: event?.reason || "" };
-      return super._socketClose(event);
-    }
-
-    disconnect() {
-      this.anxDecoder?.close();
-      super.disconnect();
-    }
-  };
 }
 
 export function desktopSocketURL(deviceId, loc = location) {
@@ -228,7 +139,7 @@ export async function desktopPage(ctx, { params }) {
   };
   drawMark();
   const status = el("span", { class: "desktop-status" }, pill("connecting", "正在直连"));
-  const routeTag = el("span", { class: "desktop-chip", hidden: true });
+  const routeTag = el("span", { class: "desktop-chip desktop-route", hidden: true });
   const statsTag = el("span", { class: "desktop-chip mono", hidden: true, title: "画面帧率与码率（每秒刷新）" });
   /** a Mac without 辅助功能 streams but takes no input (vnc_mac): say so in the bar, from the device list */
   const permTag = el("span", { class: "desktop-chip is-warn", hidden: true });
@@ -239,6 +150,10 @@ export async function desktopPage(ctx, { params }) {
     permTag.title = macPermissionText(gaps);
   }
   drawPermissions();
+  /** A phone's bar has no room for "画质 · " / "帧率 · ": the options read 自动画质 / 原画 / 120 fps there. */
+  const narrow = window.matchMedia?.("(max-width: 768px)");
+  const qualityLabel = (v, label) => (narrow?.matches ? (v === DEFAULT_QUALITY ? "自动画质" : label) : `画质 · ${label}`);
+  const fpsLabel = (v) => (narrow?.matches ? (v ? `${v} fps` : "自动帧率") : `帧率 · ${v || "自动"}`);
   const quality = el("select", { class: "desktop-select", "aria-label": "画质", title: "画质",
     onchange: () => {
       prefs.quality = Number(quality.value);
@@ -246,7 +161,7 @@ export async function desktopPage(ctx, { params }) {
       if (rfb) rfb.qualityLevel = sentQuality();
       quality.title = QUALITIES.find(([v]) => v === prefs.quality)?.[2] || "画质";
     } },
-  QUALITIES.map(([v, label, hint]) => el("option", { value: v, selected: v === prefs.quality, title: hint }, `画质 · ${label}`)));
+  QUALITIES.map(([v, label, hint]) => el("option", { value: v, selected: v === prefs.quality, title: hint }, qualityLabel(v, label))));
   quality.title = QUALITIES.find(([v]) => v === prefs.quality)?.[2] || "画质";
   /** 帧率: kept per device like 画质; 90+ only for a desktop/3 host (an older one stays at 60 and is
    *  sent nothing). A change goes out at once (rfb.anxSetFps -> SetEncodings), no reconnect. */
@@ -262,13 +177,20 @@ export async function desktopPage(ctx, { params }) {
     const key = choices.join(",");
     if (fpsSelect.dataset.choices !== key) {
       fpsSelect.dataset.choices = key;
-      mount(fpsSelect, choices.map((v) => el("option", { value: v }, `帧率 · ${v || "自动"}`)));
+      mount(fpsSelect, choices.map((v) => el("option", { value: v }, fpsLabel(v))));
     }
     fpsSelect.value = String(choices.includes(shown) ? shown : 0);
     fpsSelect.title = !shown ? FPS_HINT[0] : device && !device.desktop_fps ? FPS_HINT.legacy
       : shown > 60 ? `${shown} fps：${FPS_HINT.high}` : `最高 ${shown} fps`;
     rfb?.anxSetFps(prefs.fps, device);
   }
+  function relabel() {
+    for (const option of quality.options) {
+      option.textContent = qualityLabel(Number(option.value), QUALITIES.find(([v]) => v === Number(option.value))?.[1] || "");
+    }
+    for (const option of fpsSelect.options) option.textContent = fpsLabel(Number(option.value));
+  }
+  narrow?.addEventListener?.("change", relabel);
   const fitButton = el("button", { class: "desktop-btn", type: "button", onclick: () => {
     prefs.fit = !prefs.fit;
     savePrefs(deviceId, prefs);
@@ -398,6 +320,13 @@ export async function desktopPage(ctx, { params }) {
 
   function setStatus(state, label) { mount(status, pill(state, label)); }
 
+  /** The first try failed (the tunnel, the gateway, the socket): the reason, with 重试. */
+  function cannotConnect(hint, title = "无法连接这台设备的桌面") {
+    setStatus("error", "无法直连");
+    showOverlay(title, { busy: false, hint,
+      action: el("button", { class: "btn btn-primary", type: "button", onclick: () => { attempts = 0; connect(); } }, icon("refresh-cw", { size: 14 }), "重试") });
+  }
+
   /** A refusal's guidance (desktop-protocol.js refusalInfo), with 重试; no reconnecting by itself. */
   function refused(info) {
     attempts = 0;
@@ -433,9 +362,7 @@ export async function desktopPage(ctx, { params }) {
     } catch (error) {
       if (leaving || turn !== connecting) return;
       if (attempts > 0) { scheduleRetry(error.message); return; }  // reconnecting: keep trying by itself
-      setStatus("error", "无法直连");
-      showOverlay("无法连接这台设备的桌面", { busy: false, hint: error.message,
-        action: el("button", { class: "btn btn-primary", type: "button", onclick: () => { attempts = 0; connect(); } }, icon("refresh-cw", { size: 14 }), "重试") });
+      cannotConnect(error.message);
       return;
     }
     if (leaving || turn !== connecting) return;
@@ -485,12 +412,13 @@ export async function desktopPage(ctx, { params }) {
       clearInterval(statsTimer);
       connected = false;
       statsTag.hidden = true;
-      // The host refused (4404, "code:<x> <text>"): say why and wait for 重试 -- reconnecting by itself
-      // would only be refused again (a macOS permission is granted in person at that Mac).
-      if (session.anxClose?.code === CLOSE_REFUSED && session.anxClose.reason) {
-        refused(refusalInfo(session.anxClose.reason));
-        return;
-      }
+      // 4404 + a reason (desktop-protocol.js closeOutcome): a host's refusal ("code:<x> <text>") says why
+      // and waits for 重试 -- reconnecting by itself would only be refused again (a macOS permission is
+      // granted in person at that Mac); the local core's tunnel / gateway failures reconnect as usual.
+      const outcome = closeOutcome(session.anxClose, attempts);
+      if (outcome?.kind === "refused") { refused(outcome.info); return; }
+      if (outcome?.kind === "retry") { scheduleRetry(outcome.hint); return; }
+      if (outcome?.kind === "failed") { cannotConnect(outcome.hint, outcome.title); return; }
       if (event.detail?.clean) {
         setStatus("offline", "已断开");
         showOverlay("远程桌面已断开", { busy: false,
@@ -507,6 +435,7 @@ export async function desktopPage(ctx, { params }) {
     stop();
     document.removeEventListener("click", closeMenu);
     document.removeEventListener("fullscreenchange", fullscreenChanged);
+    narrow?.removeEventListener?.("change", relabel);
     page.classList.remove("wide", "page-desktop");
   });
 }

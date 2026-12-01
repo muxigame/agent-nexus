@@ -1077,11 +1077,18 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         try:
             lock.require_unlocked()
             port, _route, ticket = await p2p_link(socket.path_params["device_id"], "desktop")
-        except (LockError, remote.RemoteError) as exc:
-            await socket.close(code=4423 if isinstance(exc, LockError) else 4404, reason=exc.message[:120])
+        # The reason is cut by UTF-8 bytes (a close reason is at most 123; Chinese is 3 bytes a character,
+        # and a longer one fails the close -- the viewer would see 1006 and no reason) and carries the
+        # error's code, so the viewer tells these passing local failures from a host's refusal
+        # (desktop-protocol.js closeOutcome).
+        except LockError as exc:
+            await socket.close(code=4423, reason=remote.desktop_close_reason(exc.message))
+            return
+        except remote.RemoteError as exc:
+            await socket.close(code=4404, reason=remote.desktop_close_reason(exc.message, exc.code))
             return
         except RoutingError as exc:
-            await socket.close(code=4404, reason=str(exc)[:120])
+            await socket.close(code=4404, reason=remote.desktop_close_reason(exc, "routing"))
             return
         connector = p2p_state["connector"]
         with connector.hold(socket.path_params["device_id"]) if connector is not None else contextlib.nullcontext():
@@ -1514,7 +1521,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         """This Mac's 屏幕录制 / 辅助功能 permissions for the remote desktop (docs/design.md §22.1): GET the
         state, POST ``{"action": ...}`` to ask macOS (``request`` / ``request_screen`` /
         ``request_accessibility``, through the desktop app) or open the pane (``open_screen`` /
-        ``open_accessibility``). Elsewhere ``{"supported": false}``."""
+        ``open_accessibility``): ``via`` app / core / pane, or none (nothing was missing); 409 when a
+        permission is missing and nothing could ask. Elsewhere ``{"supported": false}``."""
         if sys.platform != "darwin":
             return JSONResponse({"supported": False})
         from . import vnc_mac
@@ -1529,7 +1537,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             else:
                 return JSONResponse({"error": "action must be request, request_screen, request_accessibility, "
                                               "open_screen or open_accessibility"}, status_code=400)
-            if not how:
+            if not how:  # ("none": nothing asked for is missing -- granted already, a 200)
                 return JSONResponse({"error": "nothing could ask macOS here", "supported": True,
                                      **await run_in_threadpool(vnc_mac.permissions)}, status_code=409)
             return JSONResponse({"supported": True, "via": how, **await run_in_threadpool(vnc_mac.permissions)})
