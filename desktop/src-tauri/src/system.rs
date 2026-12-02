@@ -4,7 +4,9 @@
 //!
 //! * `--setup-system` (the installer, elevated, after an all-users install or update): move a
 //!   per-user root here once, unpack the runtime, register and (re)start the service.
-//! * `--remove-system` (the uninstaller): stop and delete the service; the data stays.
+//!   It also puts the P2P tunnel agent at its stable path and allows it through Windows Firewall
+//!   ([`setup_p2p`], firewall.rs).
+//! * `--remove-system` (the uninstaller): stop and delete the service (and that firewall rule); the data stays.
 //! * `--service`: what the service control manager runs (service.rs).
 use std::env;
 use std::fs;
@@ -261,6 +263,26 @@ fn protected_before() -> bool {
     { false }
 }
 
+/// `HKLM\Software\AgentNexus` value: `<root>\tools\p2p` was made afresh by `--setup-system`, inside the
+/// locked-down `tools` (agent_nexus/p2p_firewall.py starts the agent from there as SYSTEM only then).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const P2P_VALUE: &str = "P2PProtected";
+
+fn set_p2p_protected(on: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+        let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+        if on {
+            if let Ok((key, _)) = machine.create_subkey(PROTECTED_KEY) { let _ = key.set_value(P2P_VALUE, &1u32); }
+        } else if let Ok(key) = machine.open_subkey_with_flags(PROTECTED_KEY, winreg::enums::KEY_SET_VALUE) {
+            let _ = key.delete_value(P2P_VALUE);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = on; }
+}
+
 fn set_protected(on: bool) {
     #[cfg(target_os = "windows")]
     {
@@ -400,6 +422,66 @@ fn session_helper_script(root: &Path) -> String {
         "Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) -and ",
         "$_.CommandLine -and $_.CommandLine.IndexOf('agent_nexus.session_helper', [StringComparison]::OrdinalIgnoreCase) -ge 0 }} | ",
         "ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force; \"$($_.ProcessId)\" }}"), base = base)
+}
+
+/// PowerShell that ends the tunnel agents running from `<root>\tools\p2p\` (left by the stopped core),
+/// printing their pids: they would hold the folder [`setup_p2p`] replaces.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn p2p_agents_script(root: &Path) -> String {
+    let base = format!("'{}\\tools\\p2p\\'", root.display().to_string().trim_end_matches(['\\', '/']).replace('\'', "''"));
+    format!(concat!(
+        "$ErrorActionPreference='SilentlyContinue';$d={base};",
+        "Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }} | ",
+        "ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force; \"$($_.ProcessId)\" }}"), base = base)
+}
+
+/// The P2P tunnel agent at a path that survives updates (firewall.rs), allowed through Windows Firewall.
+/// `<root>\tools\p2p` is made afresh each time, inside `tools` (Administrators only, see
+/// [`secure_runtime_dirs`]: only called once that is done), so nothing a standard user could have put or
+/// kept open there is ever started as SYSTEM: the old folder is moved aside whole (its agents ended
+/// first), a new one created and filled from the current runtime. Only then is [`P2P_VALUE`] set; until
+/// it is, the core starts the agent from the runtime as before. The rule is added either way.
+fn setup_p2p(root: &Path) {
+    set_p2p_protected(false);
+    let program = crate::firewall::program(root);
+    match crate::firewall::allow(&program) {
+        Ok(()) => say(&format!("firewall: inbound rule \"{}\" allows {}", crate::firewall::RULE_NAME, program.display())),
+        Err(error) => say(&format!("firewall: {error}")),
+    }
+    match fresh_p2p_dir(root) {
+        Ok(copied) => {
+            set_p2p_protected(true);
+            say(&format!("p2p agent at {} ({})", program.display(), if copied.is_empty() { "not in this runtime".into() } else { copied.join(", ") }));
+        }
+        Err(error) => say(&format!("p2p agent stays in the runtime folder: {error}")),
+    }
+}
+
+fn fresh_p2p_dir(root: &Path) -> Result<Vec<String>, String> {
+    let tools = root.join("tools");
+    let dir = crate::firewall::stable_dir(root);
+    if crate::bootstrap::untrusted_entries(&tools).iter().any(|name| name.eq_ignore_ascii_case("p2p")) {
+        return Err(format!("{} 仍被标为不可信", dir.display()));
+    }
+    if reparse_point(&tools) { return Err(format!("{} 是重解析点", tools.display())); }
+    #[cfg(target_os = "windows")]
+    {
+        let (_, out) = run("powershell", &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &p2p_agents_script(root)]);
+        let pids: Vec<&str> = out.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        if !pids.is_empty() { say(&format!("ended the p2p agents {}", pids.join(", "))); }
+    }
+    sweep_asides(&tools, "p2p");
+    if fs::symlink_metadata(&dir).is_ok() {
+        let aside = new_aside(&tools, "p2p")?;
+        let _ = fs::remove_dir(&aside);  // a name made for it: a rename never replaces
+        if !rename_into(&dir, &aside) { return Err(format!("{} 正被占用：{}", dir.display(), users_of(&dir))); }
+        let _ = fs::remove_dir_all(&aside);
+    }
+    fs::create_dir(&dir).map_err(|e| format!("无法创建 {}：{e}", dir.display()))?;
+    match crate::firewall::source_tools(root) {
+        Some(source) => crate::firewall::copy_into(&source, &dir),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// The stopped service's session helpers would keep the old runtime in use (the takeover below could
@@ -750,6 +832,8 @@ fn configure(root: &Path, exe: &Path) -> Result<(), String> {
     // What extraction created: inherited the grants of `runtime` already; walked again only on the first
     // takeover (see protect_runtime_dir).
     protect_runtime_dir(&root.join("runtime"), fresh);
+    // Only inside a `tools` taken over completely (the mark): see setup_p2p.
+    if protected_before() { setup_p2p(&root); } else { set_p2p_protected(false); }
     fs::write(root.join(MARKER), "1\n").map_err(|e| e.to_string())?;
     register_service(exe)?;
     logon_entry(exe, true);
@@ -764,6 +848,11 @@ pub fn remove() {
     run("sc.exe", &["delete", SERVICE]);
     if let Ok(exe) = env::current_exe() { logon_entry(&exe, false); }
     let _ = fs::remove_file(system_root().join(MARKER));
+    match crate::firewall::remove(&crate::firewall::program(&system_root())) {
+        Ok(()) => say(&format!("firewall: removed the rule \"{}\"", crate::firewall::RULE_NAME)),
+        Err(error) => say(&format!("firewall: {error}")),
+    }
+    set_p2p_protected(false);
     // The data root may be deleted after this and re-created by anyone: the next install trusts nothing in it.
     set_protected(false);
     let root = system_root();
@@ -868,6 +957,35 @@ mod tests {
         assert!(script.contains(r"$d='C:\ProgramData\Agent''Nexus\runtime\'"));
         assert!(script.contains("'agent_nexus.session_helper'") && script.contains("-and $_.CommandLine"));
         assert!(script.contains("Stop-Process -Id $_.ProcessId -Force"));
+    }
+
+    #[test]
+    fn only_tunnel_agents_in_the_stable_folder_are_ended() {
+        let script = p2p_agents_script(Path::new(r"C:\ProgramData\Agent'Nexus\"));
+        assert!(script.contains(r"$d='C:\ProgramData\Agent''Nexus\tools\p2p\'"));
+        assert!(script.contains("ExecutablePath.StartsWith($d"));
+        assert!(script.contains("Stop-Process -Id $_.ProcessId -Force"));
+    }
+
+    #[test]
+    fn the_p2p_folder_is_made_afresh_from_the_current_runtime() {
+        let root = env::temp_dir().join(format!("anx-p2p-fresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = crate::firewall::stable_dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("version.dll"), "planted").unwrap();
+        fs::write(dir.join("muxi-p2p-agent.exe"), "old").unwrap();
+        let tools = root.join("runtime/0.8.42-a/tools");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(tools.join("muxi-p2p-agent.exe"), "new").unwrap();
+        fs::write(tools.join("msquic.dll"), "quic").unwrap();
+        fs::write(root.join("runtime/current"), "0.8.42-a").unwrap();
+        assert_eq!(fresh_p2p_dir(&root).unwrap(), vec!["muxi-p2p-agent.exe".to_string(), "msquic.dll".to_string()]);
+        assert!(!dir.join("version.dll").exists(), "nothing that was there before stays");
+        assert_eq!(fs::read_to_string(dir.join("muxi-p2p-agent.exe")).unwrap(), "new");
+        let names: Vec<String> = fs::read_dir(root.join("tools")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["p2p".to_string()], "the old folder is gone, not left aside");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

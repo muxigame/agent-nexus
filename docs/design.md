@@ -1251,6 +1251,25 @@ for job in due(state=queued, next_at<=now):
 - 策略 `desktop.update.mode`：`notify`（默认）或 `off`。原来的 `auto` 取消；配置里写 `auto` 时按 `notify` 处理并给 warning。私有版构建固定为 `off`。
 - 不做 Authenticode 代码签名（决策 D5）。minisign 签名只用于 updater 校验更新包的完整性，与代码签名无关，照常保留。
 - 测试时可以用 `ANX_UPDATER_ENDPOINT` 覆盖更新地址，只有 debug 构建或带特定标记时才生效。
+- 后来恢复了 `auto`（现在是默认）：由 manager 的 `agent_nexus/auto_update.py` 驱动，启动 2 分钟后、之后每 5 分钟检查一次，发现新版本就安装——Windows 仅为我安装经桌面外壳（`--check-update` / `--apply-update`，上面的 Tauri updater），为所有用户安装和 Ubuntu `.deb` 经 `linux_update.py`（计划任务 / apt），Android 交给系统安装器（总要用户确认，不推迟）。Rust 外壳本身仍只按 `notify` 行事。
+
+#### 忙时推迟（auto 模式）
+
+安装会重启 manager，正在进行的 Agent 对话、远程桌面、远程终端、文件传输都会断开。所以自动安装先看设备忙不忙（`auto_update.busy_reasons`，manager 在 `web.py` 里接上各个来源），忙就等：
+
+| 来源 | 算忙的条件 | 控制台显示 |
+|---|---|---|
+| Agent 对话（`agents.hub.AgentHub` 的 runs） | 有 run 正在一轮里（`busy`：CLI 在跑或在等上一轮的进程退出 `settling`）、有待批准的操作，或最后一次对话活动在 5 分钟内（主人在读回答、打下一句） | Agent 对话进行中 |
+| 远程桌面（`RemoteHub.active["desktop"]`） | 有连接着的远程桌面会话（直连或经中继，包括 Windows 服务模式下经会话助手的） | 远程桌面已连接 |
+| 远程终端（`RemoteHub.active["terminal"]`、`Terminals.sessions`） | 有 P2P 终端连接，或 90 秒内有人读过的终端会话（网关中转的终端、本机控制台的终端页，长轮询 20～25 秒一次） | 远程终端已连接 |
+| 文件传输（`RemoteHub.active["files"]`） | 有连接着的文件会话（直连下载、上传） | 文件传输进行中 |
+| 复制任务（`CopyJobs.running()`，§18） | 有运行中的 `file_copy` 任务 | 文件复制进行中 |
+
+不算忙：这台设备只是替别人中继的流（`relay` 服务，中继角色常年有流量，会一直推迟；断开的一方会换路由重连）；`anx exec` / `exec_command` 的命令（在设备插件进程里跑，manager 重启不影响它们；由本机 Agent 发起的已经算在 Agent 对话里）。某个来源读取出错时按不忙处理。
+
+节奏：每 60 秒采样一次。没有待装的更新时照常每 5 分钟检查；查到新版本后记为待装（不再重复检查，待装期间状态文件里的更新消失——比如主人手动装过——就清掉重新检查），连续 2 分钟采样都不忙才安装。从没忙过的设备在第一次检查时就满足（启动后已空闲 2 分钟），和以前一样立即安装。最多等 24 小时：到时如果不忙立即安装；还忙就先通过设备插件的 `notify`（与网关 toast 同一通道，`HubLink.local_notify`，没加入网关时只写日志）提醒“Agent Nexus 将在 5 分钟后更新到 vX”，5 分钟后不论忙不忙都安装。以前只有复制任务会推迟，最多 6 小时。
+
+显示：`GET /api/app/update` 和 `/api/services` 的 `app_update` 多一个 `deferral`：`{deferred, version, busy: [标签], since, deadline, install_at?}`（时间是 epoch 秒）。设置页的版本行和概览“应用”卡的横幅显示“有新版本 vX，等对话/远程会话结束后自动安装（…）”/“设备空闲，约 N 分钟后自动安装”/“已等待 24 小时，将在 N 分钟内自动安装”（`static/ui/update-state.js`），按钮变成“立即更新”。**手动安装从不推迟**：设置页、概览横幅、托盘的“立即更新 / 更新到 vX”直接执行（`POST /api/app/update/apply` 同时清掉待装状态），“检查更新”只检查。
 
 ### 9.5 runtime 版本化解压（修复锁文件和旧文件残留）
 
@@ -1340,6 +1359,19 @@ for job in due(state=queued, next_at<=now):
   - 窗口用 `decide-policy` 只跟随启动页和控制台，别的链接交给默认浏览器；控制台因核心不在而 `load-failed` 时显示启动页，每 2 秒探一次端口，通了就回到控制台；从启动页进入控制台用 `location.replace`。以前的网页窗口栏用到的东西（隐藏的标题栏部件、拖动 / `begin_move_drag`、推窗口状态、兜底条、窗口动作的消息）都已删除。
   - 在 Xvfb（X11，GTK 内置的 Adwaita 主题）下用真实窗口截过图：浅色 / 深色、主菜单展开、键盘快捷键窗口、关于对话框。**还没在 Ubuntu 的 GNOME 会话（Yaru 主题、Wayland）里看过**。
 - 测试：`window_shell.rs` 与 `app_menu.rs` 的单元测试、`tests/test_window_bar.py`、`tests/test_winbar_ui.cjs`、`tests/test_ubuntu_lifecycle.py`。
+
+### 9.10 P2P 直连和 Windows 防火墙（`firewall.rs`、`agent_nexus/p2p_firewall.py`）
+
+问题：`muxi-p2p-agent.exe`（P2P 隧道代理，`p2p.py` 的 `AgentSidecar` / `Connector` 启动，监听打洞用的 UDP/TCP）第一次监听时 Windows 防火墙会弹出“允许访问”确认窗口，而防火墙规则按**程序路径**记。以前它从版本化运行环境 `runtime\<tag>\tools\` 直接启动，每次更新都是一个新路径，确认窗口每次更新后都会再弹（常被别的窗口挡住，没人点，直连就一直不通，退回网关中转）。
+
+- **固定路径**：核心启动时 `p2p_firewall.launch_path` 把当前运行环境的 `muxi-p2p-agent.exe` 和旁边的 `msquic.dll`（只这两个，`FILES`）复制到 `<数据根>\tools\p2p\`，从那里启动。只在内容变了时复制（大小 + 修改时间相同即视为相同，修改时间不同再比 SHA-256）；先写 `<名>.new` 再改名替换，目标正在运行（运行中的 exe、已加载的 DLL 不能覆盖，但能改名）时先改名为 `<名>.old`，下次再清掉。复制失败就照旧从运行环境启动（只是防火墙会再问）。`ANX_MUXI_P2P` 显式指定的程序、macOS / Linux / Android 都不变。单靠这一点，确认窗口就最多弹一次（之后路径不变，Windows 记得答案）。
+  - 为所有用户安装（核心是服务，以 SYSTEM 运行代理）：这个目录在 `tools` 里，`tools` 已被 `--setup-system` 接管为只有 SYSTEM、Administrators 可写（§9.7），新建的子目录创建时就继承只读授权，普通用户不能往里放 DLL 或替换程序。`--setup-system` 每次（服务已停）先结束从 `tools\p2p\` 运行的代理进程，把整个旧目录挪进新建的 `tools\p2p.untrusted-<pid>` 删掉（挪不动就报占用者、不用这个目录），再新建、从当前运行环境复制，成功后才在 HKLM\Software\AgentNexus 记 `P2PProtected=1`；`tools\p2p` 在 `Untrusted_tools` 列表里、`tools` 是重解析点、接管没完成（没有 `RuntimeProtected`）时都不记。核心（`ANX_SYSTEM_SERVICE=1`）只有看到这个值才用 `tools\p2p`，否则仍从运行环境启动，绝不以 SYSTEM 启动普通用户可能放进去的程序。卸载（`--remove-system`）删掉这个值。
+  - 仅为我安装：`%LOCALAPPDATA%\AgentNexus\tools\p2p\`，核心以用户身份复制和启动；卸载、更新时 `shutdown.rs` 按 `tools` 结束残留进程（`PROGRAM_DIRS`）。
+- **防火墙规则**：入站、允许、任何协议（QUIC/UDP 和 TCP）、所有配置文件，名为 `Agent Nexus P2P`，`program=` 固定路径（`netsh advfirewall firewall add rule name=... dir=in action=allow program=... enable=yes profile=any edge=deferuser`）。添加前先按**名字加程序**删除（`delete rule name=... program=...`），重复执行结果相同，也不会删掉同一台电脑上其他用户仅为我安装的同名规则。
+  - 为所有用户安装：`--setup-system`（已提权）每次都添加，结果写进 `setup-system.log`；`--remove-system` 删除。
+  - 仅为我安装：安装程序不提权，所以由用户在控制台“设置 → P2P 防火墙”点“允许 P2P 通过防火墙”：核心用 `ShellExecuteEx runas` 启动 `agent-nexus.exe --allow-firewall --root "<数据根>"`，Windows 弹出 UAC，等它结束拿退出码；拒绝授权（ERROR_CANCELLED）只提示，不重试。`--root` 明确传入，因为批准 UAC 的管理员可能是另一个账户，他的数据目录不是这个。只有这一次点击会请求授权，启动时不会自动、也不会反复提权。同一页还有“删除规则”（`--remove-firewall`）。卸载程序不提权，不删这条规则（它指向已删除的程序，无害）。
+  - 状态（`GET /api/p2p/firewall`）：PowerShell 读 `HNetCfg.FwPolicy2`（UTF-8 输出，路径里有中文用户名也能比较），看是否有启用的、名为 `Agent Nexus P2P`、程序是这个路径的入站允许规则；同时列出针对这个程序的启用的入站**阻止**规则（在 Windows 自己的确认窗口里点了“取消”会留下，阻止规则优先于任何允许规则），页面提示到“高级安全 Windows Defender 防火墙”里删除。`POST {action: allow|remove}` 需要控制台的 `X-ANX` 头；服务模式下返回 409（服务在 session 0，弹不出 UAC），页面只显示状态和“重新运行安装程序”的说明。
+- 测试：`firewall.rs`（路径、规则参数、按内容复制、来源只取 `runtime\current` 指向的可信运行环境）、`system.rs`（`tools\p2p` 每次新建、旧内容不留，只结束固定目录里的代理）、`tests/test_p2p_firewall.py`（换运行环境路径不变、内容不变不复制、运行中的程序改名替换、复制失败照旧启动、服务模式没有 `P2PProtected` 不用该目录、状态脚本和解析、提权命令行、非 Windows 和服务模式从不请求 UAC）。**还没在真实 Windows 上验证** UAC 流程和 `netsh` 规则的效果。
 
 ## 10. 版本管理
 
@@ -1684,7 +1716,7 @@ AI agent 通过网关 MCP 在任意两台在线设备之间（或同一台设备
 
 选这个方案的原因：复用“文件”页已有的线路选择（`files_link` / `p2p_link` / `files_drop` / `connector.hold` / 票据预取）；有直连时字节根本不经过网关；遍历和源端哈希在源设备本地完成；网关只保存任务指针，权限检查留在原处（见 18.6）；push、pull、本机、网关泵送共用同一个引擎（`file_copy.py`，只是端点实现不同）。
 
-任务编号是 `<runner 的 agent_id>:<随机串>`（网关泵送的是 `gateway:<随机串>`），网关重启后仍能向 runner 查询状态。设备上每 5 秒把快照写到 `.anx/fxjobs/<id>.json`，管理器重启后这些任务列为 `interrupted`（“设备重启中断；重新调用 file_copy 会跳过已完成的文件并续传未完成的文件”）。自动更新会重启管理器：有任务在运行时推迟安装（日志 “copy job running, update postponed”），最多推迟 6 小时。
+任务编号是 `<runner 的 agent_id>:<随机串>`（网关泵送的是 `gateway:<随机串>`），网关重启后仍能向 runner 查询状态。设备上每 5 秒把快照写到 `.anx/fxjobs/<id>.json`，管理器重启后这些任务列为 `interrupted`（“设备重启中断；重新调用 file_copy 会跳过已完成的文件并续传未完成的文件”）。自动更新会重启管理器：有任务在运行时推迟安装（日志 “auto update: <版本> postponed (文件复制进行中)”），与 Agent 对话、远程会话一起按 §9.4“忙时推迟”处理，最多推迟 24 小时。
 
 ### 18.3 协议增补
 

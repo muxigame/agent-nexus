@@ -206,6 +206,8 @@ class RemoteHub:
         #: set on a relay device: keep a standing tunnel to a member that chose us (``warm``)
         self.relay_warm: Callable[[str], Awaitable[None]] | None = None
         self.relaying = 0
+        #: connected sessions per service (terminal / desktop / files): the auto update waits for them
+        self.active: dict[str, int] = {}
         #: streams relayed at once (the gateway may set another limit: relay_role)
         self.relay_max_streams = RELAY_MAX_STREAMS
         self.tickets: dict[str, tuple[float, str, str]] = {}  # ticket -> (expires, service, caller)
@@ -276,12 +278,17 @@ class RemoteHub:
             log.info("remote %s session from %s%s", service, caller or "?", " (end-to-end, relayed)" if secure else "")
             if service == "relay" and self.relay is not None and not secure:
                 await self._relay(request, caller, reader, writer)
-            elif service == "terminal":
-                await self._terminal(request, reader, writer)
-            elif service == "desktop" and self.desktop is not None:
-                await self.desktop.serve(request, reader, writer)
-            elif service == "files" and self.files is not None:
-                await self._files(request, reader, writer)
+                return
+            self.active[service] = self.active.get(service, 0) + 1
+            try:
+                if service == "terminal":
+                    await self._terminal(request, reader, writer)
+                elif service == "desktop" and self.desktop is not None:
+                    await self.desktop.serve(request, reader, writer)
+                elif service == "files" and self.files is not None:
+                    await self._files(request, reader, writer)
+            finally:
+                self.active[service] = max(0, self.active.get(service, 0) - 1)
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, ValueError):
             pass
         except Exception:
