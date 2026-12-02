@@ -1476,6 +1476,18 @@ pub fn run() {
         // the owner's own terminals in <install dir>\bin, appended to PATH (cli_path.rs). Never fails the install.
         std::process::exit(if crate::cli_path::install() == 0 { 0 } else { 2 });
     }
+    if let Some(add) = args.iter().find_map(|value| match value.as_str() {
+        "--allow-firewall" => Some(true), "--remove-firewall" => Some(false), _ => None }) {
+        // 设置 › 允许 P2P 通过防火墙 (per-user install; the core starts this through UAC): the inbound rule for
+        // <root>\tools\p2p\muxi-p2p-agent.exe (firewall.rs). Never forwarded to a running window.
+        let code = match resolve_root() { Ok(root) => crate::firewall::verb(&root, add), Err(error) => { eprintln!("{error}"); 1 } };
+        std::process::exit(code);
+    }
+    if args.iter().any(|value| value == "--has-firewall-rule") {
+        // The per-user uninstaller: exit 0 when some inbound rule names <root>\tools\p2p\muxi-p2p-agent.exe, so
+        // it offers --remove-firewall (UAC) only then. Read only.
+        std::process::exit(match resolve_root() { Ok(root) if crate::firewall::has_rule(&root) => 0, _ => 1 });
+    }
     if args.iter().any(|value| value == "--remove-cli") {
         crate::cli_path::remove();
         std::process::exit(0);

@@ -63,8 +63,13 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 MAX_EVENTS = 2000
-MAX_BYTES = 4 * 1024 * 1024
+#: The live buffer of one run: one tool event may carry up to 4 images of 1.5M base64 chars (about 6 MB), so it
+#: holds several of them; the newest event is never evicted, even when it alone is over this.
+MAX_BYTES = 16 * 1024 * 1024
 MAX_READ_EVENTS = 500
+#: One agent_run_read returns at most this many bytes of events (at least one event), well under the federation
+#: message limit (MAX_MESSAGE_BYTES, 32 MiB) of a remote device's reply.
+MAX_READ_BYTES = 12 * 1024 * 1024
 MAX_WAIT_S = 20.0
 MAX_RUNS = 16
 IDLE_PROCESS_S = 30 * 60
@@ -650,12 +655,18 @@ class Runs:
     # -- events
     def _push(self, run: Run, event: dict) -> dict:
         event = {key: value for key, value in event.items() if value is not None}
+        if event.get("type") == "file_change" and event.get("remote") is True and run.context:
+            handle = run.context.get("handle")
+            if handle and event.get("device") == handle and run.context.get("handle_device"):
+                # the run's own workspace handle (contract B): name its device, as history does (§4)
+                sessions.map_handle_devices([event], [{"handle": handle, "device": run.context["handle_device"],
+                                                       "name": run.context.get("handle_device_name") or ""}])
         run.seq += 1
         event = {"seq": run.seq, "t": round(time.time(), 3), **event}
         size = len(json.dumps(event, ensure_ascii=False, default=str))
         run.events.append((event, size))
         run.size += size
-        while run.events and (len(run.events) > self.max_events or run.size > self.max_bytes):
+        while len(run.events) > 1 and (len(run.events) > self.max_events or run.size > self.max_bytes):
             _, gone = run.events.popleft()
             run.size -= gone
             run.dropped += 1
@@ -1407,7 +1418,15 @@ class Runs:
         run.seen = time.monotonic()
         first = run.events[0][0]["seq"] if run.events else run.seq + 1
         dropped = max(0, first - cursor - 1)
-        events = [event for event, _ in run.events if event["seq"] > cursor][:MAX_READ_EVENTS]
+        events: list[dict] = []
+        total = 0
+        for event, size in run.events:
+            if event["seq"] <= cursor:
+                continue
+            if len(events) >= MAX_READ_EVENTS or (events and total + size > MAX_READ_BYTES):
+                break
+            events.append(event)
+            total += size
         result = {"events": events, "cursor": events[-1]["seq"] if events else max(cursor, first - 1),
                   "state": "closed" if run.closed else run.state, "session_id": run.session_id,
                   "busy": run.busy}

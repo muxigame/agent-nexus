@@ -628,6 +628,8 @@ class AgentHub:
                           effort=getattr(run.opts, "effort", "") or None,
                           chat=self._run_key(run) or None,
                           scratch_on=context.get("context_device_id") if context.get("target_scratch") else None,
+                          handle={"handle": context.get("handle"), "device": context.get("handle_device"),
+                                  "name": context.get("handle_device_name")} if context.get("handle") else None,
                           **({"first_prompt": getattr(run, "last_shown", "") or run.last_prompt} if fresh and run.last_prompt else {}))
             forked = getattr(run.adapter, "forked_from", None)
             if forked and forked != session_id:
@@ -887,6 +889,7 @@ class AgentHub:
         except LookupError:
             return _error("找不到这个会话，它可能已经被删除", "not_found")
         entry = self.meta.get(kind, session_id)
+        sessions.map_handle_devices(events, entry.get("handles"))  # remote file_change: handle -> device (§4)
         result: dict[str, Any] = {"kind": kind, "session_id": session_id, "events": events}
         if entry.get("address"):
             result["address"] = entry["address"]
@@ -1258,6 +1261,11 @@ class AgentHub:
             self._release_soon(handle)
         if run is not None:
             run.context = {"mode": mode, "handle": handle, "preset": preset or "default",
+                           # the handle's device (gateway id and name): remote file_change events name the handle
+                           "handle_device": str((bound or {}).get("agent_id") or (bound or {}).get("device_id") or "")
+                           if handle else "",
+                           "handle_device_name": str((bound or {}).get("device_display")
+                                                     or (bound or {}).get("display_name") or "") if handle else "",
                            "context_device": variables.get("context_device"),
                            "context_workdir": variables.get("context_workdir"),
                            # as the console sent them (a device id, the folder typed / picked): stored with the

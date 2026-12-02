@@ -391,7 +391,7 @@ async def test_ask_user_cards_toasts_answers_and_blocking(tmp_path, monkeypatch)
             ha, _ = await use(client, "claude-unity")
             asked = (await client.call_tool("ask_user", {"workspace_id": ha, "question": "用哪个分支发版？",
                                                          "options": ["main", "release/0.2"],
-                                                         "recommended": "release/0.2"})).data
+                                                         "recommended": "release/0.2", "blocking": False})).data
             assert asked["state"] == "open" and asked["ask_id"].startswith("q_")
             card = (await http.get(f"/api/inbox/asks/{asked['ask_id']}")).json()
             assert card["options"] == ["release/0.2", "main"] and card["allow_other"] is True
@@ -414,30 +414,49 @@ async def test_ask_user_cards_toasts_answers_and_blocking(tmp_path, monkeypatch)
 
             # More options than toast buttons: the toast only opens the inbox.
             many = (await client.call_tool("ask_user", {"workspace_id": ha, "question": "选一个",
-                                                        "options": ["a", "b", "c", "d"]})).data
+                                                        "options": ["a", "b", "c", "d"], "blocking": False})).data
             assert await eventually(lambda: len(toaster.shown) >= 2)
             assert [a["id"] for a in toaster.shown[1]["actions"]] == ["open"]
             assert (await http.post(f"/api/inbox/asks/{many['ask_id']}/answer", json={"text": "都不要"})).json()["answer"]["text"] == "都不要"
 
-            # blocking=true: answered within the timeout -> returned directly, and the answer mail is not unread.
+            # blocking (the default): answered within the timeout -> returned directly, the answer mail is not unread.
             blocking = asyncio.create_task(client.call_tool("ask_user", {"workspace_id": ha, "question": "继续吗？",
-                                                                         "options": ["yes", "no"], "blocking": True,
-                                                                         "timeout_s": 20}))
+                                                                         "options": ["yes", "no"], "timeout_s": 20}))
             open_asks = []
             for _ in range(200):
                 open_asks = (await http.get("/api/inbox/asks")).json()["asks"]
                 if open_asks:
                     break
                 await asyncio.sleep(0.05)
+            assert open_asks[0]["waiting"] is True   # the blocking call is still in its wait (the chat's card)
             await http.post(f"/api/inbox/asks/{open_asks[0]['ask_id']}/answer", json={"choice": "yes"})
             result = (await asyncio.wait_for(blocking, 10)).data
             assert result["state"] == "answered" and result["answer"]["choice"] == "yes"
             inbox = (await client.call_tool("mail_inbox", {"workspace_id": ha})).data
             # Only the non-blocking "选一个" answer is unread; the blocking one was handed over directly.
             assert [m["kind"] for m in inbox["messages"]].count("answer") == 1
-            timed_out = (await client.call_tool("ask_user", {"workspace_id": ha, "question": "在吗？", "blocking": True,
-                                                             "timeout_s": 1})).data
-            assert timed_out["state"] == "open"
+            timed_out = (await client.call_tool("ask_user", {"workspace_id": ha, "question": "在吗？", "timeout_s": 1})).data
+            # No chat window ever showed this session: whether the owner is around is unknown.
+            assert timed_out["state"] == "open" and timed_out["owner_present"] is None
+            assert "No answer in 1 s." in timed_out["message"] and 'ONE mail to "me"' in timed_out["message"]
+            assert "kind=answer" in timed_out["message"] and "probably" not in timed_out["message"]
+            # The agent chat polls this address's conversation: its window is open, the owner is probably busy.
+            address = (await client.call_tool("mail_who", {"workspace_id": ha})).data["me"]
+            assert (await http.get("/api/inbox/conversation", params={"address": address})).status_code == 200
+            watched = (await client.call_tool("ask_user", {"workspace_id": ha, "question": "还在吗？", "timeout_s": 1})).data
+            assert watched["owner_present"] is True and "Do not mail them" in watched["message"]
+            # The window stopped polling (closed, or hidden for long): probably away -> one mail at most.
+            from agent_nexus import mailbox as mailbox_mod
+            monkeypatch.setattr(mailbox_mod, "OWNER_WATCH_S", 0.0)
+            away = await client.call_tool_mcp("ask_user", {"workspace_id": ha, "question": "人呢？", "timeout_s": 1})
+            data = away.structured_content
+            assert data["owner_present"] is False and "probably away" in data["message"]
+            assert 'ONE mail to "me"' in data["message"]
+            # ... and the notice after it names the open questions (three are still waiting).
+            assert last_text(away).startswith(NOTICE) and "3 个提问还在等主人回答" in last_text(away)
+            # the 待回答 badges' counts: every open ask of each asker
+            grouped = (await http.get("/api/inbox/asks?state=open&group=from")).json()["counts"]
+            assert {item["from_address"]: item["open"] for item in grouped}[address] == 3
             anonymous = await client.call_tool_mcp("ask_user", {"question": "who am I?"})
             assert anonymous.is_error and "workspace_id" in anonymous.content[0].text
 

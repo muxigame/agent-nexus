@@ -549,6 +549,26 @@ async def test_event_buffer_caps_and_dropped(tmp_path, work):
         for index in range(4):
             runs._push(run, {"type": "message", "role": "assistant", "text": "x" * 1000, "n": index})
         assert len(run.events) == 2 and run.size <= 3000
+        # an event over the whole budget by itself (a tool event with 4 large images) is kept, alone
+        runs._push(run, {"type": "tool", "id": "big", "status": "ok", "images": [{"mime": "image/png", "data": "A" * 4000}]})
+        assert [e["id"] for e, _ in run.events] == ["big"]
+        runs._push(run, {"type": "message", "role": "assistant", "text": "after"})
+        assert [e.get("id") for e, _ in run.events][-1] is None and len(run.events) == 1
+        # agent_run_read: at most MAX_READ_BYTES per read (always at least one event)
+        run.events.clear()
+        run.size = 0
+        runs.max_bytes = 10**9
+        for index in range(3):
+            runs._push(run, {"type": "message", "role": "assistant", "text": "y" * 1000, "n": index})
+        old = runner.MAX_READ_BYTES
+        runner.MAX_READ_BYTES = 1500
+        try:
+            first = await runs.read({"rid": opened["rid"], "cursor": run.events[0][0]["seq"] - 1})
+            assert len(first["events"]) == 1
+            second = await runs.read({"rid": opened["rid"], "cursor": first["cursor"]})
+            assert len(second["events"]) == 1 and second["events"][0]["n"] == 1
+        finally:
+            runner.MAX_READ_BYTES = old
     finally:
         runs.close_all()
 

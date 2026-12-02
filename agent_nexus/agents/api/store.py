@@ -195,6 +195,8 @@ class SessionStore:
             if not isinstance(event, dict) or not event.get("type"):
                 continue
             event = {k: v for k, v in event.items() if k not in ("seq", "delta")}
+            if isinstance(event.get("images"), list):
+                event["images"] = list(event["images"])  # capped in place below
             if event["type"] == "usage":
                 usage = event
                 continue
@@ -210,6 +212,7 @@ class SessionStore:
         dropped = max(0, len(events) - (max_events - 2))
         if dropped:
             events = events[dropped:]
+        cli_sessions._cap_history_images(events)  # same count / byte budget as the CLI histories
         if usage is not None:
             events.append(usage)
         status: dict[str, Any] = {"type": "status", "state": "idle", "session_id": session_id}

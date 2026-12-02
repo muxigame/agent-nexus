@@ -77,31 +77,374 @@ async def _no_sleep(_seconds):
     return None
 
 
-def test_a_running_copy_job_postpones_the_install(tmp_path, monkeypatch):
-    """Installing restarts the manager: not while a file_copy job runs here (at most six hours)."""
-    import asyncio
-    rounds, sleeps = [], []
-    monkeypatch.setattr(auto_update, "mode", lambda root: "auto")
+class Clock:
+    """A fake monotonic clock that ``asyncio.sleep`` (patched) advances."""
 
-    async def run_once(root):
-        rounds.append(root)
-        return {"result": "current"}
-    monkeypatch.setattr(auto_update, "run_once", run_once)
-    busy = {"value": True}
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _drive(monkeypatch, tmp_path, *, busy, until, found=None, ticks=400, available=None, mode=None):
+    """Run auto_update.loop on a fake clock (monotonic and wall alike); ``busy(t)`` gives the labels,
+    ``until(applies)`` stops it. ``found(t)`` / ``available(t)`` / ``mode(t)`` vary the check, the
+    recorded update and the switch over time (``t``: seconds since the start).
+
+    Returns (applies as clock times, checks as clock times, clock)."""
+    clock = Clock()
+    applies, checks = [], []
+    monkeypatch.setattr(auto_update, "mode", lambda root: mode(clock.now - 1000.0) if mode else "auto")
+    monkeypatch.setattr(auto_update.linux_update, "ANDROID", False)
+    monkeypatch.setattr(desktop, "read_update", lambda root, current=None: {
+        "available": available(clock.now - 1000.0) if available else True, "version": "9.9.9"})
+
+    async def check_once(root):
+        checks.append(clock.now)
+        if callable(found):
+            return dict(found(clock.now - 1000.0))
+        return dict(found or {"result": "available", "version": "9.9.9", "via": "package"})
+
+    async def apply_once(root, via):
+        applies.append(clock.now)
+        return {"result": "installed", "version": auto_update.deferral_status(root).get("version")}
+
+    monkeypatch.setattr(auto_update, "check_once", check_once)
+    monkeypatch.setattr(auto_update, "apply_once", apply_once)
+    count = {"n": 0}
 
     async def sleep(seconds):
-        sleeps.append(seconds)
-        if len(sleeps) == 3:
-            busy["value"] = False
-        if len(sleeps) > 4:
+        clock.now += seconds
+        count["n"] += 1
+        if until(applies) or count["n"] > ticks:
             raise asyncio.CancelledError
     monkeypatch.setattr(auto_update.asyncio, "sleep", sleep)
     try:
-        asyncio.run(auto_update.loop(tmp_path, busy=lambda: busy["value"]))
+        asyncio.run(auto_update.loop(tmp_path, busy=lambda: busy(clock.now - 1000.0), clock=clock,
+                                     wall=clock))
     except asyncio.CancelledError:
         pass
-    # first check + two busy rounds: no install; then idle rounds install
-    assert len(rounds) == 2
+    return applies, checks, clock
+
+
+def test_an_idle_device_installs_at_the_first_check(tmp_path, monkeypatch):
+    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [], until=lambda a: a)
+    assert checks == [1000.0 + auto_update.FIRST_CHECK_S] and applies == checks
+
+
+def test_a_busy_device_postpones_the_install_until_idle_for_two_minutes(tmp_path, monkeypatch):
+    """Busy (an agent turn, a remote session...) for 10 minutes: the update waits, then 2 idle minutes."""
+    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_AGENT] if t < 600 else [],
+                                until=lambda a: a)
+    # still checking while it waits (a newer release would replace the one found first)
+    assert checks == [1000.0 + auto_update.FIRST_CHECK_S + i * auto_update.INTERVAL_S for i in range(len(checks))]
+    assert len(checks) >= 2
+    # idle from the sample at 600 s, installs two idle minutes later
+    assert applies == [1000.0 + 600 + auto_update.IDLE_S]
+
+
+def test_a_short_idle_gap_does_not_install(tmp_path, monkeypatch):
+    """Idle for one sample between two busy stretches (reading the answer, typing the next message)."""
+    def busy(t):
+        return [] if 300 <= t < 360 else ([auto_update.BUSY_TERMINAL] if t < 900 else [])
+    applies, _, _ = _drive(monkeypatch, tmp_path, busy=busy, until=lambda a: a)
+    assert applies == [1000.0 + 900 + auto_update.IDLE_S]
+
+
+def test_a_busy_device_is_never_interrupted(tmp_path, monkeypatch):
+    """Busy for good: the update keeps waiting past 24 h, silently -- no notice, no forced install."""
+    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_DESKTOP], until=lambda a: a,
+                                ticks=3000)
+    assert checks and not applies
+    assert not hasattr(auto_update, "warning_notice") and not hasattr(auto_update, "WARN_S")
+
+
+def test_after_the_cap_an_idle_sample_installs_at_once(tmp_path, monkeypatch):
+    cap = auto_update.FIRST_CHECK_S + auto_update.MAX_DEFER_S
+    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_COPY] if t < cap + 30 else [],
+                                until=lambda a: a, ticks=3000)
+    assert applies and applies[0] - checks[0] >= auto_update.MAX_DEFER_S
+    assert applies[0] < 1000.0 + cap + 30 + auto_update.IDLE_S  # no two idle minutes needed any more
+
+
+def test_the_deferral_is_shown_and_cleared(tmp_path, monkeypatch):
+    seen = {}
+
+    def until(applies):
+        status = auto_update.deferral_status(tmp_path)
+        if status.get("deferred"):
+            seen.setdefault("first", status)
+        return bool(applies)
+    _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_AGENT, auto_update.BUSY_TERMINAL] if t < 400 else [],
+           until=until)
+    first = seen["first"]
+    assert first["deferred"] and first["version"] == "9.9.9"
+    assert first["busy"] == ["Agent 对话进行中", "远程终端已连接"]
+    assert first["deadline"] - first["since"] == auto_update.MAX_DEFER_S
+    assert auto_update.deferral_status(tmp_path)["deferred"] is False  # installed
+
+
+def test_installing_by_hand_clears_the_wait(tmp_path, monkeypatch):
+    """立即更新 bypasses the deferral (forget), but keeps the start of the wait for a failed install."""
+    wall = {"t": 5000.0}
+    state = auto_update.Deferral(clock=lambda: 50.0, wall=lambda: wall["t"], root=tmp_path)
+    auto_update._deferrals[tmp_path] = state
+    state.sample([auto_update.BUSY_AGENT])
+    state.hold("9.9.9", "app")
+    assert auto_update.deferral_status(tmp_path)["deferred"]
+    auto_update.forget(tmp_path)
+    assert auto_update.deferral_status(tmp_path) == {"deferred": False, "busy": ["Agent 对话进行中"], "installing": False}
+    assert state.next_check >= 50.0 + auto_update.INTERVAL_S  # the round stands aside for a check interval
+    wall["t"] += 3600  # the manual install failed (pkexec dismissed): the next check holds it again
+    state.hold("9.9.9", "app")
+    assert state.pending_wall == 5000.0 and state.waited() == 3600
+
+
+def test_the_wait_survives_a_restart(tmp_path, monkeypatch):
+    """The 24 hours are wall-clock time kept on disk: a restart (or a night asleep) does not reset them."""
+    from agent_nexus import __version__
+    first = auto_update.Deferral(clock=lambda: 10.0, wall=lambda: 1_000_000.0, root=tmp_path)
+    first.hold("9.9.9", "package")
+    saved = json.loads((tmp_path / auto_update.DEFERRAL_FILE).read_text(encoding="utf-8"))
+    assert saved == {"from": __version__, "version": "9.9.9", "since": 1_000_000.0}
+    later = auto_update.Deferral(clock=lambda: 3.0, wall=lambda: 1_000_000.0 + 20 * 3600, root=tmp_path)
+    later.hold("9.9.9", "package")
+    assert later.pending_wall == 1_000_000.0 and later.waited() == 20 * 3600
+    # a record written by another version is from before an install: a new wait
+    saved["from"] = "0.0.1"
+    (tmp_path / auto_update.DEFERRAL_FILE).write_text(json.dumps(saved), encoding="utf-8")
+    fresh = auto_update.Deferral(clock=lambda: 3.0, wall=lambda: 2_000_000.0, root=tmp_path)
+    fresh.hold("9.9.9", "package")
+    assert fresh.pending_wall == 2_000_000.0
+    fresh.clear()
+    assert not (tmp_path / auto_update.DEFERRAL_FILE).exists()
+
+
+def test_a_restarted_manager_installs_at_the_first_idle_sample_after_the_cap(tmp_path, monkeypatch):
+    """The wait began a day ago in an earlier run: busy, it still waits; the first idle sample installs."""
+    from agent_nexus import __version__
+    (tmp_path / ".anx").mkdir()
+    (tmp_path / auto_update.DEFERRAL_FILE).write_text(json.dumps(
+        {"from": __version__, "version": "9.9.9", "since": 1000.0 - auto_update.MAX_DEFER_S}), encoding="utf-8")
+    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_AGENT] if t < 600 else [],
+                                until=lambda a: a)
+    assert applies and 1000.0 + 600 <= applies[0] < 1000.0 + 600 + auto_update.TICK_S + 1
+
+
+def test_a_newer_release_found_while_waiting_replaces_the_first(tmp_path, monkeypatch):
+    """A hotfix out during the wait: that one is installed, and the wait is not restarted."""
+    def found(t):
+        return {"result": "available", "version": "9.9.9" if t < 1000 else "9.9.10", "via": "package"}
+    seen = []
+
+    def until(applies):
+        status = auto_update.deferral_status(tmp_path)
+        if status.get("deferred"):
+            seen.append((status["version"], status["since"]))
+        return bool(applies)
+    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_DESKTOP] if t < 2000 else [],
+                                until=until, found=found)
+    assert seen[0] == ("9.9.9", checks[0]) and seen[-1] == ("9.9.10", checks[0])
+    saved = json.loads((tmp_path / auto_update.DEFERRAL_FILE).read_text(encoding="utf-8"))
+    assert saved["version"] == "9.9.10" and saved["since"] == checks[0]
+
+
+def test_an_update_installed_meanwhile_ends_the_wait(tmp_path, monkeypatch):
+    """The record stops showing the update (installed by hand): the wait ends and a new check follows."""
+    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_AGENT],
+                                available=lambda t: not 300 <= t < 330, until=lambda a: a, ticks=6)
+    assert checks[0] == 1000.0 + auto_update.FIRST_CHECK_S
+    # the sample at 300 s saw no update: checked at once, not at the next interval (420 s)
+    assert checks[1] == 1000.0 + 300
+    assert not applies
+
+
+def test_switching_away_from_auto_drops_the_wait(tmp_path, monkeypatch):
+    seen = []
+
+    def until(applies):
+        seen.append(auto_update.deferral_status(tmp_path)["deferred"])
+        return len(seen) > 10
+    _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_AGENT], until=until,
+           mode=lambda t: "auto" if t < 400 else "notify")
+    assert True in seen and seen[-1] is False
+    assert not (tmp_path / auto_update.DEFERRAL_FILE).exists()
+
+
+def test_the_manual_apply_route_never_waits(tmp_path, monkeypatch):
+    """POST /api/app/update/apply runs the installer at once even with an automatic install waiting."""
+    from starlette.testclient import TestClient
+
+    from agent_nexus.supervisor import Supervisor
+    from agent_nexus.web import build_app
+    (tmp_path / "agent-nexus.json").write_text(json.dumps({"desktop": {"update": {"mode": "auto"}}}), encoding="utf-8")
+    sup = Supervisor(tmp_path)
+    monkeypatch.setattr(desktop, "desktop_app", lambda: tmp_path / "agent-nexus.exe")
+    monkeypatch.setattr(desktop, "read_update", lambda root, current=None: {"available": True, "version": "9.9.9"})
+    verbs = []
+    monkeypatch.setattr(desktop, "run_verb", lambda *args: verbs.append((*args, waiting.manual)) or True)
+    waiting = auto_update.Deferral()
+    auto_update._deferrals[sup.cfg.root] = waiting
+    waiting.sample([auto_update.BUSY_AGENT])
+    waiting.hold("9.9.9", "app")
+    client = TestClient(build_app(sup), base_url="http://127.0.0.1:8399")
+    headers = {"X-ANX": "1"}
+    status = client.get("/api/app/update", headers=headers).json()
+    assert status["deferral"]["deferred"] is True and status["deferral"]["busy"] == ["Agent 对话进行中"]
+    assert client.get("/api/services", headers=headers).json()["manager"]["app_update"]["deferral"]["deferred"] is True
+    response = client.post("/api/app/update/apply", headers=headers)
+    # run at once, with the automatic round standing aside meanwhile (manual == 1)
+    assert response.status_code == 200 and verbs == [("--apply-update", 1)]
+    assert auto_update.deferral_status(sup.cfg.root)["deferred"] is False and waiting.manual == 0
+    waiting.applying = True  # the automatic round is running the installer: no second one
+    response = client.post("/api/app/update/apply", headers=headers)
+    assert response.status_code == 409 and "自动更新正在安装" in response.json()["error"]
+    assert len(verbs) == 1
+
+
+def test_decide():
+    d = auto_update.decide
+    idle, cap = auto_update.IDLE_S, auto_update.MAX_DEFER_S
+    assert d(100.0, busy=True, waited=100.0, idle_since=None) == "wait"
+    assert d(100.0, busy=False, waited=100.0, idle_since=100.0 - idle + 1) == "wait"
+    assert d(100.0, busy=False, waited=100.0, idle_since=100.0 - idle) == "apply"
+    # past the cap: a busy device still waits (silent, never interrupted); idle installs at once
+    assert d(cap, busy=True, waited=cap, idle_since=None) == "wait"
+    assert d(cap * 3, busy=True, waited=cap * 3, idle_since=None) == "wait"
+    assert d(cap + 60, busy=False, waited=cap + 60, idle_since=cap + 60) == "apply"
+    # the cap counts wall time: a short monotonic span after a restart is still past it
+    assert d(5.0, busy=False, waited=cap + 1, idle_since=5.0) == "apply"
+
+
+class _Adapter:
+    def __init__(self, pending=()):
+        self._pending = list(pending)
+
+    def pending_approvals(self):
+        return self._pending
+
+
+class _Run:
+    def __init__(self, *, busy=False, active=0.0, approvals=None, pending=()):
+        self.busy, self.active, self.approvals, self.adapter = busy, active, approvals or {}, _Adapter(pending)
+
+
+class _Hub:
+    def __init__(self, *runs):
+        self.runs = type("Runs", (), {"runs": {str(i): run for i, run in enumerate(runs)}})()
+
+
+class _Term:
+    def __init__(self, *, touched, exited=False, readers=()):
+        self.touched, self.exited, self.readers = touched, exited, list(readers)
+
+
+class _Copies:
+    def __init__(self, running):
+        self._running = running
+
+    def running(self):
+        return self._running
+
+
+def test_busy_reasons_reads_every_source():
+    now = 10_000.0
+    reasons = auto_update.busy_reasons
+    assert reasons(now=now) == []
+    idle_run = _Run(active=now - auto_update.AGENT_RECENT_S - 1)
+    assert reasons(agents=_Hub(idle_run), now=now) == []
+    assert reasons(agents=_Hub(idle_run, _Run(busy=True, active=0.0)), now=now) == ["Agent 对话进行中"]
+    assert reasons(agents=_Hub(_Run(active=now - 30)), now=now) == ["Agent 对话进行中"]  # just answered
+    assert reasons(agents=_Hub(_Run(pending=["a1"])), now=now) == ["Agent 对话进行中"]  # waiting for an approval
+    remote = type("Remote", (), {"active": {"desktop": 1, "terminal": 0, "files": 2}})()
+    assert reasons(remote=remote, now=now) == ["远程桌面已连接", "文件传输进行中"]
+    terms = type("Terms", (), {"sessions": {"a": _Term(touched=now - 600), "b": _Term(touched=now - 5, exited=True)}})()
+    assert reasons(terminals=terms, now=now) == []
+    terms.sessions["c"] = _Term(touched=now - 30)
+    assert reasons(terminals=terms, now=now) == ["远程终端已连接"]
+    assert reasons(copies=_Copies(True), now=now) == ["文件复制进行中"]
+    assert reasons(copies=_Copies(False), now=now) == []
+    share = type("Share", (), {"read_at": now - 10, "uploads": {}})()
+    assert reasons(share=share, now=now) == ["文件传输进行中"]  # a relayed download being served
+    share.read_at = now - auto_update.TRANSFER_RECENT_S - 1
+    assert reasons(share=share, now=now) == []
+    share.uploads = {"u": type("Up", (), {"touched": now - 5})()}
+    assert reasons(share=share, now=now) == ["文件传输进行中"]
+    assert reasons(transfers=lambda: 1, now=now) == ["文件传输进行中"]  # this console downloading
+    assert reasons(transfers=lambda: 0, now=now) == []
+
+
+def test_a_broken_source_counts_as_idle():
+    class Broken:
+        @property
+        def runs(self):
+            raise RuntimeError("boom")
+
+        def running(self):
+            raise RuntimeError("boom")
+    assert auto_update.busy_reasons(agents=Broken(), copies=Broken(), remote=object(), terminals=object()) == []
+
+
+def test_remote_hub_counts_connected_sessions():
+    from agent_nexus import remote_hub
+
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class Desktop:
+            async def serve(self, request, reader, writer):
+                entered.set()
+                await release.wait()
+
+        hub = remote_hub.RemoteHub(terminals=None, desktop=Desktop())
+        await hub.start()
+        ticket = (await hub.issue({"service": "desktop", "from": "phone"}))["ticket"]
+        reader, writer = await asyncio.open_connection("127.0.0.1", hub.port)
+        writer.write(remote_hub.hello("desktop", ticket))
+        await writer.drain()
+        await asyncio.wait_for(entered.wait(), 5)
+        during = dict(hub.active)
+        release.set()
+        for _ in range(50):
+            await asyncio.sleep(0.02)
+            if not hub.active.get("desktop"):
+                break
+        writer.close()
+        await hub.close()
+        return during, dict(hub.active)
+
+    during, after = asyncio.run(scenario())
+    assert during == {"desktop": 1} and after == {"desktop": 0}
+    assert auto_update.busy_reasons(remote=type("R", (), {"active": during})()) == ["远程桌面已连接"]
+
+
+def test_android_installs_without_waiting(tmp_path, monkeypatch):
+    """The Android installer asks the user anyway: an automatic round offers it at once."""
+    monkeypatch.setattr(auto_update.linux_update, "ANDROID", True)
+    clock = Clock()
+    applied = []
+    monkeypatch.setattr(auto_update, "mode", lambda root: "auto")
+
+    async def check_once(root):
+        return {"result": "available", "version": "9.9.9", "via": "package"}
+
+    async def apply_once(root, via):
+        applied.append(clock.now)
+        return {"result": "prompted", "version": "9.9.9"}
+    monkeypatch.setattr(auto_update, "check_once", check_once)
+    monkeypatch.setattr(auto_update, "apply_once", apply_once)
+
+    async def sleep(seconds):
+        clock.now += seconds
+        if applied:
+            raise asyncio.CancelledError
+    monkeypatch.setattr(auto_update.asyncio, "sleep", sleep)
+    try:
+        asyncio.run(auto_update.loop(tmp_path, busy=lambda: [auto_update.BUSY_AGENT], clock=clock))
+    except asyncio.CancelledError:
+        pass
+    assert applied == [1000.0 + auto_update.FIRST_CHECK_S]
 
 
 def test_the_windows_installer_task_runs_once_and_starts_the_service(tmp_path, monkeypatch):

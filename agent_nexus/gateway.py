@@ -145,14 +145,18 @@ EXEC_WAIT_DESCRIPTION = ("Wait for a command exec_command left running: returns 
                          "once it exits. timeout_ms default 30000, max 50000; still running after it: call "
                          "exec_wait again with the same session_id.")
 
+#: A device's ``ask_get`` poll keeps its ask "waiting" (the chat's ask card) this long.
+ASK_POLL_WAIT_S = 15.0
+
 INSTRUCTIONS = (
     "Agent Nexus runs tools on the owner's devices. device_list lists them (shells: default first); "
     "use_device(device_id, session_name, kind) returns a workspace_id: pass it on every call for that "
-    "device, mail_* and ask_user included. Without it a call goes to this device (local MCP) or the "
-    "default device. exec_command runs a shell command; still running: exec_wait, or for long jobs wait "
-    "on its wait URL with your own shell (curl -sN URL; curl.exe on Windows), in the background if you can. "
+    "device, mail_* and ask_user included; without it: this device (local MCP) or the default one. "
+    "exec_command runs a shell command; still running: exec_wait, or for long jobs wait "
+    "on its wait URL with your own shell (curl -sN URL; curl.exe on Windows), ideally in the background. "
     "Desktop control, watchers, plugins, connectors: toolsearch(query), then tooluse(tool, arguments). "
-    "mail_* exchange mail with other sessions; ask_user asks the owner. Nothing is retried automatically."
+    "mail_*: other sessions. Owner: progress in replies, not by mail; decisions: ask_user (it waits). "
+    "Nothing is retried automatically."
 )
 
 
@@ -640,6 +644,7 @@ class Gateway:
         budget = self.wait_budget(timeout_s)
         future = asyncio.get_running_loop().create_future()
         self._ask_waiters.setdefault(ask_id, []).append(future)
+        self.mailbox.ask_wait(ask_id, budget)   # the chat's card says "Agent 正在等你回答" meanwhile
         try:
             current = self.mailbox.ask_get(ask_id)
             if current["state"] == "answered":
@@ -659,6 +664,7 @@ class Gateway:
                 waiters.remove(future)
             if not waiters:
                 self._ask_waiters.pop(ask_id, None)
+                self.mailbox.ask_wait_done(ask_id)
 
     def mail_sent(self, result: dict) -> None:
         """After any send: wake waiters; mail for the owner also toasts on the devices."""
@@ -667,9 +673,16 @@ class Gateway:
             message = self.mailbox.read(ME, message_id=result["message_id"], mark_read=False)["messages"]
             if message and message[0]["kind"] != "question":  # questions toast through ask_created
                 item = message[0]
+                title = f"{item['from']}: {item['subject'] or '新邮件'}"
+                body = item["body"]
+                if item["kind"] == "file":  # send_file (design §8.5): a file card, not ordinary mail
+                    attached = next((entry for entry in item.get("attachments") or []
+                                     if isinstance(entry, dict) and entry.get("type") == "file"), {})
+                    title = f"{item['from']} 发来文件 {attached.get('name') or ''}".rstrip()
+                    body = body or str(attached.get("path") or "")
                 self.toast_all({"tag": f"anx-thread-{result['thread_id']}", "thread_id": result["thread_id"],
-                                "title": f"{item['from']}: {item['subject'] or '新邮件'}"[:256],
-                                "body": item["body"][:500], "link": f"#/inbox/{result['thread_id']}",
+                                "title": title[:256],
+                                "body": body[:500], "link": f"#/inbox/{result['thread_id']}",
                                 "level": "urgent" if item["priority"] == "urgent" else "info", "actions": []})
 
     def ask_created(self, ask_id: str) -> None:
@@ -1305,6 +1318,14 @@ class Gateway:
         self.mail_sent(result)
         return result
 
+    async def agent_send_file(self, args: Any, *, caller: str | None = None) -> dict:
+        """``send_file`` of an API model run: a file on the run's device, as a file card from the run's address
+        (``{workspace_id, path, caption?, to?}``; design §8.5)."""
+        from .mail_tools import send_file_as
+        handle, address = self._console_run_address(args, caller, "agent_send_file")
+        return await send_file_as(self, address, args.get("path"), handle, caption=args.get("caption") or "",
+                                  to=args.get("to") or "me")
+
     def api_config_get(self) -> dict:
         """The synced API provider config (docs/agent-chat.md §16.4): ``{providers, updated_at}``."""
         value, updated = self.store.setting(API_CONFIG_SETTING)
@@ -1435,6 +1456,8 @@ class Gateway:
             return self.agent_ask(args, caller=peer.agent_id)
         if op == "agent_mail_send":
             return self.agent_mail_send(args, caller=peer.agent_id)
+        if op == "agent_send_file":
+            return await self.agent_send_file(args, caller=peer.agent_id)
         if op == "mail_local":
             # The local console's inbox page (design §8.12).
             return await self.inbox.call(args.get("op"), args, via="inbox")
@@ -1453,7 +1476,13 @@ class Gateway:
             self.ask_created(created["ask_id"])
             return created
         if op == "ask_get":
-            return self.mailbox.ask_get(str(args.get("ask_id") or ""))
+            # A device polls this while its asker waits (the API model loop every few seconds,
+            # request_user_input): the asker counts as waiting a little beyond each poll.
+            ask = self.mailbox.ask_get(str(args.get("ask_id") or ""))
+            if ask["state"] == "open":
+                self.mailbox.ask_wait(ask["ask_id"], ASK_POLL_WAIT_S)
+                ask["waiting"] = True
+            return ask
         if op == "wake_report":
             # The device that ran a wake job reports its process (design §8.7).
             return self.wake.report(peer.agent_id, args)

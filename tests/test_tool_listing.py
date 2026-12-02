@@ -73,9 +73,9 @@ def size(tools: list[dict]) -> int:
 # -- tools/list ------------------------------------------------------------------------------
 async def test_tools_list_is_less_than_half_of_the_0834_size_and_full_mode_keeps_everything():
     full = await listed(Gateway(hub_with(FakePeer("pc", device_tools()))))
-    # full: every tool listed (60, plus the exec_wait the gateway adds for this 0.8.34 device); only the
-    # shortened descriptions (schemas/tool-metadata.en.json) make it smaller than the baseline.
-    assert len(full) == 61 and size(full) > BASELINE_CHARS * 0.85
+    # full: every tool listed (60, plus the exec_wait the gateway adds for this 0.8.34 device, plus send_file,
+    # design §8.5); only the shortened descriptions (schemas/tool-metadata.en.json) make it smaller than the baseline.
+    assert len(full) == 62 and size(full) > BASELINE_CHARS * 0.85
     lean = await listed(compact(hub_with(FakePeer("pc", device_tools()))))
     assert size(lean) <= BASELINE_CHARS * 0.5, size(lean)
     names = {tool["name"] for tool in lean}

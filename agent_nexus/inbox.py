@@ -94,6 +94,11 @@ class InboxService:
             return await self.gateway.answer_ask(ask_id, choice=args.get("choice"), text=args.get("text"),
                                                  choices=args.get("choices"), via=args.get("via") or via)
         if op == "asks":
+            if args.get("group") == "from":
+                # the agent chat's 待回答 badges (docs/agent-chat.md §3): every open ask counted per asker; the
+                # chat polls this while it is shown, so the owner is at the console (Mailbox.owner_at_console)
+                mailbox.owner_polled()
+                return {"counts": mailbox.ask_counts()}
             state = args.get("state", "open")
             return {"asks": mailbox.asks(state=state if state in ("open", "answered", "expired", "cancelled") else None)}
         if op == "ask":

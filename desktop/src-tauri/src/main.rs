@@ -4,6 +4,7 @@ mod autostart;
 mod bootstrap;
 mod cli_path;
 mod console_window;
+mod firewall;
 mod macos;
 mod shutdown;
 #[cfg(target_os = "windows")]

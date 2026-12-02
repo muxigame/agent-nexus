@@ -4,6 +4,7 @@ import { el, mount, icon, fetchJSON, toast, pill, relTime, errorState, superviso
 import { hubHost } from "/ui/invite.js";
 import { chatCard } from "/ui/chat-page.js";
 import { localAgentApi } from "/ui/agent-wire.js";
+import { deferralText, isDeferred } from "/ui/update-state.js";
 
 const JOIN_HINT_KEY = "anx-local-join-hint-hidden";
 const PROBLEM = new Set(["needs_config", "crashed", "conflict", "invalid", "unhealthy"]);
@@ -78,10 +79,11 @@ export async function overviewPage(ctx) {
       el("div", { class: "card-head" }, el("h2", {}, "应用"), el("span", { class: "tag mono" }, `v${manager.anx}`)),
       el("div", { class: "card-body stack" },
         update.available ? el("div", { class: "banner accent" }, icon("arrow-up-right", { size: 18 }), el("div", { class: "banner-body" },
-          el("div", { class: "banner-title" }, `Agent Nexus v${update.version} 已可用`), el("div", { class: "muted" }, `当前 v${update.current}`)),
+          el("div", { class: "banner-title" }, `Agent Nexus v${update.version} 已可用`),
+          el("div", { class: "muted" }, isDeferred(update) ? `${deferralText(update)} · 当前 v${update.current}` : `当前 v${update.current}`)),
           el("div", { class: "banner-actions" }, el("button", { class: "btn btn-primary btn-sm", type: "button", onclick: async () => {
             try { await fetchJSON("/api/app/update/apply", { method: "POST" }); toast("正在安装更新，完成后会自动重启"); } catch { /* toasted */ }
-          } }, `更新到 v${update.version}`))) : el("p", { class: "muted small" }, update.checked_at ? `已是最新版本 · 上次检查 ${relTime(update.checked_at)}` : "已是最新版本"),
+          } }, isDeferred(update) ? "立即更新" : `更新到 v${update.version}`))) : el("p", { class: "muted small" }, update.checked_at ? `已是最新版本 · 上次检查 ${relTime(update.checked_at)}` : "已是最新版本"),
         autostart.enabled === null || autostart.enabled === undefined ? null : el("label", { class: "switch" },
           el("input", { type: "checkbox", role: "switch", checked: autostart.enabled, disabled: Boolean(autostart.system),
             title: autostart.system ? "核心是系统服务：开机即运行，界面在登录后自动出现" : "", onchange: async (event) => {

@@ -181,11 +181,16 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     async def lifespan(_app):
         link["task"] = asyncio.create_task(connector())
         tasks = []
-        # desktop.update.mode = auto (the default without a desktop): check and install by itself
+        # desktop.update.mode = auto (the default): check and install by itself, but not while this
+        # device is in use -- installing restarts the manager (auto_update.busy_reasons, design §9.4)
         from . import auto_update
-        # a copy job running here postpones an update (installing restarts the manager)
-        tasks.append(asyncio.create_task(auto_update.loop(
-            sup.cfg.root, busy=lambda: copy_jobs is not None and copy_jobs.running())))
+
+        def update_busy() -> list[str]:
+            return auto_update.busy_reasons(agents=agents_state.get("hub"), remote=p2p_state.get("hub"),
+                                            terminals=terminals, copies=copy_jobs, share=file_share,
+                                            transfers=lambda: file_moves["n"])
+
+        tasks.append(asyncio.create_task(auto_update.loop(sup.cfg.root, busy=update_busy)))
         if lifecycle is not None:
             tasks.append(asyncio.create_task(lifecycle.beat_loop()))
         mcp_link.start()  # the agent-nexus entries: shortly after start, then every 6 hours
@@ -1158,6 +1163,17 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         except Exception as exc:
             return files_error(exc)
 
+    #: downloads / uploads this console runs to another device right now (auto_update: not while busy)
+    file_moves = {"n": 0}
+
+    async def counted(chunks):
+        file_moves["n"] += 1
+        try:
+            async for chunk in chunks:
+                yield chunk
+        finally:
+            file_moves["n"] -= 1
+
     async def remote_files_download(request: Request):
         from urllib.parse import quote as _quote
         device_id = request.path_params["device_id"]
@@ -1186,9 +1202,16 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{_quote(name)}",
                    "Content-Length": str(int(meta.get("size") or 0)), "X-ANX-Route": _quote(route),
                    "Cache-Control": "no-store"}
-        return StreamingResponse(chunks, media_type="application/octet-stream", headers=headers)
+        return StreamingResponse(counted(chunks), media_type="application/octet-stream", headers=headers)
 
     async def remote_files_upload(request: Request) -> JSONResponse:
+        file_moves["n"] += 1
+        try:
+            return await _remote_files_upload(request)
+        finally:
+            file_moves["n"] -= 1
+
+    async def _remote_files_upload(request: Request) -> JSONResponse:
         device_id = request.path_params["device_id"]
         query = request.query_params
         name = query.get("name", "")
@@ -1352,6 +1375,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             args.update({key: body[key] for key in ("auto_archive",) if key in body})
         elif name == "asks":
             args["state"] = query.get("state", "open")
+            if query.get("group") == "from":
+                args["group"] = "from"
         elif name == "ask":
             args["ask_id"] = params["ask_id"]
         elif name == "answer":
@@ -1452,13 +1477,18 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     async def list_services(request: Request) -> JSONResponse:
         services = await run_in_threadpool(sup.snapshots)
         update = await run_in_threadpool(desktop.read_update, sup.cfg.root)
+        from . import auto_update
+        update = {**update, "deferral": auto_update.deferral_status(sup.cfg.root)}  # the Overview's 应用 card
         return JSONResponse({"manager": {**manager_info(sup), "cloud": dict(cloud_status), "app_update": update},
                              "services": services})
 
     # -- the desktop shell (design sections 9.2, 9.4, 9.6): read what it records,
     # ask it to act through `agent-nexus.exe <verb>` --
     async def app_update(_request: Request) -> JSONResponse:
-        return JSONResponse(await run_in_threadpool(desktop.update_status, sup.cfg.root))
+        from . import auto_update
+        # ``deferral``: an automatic install waiting for the device to be idle (auto_update.Deferral)
+        return JSONResponse({**await run_in_threadpool(desktop.update_status, sup.cfg.root),
+                             "deferral": auto_update.deferral_status(sup.cfg.root)})
 
     # -- 连接器: local MCP servers agent-nexus does not run, offered to the gateway --
     from . import local_connectors
@@ -1496,6 +1526,17 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     async def app_update_verb(request: Request) -> JSONResponse:
         verb = "--apply-update" if request.url.path.endswith("/apply") else "--check-update"
+        from . import auto_update
+        if verb == "--check-update":
+            return await _app_update_verb(verb)
+        if auto_update.installing(sup.cfg.root):
+            return JSONResponse({"error": "自动更新正在安装，请稍候"}, status_code=409)
+        # The owner's 立即更新 never waits for the device to be idle; the automatic round stands
+        # aside meanwhile (and keeps the start of its wait, should this install fail).
+        with auto_update.by_hand(sup.cfg.root):
+            return await _app_update_verb(verb)
+
+    async def _app_update_verb(verb: str) -> JSONResponse:
         from . import linux_update
         if desktop.desktop_app() is None and linux_update.supported():
             # The Ubuntu package: check through the gateway, install with pkexec apt-get.
@@ -1600,6 +1641,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     # -- remote terminal (term/1): the gateway console's 终端 and `agent-nexus term` --
     from . import terminal as anx_terminal
 
+    terminals = None
     if getattr(sup.cfg, "terminal", True) and anx_terminal.available():
         from . import accounts as anx_accounts
         terminals = anx_terminal.Terminals(account=lambda: anx_accounts.effective(sup.cfg.root, "terminal"))
@@ -1725,7 +1767,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     from .remote_hub import Path as HubPath, hello as rh_hello, read_frame as rh_read_frame
     from .remote_hub import READY as rh_READY, ERROR as rh_ERROR
 
-    p2p_exe = p2p_mod.binary(sup.cfg.root)
+    # Windows: from <root>\tools\p2p, a path that survives updates (Windows Firewall asks per program path)
+    from . import p2p_firewall
+    p2p_exe = p2p_firewall.launch_path(p2p_mod.binary(sup.cfg.root), sup.cfg.root)
     p2p_state: dict[str, Any] = {"config": None, "sidecar": None, "connector": None, "hub": None, "sessions": None}
     if p2p_exe and getattr(sup.cfg, "terminal", True) and anx_terminal.available():
         from . import vnc
@@ -1788,6 +1832,18 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             log.warning("p2p tunnel agent not started: %s", exc)
 
     hub.on_attach.append(start_tunnel_agent)
+
+    async def p2p_firewall_api(request: Request) -> JSONResponse:
+        """``GET|POST /api/p2p/firewall {action: allow|remove}``: the inbound rule for the tunnel agent
+        (Windows; p2p_firewall.py). POST asks through UAC: only when the owner clicks."""
+        if request.method == "POST":
+            body = await json_body(request) or {}
+            if body.get("action") not in ("allow", "remove"):
+                return JSONResponse({"error": "action must be allow or remove"}, status_code=400)
+            result = await run_in_threadpool(p2p_firewall.request, sup.cfg.root, body["action"] == "allow")
+            if not result.get("ok"):
+                return JSONResponse(result, status_code=409)
+        return JSONResponse(await run_in_threadpool(p2p_firewall.status, sup.cfg.root), headers={"Cache-Control": "no-store"})
 
     # -- relay mesh (docs/relay-mesh.md): standing tunnels to the nearest relays --
     if p2p_state["connector"] is not None and getattr(sup.cfg, "mesh", True):
@@ -2260,6 +2316,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/mcp/local/clis", mcp_local_clis, methods=["POST"]),
         Route("/api/mcp/local/unlink", mcp_local_unlink, methods=["POST"]),
         Route("/api/cli-path", cli_path_api, methods=["GET", "POST"]),
+        Route("/api/p2p/firewall", p2p_firewall_api, methods=["GET", "POST"]),
         Route("/api/cli-config", cli_config_list),
         Route("/api/cli-config/file", cli_config_file, methods=["GET", "PUT"]),
         Route("/api/cli-config/preview", cli_config_preview, methods=["POST"]),

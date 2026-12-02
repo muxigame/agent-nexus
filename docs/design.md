@@ -362,7 +362,7 @@ agent 在 `refresh()`（agent.py:317）里调用 device 插件的 `device_info` 
 | `use_device(device_id, workdir="default", session_name=None, kind=None, resume_id=None, companion_route=None, wake="auto", workspace_id=None)` | `set_workspace(agent_id, workspace, + 同样的可选参数)` | 共用同一个实现。`workspace_id` 是调用方已经持有的句柄（§8.2 第 3 层用它改名）。返回旧字段的超集 `{workspace_id, agent_id, workspace, path, mcp, address, name_source, renamed_from?, mail:{unread}, hint}` |
 
 - 配置开关 `gateway.legacy_tools`：`"listed"`（默认，新旧名都出现在 tools/list）| `"hidden"`（旧名不列出但可以调用，用 FastMCP `on_list_tools` 中间件过滤）| `"off"`。0.8.35 起默认是 `"hidden"`（§20.1），**永远不设为 `"off"`**。
-- `RESERVED_TOOLS`（federation.py:13）新增：`device_list, use_device, mail_send, mail_inbox, mail_read, mail_wait, mail_who, mail_bye, mail_status, mail_recall, ask_user`。同步修改 `tests/test_cloud.py:165` 的断言。
+- `RESERVED_TOOLS`（federation.py:13）新增：`device_list, use_device, mail_send, mail_inbox, mail_read, mail_wait, mail_who, mail_bye, mail_status, mail_recall, ask_user`（后来加了 `send_file`，§8.5）。同步修改 `tests/test_cloud.py:165` 的断言。
 - **显示名（决策 D6）**：`display_name = alias or hostname or agent_id`。备注名存在网关 `devices.alias`，由网页控制台或本机控制台设备页（`hub_call device_admin {op:"set_alias"}`）设置。所有面向 agent 的输出（`device_list`、`workspace_list`、`mail_who`、`use_device` 返回值里的 `device_display`、未读提醒、唤醒提示词、系统邮件）都显示 `display_name`，并在第一次出现时附 `(<agent_id>)`；输入侧 `device_id`/`agent_id` 参数同时接受 agent_id 和 display_name（display_name 有重名时报错并列出候选）。地址仍是 `<name>@<agent_id>`，展示时写成 `<name>@<display_name>`。
 - 网关 instructions（gateway.py:142-147）改写：先介绍 `device_list`/`use_device` 和邮箱用法；说明旧名仍然可用；要求在 `use_device` 时带上 `session_name` 和 `kind`，并且每次调用都传 `workspace_id`；不带 `session_name` 时会得到自动名，之后带 `session_name` 和手上的 `workspace_id` 再调一次即可连同邮件改名（§8.2）。
 
@@ -920,15 +920,25 @@ mail_recall(workspace_id: str, message_id: str, to: str | list[str] | None = Non
 
 # 决策 D11：向 owner 提问（§8.12）
 ask_user(workspace_id: str | None, question: str, options: list[str] | None = None,
-         recommended: str | None = None, context: str = "", blocking: bool = False,
+         recommended: str | None = None, context: str = "", blocking: bool = True,
          timeout_s: int = 50) -> dict
-# -> blocking=False：{"ask_id","message_id","state":"open"}，答案稍后以 kind=answer 的邮件送达并唤醒提问者
-# -> blocking=True ：在 min(timeout_s, rpc_timeout-10) 内等到答案就直接返回
+# -> blocking=True（默认）：在 min(timeout_s, 客户端等待上限) 内等到答案就直接返回
 #                    {"ask_id","state":"answered","answer":{"choice"|"text","via"}}；
-#                    等不到则返回 {"state":"open"}，答案仍会以邮件送达
+#                    等不到则返回 {"state":"open","owner_present":true|false|null,"message":…}，答案仍会以邮件送达
+# -> blocking=False：{"ask_id","message_id","state":"open"}，答案稍后以 kind=answer 的邮件送达并唤醒提问者
+
+# 把设备上的一个文件发给 owner 看（截图、报告、生成的文件）
+send_file(path: str, workspace_id: str, caption: str = "", to: str | list[str] = "me") -> dict
+# 文件在 workspace_id 所在的设备上；网关经同一条设备调用路径（gateway.call → 设备的 file_stat）核对它：
+# 不存在、是目录（"is a directory"，请先打包或逐个发送）、不是普通文件都拒绝；设备离线时报错（"offline"），什么都不发。
+# 大小不限：邮件里只是一个引用，字节不经过邮箱。然后给 to 发一封 kind=file 的邮件：
+#   subject "文件：<文件名>"，body = caption，
+#   attachments [{"type":"file","device_id":<设备 agent id>,"path":<file_stat 给出的绝对路径>,
+#                 "name":<文件名>,"size":<字节，file_stat 没给出时为 null>,"mime":<按扩展名，未知为 application/octet-stream>}]
+# -> mail_send 的结果加上 "file"（上面的附件）和 "message"（说明文件留在设备上、主人从设备预览或下载，不要再贴内容或发邮件）
 ```
 
-注解：`mail_inbox`、`mail_read`、`mail_wait`、`mail_who`、`mail_status` 用 `ROUTING_READ_ONLY`（gateway.py:25）；`mail_send`、`mail_bye`、`ask_user` 设 `read_only_hint=False, destructive_hint=False, open_world_hint=True`；`mail_recall` 设 `read_only_hint=False, destructive_hint=True`（撤回不可恢复）。中文 title 加到 `tests/test_gateway_annotations.py`。
+注解：`mail_inbox`、`mail_read`、`mail_wait`、`mail_who`、`mail_status` 用 `ROUTING_READ_ONLY`（gateway.py:25）；`mail_send`、`mail_bye`、`ask_user`、`send_file` 设 `read_only_hint=False, destructive_hint=False, open_world_hint=True`；`mail_recall` 设 `read_only_hint=False, destructive_hint=True`（撤回不可恢复）。中文 title 加到 `tests/test_gateway_annotations.py`。
 
 presence：设备不在 `hub.peers` 里为 `offline`；有正在运行的唤醒任务为 `busy`；`now - last_seen_at < idle_after_s`（默认 120 秒，决策 D8），或者 hook 在这段时间内上报过 prompt，为 `active`；调用过 `mail_bye` 的为 `ended`；其余为 `idle`。`last_seen_at` 由中间件在每次带身份的调用中更新，不需要额外心跳。
 
@@ -981,8 +991,9 @@ class MailNoticeMiddleware(Middleware):
 用 mail_read(workspace_id="…", message_id="…") 阅读，mail_inbox 查看全部。
 ```
 
-- `meta` 结构：`{"unread":3,"me":"…","latest":[{"id","from","subject","priority","at"}]}`。
-- 重复策略：`notice.repeat="every"`（默认，按用户要求每个结果都附加）或 `"on_change"`。`deliveries.noticed_count` 记录提示次数。
+- **提问提醒**：提醒也覆盖调用方自己的提问。已有回答但还没读的 `kind=answer` 邮件本来就是未读之一，这一行改写成“- m_… 你的提问「…」已有回答：用 mail_read 查看 3 分钟前”（不重复计数）；还在等回答的提问（`asks.state=open`，按 `from_addr` 查一次）在“用 mail_read… 阅读”之后另加一行“另有 1 个提问「…」还在等主人回答；回答会作为邮件（kind=answer）送到，不用重复问。”；没有未读时提醒只有这一句（“[agent-nexus 邮箱] X 有 1 个提问「…」还在等主人回答；…”）。超过 `max_chars` 时截掉的是邮件条目，结尾的阅读说明和提问行总是保留。`on_change` 分开记未读邮件 id 和未答提问 id：有新的或变了的未读邮件（还有未读时）、或者未答提问的集合变了才提醒；读掉一封不相干的邮件、只剩同样的未答提问时不再重复那一行。
+- `meta` 结构：`{"unread":3,"me":"…","latest":[{"id","from","subject","priority","at","kind"?}],"asks"?:{"open","open_ids","answered_unread"}}`；`kind` 只在回答邮件上出现（`"answer"`），`asks` 只在有未答提问或未读回答时出现。
+- 重复策略：`notice.repeat="on_change"`（默认，只在上面说的集合变化时附加，见 §20）或 `"every"`（每个结果都附加）。`deliveries.noticed_count` 记录提示次数。
 - **客户端实测**（评审 gap）：M6 验收时，在真实的 ChatGPT 和 Claude.ai 上各做一次：给自己发一封信，然后调用 `toolsearch`，让模型原样复述结果末尾的提醒。分别记录 content、structuredContent、`_meta` 三种通道哪个能被模型看到，写进 `docs/compat-clients.md`，并据此调整 `notice.structured` 的默认值。
 
 ### 8.7 唤醒路由与离线队列
@@ -1097,7 +1108,7 @@ for job in due(state=queued, next_at<=now):
 ```json
 "mailbox": {
   "enabled": true, "db": "/var/lib/agent-nexus/gateway.sqlite3",
-  "notice": {"repeat": "every", "max_items": 3, "max_chars": 600, "structured": "auto", "meta": true,
+  "notice": {"repeat": "on_change", "max_items": 3, "max_chars": 600, "structured": "auto", "meta": true,
              "fallback": "client_id", "fallback_window_s": 1800},
   "presence": {"idle_after_s": 120, "end_after_days": 30},
   "wake": {"enabled": true, "debounce_s": 5, "expire_s": 86400, "max_attempts": 20, "ack_timeout_s": 600,
@@ -1158,6 +1169,13 @@ for job in due(state=queued, next_at<=now):
 2. 问题卡片：**推荐项排第一**并标“推荐”，其后按原顺序列出其他选项，最后是自由填写的“其他”。没有 options 时只有自由填写框。
 3. 作答（收件箱、PWA、toast、`anx ask answer <id>` 任一处）后：`asks.state=answered`；网关以 `me` 的身份给提问者回一封 `kind=answer` 的邮件（`reply_to` 为 question 邮件，正文为“已选择：…”或自由文本，`_meta` 带结构化答案），按 §8.7 唤醒提问者；`blocking=true` 且调用仍在等待时直接在返回值里交回答案（此时仍然发邮件，但不唤醒，因为提问者正处于 active）。
 4. 同一问题只接受第一个答案，之后的作答返回“已由 <via> 回答”。`inbox.ask_expire_days` 后未答的 ask 记为 `expired`，并通知提问者。
+5. **默认阻塞与超时结果**：`blocking` 默认 `true`（上限仍是 50 秒或客户端的 `wait_max`）。等不到回答时返回 `state=open`、`owner_present` 和一句 `message`：主人 N 秒没有回答（`owner_present=false` 时说“probably away”，`true` 时说对话窗口开着、可能在忙，不要发邮件；主人开着控制台但在看别的会话时 `owner_present=true` 加 `owner_view:"other_session"`，说他在控制台、看得到你在等，不要发邮件）；问题留在收件箱，回答会作为 `kind=answer` 邮件送到、也会出现在未读提醒里；先做不依赖它的事、不要重复提问；没有别的事可做时结束这一轮并在回复里说明在等什么（回答邮件会唤醒它），或者用 `mail_wait` 等；主人不在而又有必须让他回来后看到的事，只给 `me` 发**一封**邮件。
+6. **主人在不在（`owner_present`）**：只用现成的信号——agent 对话窗口打开时每 4–12 秒轮询一次这个地址的 `conversation`（docs/agent-chat.md §10），网关在内存里记下每个地址最后一次被轮询的时间（`Mailbox.owner_watching`）。45 秒内轮询过为 `true`；以前轮询过、之后停了（窗口关掉或隐藏超过 10 分钟）为 `false`；本进程从没见过（终端里的会话、网关刚重启）为 `null`，表示不知道。另外记一个“控制台最后一次轮询”的时间（`Mailbox.owner_at_console`）：任何地址的 `conversation`，以及会话列表「待回答」标签每 15 秒一次的 `asks?group=from`。提问者自己的地址不是 `true`、但控制台 45 秒内轮询过时，主人在看别的会话：结果按上一条的 `other_session` 处理，而不是“probably away”。这是推测而不是事实：隐藏的窗口在前 10 分钟仍会轮询，所以措辞一律是“probably”。
+6a. **Agent 还在不在等**：`blocking` 只说明提问时的方式，不说明现在还在等。网关在内存里记每个 ask 的等待截止时间（`Mailbox.ask_wait`）：阻塞的 `ask_user` 在 `wait_for_answer` 期间（结束或超时即清掉）；设备轮询 `hub_call ask_get`（API 模型的循环每 3 秒、`request_user_input`）时每次顺延 15 秒（`ASK_POLL_WAIT_S`）。`ask_view` 据此给出 `waiting`（只在 open 时可能为 true），对话页的提问卡片用它决定显示「Agent 正在等你回答」还是「回答后会以邮件发给 Agent」（docs/agent-chat.md §10）。
+6b. **待回答计数**：`GET /api/inbox/asks?state=open&group=from`（inbox 操作 `asks` 带 `group:"from"`）→ `{"counts":[{"from_address","from","open"}]}`，按 `from_addr` 分组数全部 open 的 ask（`Mailbox.ask_counts`；普通的 `asks` 列表最多 50 条，会漏掉老会话）。不认识 `group` 的旧网关照旧返回 `{asks}`。
+7. **什么时候发邮件给 `me`**：提示词（agent-chat.md 的“与用户沟通”片段）、MCP instructions 和 `ask_user` / `mail_send` 的工具说明口径一致：主人一般在对话窗口里看着，进展和结果写在回复里；要决定或信息用 `ask_user`；只有 `ask_user` 超时或主人可能不在而有事必须让他看到、主人要求发邮件、或者会话无人值守（定时、后台任务）时才给 `me` 发邮件。会话之间的邮件不受影响。
+
+7a. **发文件（`send_file`，kind=`file`）**：agent 要给主人看设备上的文件时用 `send_file`，不算“邮件”，不受上一条的限制（提示词“与用户沟通”片段有一句：给用户看文件用 send_file，不要贴内容或发邮件）。它是一封 `kind=file` 的邮件（`MESSAGE_KINDS` 新增，`mail_send` 不能发这个 kind），附件只有一个 `type:"file"` 的引用（字段见 §8.5）。toast 标题为“<发件人> 发来文件 <文件名>”，正文为说明（没有说明时为路径）；收件箱线程标题取 subject“文件：<文件名>”；线程视图、`conversation`（对话页时间线，docs/agent-chat.md §10）原样带 `kind` 和 `attachments`；未读提醒的 `latest` 条目带 `kind:"file"`。控制台显示时：`image/*` 且不超过 20 MB 内联预览，其余为文件卡片（文件名、大小、“下载”按钮），两者都经控制台现有的远程下载路由 `GET /api/remote/devices/{device_id}/files/download?path=<path>` 从设备取（设备离线时卡片显示错误）。API 模型的运行经 `hub_call agent_send_file`（`{workspace_id, path, caption?, to?}`，同 `agent_mail_send` 的身份检查）调用同一实现。
 
 **并入 device 插件的 `request_user_input`**：工具名、参数和返回格式都不变（快照锁住）。网关声明 `ask/1` 且设备 manager 已连接时，device 插件通过 manager 的 `hub_call ask_create {origin:"request_user_input", …}` 创建 ask，`request_user_input` 同步等待答案，`_async` 返回 ask id，`_result` 查询网关。答案同样出现在收件箱，同样可以从 toast 或手机作答。网关不可用时退回今天的本机弹窗，作答结果只在本地。
 
@@ -1251,6 +1269,29 @@ for job in due(state=queued, next_at<=now):
 - 策略 `desktop.update.mode`：`notify`（默认）或 `off`。原来的 `auto` 取消；配置里写 `auto` 时按 `notify` 处理并给 warning。私有版构建固定为 `off`。
 - 不做 Authenticode 代码签名（决策 D5）。minisign 签名只用于 updater 校验更新包的完整性，与代码签名无关，照常保留。
 - 测试时可以用 `ANX_UPDATER_ENDPOINT` 覆盖更新地址，只有 debug 构建或带特定标记时才生效。
+- 后来恢复了 `auto`（现在是默认）：由 manager 的 `agent_nexus/auto_update.py` 驱动，启动 2 分钟后、之后每 5 分钟检查一次，发现新版本就安装——Windows 仅为我安装经桌面外壳（`--check-update` / `--apply-update`，上面的 Tauri updater），为所有用户安装和 Ubuntu `.deb` 经 `linux_update.py`（计划任务 / apt），Android 交给系统安装器（总要用户确认，不推迟）。Rust 外壳本身仍只按 `notify` 行事。
+
+#### 忙时推迟（auto 模式）
+
+安装会重启 manager，正在进行的 Agent 对话、远程桌面、远程终端、文件传输都会断开。所以自动安装先看设备忙不忙（`auto_update.busy_reasons`，manager 在 `web.py` 里接上各个来源），忙就等：
+
+| 来源 | 算忙的条件 | 控制台显示 |
+|---|---|---|
+| Agent 对话（`agents.hub.AgentHub` 的 runs） | 有 run 正在一轮里（`busy`：CLI 在跑或在等上一轮的进程退出 `settling`）、有待批准的操作，或最后一次对话活动在 5 分钟内（主人在读回答、打下一句） | Agent 对话进行中 |
+| 远程桌面（`RemoteHub.active["desktop"]`） | 有连接着的远程桌面会话（直连或经中继，包括 Windows 服务模式下经会话助手的） | 远程桌面已连接 |
+| 远程终端（`RemoteHub.active["terminal"]`、`Terminals.sessions`） | 有 P2P 终端连接，或 90 秒内有人读过的终端会话（网关中转的终端、本机控制台的终端页，长轮询 20～25 秒一次） | 远程终端已连接 |
+| 文件传输（`RemoteHub.active["files"]`、`FileShare`、控制台的下载/上传） | 有连接着的 P2P 文件会话；别的设备经网关中转（或直连）读本机文件 60 秒内读过一块（`FileShare.read_at`），或有上传 60 秒内写过（`_Upload.touched`）；本机控制台正在向别的设备下载或上传（`/api/remote/devices/{id}/files/download|upload`，直连和中转都算） | 文件传输进行中 |
+| 复制任务（`CopyJobs.running()`，§18） | 有运行中的 `file_copy` 任务 | 文件复制进行中 |
+
+不算忙：这台设备只是替别人中继的流（`relay` 服务，中继角色常年有流量，会一直推迟；断开的一方会换路由重连）；`anx exec` / `exec_command` 的命令（在设备插件进程里跑，manager 重启不影响它们；由本机 Agent 发起的已经算在 Agent 对话里）。某个来源读取出错时按不忙处理。
+
+节奏：每 60 秒采样一次。照常每 5 分钟检查，待装期间也继续检查：等待中发布了更新的版本（热修复）就改装那个版本，等待的起点不变；检查结果是已是最新、或状态文件里的更新消失（比如主人手动装过），就清掉待装并立即重新检查。连续 2 分钟采样都不忙才安装。从没忙过的设备在第一次检查时就满足（启动后已空闲 2 分钟），和以前一样立即安装。等满 24 小时后不再要求连续 2 分钟空闲：第一次采样不忙就安装。全程静默：不弹任何通知，忙的时候永远不强制安装（自动更新的意义就是不打扰；主人想早点装就点设置页的“立即更新”）。以前只有复制任务会推迟，最多 6 小时。
+
+24 小时按墙上时间算，起点存在 `.anx/update-deferral.json`（`{from: 当前版本, version, since}`）：manager 重启、Windows 每用户版注销再登录、笔记本睡一夜都不会让 24 小时重新计时（Linux 的 `CLOCK_MONOTONIC` 睡眠时不走）。`from` 不是当前版本的记录是安装之前留下的，作废；查到已是最新、或把 `desktop.update.mode` 改成不是 `auto` 时删除这个文件。2 分钟空闲窗口仍用单调时钟。
+
+手动和自动不会同时装：手动“立即更新”期间（`auto_update.by_hand`）自动轮次不检查也不安装，结束后至少等一个检查间隔；自动轮次正在跑安装程序时手动安装答 409“自动更新正在安装，请稍候”，控制台显示“…，正在自动安装”（`deferral.installing`）。手动安装只清掉内存里的待装，不删等待起点：安装失败或被取消（`--apply-update` 失败、pkexec 被关掉）后自动轮次再查到同一更新，从原来的起点继续算 24 小时。自动安装没成功（没有 root、出错）同理，下一次检查时接着等。
+
+显示：`GET /api/app/update` 和 `/api/services` 的 `app_update` 多一个 `deferral`：`{deferred, version, busy: [标签], since, deadline, install_at?, installing}`（时间是 epoch 秒）。设置页的版本行和概览“应用”卡的横幅显示“有新版本 vX，等对话/远程会话结束后自动安装（…）”/“设备空闲，约 N 分钟后自动安装”（`static/ui/update-state.js`），按钮变成“立即更新”。**手动安装从不推迟**：设置页、概览横幅、托盘的“立即更新 / 更新到 vX”直接执行（`POST /api/app/update/apply` 同时清掉内存里的待装状态，见上一段），“检查更新”只检查。
 
 ### 9.5 runtime 版本化解压（修复锁文件和旧文件残留）
 
@@ -1340,6 +1381,22 @@ for job in due(state=queued, next_at<=now):
   - 窗口用 `decide-policy` 只跟随启动页和控制台，别的链接交给默认浏览器；控制台因核心不在而 `load-failed` 时显示启动页，每 2 秒探一次端口，通了就回到控制台；从启动页进入控制台用 `location.replace`。以前的网页窗口栏用到的东西（隐藏的标题栏部件、拖动 / `begin_move_drag`、推窗口状态、兜底条、窗口动作的消息）都已删除。
   - 在 Xvfb（X11，GTK 内置的 Adwaita 主题）下用真实窗口截过图：浅色 / 深色、主菜单展开、键盘快捷键窗口、关于对话框。**还没在 Ubuntu 的 GNOME 会话（Yaru 主题、Wayland）里看过**。
 - 测试：`window_shell.rs` 与 `app_menu.rs` 的单元测试、`tests/test_window_bar.py`、`tests/test_winbar_ui.cjs`、`tests/test_ubuntu_lifecycle.py`。
+
+### 9.10 P2P 直连和 Windows 防火墙（`firewall.rs`、`agent_nexus/p2p_firewall.py`）
+
+问题：`muxi-p2p-agent.exe`（P2P 隧道代理，`p2p.py` 的 `AgentSidecar` / `Connector` 启动，监听打洞用的 UDP/TCP）第一次监听时 Windows 防火墙会弹出“允许访问”确认窗口，而防火墙规则按**程序路径**记。以前它从版本化运行环境 `runtime\<tag>\tools\` 直接启动，每次更新都是一个新路径，确认窗口每次更新后都会再弹（常被别的窗口挡住，没人点，直连就一直不通，退回网关中转）。
+
+- **固定路径**：核心启动时 `p2p_firewall.launch_path` 把当前运行环境的 `muxi-p2p-agent.exe` 和旁边的 `msquic.dll`（只这两个，`FILES`）复制到 `<数据根>\tools\p2p\`，从那里启动。只在内容变了时复制（大小 + 修改时间相同即视为相同，修改时间不同再比 SHA-256）；先写 `<名>.new` 再改名替换，目标正在运行（运行中的 exe、已加载的 DLL 不能覆盖，但能改名）时先改名为 `<名>.old`（上一次的 `.old` 还被占用、删不掉时改用 `<名>.<pid>.old`，不放弃固定路径），下次再清掉。复制只在内容变化时发生（平时只比较大小和修改时间），所以在核心启动时做（`AgentSidecar` 和 `Connector` 都用这个路径）。复制失败就照旧从运行环境启动（只是防火墙会再问）。`ANX_MUXI_P2P` 显式指定的程序、macOS / Linux / Android 都不变。单靠这一点，确认窗口就最多弹一次（之后路径不变，Windows 记得答案）。
+  - 为所有用户安装（核心是服务，以 SYSTEM 运行代理）：这个目录在 `tools` 里，`tools` 已被 `--setup-system` 接管为只有 SYSTEM、Administrators 可写（§9.7），新建的子目录创建时就继承只读授权，普通用户不能往里放 DLL 或替换程序。`--setup-system` 每次（服务已停）先结束从 `tools\p2p\` 运行的代理进程，把整个旧目录挪进新建的 `tools\p2p.untrusted-<pid>` 删掉（挪不动就报占用者、不用这个目录），再新建、从当前运行环境复制，成功后才在 HKLM\Software\AgentNexus 记 `P2PProtected=1`；`tools\p2p` 在 `Untrusted_tools` 列表里、`tools` 是重解析点、接管没完成（没有 `RuntimeProtected`）时都不记。核心（`ANX_SYSTEM_SERVICE=1`）只有看到这个值才用 `tools\p2p`，否则仍从运行环境启动，绝不以 SYSTEM 启动普通用户可能放进去的程序。卸载（`--remove-system`）删掉这个值。
+  - 仅为我安装：`%LOCALAPPDATA%\AgentNexus\tools\p2p\`，核心以用户身份复制和启动；卸载、更新时 `shutdown.rs` 按 `tools` 结束残留进程（`PROGRAM_DIRS`）。
+- **防火墙规则**：入站、允许、任何协议（QUIC/UDP 和 TCP）、所有配置文件，名为 `Agent Nexus P2P`，`program=` 固定路径（`netsh advfirewall firewall add rule name=... dir=in action=allow program=... enable=yes profile=any edge=no`；不需要 Teredo 边缘穿越，`edge=deferuser` 反而会再询问用户）。添加前先按**名字加程序**删除（`delete rule name=... program=...`），重复执行结果相同，也不会删掉同一台电脑上其他用户仅为我安装的同名规则。
+  - **阻止规则**：在 Windows 自己的确认窗口里点“取消”会给这个程序留下入站阻止规则，阻止优先于任何允许；路径固定后，一次“取消”就会永久挡住直连。所以添加允许规则（已提权：`--setup-system` 或 `--allow-firewall`）时同时删除**程序正好是这个路径**的入站阻止规则（PowerShell `Get-NetFirewallApplicationFilter` → `Get-NetFirewallRule` → `Remove-NetFirewallRule`，逐条按实例删除，不按名字：Windows 生成的规则以文件名命名，其他路径的同名规则不动）。删除（`--remove-system`、`--remove-firewall`）删掉这个程序的**所有**入站规则（我们的和 Windows 确认窗口生成的）。删除的规则名写进日志 / 输出。netsh 根本无法运行时返回错误，不再记成“已删除”。
+  - PowerShell 字符串里的路径一律用 `ps_literal`（`firewall.rs` / `p2p_firewall.py`）：单引号和 PowerShell 同样当作单引号的 U+2018–U+201B 都加倍。
+  - 为所有用户安装：`--setup-system`（已提权）每次都添加，结果写进 `setup-system.log`；`--remove-system` 删除。
+  - 仅为我安装：安装程序不提权，所以由用户在控制台“设置 → P2P 防火墙”点“允许 P2P 通过防火墙”：核心用 `ShellExecuteEx runas` 启动 `agent-nexus.exe --allow-firewall --root "<数据根>"`，Windows 弹出 UAC，等它结束拿退出码；拒绝授权（ERROR_CANCELLED）只提示，不重试。`--root` 明确传入，因为批准 UAC 的管理员可能是另一个账户，他的数据目录不是这个。只有这一次点击会请求授权，启动时不会自动、也不会反复提权。同一页还有“删除规则”（`--remove-firewall`）；有阻止规则时按钮仍是“允许…”，点它会一并删除阻止规则。`--root` 的值以反斜杠结尾时把结尾的反斜杠加倍（`CommandLineToArgvW` 规则），盘符根目录 `C:\` 不会变成 `C:`。等待提权进程最多 120 秒，超时（`WAIT_TIMEOUT`）返回 `pending`（“还在等待…稍后刷新”），不把仍在运行的 259 当成失败。
+  - 规则不会留下：数据根在卸载后仍在，`tools\p2p` 是这个用户可写的路径，残留的允许规则会让以后放到那里的任何程序接收入站连接。仅为我安装的卸载程序（非静默、真正卸载）先用 `agent-nexus.exe --has-firewall-rule --root ...`（只读，COM 查有没有入站规则指向这个程序）判断，有才询问“删除 P2P 防火墙规则？”，同意后用 `ExecShellWait runas` 运行 `--remove-firewall`；卸载后删除 `%LOCALAPPDATA%\AgentNexus\tools\p2p`。改为所有用户安装时，`--setup-system`（已提权）对本机每个 `C:\Users\*\AppData\Local\AgentNexus` 删除这个程序的入站规则（不以 SYSTEM 删用户目录里的文件：可能被联接点重定向）。静默卸载仅为我安装（不是 `--setup-system` 触发的）时规则会留下，可手动运行 `--remove-firewall`。
+  - 状态（`GET /api/p2p/firewall`）：PowerShell 读 `HNetCfg.FwPolicy2`（UTF-8 输出，路径里有中文用户名也能比较），看是否有启用的、名为 `Agent Nexus P2P`、程序是这个路径的入站允许规则；同时列出针对这个程序的启用的入站**阻止**规则（在 Windows 自己的确认窗口里点了“取消”会留下，阻止规则优先于任何允许规则），页面提示（仅为我安装：再点一次“允许”即删除；所有用户：重新运行安装程序）。读取规则要启动 PowerShell（几秒），设置页不等它：先放一个隐藏的占位，结果回来再换成卡片（非 Windows 不显示）。`POST {action: allow|remove}` 需要控制台的 `X-ANX` 头；服务模式下返回 409（服务在 session 0，弹不出 UAC），页面只显示状态和“重新运行安装程序”的说明。
+- 测试：`firewall.rs`（路径、规则参数含 `edge=no`、`ps_literal` 和删除阻止 / 全部规则的脚本、`.old` 被占用时改名、按内容复制、来源只取 `runtime\current` 指向的可信运行环境）、`system.rs`（`tools\p2p` 每次新建、旧内容不留，只结束固定目录里的代理）、`tests/test_p2p_firewall.py`（换运行环境路径不变、内容不变不复制、运行中的程序改名替换、复制失败照旧启动、服务模式没有 `P2PProtected` 不用该目录、状态脚本和解析、Unicode 单引号、提权命令行（含盘符根目录）、提权超时为 pending、`.old` 被占用时改名、非 Windows 和服务模式从不请求 UAC）。**还没在真实 Windows 上验证** UAC 流程和 `netsh` 规则的效果。
 
 ## 10. 版本管理
 
@@ -1684,7 +1741,7 @@ AI agent 通过网关 MCP 在任意两台在线设备之间（或同一台设备
 
 选这个方案的原因：复用“文件”页已有的线路选择（`files_link` / `p2p_link` / `files_drop` / `connector.hold` / 票据预取）；有直连时字节根本不经过网关；遍历和源端哈希在源设备本地完成；网关只保存任务指针，权限检查留在原处（见 18.6）；push、pull、本机、网关泵送共用同一个引擎（`file_copy.py`，只是端点实现不同）。
 
-任务编号是 `<runner 的 agent_id>:<随机串>`（网关泵送的是 `gateway:<随机串>`），网关重启后仍能向 runner 查询状态。设备上每 5 秒把快照写到 `.anx/fxjobs/<id>.json`，管理器重启后这些任务列为 `interrupted`（“设备重启中断；重新调用 file_copy 会跳过已完成的文件并续传未完成的文件”）。自动更新会重启管理器：有任务在运行时推迟安装（日志 “copy job running, update postponed”），最多推迟 6 小时。
+任务编号是 `<runner 的 agent_id>:<随机串>`（网关泵送的是 `gateway:<随机串>`），网关重启后仍能向 runner 查询状态。设备上每 5 秒把快照写到 `.anx/fxjobs/<id>.json`，管理器重启后这些任务列为 `interrupted`（“设备重启中断；重新调用 file_copy 会跳过已完成的文件并续传未完成的文件”）。自动更新会重启管理器：有任务在运行时推迟安装（日志 “auto update: <版本> postponed (文件复制进行中)”），与 Agent 对话、远程会话一起按 §9.4“忙时推迟”处理，最多推迟 24 小时。
 
 ### 18.3 协议增补
 

@@ -46,7 +46,7 @@ ME = "me"
 ANON_SENDER = "anon"
 SYSTEM_SENDER = "system"
 KINDS = ("claude", "codex", "gpt", "dsh", "gemini", "human", "other")
-MESSAGE_KINDS = ("message", "task", "result", "system", "question", "answer")
+MESSAGE_KINDS = ("message", "task", "result", "system", "question", "answer", "file")  # file: send_file (§8.5)
 SEND_KINDS = ("message", "task", "result")
 PRIORITIES = ("normal", "urgent")
 WAKE_PERMISSIONS = ("bypass", "full-access", "inherit")
@@ -303,6 +303,12 @@ def ordered_options(options: list[str], recommended: str | None) -> list[str]:
     return list(options)
 
 
+#: The agent chat polls a session's conversation every 4-12 s while its window is open (docs/agent-chat.md §10);
+#: a poll this recent means the owner probably has that window open. (A hidden window keeps polling for up to
+#: 10 minutes, so this is "probably", never certain.)
+OWNER_WATCH_S = 45.0
+
+
 @dataclass
 class Notice:
     text: str
@@ -319,7 +325,14 @@ class Mailbox:
         self.display_device = display_device or (lambda agent_id: agent_id)
         self.resolve_device = resolve_device or (lambda value: value)
         self.online = online or (lambda agent_id: False)
-        self._last_notice: dict[str, frozenset] = {}
+        #: address -> (unread message ids, open ask ids) of the last notice (``notice.repeat=on_change``).
+        self._last_notice: dict[str, tuple[frozenset, frozenset]] = {}
+        #: address -> when the owner's chat window last polled its conversation (:meth:`owner_watching`).
+        self._watched: dict[str, float] = {}
+        #: When the owner's console last polled anything of the agent chat (any conversation, the open asks).
+        self._owner_seen: float | None = None
+        #: ask_id -> until when its asker is known to be waiting for the answer (:meth:`ask_waiting`).
+        self._ask_wait_until: dict[str, float] = {}
         #: Handles already told they may choose a session_name (layer 3 nudge, once each).
         self._nudged: set[str] = set()
         #: Handles with a blocking call in flight (mail_wait, blocking ask_user) -> how many.
@@ -435,6 +448,8 @@ class Mailbox:
                   "name_source": (source["name_source"] if source else None) or ("anon" if legacy_anon else "explicit")}
         if renamed_from:
             self._last_notice.pop(renamed_from, None)
+            if renamed_from in self._watched:
+                self._watched[address] = self._watched.pop(renamed_from)
             result["renamed_from"] = renamed_from
             result["renamed_from_display"] = self.display(renamed_from)
         return result
@@ -1457,43 +1472,120 @@ class Mailbox:
         return {"message_id": message_id, "recalled": recalled, "not_recalled": not_recalled}
 
     # -- the unread notice (§8.6) -------------------------------------------------------
+    def owner_watching(self, address: str) -> bool | None:
+        """Whether the owner probably has this session's chat window open: ``True`` when it polled the
+        conversation within :data:`OWNER_WATCH_S`, ``False`` when a window did earlier but stopped (closed, or
+        hidden for a while: probably away), ``None`` when no chat window ever showed it in this gateway process
+        (a terminal session, say: unknown)."""
+        seen = self._watched.get(address)
+        if seen is None:
+            return None
+        return self.clock() - seen < OWNER_WATCH_S
+
+    def owner_polled(self, address: str | None = None) -> None:
+        """The owner's console just polled the agent chat: ``address``'s conversation, or (no address) the
+        open asks behind the session list's 待回答 badges."""
+        now = self.clock()
+        self._owner_seen = now
+        if address:
+            self._watched[address] = now
+
+    def owner_at_console(self) -> bool:
+        """Whether the owner's console polled any part of the agent chat within :data:`OWNER_WATCH_S` (they
+        may be looking at another session than the asker's)."""
+        return self._owner_seen is not None and self.clock() - self._owner_seen < OWNER_WATCH_S
+
+    # -- whether an asker is still waiting (the chat's ask card, docs/agent-chat.md §10) --------------
+    def ask_wait(self, ask_id: str, seconds: float) -> None:
+        """The asker of ``ask_id`` waits for the answer for (at most) ``seconds`` more: a blocking ask_user
+        call, or a device polling ``ask_get`` (the API model loop, request_user_input)."""
+        until = self.clock() + max(0.0, float(seconds))
+        self._ask_wait_until[ask_id] = max(until, self._ask_wait_until.get(ask_id, 0.0))
+        if len(self._ask_wait_until) > 1000:   # forget waits long over
+            now = self.clock()
+            self._ask_wait_until = {key: value for key, value in self._ask_wait_until.items() if value > now}
+
+    def ask_wait_done(self, ask_id: str) -> None:
+        self._ask_wait_until.pop(ask_id, None)
+
+    def ask_waiting(self, ask_id: str) -> bool:
+        return self._ask_wait_until.get(ask_id, 0.0) > self.clock()
+
     def notice_for(self, address: str, handle: str | None = None) -> Notice | None:
+        """The unread mail of ``address`` plus its own questions to the owner (§8.6): an answer not read yet
+        is one of the unread lines (named as the answer to that question); questions still open add one line."""
         with self.store._lock:
             db = self._db()
             rows = db.execute(
-                "SELECT m.id, m.from_addr, m.subject, m.body, m.priority, m.created_at FROM deliveries d "
+                "SELECT m.id, m.from_addr, m.subject, m.body, m.priority, m.kind, m.created_at FROM deliveries d "
                 "JOIN messages m ON m.id = d.message_id WHERE d.to_addr = ? AND d.state = 'unread' "
                 "ORDER BY (m.priority = 'urgent') DESC, m.id DESC", (address,)).fetchall()
-        if not rows:
+            waiting = db.execute("SELECT id, question FROM asks WHERE state = 'open' AND from_addr = ? "
+                                 "ORDER BY id DESC", (address,)).fetchall()
+        if not rows and not waiting:
             self._last_notice.pop(address, None)
             return None
-        ids = frozenset(row["id"] for row in rows)
-        if self._cfg("notice", "repeat") == "on_change" and self._last_notice.get(address) == ids:
+        unread_ids = frozenset(row["id"] for row in rows)
+        ask_ids = frozenset(row["id"] for row in waiting)
+        last_unread, last_asks = self._last_notice.get(address, (None, None))
+        self._last_notice[address] = (unread_ids, ask_ids)
+        # on_change: new / changed unread mail, or a different set of open questions. Reading an unrelated
+        # mail alone does not repeat the "still waiting" line of questions it already named.
+        if self._cfg("notice", "repeat") == "on_change" and not (rows and unread_ids != last_unread) \
+                and ask_ids == last_asks:
             return None
-        self._last_notice[address] = ids
         now = self.clock()
         limit = max(1, int(self._cfg("notice", "max_items")))
         shown = rows[:limit]
-        lines = [f"{NOTICE_PREFIX} {self.display(address)} 有 {len(rows)} 封未读："]
+        handle_text = handle or (self.address_row(address) or {}).get("last_handle") or "…"
+        asks_text = ""
+        if waiting:
+            first = f"「{_clip(waiting[0]['question'], 40)}」" if len(waiting) == 1 else ""
+            asks_text = f"{len(waiting)} 个提问{first}还在等主人回答；回答会作为邮件（kind=answer）送到，不用重复问。"
+        lines = [f"{NOTICE_PREFIX} {self.display(address)} 有 {len(rows)} 封未读：" if rows
+                 else f"{NOTICE_PREFIX} {self.display(address)} 有 {asks_text}"]
         for row in shown:
+            if row["kind"] == "answer" and row["from_addr"] == ME:
+                question = row["subject"].removeprefix("回答：") if row["subject"] else row["body"]
+                lines.append(f"- {row['id']} 你的提问「{_clip(question, 40)}」已有回答：用 mail_read 查看 "
+                             f"{_ago(now - row['created_at'])}")
+                continue
             label = _clip(row["subject"] or row["body"], 40)
             urgent = " (urgent)" if row["priority"] == "urgent" else ""
             lines.append(f"- {row['id']} 来自 {self.display(row['from_addr'])}「{label}」{urgent} {_ago(now - row['created_at'])}")
         if len(rows) > len(shown):
             lines.append(f"- 另有 {len(rows) - len(shown)} 封")
-        handle_text = handle or (self.address_row(address) or {}).get("last_handle") or "…"
-        lines.append(f'用 mail_read(workspace_id="{handle_text}", message_id="…") 阅读，mail_inbox 查看全部。')
+        # The closing lines (how to read, the questions still open) survive the max_chars cut: the items go first.
+        tail = []
+        if rows:
+            tail.append(f'用 mail_read(workspace_id="{handle_text}", message_id="…") 阅读，mail_inbox 查看全部。')
+        if rows and waiting:
+            tail.append(f"另有 {asks_text}")
         text = "\n".join(lines)
         max_chars = int(self._cfg("notice", "max_chars"))
-        if len(text) > max_chars:
-            text = text[:max_chars - 1] + "…"
+        tail_text = "\n".join(tail)
+        room = max_chars - len(tail_text) - 1 if tail else max_chars
+        if tail and room >= 40:
+            if len(text) > room:
+                text = text[:room - 1] + "…"
+            text += "\n" + tail_text
+        else:
+            text = "\n".join([text, *tail])
+            if len(text) > max_chars:
+                text = text[:max_chars - 1] + "…"
         meta = {"unread": len(rows), "me": address, "me_display": self.display(address),
                 "latest": [{"id": row["id"], "from": self.display(row["from_addr"]), "subject": row["subject"] or "",
-                            "priority": row["priority"], "at": row["created_at"]} for row in shown]}
-        with self.store._lock:
-            self._db().executemany(
-                "UPDATE deliveries SET noticed_count = noticed_count + 1, first_noticed_at = COALESCE(first_noticed_at, ?) "
-                "WHERE message_id = ? AND to_addr = ?", [(now, row["id"], address) for row in shown])
+                            "priority": row["priority"], "at": row["created_at"]}
+                           | ({"kind": row["kind"]} if row["kind"] in ("answer", "file") else {}) for row in shown]}
+        answered = [row["id"] for row in rows if row["kind"] == "answer" and row["from_addr"] == ME]
+        if waiting or answered:
+            meta["asks"] = {"open": len(waiting), "open_ids": [row["id"] for row in waiting],
+                            "answered_unread": len(answered)}
+        if shown:
+            with self.store._lock:
+                self._db().executemany(
+                    "UPDATE deliveries SET noticed_count = noticed_count + 1, first_noticed_at = COALESCE(first_noticed_at, ?) "
+                    "WHERE message_id = ? AND to_addr = ?", [(now, row["id"], address) for row in shown])
         return Notice(text=text, meta=meta)
 
     # -- asks (decision D11, §8.12) --------------------------------------------------------
@@ -1557,7 +1649,8 @@ class Mailbox:
                 "state": row["state"], "answer": json.loads(row["answer_json"]) if row["answer_json"] else None,
                 "answered_via": row["answered_via"], "answered_at": row["answered_at"],
                 "created_at": row["created_at"], "message_id": row["message_id"], "thread_id": row["thread_id"],
-                "blocking": bool(row["blocking"])}
+                "blocking": bool(row["blocking"]),
+                "waiting": row["state"] == "open" and self.ask_waiting(row["id"])}
 
     def ask_get(self, ask_id: str) -> dict:
         with self.store._lock:
@@ -1577,6 +1670,15 @@ class Mailbox:
         with self.store._lock:
             rows = self._db().execute(sql + " ORDER BY id DESC LIMIT ?", (*args, int(limit))).fetchall()
         return [self.ask_view(row) for row in rows]
+
+    def ask_counts(self) -> list[dict]:
+        """Open asks per asker, all of them (the session list's 待回答 badges; :meth:`asks` stops at a limit):
+        ``[{"from_address", "from", "open"}]``."""
+        with self.store._lock:
+            rows = self._db().execute("SELECT from_addr, COUNT(*) AS n FROM asks WHERE state = 'open' "
+                                      "GROUP BY from_addr").fetchall()
+        return [{"from_address": row["from_addr"], "from": self.display(row["from_addr"]), "open": row["n"]}
+                for row in rows]
 
     def ask_answer(self, ask_id: str, *, choice: str | None = None, text: str | None = None,
                    choices: list[str] | None = None, via: str = "inbox") -> dict:
@@ -1694,6 +1796,7 @@ class Mailbox:
         if resolved is None or resolved == ME:
             raise RoutingError(f"unknown address {address!r}")
         limit = max(1, min(int(limit or 200), 500))
+        self.owner_polled(resolved)   # only the agent chat polls this: its window is open
         with self.store._lock:
             db = self._db()
             rows = db.execute(
