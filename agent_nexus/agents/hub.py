@@ -26,6 +26,7 @@ from typing import Any
 
 from ..android import device_name
 from . import prompts as prompts_mod
+from . import commands as commands_mod
 from . import registry, sessions, workdirs
 from .api import config as api_config
 from .api import service as api_service
@@ -54,7 +55,7 @@ OPS: tuple[str, ...] = (
     "agent_run_list",
     "agent_dirs", "agent_prompts", "agent_prompt_save", "agent_prompt_preview",
     "agent_tmp_list", "agent_tmp_clean", "agent_models", "agent_model_check", "agent_binary_use",
-    "agent_file_stat", "agent_file_read",
+    "agent_file_stat", "agent_file_read", "agent_commands",
     "agent_attach_begin", "agent_attach_put", "agent_attach_drop", "agent_scratch",
     *api_service.OPS,
 )
@@ -626,13 +627,15 @@ class AgentHub:
                           effort=getattr(run.opts, "effort", "") or None,
                           chat=self._run_key(run) or None,
                           scratch_on=context.get("context_device_id") if context.get("target_scratch") else None,
-                          **({"first_prompt": run.last_prompt} if fresh and run.last_prompt else {}))
+                          **({"first_prompt": getattr(run, "last_shown", "") or run.last_prompt} if fresh and run.last_prompt else {}))
             forked = getattr(run.adapter, "forked_from", None)
             if forked and forked != session_id:
                 # "分叉继续" (§5): the run follows the new thread; the source session is no longer this run's, and the
                 # fork keeps the name the user gave it
                 source = self.meta.get(run.kind, forked)
                 self.meta.set(run.kind, forked, rid=None)
+                # the list nests the fork under its source (§3) also for CLIs whose files do not name the parent
+                self.meta.set(run.kind, session_id, forked_from=forked)
                 if source.get("alias") and not self.meta.get(run.kind, session_id).get("alias"):
                     self.meta.set(run.kind, session_id, alias=source["alias"])
         except (OSError, ValueError):
@@ -950,7 +953,21 @@ class AgentHub:
         return bound
 
     async def agent_run_open(self, params: dict) -> dict:
-        """Open a run; opens of the same session are serialised (§5), so the second sees the first's run."""
+        """Open a run; opens of the same session are serialised (§5), so the second sees the first's run.
+        ``command: {id, args}``: the prompt sent is that command's expansion and the chat shows ``/name args`` (§20)."""
+        params = {k: v for k, v in params.items() if k != "shown"} if isinstance(params, dict) else {}
+        if params.get("command") is None:
+            return await self._open_one(params)
+        done = await self._expand_command(str(params.get("kind") or ""), params.pop("command"),
+                                          params.get("workdir"), params.get("context"))
+        if "error" in done:
+            return done
+        result = await self._open_one({**params, "prompt": done["text"], "shown": done["shown"]})
+        if isinstance(result, dict) and "error" not in result:
+            result["expanded"] = done["text"]
+        return result
+
+    async def _open_one(self, params: dict) -> dict:
         resume_id = str(params.get("resume_id") or "").strip()
         if not resume_id:
             return await self._open(params)
@@ -1162,7 +1179,7 @@ class AgentHub:
             system_prompt = ""
 
         console = {key: params[key] for key in ("kind", "workdir", "prompt", "resume_id", "permission", "title",
-                                                "model", "effort") if key in params}
+                                                "model", "effort", "shown") if key in params}
         console["workdir"] = workdir
         if api_spec is not None and handle:
             # ask_user / mail_send of an API model (§16.4): through the gateway, as this run's mailbox address
@@ -1338,7 +1355,7 @@ class AgentHub:
         if prompt.strip() or files:
             try:
                 sent = {"rid": run.rid, "prompt": prompt}
-                for key in ("model", "effort"):
+                for key in ("model", "effort", "shown"):
                     if params.get(key) is not None:
                         sent[key] = params[key]
                 await self.runs.send(sent, files=files)
@@ -1381,6 +1398,18 @@ class AgentHub:
 
         async def send(params: dict) -> dict:
             params = dict(params) if isinstance(params, dict) else {}
+            expanded = None
+            if params.get("command") is not None:  # a prompt template (§20): expanded here, on the run device
+                run = self.runs.runs.get(str(params.get("rid") or ""))
+                if run is None:
+                    return _error("这个对话已经结束或不存在", "not_found")
+                done = await self._expand_command(run.kind, params.pop("command"), run.workdir, run.context)
+                if "error" in done:
+                    return done
+                expanded = done["text"]
+                params.update(prompt=expanded, shown=done["shown"])
+            else:
+                params.pop("shown", None)  # only an expansion shows other text than it sends
             given = params.pop("attachments", None)
             files: list[dict] = []
             if given:
@@ -1397,9 +1426,12 @@ class AgentHub:
                 except (AttachError, OSError) as exc:
                     return _error(str(exc), getattr(exc, "code", "bad_attachment"))
             try:
-                return await self.runs.send(params, files=files)
+                result = await self.runs.send(params, files=files)
             except RunError as exc:
                 return _error(str(exc), exc.code)
+            if expanded is not None and isinstance(result, dict):
+                result["expanded"] = expanded
+            return result
 
         return {**base, "agent_run_read": read, "agent_run_list": listing, "agent_run_send": send}
 
@@ -1552,6 +1584,62 @@ class AgentHub:
             return _error(str(exc), exc.code)
         except OSError as exc:
             return _error(f"附件没能删除：{exc.strerror or exc}", "io_error")
+
+    # -- slash commands (§20) -------------------------------------------------------------------------------
+    def _command_dir(self, workdir: Any, context: Any) -> str | None:
+        """The project folder whose command files count: a direct chat's own folder; none in gateway mode (the
+        project lives on another device) or a chat without a project folder."""
+        if isinstance(context, dict) and context.get("mode") == "gateway":
+            return None
+        if not isinstance(workdir, str) or not workdir.strip():
+            return None
+        path = os.path.abspath(os.path.expanduser(workdir.strip()))
+        if self.tmp.key_of(path) or not os.path.isdir(path):
+            return None
+        return path
+
+    async def agent_commands(self, params: dict) -> dict:
+        """``{kind, family, commands: [record], live?}``: the slash commands of ``kind`` on this device (§20), its
+        command files read only for their names and descriptions. ``rid``: also the live run's own list (the CLI's
+        ``commands`` event). ``expand: {id, args}``: the expanded text instead (the preview of a project command)."""
+        kind = str(params.get("kind") or "")
+        d = self.definitions().get(kind)
+        if d is None:
+            return _error(f"不认识的 Agent：{kind or '（未选择）'}", "unknown_kind")
+        account = self._account()
+        env = self._env(account)
+        home = self._home(account, env)
+        run = self.runs.runs.get(str(params.get("rid") or "")) if params.get("rid") else None
+        if run is not None and run.kind != kind:
+            run = None
+        workdir = self._command_dir(run.workdir if run is not None else params.get("workdir"),
+                                    (run.context if run is not None else None) or params.get("context"))
+        if params.get("expand") is not None:
+            try:
+                done = await asyncio.to_thread(commands_mod.expand, kind, params.get("expand"), home, workdir, env,
+                                               adapter=d.adapter)
+            except commands_mod.CommandError as exc:
+                return _error(str(exc), exc.code)
+            return {"kind": kind, **done}
+        found = await asyncio.to_thread(commands_mod.discover, kind, home, workdir, env, adapter=d.adapter)
+        out: dict[str, Any] = {"kind": kind, "family": commands_mod.family(kind, d.adapter), "commands": found,
+                               "project": bool(workdir)}
+        if run is not None and getattr(run, "commands", None):
+            out["live"] = run.commands
+        return out
+
+    async def _expand_command(self, kind: str, command: Any, workdir: str | None, context: Any) -> dict:
+        """``agent_run_send`` / ``agent_run_open`` with ``command``: the expanded prompt (§20), or an error."""
+        d = self.definitions().get(kind)
+        if d is None:
+            return _error(f"不认识的 Agent：{kind or '（未选择）'}", "unknown_kind")
+        account = self._account()
+        env = self._env(account)
+        try:
+            return await asyncio.to_thread(commands_mod.expand, kind, command, self._home(account, env),
+                                           self._command_dir(workdir, context), env, adapter=d.adapter)
+        except commands_mod.CommandError as exc:
+            return _error(str(exc), exc.code)
 
     # -- models (§16.7) --------------------------------------------------------------------------------------
     async def agent_models(self, params: dict) -> dict:
@@ -1871,6 +1959,7 @@ class AgentHub:
             "agent_prompt_preview": threaded(prompt_ops["agent_prompt_preview"]),
             "agent_tmp_list": threaded(self.tmp.op_list), "agent_tmp_clean": threaded(self.tmp.op_clean),
             "agent_models": self.agent_models, "agent_model_check": self.agent_model_check,
+            "agent_commands": self.agent_commands,
             "agent_binary_use": self.agent_binary_use,
             "agent_file_stat": threaded(self.files.handlers()["agent_file_stat"]),
             "agent_file_read": threaded(self.files.handlers()["agent_file_read"]),

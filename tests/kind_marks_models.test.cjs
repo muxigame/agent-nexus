@@ -30,6 +30,11 @@ test("every CLI kind, API kinds and unknown kinds get a mark", async () => {
   assert.equal(kindGlyph("api:google/gemini-2.5-pro").vendor, "gemini");
   assert.equal(kindGlyph("api:anthropic/claude-x").vendor, "anthropic");
   assert.equal(kindGlyph("api:openrouter/foo").vendor, "");
+  assert.equal(kindGlyph("api:openai/gpt-5").vendor, "openai");
+  // the real Codex mark (LobeHub icons): one even-odd path with the >_ cut out, not the old Lucide cloud glyph
+  assert.match(kindGlyph("codex").body, /fill-rule="evenodd"/);
+  assert.doesNotMatch(kindGlyph("codex").body, /stroke=/);
+  assert.notEqual(kindGlyph("codex").body, kindGlyph("api:openai/gpt-5").body);
 });
 
 test("kindMark draws the mark everywhere a kind is shown; the brand marks are credited", () => {
@@ -50,6 +55,9 @@ test("kindMark draws the mark everywhere a kind is shown; the brand marks are cr
   assert.ok(fs.readFileSync(path.join(UI, "LICENSE-simple-icons.txt"), "utf8").includes("CC0 1.0 Universal"));
   const notices = fs.readFileSync(path.join(__dirname, "../THIRD_PARTY_NOTICES.md"), "utf8");
   assert.match(notices, /Simple Icons/);
+  assert.match(icons, /@lobehub\/icons-static-svg v1\.107\.0/);
+  assert.ok(fs.readFileSync(path.join(UI, "LICENSE-lobe-icons.txt"), "utf8").includes("Copyright (c) 2023 LobeHub"));
+  assert.match(notices, /LobeHub icons/);
 });
 
 test("the model chip: shown only when the device says the CLI can choose one", async () => {

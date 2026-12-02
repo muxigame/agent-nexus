@@ -124,6 +124,8 @@ async def test_handlers_are_exactly_the_spec_ops_and_never_raise(hub):
         "agent_model_check", "agent_binary_use",
         # §17: paths named in messages
         "agent_file_stat", "agent_file_read",
+        # §20: slash commands
+        "agent_commands",
         # §18: attachments
         "agent_attach_begin", "agent_attach_put", "agent_attach_drop",
         # §8: a session's folder on the device a gateway run works on
@@ -510,6 +512,7 @@ async def test_a_fork_moves_the_session_metadata_to_the_new_thread(hub, box, mon
     assert hub._live_run("codex", "busy-thread") is None
     meta = hub.meta.get("codex", new)
     assert meta["rid"] == opened["rid"] and meta.get("managed") and meta.get("alias") == "我的会话"
+    assert meta.get("forked_from") == "busy-thread", "the list nests the fork under its source (§3)"
     assert not hub.meta.get("codex", "busy-thread").get("rid"), "the old session is no longer this run's"
     # reopening the new id attaches to the run
     again = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "resume_id": new})
@@ -1661,3 +1664,58 @@ def test_gateway_folder_hint_names_the_real_cwd_of_a_session_kept_in_its_old_fol
     assert "当前目录 /home/u/.agent-nexus/chats/k1 是" not in kept and "Mac 上的 /data/exp" in kept
     moved = hub_mod.folder_hint({**v, "workdir": v["tmpdir"]}, scratch=True)
     assert "当前目录 /home/u/.agent-nexus/chats/k1 是本会话在 笔记本 上的草稿文件夹" in moved
+
+
+# ---------------------------------------------------------------------------------------------- slash commands (§20)
+
+async def test_slash_commands_are_listed_and_expanded_on_the_run_device(hub, box):
+    handlers = hub.handlers()
+    prompts = box["home"] / ".codex" / "prompts"
+    prompts.mkdir(parents=True, exist_ok=True)
+    (prompts / "fix.md").write_text("---\ndescription: 修 bug\n---\nFix $1 carefully\n", encoding="utf-8")
+    listed = await handlers["agent_commands"]({"kind": "codex", "workdir": str(box["home"] / "proj")})
+    names = {c["name"]: c for c in listed["commands"]}
+    assert listed["family"] == "codex" and names["prompts:fix"]["action"] == "expand" and names["new"]["action"] == "local"
+    assert all("path" not in c for c in listed["commands"])
+    preview = await handlers["agent_commands"]({"kind": "codex", "expand": {"id": "codex:user:prompts:fix", "args": "x"}})
+    assert preview["text"] == "Fix x carefully" and preview["shown"] == "/prompts:fix x"
+    assert (await handlers["agent_commands"]({"kind": "codex", "expand": {"id": "/etc/passwd"}}))["code"] == "unknown_command"
+    assert (await handlers["agent_commands"]({"kind": "nope"}))["code"] == "unknown_kind"
+
+    log = box["tmp"] / "argv-cmd.jsonl"
+    os.environ["FAKE_ARGV_LOG"] = str(log)
+    try:
+        opened = await handlers["agent_run_open"]({"kind": "codex", "prompt": "/prompts:fix a", "shown": "/forged",
+                                                   "command": {"id": "codex:user:prompts:fix", "args": "a"}})
+        assert "error" not in opened, opened
+        assert opened["expanded"] == "Fix a carefully"
+        events = await read_until(handlers, opened["rid"], turns_ended(1))
+        assert json.loads(log.read_text().splitlines()[-1])["prompt"] == "Fix a carefully"
+        user = next(e for e in events if e["type"] == "user")
+        assert user["text"] == "/prompts:fix a" and user["expanded"] == "Fix a carefully"
+        session_id = next(e["session_id"] for e in events if e.get("session_id"))
+        assert hub.meta.get("codex", session_id).get("first_prompt") == "/prompts:fix a"
+        sent = await handlers["agent_run_send"]({"rid": opened["rid"], "prompt": "/init", "command": {"id": "codex:builtin:init"}})
+        assert sent["ok"] and sent["expanded"].startswith("Generate a file named AGENTS.md")
+        await read_until(handlers, opened["rid"], turns_ended(2))
+        assert json.loads(log.read_text().splitlines()[-1])["prompt"].startswith("Generate a file named AGENTS.md")
+        # an ordinary send never shows other text than it sends
+        await handlers["agent_run_send"]({"rid": opened["rid"], "prompt": "plain", "shown": "/fake"})
+        events = await read_until(handlers, opened["rid"], turns_ended(3))
+        assert [e["text"] for e in events if e["type"] == "user"][-1] == "plain"
+        bad = await handlers["agent_run_send"]({"rid": opened["rid"], "prompt": "/x", "command": {"id": "codex:user:prompts:gone"}})
+        assert bad["code"] == "unknown_command"
+        await handlers["agent_run_close"]({"rid": opened["rid"]})
+    finally:
+        os.environ.pop("FAKE_ARGV_LOG", None)
+
+
+async def test_slash_commands_of_a_gateway_chat_skip_the_project_folder(hub, box):
+    proj = box["home"] / "proj"
+    (proj / ".claude" / "commands").mkdir(parents=True)
+    (proj / ".claude" / "commands" / "deploy.md").write_text("deploy it", encoding="utf-8")
+    handlers = hub.handlers()
+    direct = await handlers["agent_commands"]({"kind": "claude", "workdir": str(proj)})
+    assert any(c["name"] == "deploy" and c["scope"] == "project" for c in direct["commands"]) and direct["project"]
+    via = await handlers["agent_commands"]({"kind": "claude", "workdir": str(proj), "context": {"mode": "gateway"}})
+    assert not any(c["name"] == "deploy" for c in via["commands"]) and not via["project"]

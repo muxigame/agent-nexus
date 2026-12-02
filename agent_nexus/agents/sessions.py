@@ -490,11 +490,16 @@ def _claude_summary(path: Path, stat: os.stat_result) -> list[dict]:
     head, tail, complete = _read_jsonl(path, stat.st_size)
     records = head + tail
     out = _summary(id=path.stem, primary=True)
-    first_user = None
+    first_user, first_inherited, forked_from = None, None, None
     custom, summary = None, None
     messages, seen_assistant = 0, set()
     for record in records:
         kind = record.get("type")
+        # a fork (``/branch``, ``--resume <id> --fork-session``) starts with a copy of its parent's records, each
+        # stamped ``forkedFrom: {sessionId, messageUuid}``: the first one names the parent (§3, nesting)
+        inherited = record.get("forkedFrom") if isinstance(record.get("forkedFrom"), dict) else None
+        if inherited and forked_from is None and isinstance(inherited.get("sessionId"), str) and inherited["sessionId"]:
+            forked_from = inherited["sessionId"]
         if isinstance(record.get("cwd"), str) and record["cwd"]:
             # the last folder it ran in (a resume from another folder stamps its records with that one, §19)
             out["first_cwd"] = out.get("first_cwd") or record["cwd"]
@@ -513,7 +518,10 @@ def _claude_summary(path: Path, stat: os.stat_result) -> list[dict]:
             text = _claude_user_text(record)
             if text is not None:
                 messages += 1
-                if first_user is None:
+                # the fork's own title is its own first prompt, not the parent's copied one
+                if inherited:
+                    first_inherited = first_inherited or text
+                elif first_user is None:
                     first_user = text
         elif kind == "assistant" and not record.get("isSidechain"):
             message = record.get("message") if isinstance(record.get("message"), dict) else {}
@@ -525,10 +533,12 @@ def _claude_summary(path: Path, stat: os.stat_result) -> list[dict]:
         out["title"], out["title_rank"] = _title(custom), 3
     elif summary:
         out["title"], out["title_rank"] = _title(summary), 2
-    elif first_user:
-        out["title"], out["title_rank"] = _title(first_user), 1
+    elif first_user or first_inherited:
+        out["title"], out["title_rank"] = _title(first_user or first_inherited), 1
+    if forked_from and forked_from != out["id"]:
+        out["forked_from"] = forked_from
     out["messages"] = messages if complete else None
-    out["blank"] = complete and first_user is None and not seen_assistant
+    out["blank"] = complete and first_user is None and first_inherited is None and not seen_assistant
     return [out]
 
 
@@ -1163,8 +1173,8 @@ def discover(defs: Any, home: Path, *, kind: str | None = None, limit: int = 200
     ones are kept beyond that), sorted pinned first, then by ``updated_at`` (newest first).
 
     Each: ``{kind, id, title, cwd, updated_at, created_at, messages, size, source, managed, pinned, archived, alias,
-    hidden, label, file, files}`` (Codex adds ``subagents``, ``parent_id``, ``agent_nickname``, ``forked_from`` when
-    known). Hidden (removed from the list), blank (never prompted) and sub-agent (``parent_id``, folded into the
+    hidden, label, file, files}`` (Codex adds ``subagents``, ``parent_id``, ``agent_nickname`` when known; Codex
+    and Claude Code a ``forked_from`` from their files, the metadata one for other forks, plus ``detached``). Hidden (removed from the list), blank (never prompted) and sub-agent (``parent_id``, folded into the
     parent's ``subagents`` count) sessions are left out unless asked for. Never raises for unreadable files; ``kind`` that is unknown gives ``[]``."""
     home = Path(home)
     env = _env(env)
@@ -2352,9 +2362,12 @@ class SessionMeta:
     through the gateway (§1 mode ``gateway``; ``name``: that device's display name); the chat restores it when the
     session is opened again. ``chat``: the key of the session's own folder (``~/.agent-nexus/chats/<key>``, §8);
     ``scratch_on``: the other devices that made a scratch folder for it (gateway mode), removed with the session.
+    ``forked_from``: the session a console fork (分叉继续) came from, for CLIs whose files do not say; ``detached``:
+    the owner moved the fork out from under that session in the list (移出到顶层), kept here so every device and
+    viewer sees the same tree.
     Only keys that were set are stored; writes are atomic (temporary file + ``os.replace``)."""
 
-    FIELDS = ("alias", "pinned", "archived", "hidden", "managed")
+    FIELDS = ("alias", "pinned", "archived", "hidden", "managed", "detached")
 
     def __init__(self, root: Path, *, path: Path | None = None):
         self.path = Path(path) if path else Path(root) / ".anx" / "agents" / "sessions.json"
@@ -2427,9 +2440,10 @@ class SessionMeta:
             return dict(self._load().get(self.key(kind, session_id), {}))
 
     def set(self, kind: str, session_id: str, **patch: Any) -> dict:
-        """Apply ``alias`` (text; empty clears it), ``pinned`` / ``archived`` / ``hidden`` / ``managed`` (bools; false
-        clears), ``rid``, ``address``, ``first_prompt`` (kept once set), ``context`` (``{device, workdir}`` of a gateway
-        run; None or an empty value clears it). Unknown keys are ignored. Returns the stored entry. Raises ``ValueError`` for bad input."""
+        """Apply ``alias`` (text; empty clears it), ``pinned`` / ``archived`` / ``hidden`` / ``managed`` / ``detached``
+        (bools; false clears; ``detached``: a fork moved to the top level), ``forked_from`` (the parent session's id;
+        empty, None or the session's own id clears it), ``rid``, ``address``, ``first_prompt`` (kept once set),
+        ``context`` (``{device, workdir}`` of a gateway run; None or an empty value clears it). Unknown keys are ignored. Returns the stored entry. Raises ``ValueError`` for bad input."""
         if not isinstance(kind, str) or not kind or not isinstance(session_id, str) or not session_id:
             raise ValueError("缺少 kind 或 id")
         with self.lock:
@@ -2450,7 +2464,7 @@ class SessionMeta:
                         entry["alias"] = value
                     else:
                         entry.pop("alias", None)
-                elif name in ("pinned", "archived", "hidden", "managed"):
+                elif name in ("pinned", "archived", "hidden", "managed", "detached"):
                     if value is None:
                         continue
                     if not isinstance(value, (bool, int)):
@@ -2490,6 +2504,12 @@ class SessionMeta:
                     else:
                         entry.pop("cwd", None)
                         entry.pop("cwd_at", None)
+                elif name == "forked_from" and (value is None or isinstance(value, str)):
+                    # the parent session of a fork made in the console (§3 nesting); never the session itself
+                    if value and value != session_id:
+                        entry["forked_from"] = value[:200]
+                    else:
+                        entry.pop("forked_from", None)
                 elif name in ("rid", "address", "model", "effort") and (value is None or isinstance(value, str)):
                     # rid: the console run using it; address: its mailbox address (§10), shown again on reopen;
                     # model / effort: the model and reasoning effort the console last asked for (§16.7)
@@ -2513,7 +2533,8 @@ class SessionMeta:
                 self._save(data)
 
     def apply(self, sessions: list[dict]) -> list[dict]:
-        """Fill ``alias / pinned / archived / hidden / managed / context`` of discovered sessions in place."""
+        """Fill ``alias / pinned / archived / hidden / managed / detached / context`` of discovered sessions in place;
+        ``forked_from`` only where the CLI's own files name no parent (theirs wins)."""
         entries = self.all()
         for session in sessions:
             entry = entries.get(self.key(session["kind"], session["id"]))
@@ -2525,6 +2546,10 @@ class SessionMeta:
                 session["archived"] = bool(entry["archived"])
             session["hidden"] = bool(entry.get("hidden"))
             session["managed"] = bool(entry.get("managed"))
+            if entry.get("detached"):
+                session["detached"] = True
+            if entry.get("forked_from") and not session.get("forked_from") and entry["forked_from"] != session["id"]:
+                session["forked_from"] = entry["forked_from"]
             if entry.get("first_prompt"):
                 session["title"] = _title(entry["first_prompt"])
             if entry.get("address"):
@@ -2550,7 +2575,7 @@ def public(session: dict) -> dict:
 def meta_op(defs: Any, home: Path, meta: SessionMeta, params: Mapping[str, Any], *,
             env: Mapping[str, str] | None = None,
             busy: Callable[[str, str], bool] | None = None) -> dict:
-    """``agent_session_meta``: ``{kind, id, alias?, pinned?, archived?, hidden?, delete_file?}``. Never raises.
+    """``agent_session_meta``: ``{kind, id, alias?, pinned?, archived?, hidden?, detached?, delete_file?}``. Never raises.
 
     ``delete_file: true`` deletes the session's files (the console asks for confirmation first) and forgets its
     metadata; ``busy(kind, id)`` -- e.g. a run is using the session -- refuses it."""
@@ -2571,13 +2596,13 @@ def meta_op(defs: Any, home: Path, meta: SessionMeta, params: Mapping[str, Any],
                 return {"error": "没有可以删除的会话文件", "code": "not_found"}
             meta.forget(kind, session_id)
             return {"ok": True, "deleted": len(deleted)}
-        patch = {k: params[k] for k in ("alias", "pinned", "archived", "hidden") if k in params}
+        patch = {k: params[k] for k in ("alias", "pinned", "archived", "hidden", "detached") if k in params}
         if not patch:
             return {"error": "没有要修改的内容", "code": "bad_request"}
         entry = meta.set(kind, session_id, **patch)
         return {"ok": True, "kind": kind, "id": session_id, "alias": entry.get("alias"),
                 "pinned": bool(entry.get("pinned")), "archived": entry.get("archived"),
-                "hidden": bool(entry.get("hidden"))}
+                "hidden": bool(entry.get("hidden")), "detached": bool(entry.get("detached"))}
     except ValueError as error:
         return {"error": str(error), "code": "bad_request"}
     except OSError as error:

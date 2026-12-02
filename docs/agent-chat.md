@@ -62,7 +62,7 @@ Codex 多代理 / 分叉（字段名和分叉点的计数方式按真实 rollout
   `source.subagent` 是字符串（review、compact 等）的线程没有父 id，照常列出。
 - 分叉（`forked_from_id`）是独立会话，带 `forked_from`；标题取分叉点之后自己的第一条提问。
 - 同一线程 id 写在多个 rollout 里时合并成一条：续接用最新文件；历史按时间拼接，新文件开头复制的旧历史（只比内容，不比时间戳）跳过一次；标题取最早文件的提问。
-- 界面：会话行显示「子代理 N」。
+- 界面：会话行显示「子代理 N」；分叉嵌在原会话下面（见下文「分叉嵌套」）。
 
 管理元数据（重命名、置顶、归档、隐藏）存在 `<root>/.anx/agents/sessions.json`，不改 CLI 自己的文件。
 anx 以 root 运行（Ubuntu 系统服务）而执行账户是普通用户时，发现、读取、删除只认**执行账户自己拥有的普通文件**（`lstat`，不跟随文件符号链接）：
@@ -73,6 +73,29 @@ anx 以 root 运行（Ubuntu 系统服务）而执行账户是普通用户时，
 
 UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），下面按最近时间列出会话，显示工作目录和时间，可搜索；
 置顶在前、归档折叠。点会话 = 加载历史并可以续接。
+
+**分叉嵌套**（`ui/session-tree.js`，纯函数，`tests/session_tree.test.cjs`）：
+- 分叉关系 `forked_from`（同一 CLI 的会话 id）的来源：Codex `session_meta.forked_from_id`；Claude Code 记录里第一条
+  `forkedFrom.sessionId`（`/branch`、`--resume <id> --fork-session` 复制过来的记录都带它；分叉的标题取不带
+  `forkedFrom` 的第一条提问，没有时才用继承来的）；其余 CLI 和控制台「分叉继续」做出的分叉由 hub `_on_session`
+  写进元数据 `forked_from`。CLI 文件里的值优先，元数据只补缺。
+- 列表里分叉显示在原会话下面（每级缩进 14px，最多 3 级，更深的保持第 3 级缩进，`aria-level` 仍是真实层级），
+  原会话下面一行「N 个分叉」（N 算所有层级，即折叠后藏起来的数量）可以折叠；折叠状态是每个浏览器自己的
+  （`chatStore.forkCollapsed`，最多记 200 个），默认展开，当前打开的会话所在的分支总是展开，搜索时全部展开：
+  这两种情况下那一行不能点（`aria-disabled`），提示「当前打开的会话在里面」/「搜索时全部展开」，存的折叠状态不变。一组（原会话 + 所有分叉）按其中最新的活动排序，组内按时间倒序。
+- 只有原会话也在同一组里（置顶 + 最近一棵树，已归档另一棵）、没有 `detached`、本身没置顶的分叉才嵌套；其余照常列在顶层，
+  下面一行「分叉自 ‹原会话›」，原会话不在时注明（已删除或不在列表里 / 已归档 / 已从列表移除 / 不在筛选里）。
+  置顶的分叉留在「置顶」里；置顶的原会话把它的分叉带进「置顶」。归档原会话不会归档分叉；删除原会话后分叉保留
+  `forked_from`，恢复原会话又会嵌套回去。
+- 右键菜单（会话行 ⋯ 同）：嵌套的分叉「移出到顶层」，移出过的「放回原会话」（不能放回时灰掉，提示原因：原会话不在列表里 / 原会话已归档 / 这个分叉已归档 / 置顶的会话显示在置顶里），
+  有原会话的「打开原会话」。移出 / 放回存在设备端的会话元数据 `detached`（`agent_session_meta {detached}`），
+  换设备、换浏览器都一样。
+
+**调整宽度**（`ui/side-resize.js`，`tests/side_resize.test.cjs`）：会话列表右边缘是一条分隔条（`role=separator`），
+拖动在 200–480px 之间调整，同时保证对话区不窄于 420px（窗口变窄时列表先让，记住的宽度不变）；
+聚焦后 ←/→ 每次 16px，Home / End 到两端，双击恢复默认（272px，窄于 1000px 时 248px）。宽度是每个浏览器自己的
+`chatStore.sideWidth`。手机抽屉模式和收起时没有分隔条。CLI 标签换行显示，不再横向滚动；列表窄于 240px 时每个标签
+只显示图标和会话数（名称在 title / aria-label 里）。
 
 ## 4. 统一事件
 
@@ -341,9 +364,9 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
 - 对话区没有卡片外框：消息直接放在页面背景上，只有输入框是一块浮起的面；会话列表与对话之间只有一条细分隔线。
 
 - **CLI 图标**（`ui/kind-icons.js`，`kindMark`）：会话列表、CLI 标签页、Agent 标签、Agent 菜单、欢迎页、概览的对话卡片、Agent 页都用各 CLI 的图标：
-  Claude Code、DeepSeek Harness、Gemini CLI 用 Simple Icons（CC0）的品牌图标（只用来标明是哪个 CLI，商标仍归各自所有），Codex 用自绘的
-  「云 + >_」（不用 OpenAI 的标志），自定义 CLI 用终端图标；API 模型按服务商 id 显示（deepseek → 鲸鱼、gemini/google → Gemini、
-  anthropic/claude → Anthropic，其他 → 闪电）。图标用 currentColor 画，底色是同色的淡色块（`--kind-*` 令牌，深色模式另有一组）。
+  Claude Code、DeepSeek Harness、Gemini CLI 用 Simple Icons（CC0）的品牌图标（只用来标明是哪个 CLI，商标仍归各自所有），Codex 用真正的 Codex 标志
+  （LobeHub icons `@lobehub/icons-static-svg` 1.107.0，MIT，路径原样使用，单色），自定义 CLI 用终端图标；API 模型按服务商 id 显示（deepseek → 鲸鱼、gemini/google → Gemini、
+  anthropic/claude → Anthropic，openai/gpt/chatgpt → OpenAI 结形标志（同样来自 LobeHub icons），其他 → 闪电）。图标用 currentColor 画，底色是同色的淡色块（`--kind-*` 令牌，深色模式另有一组）。
   Agent 标签里图标代替原来的状态点；CLI 没就绪时图标右下角加一个小状态点（安装中蓝色、未登录等黄色、出错红色、其他灰色）。
   会话列表里的图标带 CLI 名称（`title` 和 `aria-label`）；API 模型的图标右下角有一个小“API”角标，和同一家的 CLI（DeepSeek 鲸鱼、Gemini）区分开。
 - **“模型”标签**（§16.7）：在 Agent 和目录之间，CLI 能选模型时才显示（旧设备的 `agent_info` 没有 `models` 就不显示，API 模型本身就是模型）。

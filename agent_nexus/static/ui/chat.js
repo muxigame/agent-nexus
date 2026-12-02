@@ -28,6 +28,9 @@ import {
 import { mountPromptEditor } from "./prompts.js";
 import { kindSvg } from "./kind-icons.js";
 import { isNetworkPath, parseBlocks, stableCut } from "./markdown.js";
+import { mergeCatalog, mountSlashMenu, previewCommand, routeCommand } from "./slash-menu.js";
+import { sessionSections, sessionKey, forkMenuItems } from "./session-tree.js";
+import { mountSideResize } from "./side-resize.js";
 
 const PERMISSIONS = [
   ["ask", "需要审批", "改文件、运行命令前先问你"],
@@ -615,6 +618,8 @@ export function mountChat(container, api, opts = {}) {
   // it closed: the older `sideCollapsed` preference is dropped once.
   { const stored = store.read(); if ("sideCollapsed" in stored) store.write({ sideCollapsed: undefined }); if (stored.sideClosed === true) root.classList.add("side-collapsed"); }
   mount(container, root);
+  // the list's right edge is a splitter (§3): its width (`sideWidth`) is this viewer's own preference
+  mountSideResize({ root, side, store, make: el });
 
   const call = (op, params = {}) => callOp(api, op, params, S.device);
   const deviceApi = () => { const device = S.device; return { ...api, call: (op, params) => api.call(op, params, device) }; };
@@ -706,6 +711,96 @@ export function mountChat(container, api, opts = {}) {
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight, 240)}px`;
     renderComposer();
+  }
+
+  // --- slash commands (§20, slash-menu.js): the device's catalog per CLI, folder and run (asked at most every 30 s)
+  // merged with the CLI's own list (its {type: "commands"} events, per run)
+  const slashCache = new Map();
+  const slashLive = new Map();
+  async function slashCatalog() {
+    if (!S.kind) return [];
+    const workdir = gatewayCtx() ? "" : S.workdir || "";
+    const key = `${S.device ?? ""}|${S.kind}|${workdir}|${S.rid || ""}`;
+    let hit = slashCache.get(key);
+    if (!hit || Date.now() - hit.at > 30000) {
+      let value = null;
+      try { value = await call("agent_commands", { kind: S.kind, workdir, context: gatewayCtx() ? { mode: "gateway" } : { mode: "direct" }, rid: S.rid || undefined }); }
+      catch { value = null; }   // an older device: our own commands only
+      hit = { at: Date.now(), list: Array.isArray(value?.commands) ? value.commands : [], live: value?.live || null };
+      slashCache.set(key, hit);
+    }
+    return mergeCatalog(hit.list, (S.rid && slashLive.get(S.rid)) || hit.live);
+  }
+  const slash = mountSlashMenu({ input, host: composer, load: slashCatalog, submit: () => send() });
+  /** The composer's text as it is sent ({text, command?}), or null when a command was handled (or refused) here. */
+  async function slashRoute(text) {
+    if (!text.startsWith("/")) return { text };
+    if (!slash.catalog().length) await slash.refresh();
+    const route = routeCommand(text, slash.catalog());
+    if (route.type === "message" || route.type === "pass") return { text: route.text };
+    if (route.type === "unsupported") { toast(`/${route.entry?.name || ""} 不可用：${route.reason}`, { type: "info", timeout: 3600 }); return null; }
+    if (route.type === "local") {
+      input.value = ""; autoGrow(); saveDraft();
+      await slashLocal(route);
+      return null;
+    }
+    if (route.scope === "project") {
+      // repository content: its expansion is shown once per folder and command before it is sent
+      const seenKey = `${S.device ?? ""}|${S.kind}|${S.workdir}|${route.entry.name}`;
+      const seen = store.read().slashSeen && typeof store.read().slashSeen === "object" ? store.read().slashSeen : {};
+      if (!seen[seenKey]) {
+        let preview;
+        try { preview = await call("agent_commands", { kind: S.kind, workdir: S.workdir, rid: S.rid || undefined, expand: route.command }); }
+        catch (error) { toast(`没能展开 /${route.entry.name}：${error.message}`, { type: "warn" }); return null; }
+        if (!(await previewCommand({ name: route.entry.name, text: preview.text || "", workdir: S.workdir }))) return null;
+        store.write({ slashSeen: Object.fromEntries(Object.entries({ ...seen, [seenKey]: 1 }).slice(-200)) });
+      }
+    }
+    return { text: route.shown, command: route.command };
+  }
+  /** The console's own commands (本地): no model turn. */
+  async function slashLocal({ target, args, entry }) {
+    const chipOf = (cls) => chips.querySelector(cls);
+    switch (target) {
+      case "model":
+        if (args && MODEL_RE.test(args) && modelChoosable(agentInfo(), S.kind)) { setModel(S.kind, args); toast(`模型：${args}`, { timeout: 1800 }); }
+        else if (chipOf(".chat-chip-model")) modelMenu(chipOf(".chat-chip-model"));
+        else toast(`${kindShort(S.kind, agentInfo())} 不能在这里选择模型`, { type: "info" });
+        return;
+      case "effort": {
+        const choices = effortChoices(S.modelLists[modelKey(S.kind)], currentModel());
+        if (args && choices.efforts.some((e) => e.id === args)) { setEffort(S.kind, args); return; }
+        if (chipOf(".chat-chip-effort")) effortMenu(chipOf(".chat-chip-effort"));
+        else toast("当前模型没有可选的思考强度", { type: "info" });
+        return;
+      }
+      case "new": newChat(); return;
+      case "status": put(null, statusNode(entry?.name || "status"), { type: "local_status" }); scrollToEnd(true); return;
+      case "rename": {
+        const s = S.session || S.sessions.find((x) => x.id === S.sessionId && x.kind === S.kind);
+        if (!args) toast("用法：/rename <名称>", { type: "info" });
+        else if (!s) toast("这个对话还没有会话 ID：等第一轮开始后再命名", { type: "info" });
+        else setMeta(s, { alias: args.slice(0, 120) }, "已重命名");
+        return;
+      }
+      case "sessions": if (root.clientWidth < 720) toggleSide(true); else if (root.classList.contains("side-collapsed")) setCollapsed(false); return;
+      case "stop": if (S.rid && ["starting", "running"].includes(S.runState)) stop(); else toast("现在没有在运行的一轮", { type: "info", timeout: 2000 }); return;
+      case "copy": {
+        const last = [...blocks.values()].reverse().find((b) => b.ev?.type === "message" && b.ev.role === "assistant" && b.ev.text);
+        if (last) copy(last.ev.text, { label: "已复制上一条回复" }); else toast("还没有回复可以复制", { type: "info" });
+        return;
+      }
+      case "fork": {
+        if (!S.rid) { toast("先发一条消息（续接这个会话）后再分叉", { type: "info", timeout: 3000 }); return; }
+        if (["starting", "running"].includes(S.runState)) { toast("等这一轮结束再分叉", { type: "info" }); return; }
+        setRunState("starting");
+        try { await call("agent_run_send", { rid: S.rid, fork: true, ...(args ? { prompt: args } : {}) }); }
+        catch (error) { setRunState("idle"); toast(`没能分叉：${error.message}`, { type: "warn" }); }
+        return;
+      }
+      case "help": slash.show(); return;
+      default: toast(`/${entry?.name || target} 还不能在这里使用`, { type: "info" });
+    }
   }
 
   // --- attachments (§18): uploaded at once to the run device's managed temp folder (the run's, or a stage folder
@@ -1137,20 +1232,14 @@ export function mountChat(container, api, opts = {}) {
       tpl.innerHTML = kindSvg(key === "api" ? "api:" : key, { size: 12 });
       return tpl.content.firstElementChild;
     };
+    // a narrow list (ui.css: @container chat-side) shows a CLI tab as its mark and count; the name stays its label
     const tab = (key, label, count) => el("button", {
       class: "chat-kind", type: "button", role: "tab", "aria-selected": String(S.filterKind === key), dataset: { kind: key },
+      title: key === "all" ? null : `${label}（${count}）`, "aria-label": key === "all" ? null : `${label} ${count}`,
       onclick: () => { S.filterKind = key; renderKinds(); renderSessions(); },
-    }, glyph(key), label);
+    }, glyph(key), el("span", { class: "chat-kind-label" }, label), key === "all" ? null : el("span", { class: "count" }, String(count)));
     mount(kindTabs, tab("all", "全部", 0), kinds.map((k) => tab(k, k === "api" ? "API" : kindShort(k, agentInfo(k)), counts[k] || 0)));
-    requestAnimationFrame(kindsEdge);
   }
-  // More CLIs than fit: fade the cut edge so the strip reads as scrollable.
-  function kindsEdge() {
-    const max = kindTabs.scrollWidth - kindTabs.clientWidth;
-    kindTabs.classList.toggle("fade-end", max > 2 && kindTabs.scrollLeft < max - 2);
-    kindTabs.classList.toggle("fade-start", max > 2 && kindTabs.scrollLeft > 2);
-  }
-  kindTabs.addEventListener("scroll", kindsEdge, { passive: true });
 
   // the sidebar's CLI tabs: every API model's sessions share one "API" tab (§16.4)
   function tabKind(kind) { return isApiKind(kind) ? "api" : kind; }
@@ -1178,10 +1267,11 @@ export function mountChat(container, api, opts = {}) {
     const known = new Set(S.sessions.map((x) => `${x.kind}:${x.id}`));
     const pendingRuns = S.runs.filter((r) => r.state !== "closed" && (!r.session_id || !known.has(`${r.kind}:${r.session_id}`))
       && kindFilter(r.kind));
-    const byTime = (a, b) => toSeconds(b.updated_at) - toSeconds(a.updated_at);
-    const pinned = visible.filter((s) => s.pinned && !s.archived).sort(byTime);
-    const recent = visible.filter((s) => !s.pinned && !s.archived).sort(byTime);
-    const archived = visible.filter((s) => s.archived).sort(byTime);
+    // forks nest under the session they came from (session-tree.js, §3); a search opens every fork
+    const { pinned, recent, archived } = sessionSections(visible, {
+      all: new Map(S.sessions.map((x) => [sessionKey(x), x])), collapsed: forkCollapsed(), expandAll: !!q,
+      openKey: S.session ? sessionKey(S.session) : "", title: sessionTitle,
+    });
     if (!visible.length && !pendingRuns.length) {
       mount(sideList, el("div", { class: "chat-side-empty" },
         el("p", {}, q ? "没有匹配的会话" : S.filterKind === "all" ? "这台设备上还没有会话" : `还没有 ${S.filterKind === "api" ? "API" : kindShort(S.filterKind)} 会话`),
@@ -1191,15 +1281,43 @@ export function mountChat(container, api, opts = {}) {
     const showKind = S.filterKind === "all";
     const groups = [];
     if (pendingRuns.length) groups.push(pendingRuns.map((r) => runItem(r, showKind)));
-    if (pinned.length) groups.push(el("div", { class: "chat-group-label" }, xicon("pin", { size: 12 }), "置顶"), pinned.map((s) => sessionItem(s, showKind)));
-    if (recent.length) groups.push(pinned.length ? el("div", { class: "chat-group-label" }, "最近") : null, recent.map((s) => sessionItem(s, showKind)));
+    if (pinned.length) groups.push(el("div", { class: "chat-group-label" }, xicon("pin", { size: 12 }), "置顶"), treeRows(pinned, showKind));
+    if (recent.length) groups.push(pinned.length ? el("div", { class: "chat-group-label" }, "最近") : null, treeRows(recent, showKind));
     if (archived.length) {
       const details = el("details", { class: "chat-archived", open: !!S.archivedOpen || !!q, ontoggle: (e) => { S.archivedOpen = e.currentTarget.open; } },
-        el("summary", { class: "chat-group-label" }, icon("chevron-right", { size: 12 }), `已归档 ${archived.length}`),
-        archived.map((s) => sessionItem(s, showKind)));
+        el("summary", { class: "chat-group-label" }, icon("chevron-right", { size: 12 }), `已归档 ${visible.filter((x) => x.archived).length}`),
+        treeRows(archived, showKind));
       groups.push(details);
     }
     mount(sideList, groups);
+  }
+
+  // The fork tree's rows (§3): a parent with forks is followed by its 「N 个分叉」 toggle line, then its forks.
+  // Folded parents are this viewer's own choice (`forkCollapsed` in the stored chat state).
+  function forkCollapsed() { const value = store.read().forkCollapsed; return value && typeof value === "object" ? value : {}; }
+  function toggleForks(key, open) {
+    const next = { ...forkCollapsed() };
+    delete next[key];
+    if (!open) next[key] = true;
+    // newest choices last, capped like slashSeen: keys of deleted sessions fall off in time
+    store.write({ forkCollapsed: Object.fromEntries(Object.entries(next).slice(-200)) });
+    renderSessions();
+    sideList.querySelector(`.chat-fork-toggle[data-key="${CSS.escape(key)}"]`)?.focus();
+  }
+  function treeRows(rows, showKind) {
+    return rows.flatMap((row) => {
+      const item = sessionItem(row.s, showKind, row);
+      if (!row.forks) return [item];
+      const open = !row.collapsed;
+      // held open by a search or by the open session inside: the toggle can't fold it, so it says why instead
+      const held = row.forced === "search" ? "搜索时全部展开" : row.forced === "open" ? "当前打开的会话在里面" : null;
+      return [item, el("button", {
+        class: "chat-fork-toggle", type: "button", "aria-expanded": String(open), dataset: { key: row.key }, style: `--depth:${row.depth + 1}`,
+        "aria-disabled": held ? "true" : null, title: held,
+        "aria-label": `${sessionTitle(row.s)} 的 ${row.forks} 个分叉：${held || (open ? "收起" : "展开")}`,
+        onclick: () => { if (!held) toggleForks(row.key, !open); },
+      }, icon("chevron-right", { size: 12 }), `${row.forks} 个分叉`)];
+    });
   }
 
   // A session row's folder: a gateway session lists under its run device like any other, and says whose folder
@@ -1227,34 +1345,47 @@ export function mountChat(container, api, opts = {}) {
           el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(run.context, run.workdir, run.where)), el("span", { class: "chat-sess-time" }, busy ? "进行中" : "空闲")))));
   }
 
-  function sessionItem(s, showKind) {
+  function sessionItem(s, showKind, row = null) {
     const active = S.session && S.session.id === s.id && S.session.kind === s.kind;
+    const depth = row?.depth || 0;
+    const hint = row?.hint || null;
     const running = runFor(s);
     const more = el("button", { class: "btn btn-ghost btn-icon btn-sm chat-sess-more", type: "button", "aria-label": `${sessionTitle(s)} 的操作`, "aria-haspopup": "menu",
-      onclick: (event) => { event.stopPropagation(); sessionMenu(s, more); } }, icon("ellipsis", { size: 16 }));
+      onclick: (event) => { event.stopPropagation(); sessionMenu(s, more, row); } }, icon("ellipsis", { size: 16 }));
     const title = el("span", { class: "chat-sess-title" },
       running && ["starting", "running"].includes(running.rid === S.rid ? S.runState : running.state) ? el("span", { class: "chat-live", title: "进行中" }) : null,
       s.pinned ? xicon("pin", { size: 12, cls: "chat-pin" }) : null,
       el("span", { class: "truncate" }, sessionTitle(s)));
-    const node = el("div", { class: `chat-sess ${active ? "active" : ""} ${s.archived ? "archived" : ""}`, role: "listitem", dataset: { id: s.id, kind: s.kind } },
+    const node = el("div", { class: `chat-sess ${active ? "active" : ""} ${s.archived ? "archived" : ""} ${depth ? "child" : ""}`, role: "listitem",
+      "aria-level": row ? String(row.level) : null, style: depth ? `--depth:${depth}` : null, dataset: { id: s.id, kind: s.kind } },
       el("button", { class: "chat-sess-main", type: "button", "aria-current": active ? "true" : null, title: whereTitle(s.context, s.cwd, s.where), onclick: () => openSession(s) },
         showKind ? kindMark(s.kind, { label: kindLabel(s.kind, agentInfo(s.kind)) }) : null,
         el("span", { class: "chat-sess-body" }, title,
           el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(s.context, s.cwd, s.where)),
             s.subagents > 0 ? el("span", { class: "chat-sess-subagents", title: `${s.subagents} 个子代理会话` }, `子代理 ${s.subagents}`) : null,
-            el("span", { class: "chat-sess-time" }, relTime(s.updated_at))))),
+            el("span", { class: "chat-sess-time" }, relTime(s.updated_at))),
+          hint ? el("span", { class: `chat-sess-fork ${hint.missing ? "missing" : ""}`, title: hint.text }, icon("git-branch", { size: 11 }), el("span", { class: "truncate" }, hint.text)) : null)),
       more);
     node.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       // the keyboard's menu key reports (0, 0): anchor to the row's ⋯ button instead
-      sessionMenu(s, event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : more);
+      sessionMenu(s, event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : more, row);
     });
     return node;
   }
 
-  function sessionMenu(s, anchor) {
+  function sessionMenu(s, anchor, row = null) {
+    // a fork (§3): 移出到顶层 / 放回原会话 are stored in the device's session metadata, so every device sees them
+    const all = new Map(S.sessions.map((x) => [sessionKey(x), x]));
+    const forkItems = forkMenuItems(s, { nested: !!row?.node?.parent, all }).map((item) => ({
+      label: item.label, icon: item.action === "parent" ? "git-branch" : item.action === "detach" ? "corner-left-up" : "reply",
+      disabled: item.disabled, title: item.title,
+      onClick: () => (item.action === "parent" ? openParent(all.get(`${s.kind}:${s.forked_from}`))
+        : setMeta(s, { detached: item.action === "detach" }, item.action === "detach" ? "已移到顶层" : "已放回原会话")),
+    }));
     menu(anchor, [
       { label: "重命名", icon: "pencil", onClick: () => renameInline(s) },
+      ...forkItems,
       { label: s.pinned ? "取消置顶" : "置顶", icon: "pin", onClick: () => setMeta(s, { pinned: !s.pinned }, s.pinned ? "已取消置顶" : "已置顶") },
       { label: s.archived ? "取消归档" : "归档", icon: "archive", onClick: () => setMeta(s, { archived: !s.archived }, s.archived ? "已移回最近" : "已归档") },
       { label: "复制会话 ID", icon: "copy", onClick: () => copy(s.id) },
@@ -1262,6 +1393,12 @@ export function mountChat(container, api, opts = {}) {
       { label: "从列表移除", icon: "eye-off", onClick: () => removeFromList(s) },
       { label: "删除会话文件…", icon: "trash", danger: true, onClick: () => deleteFile(s) },
     ], { align: "end", label: "会话操作" });
+  }
+
+  function openParent(parent) {
+    if (!parent) return;
+    if (parent.archived) S.archivedOpen = true;
+    openSession(parent);
   }
 
   async function setMeta(s, patch, done) {
@@ -2538,7 +2675,8 @@ export function mountChat(container, api, opts = {}) {
   function remake(entry) {
     const ev = entry.ev;
     switch (ev.type) {
-      case "user": return () => userNode(ev.text, ev.attachments);
+      case "user": return () => userNode(ev.text, ev.attachments, ev.expanded);
+      case "command_output": return () => commandOutputNode(ev.text);
       case "message": return ev.role === "user" ? () => userNode(ev.text) : () => assistantNode(ev.text);
       case "thinking": return () => thinkingNode(ev.text, false);
       case "tool": return () => toolNode(ev);
@@ -2602,6 +2740,7 @@ export function mountChat(container, api, opts = {}) {
   }
 
   let seqKey = 0;
+  let compactSeq = 0;   // the /compact in progress and its divider share a key (§20)
   function ingest(ev, { history = false } = {}) {
     if (!ev || typeof ev !== "object") return;
     const t = Number(ev.t) || null;
@@ -2609,7 +2748,23 @@ export function mountChat(container, api, opts = {}) {
       case "user": {
         const index = pendingUser.indexOf(String(ev.text || "").trim());
         if (index >= 0) { pendingUser.splice(index, 1); return; }
-        put(null, () => userNode(ev.text, ev.attachments), ev);
+        put(null, () => userNode(ev.text, ev.attachments, ev.expanded), ev);
+        break;
+      }
+      // slash commands (§20): the CLI's own list, its output, /clear and /compact
+      case "commands": if (!history && S.rid) { slashLive.set(S.rid, ev); slash.refresh(); } return;
+      case "command_output": {
+        const tail = ev.delta && lastBlock && lastBlock.type === "command_output" && lastBlock.key ? lastBlock : null;
+        const merged = tail ? { ...tail.ev, text: `${tail.ev.text || ""}${ev.text || ""}` } : { ...ev };
+        put(tail ? tail.key : `co${seqKey++}`, () => commandOutputNode(merged.text), merged);
+        break;
+      }
+      case "divider": put(null, el("div", { class: "chat-history-mark chat-divider" }, el("span", {}, String(ev.text || ""))), ev); break;
+      case "compact": {
+        if (ev.state === "running") { if (!history) put(`compact${compactSeq}`, el("div", { class: "chat-turn-end chat-note-line" }, el("span", { class: "spinner" }), el("span", {}, "正在压缩上下文…")), ev); break; }
+        const before = Number(ev.pre_tokens) ? `（原 ${tokenCount(Number(ev.pre_tokens))} tokens）` : "";
+        put(`compact${compactSeq++}`, el("div", { class: "chat-history-mark chat-divider" }, el("span", {}, ev.state === "failed" ? `压缩没有完成${ev.message ? `：${ev.message}` : ""}` : `已压缩${before}`)), ev);
+        if (!history && ev.state !== "failed") { S.usage = null; renderUsage(); }
         break;
       }
       case "message": {
@@ -2921,9 +3076,35 @@ export function mountChat(container, api, opts = {}) {
     wantScan();
   }
 
-  function userNode(text, files = null) {
+  function userNode(text, files = null, expanded = "") {
     const list = Array.isArray(files) && files.length ? el("div", { class: "chat-msg-atts" }, files.map((f) => attChip(f, S.device))) : null;
-    return el("div", { class: "chat-user" }, el("div", { class: "chat-bubble" }, String(text || "").trim() ? renderMarkdown(text, mdCtx()) : null, list));
+    // an expanded command (§20): what was typed, and the template text that was sent
+    const more = expanded ? lazyDetails(el("details", { class: "chat-cmd-expanded" }, el("summary", {}, xicon("file-text", { size: 13 }), "已展开")),
+      () => el("pre", { class: "chat-cmd-expanded-body" }, String(expanded))) : null;
+    return el("div", { class: "chat-user" }, el("div", { class: "chat-bubble" }, String(text || "").trim() ? renderMarkdown(text, mdCtx()) : null, list, more));
+  }
+  /** Output of a command that did not come from the model (§20): a block of its own, no model badge, no usage. */
+  function commandOutputNode(text) {
+    return el("div", { class: "chat-cmd-out" }, el("div", { class: "chat-cmd-out-head" }, xicon("terminal", { size: 13 }), "指令输出"),
+      el("div", { class: "chat-cmd-out-body" }, renderMarkdown(String(text || ""), mdCtx())));
+  }
+  /** /status (本地): what this chat runs with, from what the console knows. */
+  function statusNode(name) {
+    const info = agentInfo();
+    const view = usageView(S.usage);
+    const rows = [
+      ["Agent", S.kind ? kindLabel(S.kind, info) : "未选择"],
+      ["运行设备", deviceName()],
+      ["模型", (S.rid && S.runModel !== null ? S.runModel : currentModel()) || "默认模型"],
+      ["思考强度", (S.rid && S.runEffort !== null ? S.runEffort : currentEffort()) || "默认"],
+      ["目录", gatewayCtx() ? `${targetName(S.context.device)}:${S.context.workdir}` : S.workdir || "会话文件夹"],
+      ["权限", permLabel()],
+      ["会话 ID", S.sessionId || "（还没有）"],
+      ["状态", S.rid ? { starting: "正在启动", running: "正在运行", stopped: "已停止", failed: "上一轮出错" }[S.runState] || "空闲" : "没有运行中的进程"],
+      ["上下文", view ? view.title : "还没有数据"],
+    ];
+    return el("div", { class: "chat-cmd-out" }, el("div", { class: "chat-cmd-out-head" }, xicon("terminal", { size: 13 }), `指令输出 · /${name}`),
+      el("dl", { class: "chat-cmd-status" }, rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, String(v))])));
   }
   /** A sent attachment (§18): an image shows as a thumbnail (click: enlarge, with download), any other file opens
    *  (text: preview) or downloads; all read from the run device through agent_file_read. */
@@ -3295,6 +3476,7 @@ export function mountChat(container, api, opts = {}) {
         continue;
       }
       if (!alive() || gen !== S.gen || S.rid !== rid) return;
+      if (result.commands && typeof result.commands === "object") { slashLive.set(rid, { type: "commands", ...result.commands }); slash.refresh(); }
       for (const ev of result.events || []) ingest(ev);
       if (Number.isFinite(result.cursor)) S.cursor = result.cursor; else S.cursor += (result.events || []).length;
       if (result.dropped) put(null, el("div", { class: "chat-turn-end" }, el("span", {}, `有 ${result.dropped} 条较早的事件没有保留`)), { type: "status" });
@@ -3305,9 +3487,14 @@ export function mountChat(container, api, opts = {}) {
   }
 
   async function send() {
-    const text = input.value.trim();
+    let text = input.value.trim();
     const items = liveAtts();
     if (!text && !items.length) return;
+    // a slash command (§20): handled here (本地 / 不可用), or sent as typed, or with its template to expand
+    const routed = text.startsWith("/") ? await slashRoute(text) : { text };
+    if (!routed) return;
+    text = routed.text;
+    const command = routed.command || null;
     if (["starting", "running"].includes(S.runState)) { toast("等这一轮结束再发，或者先点“停止”", { type: "info", timeout: 2200 }); return; }
     const blocked = blockedReason();
     if (blocked && !S.rid) { toast(blocked.text, { type: "warn" }); return; }
@@ -3323,7 +3510,11 @@ export function mountChat(container, api, opts = {}) {
     att.items = [];   // sent with this message (kept on the device in the run's folder); back below if it fails
     renderAtts();
     pendingUser.push(text);
-    put(null, userNode(text, files), { type: "user", text, attachments: files });
+    const sentKey = command ? `u${seqKey++}` : null;
+    put(sentKey, userNode(text, files), { type: "user", text, attachments: files });
+    const showExpanded = (result) => {   // the template's text under the bubble ("/name args" is what was typed)
+      if (sentKey && result?.expanded) put(sentKey, () => userNode(text, files, result.expanded), { type: "user", text, attachments: files, expanded: result.expanded });
+    };
     renderWelcome();
     scrollToEnd(true);
     setRunState("starting");
@@ -3332,11 +3523,12 @@ export function mountChat(container, api, opts = {}) {
       const effort = modelChoosable(agentInfo(), S.kind) ? currentEffort() : "";
       if (S.rid) {
         const sendParams = { rid: S.rid, prompt: text };
+        if (command) sendParams.command = command;
         if (files.length) { sendParams.attachments = files.map((f) => f.path); if (staged) sendParams.stage = staged; }
         if (model !== (S.runModel || "") && modelChoosable(agentInfo(), S.kind)) sendParams.model = model;
         // the 思考强度 like the model: only a change is sent ("" = back to the default); an older device ignores it
         if (S.runEffort !== null && effort !== (S.runEffort || "")) sendParams.effort = effort;
-        await call("agent_run_send", sendParams);
+        showExpanded(await call("agent_run_send", sendParams));
         if (sendParams.model !== undefined) S.runModel = model;
         if (sendParams.effort !== undefined) S.runEffort = effort;
       } else {
@@ -3351,7 +3543,9 @@ export function mountChat(container, api, opts = {}) {
           effort: effort || undefined,
         };
         if (files.length) { params.attachments = files.map((f) => f.path); if (staged) params.stage = staged; }
+        if (command) params.command = command;
         const result = await call("agent_run_open", params);
+        showExpanded(result);
         if (staged) { att.stage = null; att.stageKey = null; }   // the stage folder is the run's now (or its files moved there)
         if (result.attached) {  // the session already runs (another tab / console): follow that run instead
           toast(result.note || "这个会话已经在另一个窗口运行，已切换到那个对话", { type: "info", timeout: 3200 });
@@ -3473,7 +3667,7 @@ export function mountChat(container, api, opts = {}) {
   /** The page put the (persistent) chat back into the document. */
   function attached() {
     if (destroyed) return;
-    requestAnimationFrame(() => { chipsEdge(); kindsEdge(); if (stick) scrollToEnd(true); else jump.hidden = false; });
+    requestAnimationFrame(() => { chipsEdge(); if (stick) scrollToEnd(true); else jump.hidden = false; });
     if (!S.loading && S.device !== undefined) {
       refreshSessions(); refreshRuns();
       // back from Agent 设置 (a key set, models added or enabled there): the pickers and the composer re-read it

@@ -1130,3 +1130,17 @@ def test_writer_conflict_text_is_recognised():
     assert events[0]["code"] == "thread_busy" and events[-1] == {"type": "status", "state": "failed",
                                                                 "session_id": "019a", "code": "thread_busy"}
     assert not adapter.turn_active
+
+
+async def test_claude_commands_are_kept_for_a_reader_starting_over(runs, work):
+    """The CLI's slash commands (system/init, §20) reach the chat once and come again with a read from cursor 0."""
+    opened = await runs.open({"kind": "claude", "workdir": work, "prompt": "hello", "permission": "edits"},
+                             binary=CLAUDE, run_as=None)
+    reader = Reader(runs, opened["rid"])
+    events = await reader.until(ended(1))
+    announced = [e for e in events if e["type"] == "commands"]
+    assert len(announced) == 1 and announced[0]["names"] == ["compact", "review", "fix-issue"]
+    again = await runs.read({"rid": opened["rid"], "cursor": 0})
+    assert again["commands"] == {"source": "cli", "names": ["compact", "review", "fix-issue"]}
+    later = await runs.read({"rid": opened["rid"], "cursor": reader.cursor})
+    assert "commands" not in later

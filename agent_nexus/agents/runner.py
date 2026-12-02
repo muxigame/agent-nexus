@@ -487,6 +487,10 @@ class Run:
     stderr: collections.deque = field(default_factory=lambda: collections.deque(maxlen=STDERR_LINES))
     last_prompt: str = ""
     last_files: list = field(default_factory=list)  # the last turn's attachments (§18), re-sent by the fallback
+    #: what the chat showed for the last message when it differs from what was sent (an expanded command, §20)
+    last_shown: str = ""
+    #: the CLI's own slash commands, its latest ``commands`` event (§20): kept for a reconnecting reader
+    commands: dict | None = None
     closed: bool = False
     timers: list = field(default_factory=list)
     known_session: str = ""  # the session id last reported to Runs.on_session
@@ -515,6 +519,12 @@ class Run:
                 "title": self.title, "busy": self.busy, "process": self.proc is not None,
                 "pending_approvals": len(self.approvals) + len(self.adapter.pending_approvals()),
                 "tmpdir": self.tmpdir, "model": self.opts.model or None, "effort": self.opts.effort or None}
+
+
+def _shown(params: dict) -> str:
+    """The text the chat shows for an expanded command (the hub sets it, §20); "" otherwise."""
+    shown = params.get("shown")
+    return shown[:2000] if isinstance(shown, str) and shown.startswith("/") else ""
 
 
 def _effort(params: dict) -> str | None:
@@ -638,6 +648,8 @@ class Runs:
             run.dropped += 1
         if event.get("type") == "status" and event.get("state") in STATES:
             run.state = event["state"]
+        if event.get("type") == "commands":
+            run.commands = {k: v for k, v in event.items() if k not in ("seq", "t", "type")}
         run.active = time.monotonic()
         self._wake(run)
         session_id = run.adapter.session_id
@@ -1261,7 +1273,8 @@ class Runs:
                     raise RunError("这个对话已经结束或不存在", "not_found")
             if prompt.strip() or files:
                 files = await self._load_files(run, files)
-                self._push(run, self._user_event(prompt, files))
+                run.last_shown = _shown(params)
+                self._push(run, self._user_event(prompt, files, run.last_shown))
                 # kept without the image bytes: only the text fallback re-sends it, and it names the paths
                 run.last_prompt, run.last_files = (prompt if prompt.strip() else attachments.EMPTY_PROMPT,
                                                    attachments.public(files))
@@ -1281,8 +1294,11 @@ class Runs:
                 "model": model or None, "effort": effort or None}
 
     @staticmethod
-    def _user_event(prompt: str, files: list[dict]) -> dict:
-        event: dict = {"type": "user", "text": prompt}
+    def _user_event(prompt: str, files: list[dict], shown: str = "") -> dict:
+        """The message as the chat shows it: an expanded command (§20) as typed, its expansion beside it."""
+        event: dict = {"type": "user", "text": shown or prompt}
+        if shown:
+            event["expanded"] = prompt
         if files:
             event["attachments"] = attachments.public(files)
         return event
@@ -1329,7 +1345,8 @@ class Runs:
         if run.busy or run.closed:  # a turn began while the images were read
             raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
         if not again:  # "分叉继续" re-sends the message already shown
-            self._push(run, self._user_event(prompt, files))
+            run.last_shown = _shown(params)
+            self._push(run, self._user_event(prompt, files, run.last_shown))
         run.last_prompt, run.last_files = (prompt if prompt.strip() else attachments.EMPTY_PROMPT,
                                            attachments.public(files))
         if fork:
@@ -1375,6 +1392,8 @@ class Runs:
                   "busy": run.busy}
         if dropped:
             result["dropped"] = dropped
+        if run.commands and (cursor == 0 or dropped):  # a reader starting over still gets the CLI's commands (§20)
+            result["commands"] = run.commands
         return result
 
     async def answer(self, params: dict) -> dict:

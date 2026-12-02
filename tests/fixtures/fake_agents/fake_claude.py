@@ -113,7 +113,8 @@ def say(text, msg_id):
 
 
 threading.Thread(target=reader, daemon=True).start()
-emit({"type": "system", "subtype": "init", "session_id": session, "model": "fake-model", "tools": ["Bash"]})
+emit({"type": "system", "subtype": "init", "session_id": session, "model": "fake-model", "tools": ["Bash"],
+      "slash_commands": ["compact", "review", "fix-issue"]})
 turn = 0
 while True:
     message = inbox.get()
