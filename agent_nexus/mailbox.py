@@ -54,6 +54,14 @@ WAKE_POLICIES = ("auto", "never")
 ANSWER_VIA = ("inbox", "toast", "pwa", "cli")
 ASK_KINDS = ("single", "multi", "text")
 NOTICE_PREFIX = "[agent-nexus 邮箱]"
+#: The owner's inbox folders (§8.12 "归档与删除") and the synced auto-archive switch (``settings`` table).
+FOLDERS = ("inbox", "archive")
+AUTO_ARCHIVE_SETTING = "mail.auto_archive"
+#: SQL over ``messages m``: not covered by the owner's delete mark on its thread.
+_OWNER_KEPT = ("m.id > COALESCE((SELECT km.deleted_upto FROM thread_marks km WHERE km.thread_id = m.thread_id), '')")
+#: SQL over ``messages m``: mail ``me`` sees (sent by ``me``, or delivered and neither recalled nor deleted).
+_OWNER_VISIBLE = (f"(m.from_addr = '{ME}' OR EXISTS (SELECT 1 FROM deliveries dv WHERE dv.message_id = m.id "
+                  f"AND dv.to_addr = '{ME}' AND dv.state NOT IN ('recalled', 'deleted'))) AND {_OWNER_KEPT}")
 #: The address the device plugin's request_user_input asks from (§8.12).
 DEVICE_ASK_NAME = "device-ask"
 
@@ -146,7 +154,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "presence": {"idle_after_s": 120, "end_after_days": 30},
     "retention": {"read_days": 90, "events_days": 30, "jobs_days": 14, "warn_db_mb": 1024,
                   "interval_s": 86400},
-    "inbox": {"toast": True, "toast_max_buttons": 3, "pwa": True, "ask_expire_days": 30},
+    "inbox": {"toast": True, "toast_max_buttons": 3, "pwa": True, "ask_expire_days": 30, "auto_archive": True},
     "limits": {"max_body_bytes": 65536, "max_sends_per_minute": None, "max_wakes_per_hour": None,
                "max_thread_hops": None},
     "acl": {"mode": "open", "bind_to_oauth_client": False},
@@ -1190,6 +1198,7 @@ class Mailbox:
                                + "; mail_who lists the addresses")
         now = self.clock()
         hop = 0
+        continued = bool(reply_to or thread_id)
         with self.store._lock:
             db = self._db()
             if reply_to:
@@ -1233,8 +1242,12 @@ class Mailbox:
             deliveries.append({"to": address, "to_display": self.display(address), "presence": presence,
                                "action": action})
         self.event("mail_sent", from_addr, None, message_id=message_id, recipients=len(recipients))
-        return {"message_id": message_id, "thread_id": thread_id, "deliveries": deliveries,
-                "unknown_recipients": unknown}
+        result = {"message_id": message_id, "thread_id": thread_id, "deliveries": deliveries,
+                  "unknown_recipients": unknown}
+        if from_addr == ME and continued:
+            # The owner answered: the thread is filed away until new mail arrives in it (§8.12 "归档与删除").
+            result["auto_archived"] = self._auto_archive(thread_id)
+        return result
 
     # -- reading -------------------------------------------------------------------
     def mail_count(self, address: str) -> int:
@@ -1298,7 +1311,8 @@ class Mailbox:
                 row = db.execute("SELECT m.*, d.state AS state FROM messages m LEFT JOIN deliveries d "
                                  "ON d.message_id = m.id AND d.to_addr = ? WHERE m.id = ?",
                                  (address, message_id)).fetchone()
-                if row is None or (row["state"] is None and row["from_addr"] != address):
+                if row is None or (row["state"] is None and row["from_addr"] != address) \
+                        or (address == ME and self._owner_deleted(db, row)):
                     raise RoutingError(f"unknown message {message_id!r} (not addressed to {self.display(address)})")
                 if row["state"] == "recalled":
                     return {"messages": [], "message_id": message_id, "state": "recalled",
@@ -1311,7 +1325,8 @@ class Mailbox:
                 rows = db.execute(
                     "SELECT m.*, d.state AS state FROM messages m LEFT JOIN deliveries d "
                     "ON d.message_id = m.id AND d.to_addr = ? WHERE m.thread_id = ? "
-                    "AND ((d.state IS NOT NULL AND d.state != 'recalled') OR m.from_addr = ?) ORDER BY m.id",
+                    "AND ((d.state IS NOT NULL AND d.state != 'recalled') OR m.from_addr = ?) "
+                    + (f"AND {_OWNER_KEPT} " if address == ME else "") + "ORDER BY m.id",
                     (address, thread_id, address)).fetchall()
                 if not rows:
                     raise RoutingError(f"unknown thread {thread_id!r} (no messages to or from {self.display(address)})")
@@ -1355,7 +1370,7 @@ class Mailbox:
             return "recalled"
         if state == "expired":
             return "expired"
-        if state in ("read", "archived"):
+        if state in ("read", "archived", "deleted"):
             return "read"
         if row["woken_at"]:
             return "woken"
@@ -1403,7 +1418,7 @@ class Mailbox:
                         continue
                     row = db.execute("SELECT to_addr, state FROM deliveries WHERE message_id = ? AND to_addr = ?",
                                      (message_id, row["to_addr"])).fetchone()
-                reason = {"read": "already_read", "archived": "already_read", "expired": "expired",
+                reason = {"read": "already_read", "archived": "already_read", "deleted": "already_read", "expired": "expired",
                           "recalled": "already_recalled"}.get(row["state"], row["state"])
                 not_recalled.append({"to": row["to_addr"], "reason": reason})
         if recalled and self.router is not None:
@@ -1584,7 +1599,8 @@ class Mailbox:
             self.mark_read(sent["message_id"], current["from_address"])
         self.event("ask_answered", current["from_address"], None, ask_id=ask_id, via=via)
         return {"ask_id": ask_id, "state": "answered", "answer": answer, "message_id": sent["message_id"],
-                "thread_id": sent["thread_id"], "asker": current["from_address"]}
+                "thread_id": sent["thread_id"], "asker": current["from_address"],
+                "auto_archived": bool(sent.get("auto_archived"))}
 
     def mark_read(self, message_id: str, address: str) -> None:
         with self.store._lock:
@@ -1592,14 +1608,26 @@ class Mailbox:
                                "AND state = 'unread'", (self.clock(), message_id, address))
 
     # -- the inbox page (§8.12) ------------------------------------------------------------
-    def threads(self, viewer: str = ME, *, limit: int = 50) -> list[dict]:
+    def threads(self, viewer: str = ME, *, limit: int = 50, folder: str = "inbox") -> list[dict]:
+        """The viewer's threads, newest first. For ``me`` the owner's marks apply (§8.12 "归档与删除"):
+        deleted mail is left out, and ``folder`` picks the inbox (``inbox``) or the archive (``archive``).
+        Another address's mailbox (read-only) has no archive: ``folder="archive"`` lists nothing."""
+        if folder not in FOLDERS:
+            raise RoutingError(f"folder must be one of {', '.join(FOLDERS)}")
+        owner = viewer == ME
+        if not owner and folder != "inbox":
+            return []
         with self.store._lock:
             db = self._db()
-            rows = db.execute(
-                "SELECT m.thread_id AS thread_id, MAX(m.id) AS last_id, COUNT(*) AS n FROM messages m "
-                "WHERE m.from_addr = ? OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id "
-                "AND d.to_addr = ? AND d.state != 'recalled') GROUP BY m.thread_id ORDER BY last_id DESC LIMIT ?",
-                (viewer, viewer, int(limit))).fetchall()
+            if owner:
+                rows = db.execute(self._owner_threads_sql(archived=folder == "archive") + " ORDER BY last_id DESC "
+                                  "LIMIT ?", (int(limit),)).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT m.thread_id AS thread_id, MAX(m.id) AS last_id, COUNT(*) AS n FROM messages m "
+                    "WHERE m.from_addr = ? OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id "
+                    "AND d.to_addr = ? AND d.state != 'recalled') GROUP BY m.thread_id ORDER BY last_id DESC LIMIT ?",
+                    (viewer, viewer, int(limit))).fetchall()
             result = []
             for row in rows:
                 first = db.execute("SELECT subject, body FROM messages WHERE thread_id = ? ORDER BY id LIMIT 1",
@@ -1610,10 +1638,14 @@ class Mailbox:
                                     (row["thread_id"], viewer)).fetchone()[0]
                 open_asks = db.execute("SELECT COUNT(*) FROM asks WHERE thread_id = ? AND state = 'open'",
                                        (row["thread_id"],)).fetchone()[0]
-                result.append({"thread_id": row["thread_id"], "subject": first["subject"] or _clip(first["body"], 60),
-                               "participants": self._participants(db, row["thread_id"]), "messages": row["n"],
-                               "unread": unread, "open_asks": open_asks, "last_at": last["created_at"],
-                               "last_from": self.display(last["from_addr"]), "last_snippet": _clip(last["body"], 100)})
+                item = {"thread_id": row["thread_id"], "subject": first["subject"] or _clip(first["body"], 60),
+                        "participants": self._participants(db, row["thread_id"]), "messages": row["n"],
+                        "unread": unread, "open_asks": open_asks, "last_at": last["created_at"],
+                        "last_from": self.display(last["from_addr"]), "last_snippet": _clip(last["body"], 100)}
+                if owner:
+                    item["archived"] = folder == "archive"
+                    item["archived_at"] = row["archived_at"] if folder == "archive" else None
+                result.append(item)
         return result
 
     def resolve_address(self, address: Any) -> str | None:
@@ -1637,10 +1669,14 @@ class Mailbox:
             db = self._db()
             rows = db.execute(
                 "SELECT m.*, d.state AS state, d.to_addr AS delivered_to FROM messages m JOIN deliveries d "
-                "ON d.message_id = m.id WHERE d.state != 'recalled' AND ((m.from_addr = ? AND d.to_addr = ?) "
-                "OR (m.from_addr = ? AND d.to_addr = ?)) ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
+                "ON d.message_id = m.id WHERE d.state NOT IN ('recalled', 'deleted') AND ((m.from_addr = ? "
+                f"AND d.to_addr = ?) OR (m.from_addr = ? AND d.to_addr = ?)) AND {_OWNER_KEPT} "
+                "ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
                 (resolved, ME, ME, resolved, limit)).fetchall()
-            ask_rows = db.execute("SELECT * FROM asks WHERE from_addr = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            # asks whose question the owner deleted (they were cancelled then) leave the timeline too
+            ask_rows = db.execute("SELECT * FROM asks WHERE from_addr = ? AND (message_id IS NULL OR message_id > "
+                                  "COALESCE((SELECT k.deleted_upto FROM thread_marks k WHERE k.thread_id = "
+                                  "asks.thread_id), '')) ORDER BY created_at DESC, id DESC LIMIT ?",
                                   (resolved, limit)).fetchall()
             unread = [row["id"] for row in rows if row["from_addr"] == resolved and row["state"] == "unread"]
             if mark_read and unread:
@@ -1673,6 +1709,123 @@ class Mailbox:
         view["viewer_display"] = self.display(viewer)
         return view
 
+    # -- archive and delete: the owner's own mailbox (§8.12 "归档与删除") ------------------------------
+    # Marks live per thread in ``thread_marks`` (store.py) and cover the thread up to its newest message at the
+    # time (``*_upto``, a message id): new mail to ``me`` in an archived thread brings it back to the inbox, and
+    # new mail in a deleted thread shows again with only what came after. Only ``me`` has marks; agents'
+    # mailboxes, their ``mail_inbox`` / ``mail_read`` and their own copies of the mail are never touched.
+    @staticmethod
+    def _owner_threads_sql(*, archived: bool) -> str:
+        """``thread_id, last_id, n, last_in, archived_upto, archived_at`` per thread visible to ``me``."""
+        filed = "(archived_upto IS NOT NULL AND (last_in IS NULL OR last_in <= archived_upto))"
+        return ("SELECT m.thread_id AS thread_id, MAX(m.id) AS last_id, COUNT(*) AS n, "
+                f"MAX(CASE WHEN m.from_addr != '{ME}' THEN m.id END) AS last_in, "
+                "k.archived_upto AS archived_upto, k.archived_at AS archived_at "
+                f"FROM messages m LEFT JOIN thread_marks k ON k.thread_id = m.thread_id WHERE {_OWNER_VISIBLE} "
+                f"GROUP BY m.thread_id HAVING {filed if archived else 'NOT ' + filed}")
+
+    @staticmethod
+    def _owner_deleted(db, row) -> bool:
+        """A message the owner deleted (its thread's delete mark covers it, or its delivery to ``me`` is gone)."""
+        if "state" in row.keys() and row["state"] == "deleted":
+            return True
+        mark = db.execute("SELECT deleted_upto FROM thread_marks WHERE thread_id = ?", (row["thread_id"],)).fetchone()
+        return bool(mark and mark["deleted_upto"] and row["id"] <= mark["deleted_upto"])
+
+    def _owner_newest(self, db, thread_id: Any) -> str:
+        if not isinstance(thread_id, str) or not thread_id:
+            raise RoutingError("thread_id is required")
+        newest = db.execute(f"SELECT MAX(m.id) FROM messages m LEFT JOIN thread_marks k ON k.thread_id = m.thread_id "
+                            f"WHERE m.thread_id = ? AND {_OWNER_VISIBLE}", (thread_id,)).fetchone()[0]
+        if newest is None:
+            raise RoutingError(f"unknown thread {thread_id!r} (no mail to or from me)")
+        return newest
+
+    def auto_archive(self) -> bool:
+        """Whether threads the owner answered are archived (the synced setting, else ``inbox.auto_archive``)."""
+        value, _at = self.store.setting(AUTO_ARCHIVE_SETTING)
+        return value if isinstance(value, bool) else bool(self._cfg("inbox", "auto_archive"))
+
+    def set_auto_archive(self, enabled: Any) -> bool:
+        if not isinstance(enabled, bool):
+            raise RoutingError("auto_archive must be true or false")
+        self.store.set_setting(AUTO_ARCHIVE_SETTING, enabled)
+        return enabled
+
+    def archived_count(self) -> int:
+        with self.store._lock:
+            return self._db().execute(f"SELECT COUNT(*) FROM ({self._owner_threads_sql(archived=True)})").fetchone()[0]
+
+    def archive_thread(self, thread_id: Any, archived: bool = True) -> dict:
+        """File a thread of ``me``'s into the archive (its mail to ``me`` counts as read), or back to the inbox."""
+        now = self.clock()
+        with self.store._lock:
+            db = self._db()
+            newest = self._owner_newest(db, thread_id)
+            in_thread = "SELECT id FROM messages WHERE thread_id = ? AND id <= ?"
+            with self._transaction(db):
+                if archived:
+                    db.execute("INSERT INTO thread_marks(thread_id, archived_upto, archived_at) VALUES (?, ?, ?) "
+                               "ON CONFLICT(thread_id) DO UPDATE SET archived_upto = excluded.archived_upto, "
+                               "archived_at = excluded.archived_at", (thread_id, newest, now))
+                    db.execute(f"UPDATE deliveries SET state = 'archived', read_at = COALESCE(read_at, ?) "
+                               f"WHERE to_addr = ? AND state IN ('unread', 'read') AND message_id IN ({in_thread})",
+                               (now, ME, thread_id, newest))
+                else:
+                    db.execute("UPDATE thread_marks SET archived_upto = NULL, archived_at = NULL WHERE thread_id = ?",
+                               (thread_id,))
+                    db.execute(f"UPDATE deliveries SET state = 'read' WHERE to_addr = ? AND state = 'archived' "
+                               f"AND message_id IN ({in_thread})", (ME, thread_id, newest))
+        self.event("thread_archived" if archived else "thread_unarchived", ME, None, thread_id=thread_id)
+        return {"thread_id": thread_id, "archived": archived}
+
+    def _auto_archive(self, thread_id: str) -> bool:
+        """After ``me`` mailed into a thread: archive it when it holds mail to ``me`` and no open question."""
+        if not self.auto_archive():
+            return False
+        with self.store._lock:
+            db = self._db()
+            if db.execute("SELECT 1 FROM asks WHERE thread_id = ? AND state = 'open' LIMIT 1", (thread_id,)).fetchone():
+                return False
+            incoming = db.execute(
+                "SELECT 1 FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.thread_id = ? "
+                "AND d.to_addr = ? AND m.from_addr != ? AND d.state NOT IN ('recalled', 'deleted') LIMIT 1",
+                (thread_id, ME, ME)).fetchone()
+        if incoming is None:
+            return False  # the owner's own outgoing thread: nothing was answered
+        self.archive_thread(thread_id)
+        return True
+
+    def delete_thread(self, thread_id: Any) -> dict:
+        """Delete a thread from ``me``'s mailbox. The senders keep their copies; a question still open in it is
+        cancelled and its asker told (as when it expires)."""
+        now = self.clock()
+        with self.store._lock:
+            db = self._db()
+            newest = self._owner_newest(db, thread_id)
+            with self._transaction(db):
+                db.execute("INSERT INTO thread_marks(thread_id, deleted_upto, deleted_at) VALUES (?, ?, ?) "
+                           "ON CONFLICT(thread_id) DO UPDATE SET deleted_upto = excluded.deleted_upto, "
+                           "deleted_at = excluded.deleted_at, archived_upto = NULL, archived_at = NULL",
+                           (thread_id, newest, now))
+                db.execute("UPDATE deliveries SET state = 'deleted', read_at = ? WHERE to_addr = ? "
+                           "AND state != 'recalled' AND message_id IN "
+                           "(SELECT id FROM messages WHERE thread_id = ? AND id <= ?)", (now, ME, thread_id, newest))
+            open_asks = db.execute("SELECT * FROM asks WHERE thread_id = ? AND state = 'open' AND message_id <= ?",
+                                   (thread_id, newest)).fetchall()
+        cancelled = sum(1 for row in open_asks if self._end_ask(row, "cancelled"))
+        self.event("thread_deleted", ME, None, thread_id=thread_id, cancelled_asks=cancelled)
+        return {"thread_id": thread_id, "deleted": True, "cancelled_asks": cancelled}
+
+    def clear_archive(self) -> dict:
+        """清空已归档: delete every archived thread of ``me``'s."""
+        with self.store._lock:
+            ids = [row["thread_id"] for row in self._db().execute(self._owner_threads_sql(archived=True))]
+        cancelled = 0
+        for thread_id in ids:
+            cancelled += self.delete_thread(thread_id)["cancelled_asks"]
+        return {"deleted": len(ids), "cancelled_asks": cancelled}
+
     # -- retention (§8.4, decision D9) --------------------------------------------------------
     def retention(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
@@ -1691,7 +1844,7 @@ class Mailbox:
                 db.execute("UPDATE deliveries SET state = 'read', read_at = ? WHERE state = 'unread' AND to_addr IN "
                            "(SELECT address FROM addresses WHERE name = ?)", (now, DEVICE_ASK_NAME))
                 removed["deliveries"] = db.execute(
-                    "DELETE FROM deliveries WHERE (state IN ('read', 'archived') AND read_at < ?) "
+                    "DELETE FROM deliveries WHERE (state IN ('read', 'archived', 'deleted') AND read_at < ?) "
                     "OR (state = 'expired' AND expired_at < ?) OR (state = 'recalled' AND recalled_at < ?)",
                     (read_cut, read_cut, read_cut)).rowcount
                 removed["messages"] = db.execute(
@@ -1702,6 +1855,9 @@ class Mailbox:
                 removed["asks"] = db.execute(
                     "DELETE FROM asks WHERE state != 'open' AND NOT EXISTS "
                     "(SELECT 1 FROM messages m WHERE m.id = asks.message_id)").rowcount
+                removed["thread_marks"] = db.execute(
+                    "DELETE FROM thread_marks WHERE NOT EXISTS "
+                    "(SELECT 1 FROM messages m WHERE m.thread_id = thread_marks.thread_id)").rowcount
                 removed["events"] = db.execute("DELETE FROM events WHERE at < ?", (events_cut,)).rowcount
                 removed["handles"] = db.execute("DELETE FROM handles WHERE expires_at < ?", (now,)).rowcount
                 # Finished wake jobs (§8.10 jobs_days); active ones are never purged.
@@ -1746,26 +1902,29 @@ class Mailbox:
         with self.store._lock:
             rows = self._db().execute("SELECT * FROM asks WHERE state = 'open' AND expires_at IS NOT NULL "
                                       "AND expires_at < ?", (now,)).fetchall()
-        count = 0
-        for row in rows:
-            with self.store._lock:
-                changed = self._db().execute("UPDATE asks SET state = 'expired' WHERE id = ? AND state = 'open'",
-                                             (row["id"],)).rowcount
-            if not changed:
-                continue
-            count += 1
-            if row["message_id"]:
-                self.mark_read(row["message_id"], ME)
-            try:
-                sent = self.send(SYSTEM_SENDER, row["from_addr"],
-                                 f"你的提问「{_clip(row['question'], 60)}」已过期，未得到回答。",
-                                 subject="提问已过期", reply_to=row["message_id"], kind="system",
-                                 meta={"ask_id": row["id"], "state": "expired"})
-            except RoutingError:
-                continue  # the asker's address is gone
-            if _is_device_ask(row["from_addr"]):
-                self.mark_read(sent["message_id"], row["from_addr"])
-        return count
+        return sum(1 for row in rows if self._end_ask(row, "expired"))
+
+    def _end_ask(self, row, state: str) -> bool:
+        """An open ask ends unanswered (``expired``, or ``cancelled`` when the owner deleted its thread): the
+        asker gets a system mail in its thread. ``False`` when someone answered it in between."""
+        with self.store._lock:
+            changed = self._db().execute("UPDATE asks SET state = ? WHERE id = ? AND state = 'open'",
+                                         (state, row["id"])).rowcount
+        if not changed:
+            return False
+        if row["message_id"]:
+            self.mark_read(row["message_id"], ME)
+        text, subject = ((f"你的提问「{_clip(row['question'], 60)}」已过期，未得到回答。", "提问已过期")
+                         if state == "expired" else
+                         (f"你的提问「{_clip(row['question'], 60)}」已被主人删除，未得到回答。", "提问已删除"))
+        try:
+            sent = self.send(SYSTEM_SENDER, row["from_addr"], text, subject=subject, reply_to=row["message_id"],
+                             kind="system", meta={"ask_id": row["id"], "state": state})
+        except RoutingError:
+            return True  # the asker's address is gone
+        if _is_device_ask(row["from_addr"]):
+            self.mark_read(sent["message_id"], row["from_addr"])
+        return True
 
     def db_size_mb(self) -> float | None:
         path = self.store.path

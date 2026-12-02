@@ -92,8 +92,27 @@ MIN_WINDOW = 96 * 1024
 #: seconds of fence answers behind the round-trip minimum and the delivery rate
 RTT_WINDOW = 10.0
 RATE_WINDOW = 2.0
-#: no answer to a fence for this long: the viewer (or the tunnel) is gone
+#: no answer to a fence for this long: the viewer (or the tunnel) is gone; also the longest a write may
+#: wait for the link to take it (``drain``: a wedged tunnel stream held the sender there for good)
 STALL_TIMEOUT = 20.0
+#: a capture, an encode or a pointer-shape query that has not come back after this long: its thread is
+#: stuck (a driver, a desktop switch) -- the session ends (the viewer reconnects, with fresh threads)
+#: instead of showing one picture for ever
+WORK_TIMEOUT = 15.0
+#: Input is injected on its own thread, in order, never in the way of the messages behind it (the fence
+#: answers: injection that took longer than the viewer's pointer interval -- SendInput behind a slow
+#: low-level hook, a secure desktop -- held them back and the picture stalled for seconds, or for good).
+#: Pointer moves waiting there are merged (the newest position wins; a button change is never merged);
+#: at most INPUT_QUEUE_MAX events wait, the newest beyond that are dropped (logged). An injection longer
+#: than INPUT_SLOW is logged.
+INPUT_QUEUE_MAX = 512
+INPUT_SLOW = 0.25
+#: per-session numbers in the log (:class:`SessionStats`): every STATS_INTERVAL seconds with frames in
+#: it, and once when the session ends. A frame interval over MOTION_GAP is a still screen, not a hitch;
+#: one over HITCH (and 3 frame intervals) during motion counts as a hitch.
+STATS_INTERVAL = 60.0
+MOTION_GAP = 1.0
+HITCH = 0.1
 #: the bit rate a session starts at and never goes below (bits/s); it climbs to the quality's ceiling
 START_BITRATE = 3_000_000
 MIN_BITRATE = 400_000
@@ -703,6 +722,95 @@ class Flow:
                 self.blocked += time.monotonic() - now
 
 
+class _Stuck(ConnectionError):
+    """A capture / encode thread did not come back (WORK_TIMEOUT): the session ends."""
+
+
+def _percentile(values, fraction: float) -> float:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * fraction))] if ordered else 0.0
+
+
+class SessionStats:
+    """What a session did, for the log: the frame-interval distribution while the screen moves, the
+    capture / encode costs, the link (fence round trips, bytes in flight, time the byte window was full),
+    input injection, and how late the event loop ran. ``line()`` gives the numbers since the last line;
+    ``summary()`` the whole session's."""
+
+    def __init__(self, now: float | None = None):
+        self.started = time.monotonic() if now is None else now
+        self.frames = self.bytes = 0
+        self.total_frames = self.total_bytes = self.total_hitches = 0
+        self.worst_gap = 0.0
+        self.last_frame = None
+        self.reset(self.started)
+
+    def reset(self, now: float) -> None:
+        self.window_at = now
+        self.frames = self.bytes = 0
+        self.intervals: list[float] = []
+        self.hitches = 0
+        self.captures: list[float] = []
+        self.encodes: list[float] = []
+        self.inflight_max = (0, 0)
+        self.blocked = 0.0
+        self.inputs: list[float] = []
+        self.input_queue_max = 0
+        self.merged = self.dropped = 0
+        self.loop_lag = 0.0
+
+    def frame(self, size: int, interval: float, now: float | None = None) -> None:
+        """A video frame went out (``interval``: the frame interval it was paced at)."""
+        now = time.monotonic() if now is None else now
+        self.frames += 1
+        self.total_frames += 1
+        self.bytes += size
+        self.total_bytes += size
+        if self.last_frame is not None:
+            gap = now - self.last_frame
+            if gap < MOTION_GAP:  # longer: the screen was still in between
+                self.intervals.append(gap)
+                self.worst_gap = max(self.worst_gap, gap)
+                if gap > max(HITCH, 3 * interval):
+                    self.hitches += 1
+                    self.total_hitches += 1
+        self.last_frame = now
+
+    def flow(self, flow: "Flow") -> None:
+        if flow.bytes > self.inflight_max[1] or len(flow.inflight) > self.inflight_max[0]:
+            self.inflight_max = (max(len(flow.inflight), self.inflight_max[0]), max(flow.bytes, self.inflight_max[1]))
+
+    def line(self, flow: "Flow", bitrate: int, now: float | None = None) -> str:
+        now = time.monotonic() if now is None else now
+        span = max(1e-6, now - self.window_at)
+        ms = lambda s: round(s * 1000)  # noqa: E731
+        moving = sum(self.intervals)
+        parts = [
+            f"{self.frames} frames in {span:.0f} s"
+            + (f", {len(self.intervals) / moving:.1f} fps while moving" if moving > 0 else ""),
+            f"frame interval p50 {ms(_percentile(self.intervals, 0.5))} / p95 {ms(_percentile(self.intervals, 0.95))}"
+            f" / max {ms(max(self.intervals, default=0.0))} ms, {self.hitches} hitches",
+            f"capture p95 {ms(_percentile(self.captures, 0.95))} / max {ms(max(self.captures, default=0.0))} ms",
+            f"encode p95 {ms(_percentile(self.encodes, 0.95))} / max {ms(max(self.encodes, default=0.0))} ms",
+            f"fence RTT min {ms(flow.rtt_min())} / recent {ms(flow.rtt_recent())} ms" if flow.enabled else "no fences",
+            f"in flight max {self.inflight_max[0]} updates / {self.inflight_max[1] // 1024} KB, "
+            f"window full {self.blocked:.1f} s",
+            f"{self.bytes * 8 / span / 1e6:.1f} Mbps sent, encoder at {bitrate / 1e6:.1f} Mbps",
+            f"input {len(self.inputs)} (p95 {ms(_percentile(self.inputs, 0.95))} / max {ms(max(self.inputs, default=0.0))} ms,"
+            f" queue max {self.input_queue_max}, merged {self.merged}, dropped {self.dropped})",
+            f"loop lag max {ms(self.loop_lag)} ms",
+        ]
+        self.reset(now)
+        return "; ".join(parts)
+
+    def summary(self, now: float | None = None) -> str:
+        now = time.monotonic() if now is None else now
+        span = now - self.started
+        return (f"{int(span // 3600)}h{int(span % 3600 // 60):02d}m{int(span % 60):02d}s, {self.total_frames} frames, "
+                f"{self.total_bytes / 1e6:.1f} MB, {self.total_hitches} hitches, longest gap while moving "
+                f"{round(self.worst_gap * 1000)} ms")
+
+
 @contextlib.contextmanager
 def _timer_resolution(platform: str | None = None, winmm=None):
     """1 ms system timers for a session's lifetime on Windows (``timeBeginPeriod(1)``, undone with
@@ -803,6 +911,12 @@ class Session:
         self.repeat_ok = True
         self.last_size = (0, 0)
         self.rerate = False
+        #: input waits here for its own thread (:meth:`_inject`): (kind, args) in order, pointer moves merged
+        self.injecting = ThreadPoolExecutor(max_workers=1, thread_name_prefix="anx-vnc-input")
+        self.inputs: deque = deque()
+        self.input_ready = asyncio.Event()
+        self.input_slow_at = 0.0
+        self.stats = SessionStats()
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -819,25 +933,33 @@ class Session:
             self.warm.add_done_callback(lambda f: f.cancelled() or f.exception())
         timers = _timer_resolution()
         timers.__enter__()  # 1 ms timers on Windows while the session lasts (asyncio sleeps, the pacing)
+        ended = "the viewer left"
         try:
             await self._handshake()
             sender = asyncio.create_task(self._updates())
             sender.add_done_callback(self._sender_done)
             reader = asyncio.create_task(self._messages())
+            helpers = [asyncio.create_task(self._inject()), asyncio.create_task(self._watch())]
             try:
                 # Either side ending ends the session: a stopped sender must not leave the
                 # viewer on a frozen picture of a session that still looks connected.
                 done, _ = await asyncio.wait({sender, reader}, return_when=asyncio.FIRST_COMPLETED)
+                if sender in done and not sender.cancelled() and sender.exception() is not None:
+                    ended = str(sender.exception()) or type(sender.exception()).__name__
                 if reader in done:
                     reader.result()  # the viewer left (IncompleteReadError etc.)
             finally:
-                for task in (sender, reader):
+                for task in (sender, reader, *helpers):
                     task.cancel()
-                for task in (sender, reader):
+                for task in (sender, reader, *helpers):
                     with contextlib.suppress(BaseException):
                         await task
         finally:
             timers.__exit__(None, None, None)
+            if self.stats.total_frames:
+                log.info("remote desktop session ended (%s): %s; last %s", ended, self.stats.summary(),
+                         self.stats.line(self.flow, self._bitrate()))
+            self.injecting.shutdown(wait=False)
             if self.ahead is not None:
                 self.ahead.cancel()
             if self.warm is not None:
@@ -938,13 +1060,11 @@ class Session:
             elif kind == 4:  # KeyEvent
                 down, _, keysym = struct.unpack(">BHI", await r.readexactly(7))
                 if self.input is not None:
-                    await asyncio.to_thread(self.input.key, bool(down), keysym)
-                    self._touched()
+                    self._queue_input("key", bool(down), keysym)
             elif kind == 5:  # PointerEvent
                 mask, x, y = struct.unpack(">BHH", await r.readexactly(5))
                 if self.input is not None:
-                    await asyncio.to_thread(self.input.pointer, mask, *self._screen_point(x, y))
-                    self._touched()
+                    self._queue_input("pointer", mask, *self._screen_point(x, y))
             elif kind == 150:  # EnableContinuousUpdates
                 enable, *_ = struct.unpack(">BHHHH", await r.readexactly(9))
                 self.continuous = bool(enable)

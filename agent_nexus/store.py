@@ -228,6 +228,11 @@ class GatewayStore:
         # numbered migrations on purpose: an older gateway opening this database simply ignores the table.
         db.execute("CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value_json TEXT NOT NULL, "
                    "updated_at REAL NOT NULL)")
+        # The owner's archive and delete marks on mail threads (design §8.12 "归档与删除"). Outside the numbered
+        # migrations for the same reason: an older gateway ignores the table and simply shows every thread again.
+        # ``*_upto`` is the newest message id the mark covers (ids are monotonic ULIDs, so later mail is newer).
+        db.execute("CREATE TABLE IF NOT EXISTS thread_marks(thread_id TEXT PRIMARY KEY, archived_upto TEXT, "
+                   "archived_at REAL, deleted_upto TEXT, deleted_at REAL)")
         self._db = db
         return db
 
