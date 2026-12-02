@@ -1342,4 +1342,5 @@ def test_the_session_clock_is_fine_grained_on_windows_before_3_13(monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(vnc)
-    assert vnc.time is _time
+    fine = _sys.platform == "win32" and _sys.version_info < (3, 13)
+    assert (vnc.time.monotonic is _time.perf_counter) if fine else (vnc.time is _time)
