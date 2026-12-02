@@ -1758,7 +1758,7 @@ async def test_a_command_list_from_another_folder_or_account_keeps_its_project_n
         live = (await handlers["agent_commands"](elsewhere))["live"]
         assert "fix-issue" not in live["names"] and "review" in live["names"], elsewhere
     # another run-as account served by this hub: a list keyed by another home is not this one's
-    hub.runs.commands_seen = {(k[0], "/home/someone-else", k[2]): v for k, v in hub.runs.commands_seen.items()}
+    hub.runs.commands_seen = {(k[0], "/home/example", k[2]): v for k, v in hub.runs.commands_seen.items()}
     assert "live" not in await handlers["agent_commands"]({"kind": "claude", "workdir": str(a)})
 
 

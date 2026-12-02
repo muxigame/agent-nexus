@@ -5,7 +5,7 @@
 // (expand: a prompt template filled in on the run device and sent as an ordinary message) or 不可用 (greyed, with
 // the reason). The catalog comes from the device (agent_commands: the built-in table and the command files there)
 // and the CLI's own list once it announces one ({type: "commands"} events). Text whose first word is no known
-// command (a path like /home/x) is an ordinary message; "//x" sends "/x" as text, never as a command of the CLI.
+// command (a path like /home/user/x) is an ordinary message; "//x" sends "/x" as text, never as a command of the CLI.
 //
 // The pure helpers (parseCommandLine, mergeCatalog, matchCommands, routeCommand) are tested from node
 // (tests/slash_menu.test.cjs); mountSlashMenu is the menu itself, attached to the composer by chat.js.

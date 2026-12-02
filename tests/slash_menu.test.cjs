@@ -31,7 +31,7 @@ test("a path or text is never a command; // sends a literal /", async () => {
     assert.equal(route.type, "message");
     assert.ok(!route.text.startsWith("/") && route.text.trimStart() === route.text && route.text.slice(1) === typed.slice(1), route.text);
   }
-  assert.deepEqual(routeCommand("//home/x 看看", CODEX), { type: "message", text: "/home/x 看看" });   // a path stays as typed
+  assert.deepEqual(routeCommand("//home/user/x 看看", CODEX), { type: "message", text: "/home/user/x 看看" });   // a path stays as typed
   assert.deepEqual(routeCommand("/unknown thing", CODEX), { type: "message", text: "/unknown thing" });
   const parsed = parseCommandLine("/model  gpt-5 high", CODEX);
   assert.equal(parsed.name, "model");
