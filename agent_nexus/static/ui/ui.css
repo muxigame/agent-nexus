@@ -1209,6 +1209,7 @@ details[open] > summary .chat-caret { transform: rotate(90deg); }
 /* images in tool results (§4): a strip under the one-line row (visible while collapsed), larger in the body */
 .chat-tool.has-images > summary { flex-wrap: wrap; row-gap: 4px; }
 .chat-tool-thumbs { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; padding: 0 0 3px 23px; min-width: 0; }
+details[open] > summary .chat-tool-thumbs { display: none; }   /* open: the body shows the images full size */
 .chat-tool-img { display: block; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-2); cursor: zoom-in; object-fit: contain; }
 .chat-tool-img.thumb { max-height: 120px; max-width: min(240px, 100%); }
 .chat-tool-img.full { max-width: 100%; max-height: 420px; }
@@ -1229,8 +1230,8 @@ details[open] > summary .chat-caret { transform: rotate(90deg); }
 .file-msg { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .file-msg-caption { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); font-size: var(--fs-sm); }
 .file-msg-preview { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
-.file-msg-img { display: flex; align-items: center; gap: 8px; min-height: 60px; max-width: 100%; }
-.file-msg-img.loading { padding: 10px 12px; border: 1px dashed var(--border); border-radius: var(--radius-md); }
+.file-msg-img { display: flex; align-items: center; gap: 8px; max-width: 100%; }
+.file-msg-img.loading { min-height: 60px; padding: 10px 12px; border: 1px dashed var(--border); border-radius: var(--radius-md); }
 .file-msg-img img { display: block; max-width: 100%; max-height: 360px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-2); cursor: zoom-in; }
 .file-msg-card { display: flex; align-items: center; gap: 10px; max-width: 460px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-2); }
 .file-msg-icon { flex: none; display: inline-flex; color: var(--text-3); }

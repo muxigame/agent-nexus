@@ -3,8 +3,8 @@
 ``read_file``, ``list_dir``, ``glob``, ``grep`` read; ``write_file``, ``edit_file`` (exact replacement) write
 (both in :mod:`.fileops`); ``run_command`` runs a shell command in the work folder as the run-as account (the same
 process path as the agent CLIs: :class:`~agent_nexus.agents.runner._Proc`), at most :data:`COMMAND_TIMEOUT_S`,
-output truncated. With a gateway handle the run also gets ``ask_user`` / ``mail_send`` (:data:`GATEWAY_TOOLS`,
-executed by the loop through the gateway as the run's mailbox address).
+output truncated. With a gateway handle the run also gets ``ask_user`` / ``mail_send`` / ``send_file``
+(:data:`GATEWAY_TOOLS`, executed by the loop through the gateway as the run's mailbox address).
 
 Every path is confined to the work folder and the run's temp folder *after resolving symlinks*: a link inside the
 work folder that points elsewhere is refused like ``../../etc/passwd`` is; anx's own state folder is refused even
@@ -14,7 +14,7 @@ an approval is decided by :func:`specs` / :func:`needs_approval`:
 
 =========  ==========================  =========================  ======================
 mode       offered                     write_file / edit_file /   run_command
-                                       mail_send
+                                       mail_send / send_file
 =========  ==========================  =========================  ======================
 readonly   read tools (+ ask_user)     —                          —
 ask        all                         approval                   approval
@@ -43,7 +43,7 @@ WRITE_TOOLS = ("write_file", "edit_file")
 EXEC_TOOLS = ("run_command",)
 ALL_TOOLS = READ_TOOLS + WRITE_TOOLS + EXEC_TOOLS
 #: through the gateway, as the run's mailbox address; only offered when the run has a handle
-GATEWAY_TOOLS = ("ask_user", "mail_send")
+GATEWAY_TOOLS = ("ask_user", "mail_send", "send_file")
 COMMAND_TIMEOUT_S = 120.0
 HELPER_TIMEOUT_S = 60.0
 OUTPUT_MAX = 30_000
@@ -98,12 +98,20 @@ GATEWAY_SPECS: list[dict] = [
      "got no answer and they must see something later (one mail), or when they asked for mail.",
      "parameters": _schema({"to": {"type": "string"}, "body": {"type": "string"}, "subject": {"type": "string"},
                             "kind": {"type": "string", "enum": ["message", "task", "result"]}}, ["to", "body"])},
+    {"name": "send_file", "description": "Show the owner a file (a screenshot, a report, a build output): it appears "
+     "in the chat as an image preview or a file card with a download button. The file stays where it is (on the "
+     "device this chat works on) and is only referenced, so any size is fine; do not move or delete it, and do not "
+     "also paste its content. One file, not a folder.",
+     "parameters": _schema({"path": {"type": "string", "description": "The file; a relative path is in the work folder"},
+                            "caption": {"type": "string", "description": "A short note shown with it"},
+                            "to": {"type": "string", "description": "Recipient, \"me\" (the owner) by default"}},
+                           ["path"])},
 ]
 
 
 def specs(permission: str, *, gateway: bool = False) -> list[dict]:
     """The tools offered in ``permission`` mode (readonly: read tools only, and ask_user); ``gateway``: the run
-    has a handle, so ask_user / mail_send work."""
+    has a handle, so ask_user / mail_send / send_file work."""
     offered = [spec for spec in SPECS if allowed(spec["name"], permission)]
     if gateway:
         offered += [spec for spec in GATEWAY_SPECS if allowed(spec["name"], permission)]
@@ -119,7 +127,7 @@ def allowed(name: str, permission: str) -> bool:
 def needs_approval(name: str, permission: str) -> bool:
     if name in READ_TOOLS or name == "ask_user" or permission == "full":
         return False
-    if name in WRITE_TOOLS or name == "mail_send":
+    if name in WRITE_TOOLS or name in ("mail_send", "send_file"):
         return permission == "ask"
     return True  # run_command in ask / edits
 

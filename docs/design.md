@@ -934,7 +934,7 @@ send_file(path: str, workspace_id: str, caption: str = "", to: str | list[str] =
 # 大小不限：邮件里只是一个引用，字节不经过邮箱。然后给 to 发一封 kind=file 的邮件：
 #   subject "文件：<文件名>"，body = caption，
 #   attachments [{"type":"file","device_id":<设备 agent id>,"path":<file_stat 给出的绝对路径>,
-#                 "name":<文件名>,"size":<字节>,"mime":<按扩展名，未知为 application/octet-stream>}]
+#                 "name":<文件名>,"size":<字节，file_stat 没给出时为 null>,"mime":<按扩展名，未知为 application/octet-stream>}]
 # -> mail_send 的结果加上 "file"（上面的附件）和 "message"（说明文件留在设备上、主人从设备预览或下载，不要再贴内容或发邮件）
 ```
 

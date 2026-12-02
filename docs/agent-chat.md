@@ -130,13 +130,20 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 MCP 结果的 `{type: image, data, mimeType}`（Codex `mcp_tool_call` 的 `result.content`、ACP 工具的 `content`、API 模型调用本机 MCP 的结果，
 Codex 历史里 `function_call_output` 和 `mcp_tool_call_end` 的结果）；Codex 历史里 view_image 之后那条只有图片的用户消息（`input_image` 的 data URL）
 挂到这次 view_image 调用上。每次调用最多 4 张，每张 base64 最多 1,500,000 个字符；更大的、或不是 png / jpeg / gif / webp / bmp / avif 的，
-只留 `{mime, omitted: true, bytes}`（`bytes` 是解码后的大小），不带数据。历史回放一次最多保留最新的 40 张（`HISTORY_IMAGES_MAX`），
-更早的同样变成 omitted 占位。实现：`sessions.tool_images` / `sessions.image_entry`。
+只留 `{mime, omitted: true, bytes, reason}`（`bytes` 是解码后的大小；`reason`：`size` 太大、`type` 格式不支持、`invalid` 不是 base64），不带数据。
+URL 安全的 base64（`-` / `_`）先换成标准字母表（`+` / `/`）并补齐 `=`，所以带出去的 `data` 总能通过控制台的检查。
+历史回放一次最多保留最新的 40 张（`HISTORY_IMAGES_MAX`），而且这些图片的 base64 合计不超过 12,000,000 个字符（`HISTORY_IMAGES_CHARS`，
+从最新往前算），更早的变成 `reason: "history"` 的 omitted 占位——远程设备的历史回复要经网关 websocket，单条消息上限 32 MiB
+（`federation.MAX_MESSAGE_BYTES`）。CLI 会话和 API 模型会话（`ApiStore.read_events`）用同一个 `_cap_history_images`。
+实现：`sessions.tool_images` / `sessions.image_entry`。
 
 **经网关改文件的 diff**（`file_change` 带 `remote: true`）：Agent Nexus 的设备工具 `edit_file(path, old_string, new_string, replace_all)`、
 `file_write(path, content, mode)`、`patch_file(patch, workdir, dry_run)` 成功后，适配器像 Claude 的 Edit / Write 一样发 `file_change`，
 另带 `remote: true` 和 `device`（调用里的 `workspace_id`，tooluse 里内层参数的 `workspace_id` 或 `mcp_id` / `"<设备>.tool"` 的前缀；
-API 模型用的是这次运行的 workspace 句柄；都没有时不带）。认得直接调用（Claude `mcp__<server>__edit_file`、Codex `<server>.edit_file`、
+API 模型用的是这次运行的 workspace 句柄；都没有时不带）。`device` 是这次运行自己的 workspace 句柄时（网关签发的 32 位十六进制 id，
+控制台不认识），运行设备换成句柄所在设备的网关 id，另带 `device_name`（设备显示名）和原来的 `workspace_id`：实时事件在 `Runs._push` 里换
+（`run.context.handle_device`），历史回放按会话元数据里记下的 `handles`（`[{handle, device, name}]`，最近 8 个）换（`sessions.map_handle_devices`）。
+Agent 用 use_device 拿到的其他句柄不在其中，照原样带出。认得直接调用（Claude `mcp__<server>__edit_file`、Codex `<server>.edit_file`、
 Codex 历史里的 `mcp__<server>__edit_file` / `<server>__edit_file`、API 模型的 `edit_file` / `nx_edit_file`、ACP 标题是这些名字的工具）和
 `tooluse(tool="edit_file", arguments={…})`；参数形状也要对（别的 MCP 同名但参数不同的工具不算）。diff：edit_file 是 old → new；
 file_write 的 overwrite / create 是 `kind: add`、从空内容起的 diff（不知道旧内容），append 是 `kind: edit`、只有 `+` 行；
@@ -162,6 +169,18 @@ patch_file 就是补丁本身，按 `---` / `+++` 头每个文件一条（路径
   别的 JSON 两格缩进排版，但含超过 15 位的整数（JSON.parse 会改掉超过 2^53 的数）时原样显示；
   截断的 JSON 和普通文本原样显示，不做任何反转义。「原始调用」（默认收起）里是完整工具名、server 和原始参数 JSON，什么都不丢。
 - 审批卡片（`approval.tool`）和读屏提示用同样的简短名称，完整名在 title 里。历史回放和实时事件都经同一个 `toolNode`。
+- 图片（`tool.images`）：`toolImages` 只认 png / jpeg / gif / webp / bmp / avif（从不显示 svg），数据必须是 base64、不超过 1,500,000 个字符，
+  每次调用最多 4 张，图片只用 `el("img", {src: "data:<mime>;base64,…"})` 建出来。一行式的状态行（✓ / ✗ 图标、名称、标题）不变，
+  收起时它下面多一排缩略图（高度不超过 120px，是 summary 的第二行，点缩略图不会展开这一行）；展开后正文里是大一些的图。点图片打开大图（弹窗）。
+  展开后缩略图那一排隐藏，图片只在正文里出现一次。
+  omitted 占位按 `reason` 显示：`size`（或没有 reason）「图片过大，未显示（N MB）」，`type`「图片未显示（格式不支持）」，
+  `invalid`「图片未显示（数据无效）」，`history`「较早的图片，历史中未保留（N MB）」。URL 安全的 base64 同样先换成标准字母表再检查。
+  「显示图片」关掉时每张图换成一行「图片（点击显示）」（§11）。
+- 经网关改文件（`file_change` 带 `remote: true`）：「修改 / 新增」标签后先显示设备（`device` 是控制台认识的设备 id 时用它的名称，
+  否则用 `deviceNames` 里记下的名称或事件带的 `device_name`，再不然：32 位十六进制的 workspace 句柄显示「远程设备」，其他提示显示它本身，
+  太长截短，完整值在 title），再显示路径和 +/− 统计，展开是红绿 diff。
+  路径是那台设备上的：认识这台设备时经它打开（`agent_file_stat` / `agent_file_read`，§17），不认识时只显示文字，从不当成运行设备的本地文件打开。
+  同一次调用的工具行（「编辑 a.py」）仍保留在它上面，两行连在一起读。
 
 ## 5. 运行（run）
 
@@ -207,7 +226,8 @@ POSIX 是一个 `#!/bin/sh` 脚本，`exec <这个客户端的 python> -P -m age
 关掉路径转换，不改整个 run 的环境（Claude 的其他命令仍按 Git Bash 的习惯转换）。会话文件夹在交给执行账户之后写入，账户可读可执行；Android 不写（应用数据不能执行，也没有 CLI Agent）。
 同时设置 `ANX_CONSOLE_URL=http://127.0.0.1:<控制台端口>`：`anx devices / exec / wait / kill / cp` 只连这个地址（本机 MCP 的 `/mcp`
 和 `/mcp/self`），不读根目录、不需要凭据；`ANX_ROOT` 照旧被去掉（所以脚本带 `--root`）。API 模型（§16.4）不写这些。
-事件缓冲每个 run 最多 2000 条 / 4 MB，超出丢最旧的并记录 `dropped`。run 空闲 30 分钟自动关闭进程（会话文件仍在，可续接）。
+事件缓冲每个 run 最多 2000 条 / 16 MB（一条带 4 张图的工具事件约 6 MB），超出丢最旧的并记录 `dropped`；刚放进来的那条从不丢，
+哪怕它自己就超过上限。`agent_run_read` 一次最多返回 500 条、合计不超过 12 MB（至少一条），远程设备的回复不会超过网关 websocket 的 32 MiB。run 空闲 30 分钟自动关闭进程（会话文件仍在，可续接）。
 
 **权限模式**（每个 CLI 映射到自己的参数）：
 
@@ -455,7 +475,26 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
   - 状态（§16.2）：`context` 按运行设备存在 `byDevice` 里；经网关用过的目录另存 `targets: [{device, workdir, name}]`（最多 24 条），菜单优先列出；
     `deviceNames`（网关 id → 名称，最近 64 台）记下列过的设备名。目标设备不在设备列表里（网关不可达）时，标签、说明行和会话副标题
     用 `context.name`、`targets` 或 `deviceNames` 里的名称，都没有才显示 id。
-- “⋯”：提示词预设、临时目录、新对话。
+- “⋯”：提示词预设、临时目录、新对话，以及「显示」两项开关（勾选样式和预设一致，`menuitemcheckbox`；存在本控制台的对话状态里
+  `showImages` / `richText`，§16.2，默认都开，`tool-format.js` 的 `viewPrefs`）：
+  - **显示图片**：关掉后工具结果的图片、文件消息的预览、助手 Markdown 里的图片（`data:` 和设备上的图片；外部图片本来就要点击才加载）
+    都换成一行「图片（点击显示）」，点哪张显示哪张。
+  - **富文本显示**：关掉后用户和助手的消息正文（以及邮件正文）按原文显示（`.chat-plain`，保留换行的纯文本，没有表格、标题、列表、加粗……）；
+    工具行、diff、斜杠指令的界面和指令输出不受影响。流式输出时直接更新这段文字。
+  切换后屏幕上已有的块按各自的事件重建（`rerenderStream`；更早的、还没建出来的块回来时按新设置建），展开的工具行保持展开；
+  贴着底部时仍在底部，否则正在读的那一块留在原位置。
+- **文件消息**（邮件 kind `file`，网关工具 `send_file` 发来，只引用设备上的文件；`ui/file-message.js`，对话流和收件箱共用）：
+  对话里经 `api.conversation` 取到的邮件带上 `kind` 和 `attachments`。附件 `{type: "file", device_id, path, name, size, mime}`；
+  png / jpeg / gif / webp / bmp / avif 且不超过 20 MB 时内嵌预览（滚动到附近才读取），下面一张文件卡片；其他文件只显示卡片：
+  图标、文件名、大小、所在设备（对话里用 `targetName`），和「下载」按钮。正文是说明文字，显示在上面。
+  读取走控制台已有的远程文件下载路由：本机控制台 `GET /api/remote/devices/{id}/files/download?path=`，网关控制台
+  `GET /api/devices/{id}/files/read?path=&offset=&length=`（分块，读到 `X-ANX-EOF: 1`）；第一次读取时探测本页是哪一种（前者不存在时返回非 JSON 的 404）。
+  图片读成 Blob 后转成 `data:` URL 显示（网关控制台的 CSP 只允许 `data:` 图片，不允许 `blob:`）；预览边读边数字节，超过 20 MB 立即中止
+  （不管有没有 Content-Length；`size` 未知（null）时也一样）。下载：本机控制台先发一次请求确认设备和文件可用（拿到响应头就取消），
+  再用 `<a download>` 直接指向流式下载路由（`Content-Disposition: attachment`），由浏览器写到磁盘，多大都行；网关控制台只能分块读，
+  拼成 `application/octet-stream` 的 Blob 经 `<a download>` 保存（`blob:` URL 点击后马上 revoke），最多 512 MB（`DOWNLOAD_MAX`，
+  更大的提示到本机控制台下载），卡片上显示「已下载 X / Y」。读取失败（设备离线、文件已删）时卡片写「设备不在线或文件已不存在」。
+  收件箱（`ui/inbox.js`）里 kind `file` 的邮件同样显示，标签「文件」。
 - 新页面“Agent”（侧栏）：提示词片段编辑器（左：片段列表，勾选/排序/编辑/还原，按 全部/已启用/已停用 筛选；右：变量替换后的最终提示词预览和段数）、
   临时目录管理、CLI 管理（安装/更新/登录状态）。
 
@@ -664,7 +703,7 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 - 「Agent 设置」页（提示词 / CLI / 临时目录 / API）不变，另加 API 标签页（16.5）。
 
 ### 16.2 状态保持
-- 聊天状态（运行设备、Agent、目录、权限、工作上下文、当前会话 kind+id、当前 rid、侧栏是否收起 `sideClosed`、未发出的草稿）存 `localStorage`，键 `anx-chat:<console>`（`<console>` = `local` 或 `cloud:<origin>`），每次变化写入。
+- 聊天状态（运行设备、Agent、目录、权限、工作上下文、当前会话 kind+id、当前 rid、侧栏是否收起 `sideClosed`、未发出的草稿、⋯ 里的显示开关 `showImages` / `richText`（§11））存 `localStorage`，键 `anx-chat:<console>`（`<console>` = `local` 或 `cloud:<origin>`），每次变化写入。
 - 打开对话页时按这个状态恢复：设备离线或不再支持时退回默认设备并提示一次；rid 还活着就接上（`agent_run_read`），否则打开该会话的历史。
 - 切换页面不销毁正在进行的读取：聊天组件在模块级保留一个实例（同一个 console 只建一次），页面切走时只把 DOM 摘下，回来时挂回，长轮询继续（页面隐藏超过 10 分钟才暂停）。
 - URL 参数优先于存储的状态（从概览卡片 / 收件箱跳转用）。
@@ -691,7 +730,8 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 - **密钥**：本机 `<root>/.anx/agents/api-keys.json`（0600 / 仅当前账户 ACL），`{provider_id: {key, updated}}`；接口只能写和删，读时只返回 `{set: true, last4}`。也支持 `env:VARNAME` 引用环境变量。密钥设置时绑定服务商地址的 origin（scheme://host:port）；地址改了（本机编辑或网关同步）密钥不会发往新地址，状态为 `origin_changed`，`agent_run_open` / `agent_api_test` 返回 `code: key_origin_changed`（「服务商地址变了，请重新输入密钥」）。`base_url` 不能带账号密码。
 - **作为 Agent**：每个启用的模型是一个 Agent，kind = `api:<provider>/<model>`，label = 模型 label，在 Agent 选择器里单列「API 模型」一组；`supports`: resume ✓、approvals ✓、tools 按模型配置。
 - **对话循环**（`agents/api/loop.py`）：消息 → 服务商流式 → 文本/思考增量转统一事件；遇到工具调用 → 按权限模式审批（复用 approval 事件与 `agent_run_answer`）→ 在本机执行 → 结果回填 → 继续，直到无工具调用（上限 50 步）。
-- **工具**（首期）：`read_file`、`write_file`、`edit_file`（精确替换）、`list_dir`、`glob`、`grep`、`run_command`（工作目录内，超时 120s，输出截断）、以及经网关的 `ask_user` / `mail_send`（有 handle 时）。权限：readonly 只给读类工具；ask 时写/执行需审批；edits 时写自动、执行需审批；full 全自动。路径限制在工作目录 + 临时目录内（符号链接解析后校验）。anx 自己的状态目录（`<root>/.anx`、`.mcp-manager`，含密钥和设备凭据）即使在工作目录内也拒绝访问；服务以 root / SYSTEM 运行、执行账户是别的用户时，文件工具在以执行账户启动的辅助进程里执行（`agents/api/fileops.py`）。`ask_user` / `mail_send` 走网关 `hub_call agent_ask` / `agent_mail_send`（带 run 的 workspace handle，只接受申请它的设备），`ask_user` 轮询 `ask_get` 等主人回答（最多 10 分钟；等不到时告诉模型主人可能不在，先做不依赖回答的事、不要重复提问，必要时只给 `me` 发一封邮件；没有别的事可做就结束这一轮并说明在等什么）；readonly 只给 `ask_user`，`mail_send` 按写操作审批。
+- **工具**（首期）：`read_file`、`write_file`、`edit_file`（精确替换）、`list_dir`、`glob`、`grep`、`run_command`（工作目录内，超时 120s，输出截断）、以及经网关的 `ask_user` / `mail_send` / `send_file`（有 handle 时）。权限：readonly 只给读类工具；ask 时写/执行需审批；edits 时写自动、执行需审批；full 全自动。路径限制在工作目录 + 临时目录内（符号链接解析后校验）。anx 自己的状态目录（`<root>/.anx`、`.mcp-manager`，含密钥和设备凭据）即使在工作目录内也拒绝访问；服务以 root / SYSTEM 运行、执行账户是别的用户时，文件工具在以执行账户启动的辅助进程里执行（`agents/api/fileops.py`）。`ask_user` / `mail_send` / `send_file` 走网关 `hub_call agent_ask` / `agent_mail_send` / `agent_send_file`（带 run 的 workspace handle，只接受申请它的设备；
+`send_file` 的相对路径在直连模式下按工作目录补全），`ask_user` 轮询 `ask_get` 等主人回答（最多 10 分钟；等不到时告诉模型主人可能不在，先做不依赖回答的事、不要重复提问，必要时只给 `me` 发一封邮件；没有别的事可做就结束这一轮并说明在等什么）；readonly 只给 `ask_user`，`mail_send` / `send_file` 按写操作审批。
 - **会话存储**：`<root>/.anx/agents/api-sessions/<id>.jsonl`（每行一条统一事件 + 用于续接的原始消息），会话发现里作为 kind `api:*` 列出，按 provider 分组显示为「API」标签页。
 - **系统提示词**：直接作为各协议的 system 字段（openai: system 消息；anthropic: `system`；gemini: `systemInstruction`）。
 - **错误**：401/403 → 「密钥无效或无权限」；429 → 显示并按 `retry-after` 自动重试一次；网络错误 → 显示服务商 host。

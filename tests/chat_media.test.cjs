@@ -90,7 +90,7 @@ test("chat.js wiring: images in tool rows, remote diffs, file messages, the two 
   // the one-line row keeps its ✓ / ✗ status icon first
   assert.match(chat, /const summary = el\("summary", \{\}, statusIcon\(ev\.status\)/);
   // remote file_change: the device before the path, never opened as a run-device file
-  assert.match(chat, /ev\.remote === true \? remoteDevice\(ev\.device\)/);
+  assert.match(chat, /ev\.remote === true \? remoteDevice\(ev\.device, ev\.device_name\)/);
   assert.match(chat, /class: "chat-file-device truncate"/);
   // file messages: the conversation poll keeps kind and attachments; mailNode renders them
   assert.match(chat, /kind: m\.kind \|\| ""/);
@@ -122,9 +122,32 @@ test("file-message.js and inbox.js: text only, raster images only, the remote ro
   const css = read("ui/ui.css");
   for (const cls of [".chat-tool-thumbs", ".chat-tool-img.thumb", ".img-hidden", ".chat-plain", ".chat-file-device", ".file-msg-card"]) assert.ok(css.includes(cls), cls);
   assert.match(css, /\.chat-tool-img\.thumb \{ max-height: 120px;/);
+  assert.match(css, /details\[open\] > summary \.chat-tool-thumbs \{ display: none; \}/);
+  // local console: a plain link to the streaming route (any size); cloud console: chunks, capped, with progress
+  assert.match(fm, /clickLink\(remoteUrl\(att\.device, att\.path\), att\.name\)/);
+  assert.match(fm, /export const DOWNLOAD_MAX = 512 \* 1024 \* 1024/);
+  assert.match(fm, /if \(total > max\)/);
 });
 
 test("markdown images honour 显示图片: a placeholder that renders the image on click", () => {
   const chat = read("ui/chat.js");
   assert.match(chat, /if \(ctx\.hideImages && !n\.external\) return imagePlaceholder\(\(\) => mdNode\(n, \{ \.\.\.ctx, hideImages: false \}\)/);
+});
+
+test("images: URL-safe base64 is shown, stub reasons get their own text", async () => {
+  const { toolImages, omittedImageText } = await load();
+  const [img] = toolImages([{ mime: "image/png", data: "iVBO-w_K" }]);
+  assert.equal(img.src, "data:image/png;base64,iVBO+w/K");
+  assert.equal(toolImages([{ mime: "image/png", data: "iVBORw0" }])[0].src, "data:image/png;base64,iVBORw0=");
+  assert.equal(omittedImageText(3000, "type"), "图片未显示（格式不支持）");
+  assert.equal(omittedImageText(3000, "invalid"), "图片未显示（数据无效）");
+  assert.equal(omittedImageText(3 * 1024 * 1024, "history"), "较早的图片，历史中未保留（3.0 MB）");
+  assert.equal(omittedImageText(3 * 1024 * 1024, "size"), "图片过大，未显示（3.0 MB）");
+  assert.equal(toolImages([{ mime: "image/svg+xml", omitted: true, bytes: 3000, reason: "type" }])[0].text, "图片未显示（格式不支持）");
+});
+
+test("file messages: an unknown size (null) stays unknown", async () => {
+  const { fileAttachment } = await load();
+  assert.equal(fileAttachment({ attachments: [{ type: "file", device_id: "d", path: "/x/a.png", size: null }] }).size, null);
+  assert.equal(fileAttachment({ attachments: [{ type: "file", device_id: "d", path: "/x/a.png", size: 0 }] }).size, 0);
 });

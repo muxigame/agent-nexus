@@ -359,12 +359,19 @@ export function fileSize(n) {
   return `${index === 0 || value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[index]}`;
 }
 
-/** The line shown instead of an image that was too large to carry: "图片过大，未显示（3.2 MB）". */
-export function omittedImageText(bytes) {
+/**
+ * The line shown instead of an image that was not carried: "图片过大，未显示（3.2 MB）". `reason` (from the stub):
+ * "type" → 格式不支持, "invalid" → 数据无效, "history" → 较早的图片未保留; "size" or none → 图片过大.
+ */
+export function omittedImageText(bytes, reason) {
   const n = Number(bytes);
-  if (!Number.isFinite(n) || n <= 0) return "图片过大，未显示";
+  const known = Number.isFinite(n) && n > 0;
   const mb = n / (1024 * 1024);
-  return `图片过大，未显示（${mb >= 10 ? Math.round(mb) : Math.max(0.1, Math.round(mb * 10) / 10).toFixed(1)} MB）`;
+  const size = known ? `（${mb >= 10 ? Math.round(mb) : Math.max(0.1, Math.round(mb * 10) / 10).toFixed(1)} MB）` : "";
+  if (reason === "type") return "图片未显示（格式不支持）";
+  if (reason === "invalid") return "图片未显示（数据无效）";
+  if (reason === "history") return `较早的图片，历史中未保留${size}`;
+  return `图片过大，未显示${size}`;
 }
 
 /**
@@ -378,8 +385,9 @@ export function toolImages(images) {
     if (out.length >= TOOL_IMAGES_MAX) break;
     if (!isObj(image)) continue;
     const mime = str(image.mime).trim().toLowerCase();
-    if (image.omitted) { out.push({ omitted: true, mime, bytes: Number(image.bytes) || 0, text: omittedImageText(image.bytes) }); continue; }
-    const data = str(image.data).replace(/\s+/g, "");
+    if (image.omitted) { out.push({ omitted: true, mime, bytes: Number(image.bytes) || 0, text: omittedImageText(image.bytes, str(image.reason)) }); continue; }
+    let data = str(image.data).replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    if (!data.includes("=") && data.length % 4) data += "=".repeat(4 - (data.length % 4));
     if (!safeImageMime(mime) || !data || data.length > TOOL_IMAGE_B64_MAX || !B64.test(data)) continue;
     out.push({ mime, src: `data:${mime};base64,${data}` });
   }
@@ -393,7 +401,7 @@ export function fileAttachment(message) {
     if (!isObj(a) || (a.type && a.type !== "file")) continue;
     const path = str(a.path), device = str(a.device_id);
     if (!path || !device) continue;
-    const size = Number(a.size);
+    const size = a.size === null || a.size === undefined || a.size === "" ? NaN : Number(a.size);   // null: unknown
     return { device, path, name: str(a.name) || baseName(path), size: Number.isFinite(size) && size >= 0 ? size : null, mime: str(a.mime).toLowerCase() };
   }
   return null;

@@ -1468,21 +1468,49 @@ class _Builder:
         return events
 
 
-def _cap_history_images(events: list[dict]) -> None:
-    """Only the newest :data:`HISTORY_IMAGES_MAX` images keep their data; older ones become omitted stubs."""
+def map_handle_devices(events: list[dict], handles: Any) -> None:
+    """Remote ``file_change`` events name the call's ``workspace_id`` as ``device`` (contract B): for the handles a
+    console run had (``[{handle, device, name?}]``), the device's gateway id instead, plus ``device_name`` and the
+    original ``workspace_id``. In place; other events and unknown handles stay as they are."""
+    table = {h["handle"]: h for h in handles or [] if isinstance(h, dict) and isinstance(h.get("handle"), str)
+             and h.get("handle") and isinstance(h.get("device"), str) and h.get("device")}
+    if not table:
+        return
+    for event in events:
+        if not isinstance(event, dict) or event.get("type") != "file_change" or event.get("remote") is not True:
+            continue
+        known = table.get(event.get("device")) if isinstance(event.get("device"), str) else None
+        if known is None:
+            continue
+        event["workspace_id"] = event["device"]
+        event["device"] = known["device"]
+        if known.get("name"):
+            event["device_name"] = known["name"]
+
+
+def _cap_history_images(events: list[dict], count: int | None = None, budget: int | None = None) -> None:
+    """Only the newest :data:`HISTORY_IMAGES_MAX` images, together at most :data:`HISTORY_IMAGES_CHARS` characters
+    of base64, keep their data; older ones become omitted stubs (``reason: "history"``). One history read then stays
+    well under the federation message limit (``MAX_MESSAGE_BYTES``) of a remote device's reply."""
+    count = HISTORY_IMAGES_MAX if count is None else count
+    budget = HISTORY_IMAGES_CHARS if budget is None else budget
     kept = 0
+    used = 0
     for event in reversed(events):
-        images = event.get("images") if event.get("type") == "tool" else None
+        images = event.get("images") if isinstance(event, dict) and event.get("type") == "tool" else None
         if not isinstance(images, list):
             continue
         for index in range(len(images) - 1, -1, -1):
             image = images[index]
-            if not isinstance(image, dict) or "data" not in image:
+            if not isinstance(image, dict) or not isinstance(image.get("data"), str):
                 continue
-            if kept < HISTORY_IMAGES_MAX:
+            size = len(image["data"])
+            if kept < count and used + size <= budget:
                 kept += 1
+                used += size
             else:
-                images[index] = {"mime": image.get("mime"), "omitted": True, "bytes": _b64_bytes(image["data"])}
+                images[index] = {"mime": image.get("mime"), "omitted": True, "bytes": _b64_bytes(image["data"]),
+                                 "reason": "history"}
 
 
 def _read_bytes(path: Path) -> tuple[bytes, int]:
@@ -1541,8 +1569,10 @@ IMAGES_PER_TOOL = 4
 IMAGE_DATA_MAX = 1_500_000
 #: History: only the newest this many images of a transcript keep their data; older ones become omitted stubs.
 HISTORY_IMAGES_MAX = 40
+#: History: and all the kept images together at most this many base64 characters (newest first).
+HISTORY_IMAGES_CHARS = 12_000_000
 _IMAGE_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif")
-_BASE64 = re.compile(r"[A-Za-z0-9+/_-]*={0,2}")
+_BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 _DATA_URL = re.compile(r"^data:([\w.+/-]+);base64,(.*)$", re.DOTALL)
 #: The Agent Nexus device tools that edit files (contract B): they get a ``file_change`` event like Claude's Edit.
 GATEWAY_EDIT_TOOLS = ("edit_file", "file_write", "patch_file")
@@ -1553,17 +1583,24 @@ def _b64_bytes(data: str) -> int:
 
 
 def image_entry(mime: Any, data: Any) -> dict | None:
-    """One ``images`` entry: ``{mime, data}``, or ``{mime, omitted: true, bytes}`` when the base64 is over
-    :data:`IMAGE_DATA_MAX` or the type is not a plain raster image. None when there is no data at all."""
+    """One ``images`` entry: ``{mime, data}`` (standard base64; URL-safe ``-`` / ``_`` are translated), or
+    ``{mime, omitted: true, bytes, reason}`` when the base64 is over :data:`IMAGE_DATA_MAX` (``size``), the type is
+    not a plain raster image (``type``) or the data is not base64 (``invalid``). None when there is no data at all."""
     if not isinstance(data, str) or not data:
         return None
     mime = str(mime or "image/png").strip().lower()
     if mime == "image/jpg":
         mime = "image/jpeg"
-    if "\n" in data or " " in data or "\r" in data:
+    if "\n" in data or " " in data or "\r" in data or "\t" in data:
         data = "".join(data.split())
-    if len(data) > IMAGE_DATA_MAX or mime not in _IMAGE_MIMES or not _BASE64.fullmatch(data):
-        return {"mime": mime[:100], "omitted": True, "bytes": _b64_bytes(data)}
+    if "-" in data or "_" in data:
+        data = data.replace("-", "+").replace("_", "/")
+    if "=" not in data and len(data) % 4:
+        data += "=" * (-len(data) % 4)
+    reason = ("size" if len(data) > IMAGE_DATA_MAX else "type" if mime not in _IMAGE_MIMES
+              else "invalid" if not _BASE64.fullmatch(data) or len(data) % 4 == 1 else "")
+    if reason:
+        return {"mime": mime[:100], "omitted": True, "bytes": _b64_bytes(data), "reason": reason}
     return {"mime": mime, "data": data}
 
 
@@ -2710,7 +2747,8 @@ class SessionMeta:
         """Apply ``alias`` (text; empty clears it), ``pinned`` / ``archived`` / ``hidden`` / ``managed`` / ``detached``
         (bools; false clears; ``detached``: a fork moved to the top level), ``forked_from`` (the parent session's id;
         empty, None or the session's own id clears it), ``rid``, ``address``, ``first_prompt`` (kept once set),
-        ``context`` (``{device, workdir}`` of a gateway run; None or an empty value clears it). Unknown keys are ignored. Returns the stored entry. Raises ``ValueError`` for bad input."""
+        ``context`` (``{device, workdir}`` of a gateway run; None or an empty value clears it), ``handle``
+        (``{handle, device, name?}``: a run's workspace handle and its device, the newest 8 kept). Unknown keys are ignored. Returns the stored entry. Raises ``ValueError`` for bad input."""
         if not isinstance(kind, str) or not kind or not isinstance(session_id, str) or not session_id:
             raise ValueError("缺少 kind 或 id")
         with self.lock:
@@ -2761,6 +2799,17 @@ class SessionMeta:
                     # the session folder's key (tmpdirs.py): kept once set, so every run of the session shares it
                     if value and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value) and "chat" not in entry:
                         entry["chat"] = value
+                elif name == "handle" and isinstance(value, dict):
+                    # a run's gateway workspace handle -> its device ({handle, device, name}): file_change events
+                    # name the handle (contract B), and a reopened history maps it back to the device (§4)
+                    handle, device = value.get("handle"), value.get("device")
+                    if isinstance(handle, str) and handle.strip() and isinstance(device, str) and device.strip():
+                        known = [h for h in entry.get("handles") or []
+                                 if isinstance(h, dict) and h.get("handle") != handle.strip()]
+                        item = {"handle": handle.strip()[:200], "device": device.strip()[:200]}
+                        if isinstance(value.get("name"), str) and value["name"].strip():
+                            item["name"] = value["name"].strip()[:200]
+                        entry["handles"] = (known + [item])[-8:]
                 elif name == "scratch_on" and isinstance(value, str) and value.strip():
                     devices = [d for d in entry.get("scratch_on") or [] if isinstance(d, str) and d != value.strip()]
                     entry["scratch_on"] = (devices + [value.strip()[:200]])[-8:]

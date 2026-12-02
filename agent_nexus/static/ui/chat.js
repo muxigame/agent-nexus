@@ -3334,15 +3334,19 @@ export function mountChat(container, api, opts = {}) {
         el("div", { class: "chat-tool-raw-name mono" }, shown.raw, shown.server ? el("span", { class: "faint" }, `（${shown.server}）`) : null),
         input.text ? el("pre", {}, input.text) : null));
   }
-  /** The device of a remote file_change (§4: `device` is a workspace id or a device hint): {name, id} -- id only
-   *  when it is a device this console knows, so its file can be opened through that device. */
-  function remoteDevice(hint) {
+  /** The device of a remote file_change (§4: `device` is the device's gateway id when the run device knew the
+   *  workspace handle -- then `device_name` too -- else the call's workspace id or a device hint): {name, id} -- id
+   *  only when it is a device this console knows, so its file can be opened through that device. */
+  function remoteDevice(hint, label) {
     const id = typeof hint === "string" ? hint.trim() : "";
-    if (!id) return { name: "远程设备", id: null };
+    const given = typeof label === "string" ? label.trim() : "";
+    if (!id) return { name: given || "远程设备", id: null };
     const known = targetOf(id) || S.devices.find((d) => d.id === id || (d.gid && d.gid === id));
-    if (known) return { name: known.name || id, id: known.gid && known.gid === id ? known.gid : known.id };
+    if (known) return { name: known.name || given || id, id: known.gid && known.gid === id ? known.gid : known.id };
     const name = knownName(id);
-    return { name: name || (id.length > 24 ? `${id.slice(0, 12)}…` : id), id: name ? id : null };
+    if (name || given) return { name: name || given, id };
+    // a workspace handle of another use_device (32 hex): not a device name, so no hex stub
+    return { name: /^[0-9a-f]{32}$/i.test(id) ? "远程设备" : id.length > 24 ? `${id.slice(0, 12)}…` : id, id: null };
   }
   function fileNode(ev) {
     const { add, del } = diffStats(ev.diff);
@@ -3350,12 +3354,12 @@ export function mountChat(container, api, opts = {}) {
     const path = typeof ev.path === "string" ? ev.path : "";
     // an edit an Agent Nexus device tool made (edit_file / file_write / patch_file through the gateway): the device
     // first; its path is that device's, so it opens through that device (never as a file of the run device), if known
-    const remote = ev.remote === true ? remoteDevice(ev.device) : null;
+    const remote = ev.remote === true ? remoteDevice(ev.device, ev.device_name) : null;
     const target = remote ? (remote.id ? { device: remote.id, base: null } : null) : fileTarget();
     return lazyDetails(el("details", { class: `chat-tool chat-file ${remote ? "remote" : ""}` },
       el("summary", {}, xicon("file-diff", { size: 15, cls: "faint" }),
         el("span", { class: `chat-file-kind tone-${kind[1]}` }, kind[0]),
-        remote ? el("span", { class: "chat-file-device truncate", title: ev.device ? `经网关修改 · ${ev.device}` : "经网关修改" }, icon("monitor", { size: 12 }), remote.name) : null,
+        remote ? el("span", { class: "chat-file-device truncate", title: ev.device ? `经网关修改 · ${ev.device_name ? `${ev.device_name} · ` : ""}${ev.device}` : "经网关修改" }, icon("monitor", { size: 12 }), remote.name) : null,
         path && ev.kind !== "delete" && path.length <= 1024 && target
           ? fileSpan({ path: path.trim(), text: path, code: true, line: null }, null, target, "chat-tool-title truncate")
           : el("span", { class: "chat-tool-title mono truncate", title: path }, path),

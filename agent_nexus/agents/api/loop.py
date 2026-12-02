@@ -28,6 +28,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import ntpath
+import os
 import time
 import uuid
 from collections.abc import Callable
@@ -430,7 +432,7 @@ class ApiAdapter(Adapter):
         if entry is not None:
             denied = None
             if not entry["read_only"] and entry["name"] != "ask_user" and permission != "full" and \
-                    (permission == "ask" or entry["name"] not in ("mail_send",)):
+                    (permission == "ask" or entry["name"] not in ("mail_send", "send_file")):
                 denied = await self._approve(name, args, call_id)
             outcome = tools.Outcome(denied, error=True) if denied is not None else await self._mcp_call(entry, args)
         elif not tools.allowed(name, permission) or (self.model.get("tools") is False):
@@ -455,9 +457,23 @@ class ApiAdapter(Adapter):
         return {"id": call_id, "name": name, "output": outcome.output, "error": outcome.error}
 
     async def _gateway_tool(self, name: str, args: dict) -> tools.Outcome:
-        """ask_user / mail_send through the gateway, as this run's mailbox address (§10, §16.4)."""
+        """ask_user / mail_send / send_file through the gateway, as this run's mailbox address (§10, §16.4)."""
         if self._gateway is None:
-            return tools.Outcome("这个对话没有网关邮箱，ask_user / mail_send 不可用", error=True)
+            return tools.Outcome("这个对话没有网关邮箱，ask_user / mail_send / send_file 不可用", error=True)
+        if name == "send_file":
+            path = args.get("path")
+            if not isinstance(path, str) or not path.strip():
+                return tools.Outcome("缺少 path", error=True)
+            path = path.strip()
+            workdir = getattr(self._run, "workdir", "") or self.opts.workdir
+            if self.mode != "gateway" and workdir and not (os.path.isabs(path) or ntpath.isabs(path)):
+                path = os.path.join(workdir, path)  # direct: the handle is this device's, the file in the work folder
+            sent = await self._gateway("agent_send_file", {
+                "workspace_id": self.handle, "path": path, "caption": args.get("caption") or "",
+                "to": args.get("to") or "me"})
+            if not isinstance(sent, dict) or "error" in sent:
+                return tools.Outcome(f"发送失败：{(sent or {}).get('error') or '网关不可达'}", error=True)
+            return tools.Outcome(str(sent.get("message") or f"已发送文件（message_id {sent.get('message_id') or '?'}）"))
         if name == "mail_send":
             sent = await self._gateway("agent_mail_send", {
                 "workspace_id": self.handle, "to": args.get("to"), "body": args.get("body"),

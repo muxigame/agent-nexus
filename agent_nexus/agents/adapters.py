@@ -1794,10 +1794,16 @@ class Acp(Adapter):
         if images:
             event["images"] = images
         if status == "completed" and not events and not known.get("changed"):
-            # a gateway edit through an MCP tool (the title names it ``mcp__…__edit_file`` / ``server.edit_file``)
-            name = str(known.get("title") or "").split(" ", 1)[0]
+            # a gateway edit through an MCP tool: the title names it ``mcp__…__edit_file`` / ``server.edit_file``, or
+            # (Gemini CLI) ``edit_file (agent-nexus MCP Server)``; a bare name counts only with that suffix or when
+            # the arguments carry a ``workspace_id`` (native edits come with ``diff`` content and never get here)
+            title = str(known.get("title") or "")
+            name = title.split(" ", 1)[0]
+            raw_input = known.get("input")
+            bare = bool(re.search(r"\(\s*[^()]*\bMCP Server\s*\)\s*$", title, re.IGNORECASE)) or (
+                isinstance(raw_input, dict) and isinstance(raw_input.get("workspace_id"), str))
             output = "\n".join(t for t in texts if t) or (raw_output if isinstance(raw_output, str) else "")
-            changes = gateway_file_changes(name, known.get("input"), output=output)
+            changes = gateway_file_changes(name, raw_input, output=output, bare=bare)
             if changes:
                 known["changed"] = True
                 events += changes

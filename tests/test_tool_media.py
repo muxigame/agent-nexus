@@ -48,7 +48,7 @@ def test_claude_mcp_image_result_and_oversize_stub():
     tool = events[0]
     assert tool["output"] == "截图"
     assert tool["images"][0] == {"mime": "image/png", "data": PNG}
-    assert tool["images"][1] == {"mime": "image/jpeg", "omitted": True, "bytes": len(BIG) * 3 // 4}
+    assert tool["images"][1] == {"mime": "image/jpeg", "omitted": True, "bytes": len(BIG) * 3 // 4, "reason": "size"}
     many = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}] * 6
     assert len(claude_call(adapter, "t2", "mcp__x__shot", {}, many)[0]["images"]) == 4
     assert "images" not in claude_call(adapter, "t3", "Bash", {"command": "ls"}, "a\nb")[0]
@@ -248,4 +248,98 @@ def test_history_keeps_only_the_newest_images(tmp_path):
     images = [img for e in events if e["type"] == "tool" for img in e.get("images", [])]
     assert sum(1 for img in images if "data" in img) == sessions.HISTORY_IMAGES_MAX
     assert all(img.get("omitted") for img in images[:5]) and "data" in images[-2]
-    assert images[-1] == {"mime": "image/png", "omitted": True, "bytes": len(BIG) * 3 // 4}
+    assert images[-1] == {"mime": "image/png", "omitted": True, "bytes": len(BIG) * 3 // 4, "reason": "size"}
+
+
+def test_history_images_byte_budget():
+    big = "A" * 1_400_000
+    events = [{"type": "tool", "id": f"t{i}", "images": [{"mime": "image/png", "data": big} for _ in range(4)]}
+              for i in range(10)]
+    sessions._cap_history_images(events)
+    kept = [img for e in events for img in e["images"] if "data" in img]
+    assert len(kept) * len(big) <= sessions.HISTORY_IMAGES_CHARS and len(kept) == 8
+    assert "data" in events[-1]["images"][0]  # the newest keep their data
+    assert events[0]["images"][0] == {"mime": "image/png", "omitted": True, "bytes": 1_050_000, "reason": "history"}
+    assert len(json.dumps(events)) < 32 * 1024 * 1024
+
+
+def test_image_entry_url_safe_base64_and_stub_reasons():
+    raw = bytes(range(250, 256)) * 3
+    url_safe = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    assert "-" in url_safe or "_" in url_safe
+    assert sessions.image_entry("image/png", url_safe) == {"mime": "image/png", "data": base64.b64encode(raw).decode()}
+    assert sessions.image_entry("image/svg+xml", PNG)["reason"] == "type"
+    assert sessions.image_entry("image/png", "not base64!")["reason"] == "invalid"
+    assert sessions.image_entry("image/png", BIG)["reason"] == "size"
+
+
+def test_map_handle_devices():
+    events = [{"type": "file_change", "path": "/a", "remote": True, "device": "f" * 32},
+              {"type": "file_change", "path": "/b", "remote": True, "device": "other"},
+              {"type": "file_change", "path": "/c", "device": "f" * 32}]
+    sessions.map_handle_devices(events, [{"handle": "f" * 32, "device": "gw-pc", "name": "工作站"}])
+    assert events[0] == {"type": "file_change", "path": "/a", "remote": True, "device": "gw-pc",
+                         "device_name": "工作站", "workspace_id": "f" * 32}
+    assert events[1]["device"] == "other" and events[2]["device"] == "f" * 32
+
+
+def test_api_store_history_caps_images(tmp_path):
+    from agent_nexus.agents.api.store import SessionStore
+    store = SessionStore(tmp_path)
+    image = {"mime": "image/png", "data": PNG}
+    records = [{"type": "event", "event": {"type": "tool", "id": f"c{i}", "name": "view_image", "status": "ok",
+                                           "images": [image]}} for i in range(sessions.HISTORY_IMAGES_MAX + 3)]
+    store.append("s1", records, meta={"kind": "api:p/m", "label": "M"})
+    events = store.read_events("s1")
+    images = [img for e in events if e["type"] == "tool" for img in e["images"]]
+    assert sum(1 for img in images if "data" in img) == sessions.HISTORY_IMAGES_MAX
+    assert images[0]["omitted"] is True and images[0]["reason"] == "history"
+
+
+def test_acp_gemini_titled_gateway_edit():
+    adapter = make("dsh")
+    adapter.start()
+    adapter.feed(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {}}}))
+    adapter.feed(json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s1"}}))
+
+    def update(body):
+        return adapter.feed(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+                                        "params": {"sessionId": "s1", "update": body}}))
+    update({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "edit_file (agent-nexus MCP Server)",
+            "kind": "edit", "rawInput": EDIT_ARGS, "status": "in_progress"})
+    events = update({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": OK}}]})
+    [change] = changes(events)
+    assert change["path"] == "/srv/app/a.py" and change["device"] == "ws-1"
+    # a bare name without the MCP suffix and without a workspace_id is not taken for the gateway's tool
+    plain = {k: v for k, v in EDIT_ARGS.items() if k != "workspace_id"}
+    update({"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "edit_file", "kind": "edit",
+            "rawInput": plain, "status": "in_progress"})
+    events = update({"sessionUpdate": "tool_call_update", "toolCallId": "c2", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": OK}}]})
+    assert changes(events) == []
+
+
+def test_api_run_send_file_through_gateway():
+    calls: list[tuple[str, dict]] = []
+
+    async def gateway(op, args):
+        calls.append((op, args))
+        return {"message_id": "m1", "message": "Sent shot.png (1.0 KB) as a file card."}
+
+    async def go():
+        d = registry.AgentDef(kind="api:p/m", label="M", binaries=(), adapter="api")
+        spec = {"provider": {"id": "p"}, "model": {"id": "m"}, "handle": "h-42", "gateway": gateway}
+        adapter = ApiAdapter(d, adapters.AdapterOptions(binary="api", workdir="/w", permission="full",
+                                                        extra={"api": spec}))
+        emitted: list[dict] = []
+        adapter._runs = types.SimpleNamespace(_push_all=lambda run, events: emitted.extend(events))
+        adapter._run = types.SimpleNamespace(closed=False, token="t", workdir="/w")
+        assert "send_file" in [s["name"] for s in adapter._offered()]
+        await adapter._call_tool({"id": "c1", "name": "send_file", "args": {"path": "out/shot.png", "caption": "图"}})
+        assert calls[0][0] == "agent_send_file"
+        assert calls[0][1]["workspace_id"] == "h-42" and calls[0][1]["to"] == "me"
+        assert calls[0][1]["path"].replace("\\", "/") == "/w/out/shot.png"
+        done = [e for e in emitted if e["type"] == "tool"][-1]
+        assert done["status"] == "ok" and "file card" in done["output"]
+    asyncio.run(go())

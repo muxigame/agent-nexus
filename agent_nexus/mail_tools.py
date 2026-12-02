@@ -231,15 +231,17 @@ async def send_file_as(gateway: "Gateway", sender: str, path: Any, workspace_id:
                            "the files one by one)")
     if stat.get("type") not in (None, "file"):
         raise RoutingError(f"{full} is not a regular file ({stat.get('type')})")
-    size = stat.get("size") if isinstance(stat.get("size"), int) and stat.get("size") >= 0 else 0
+    raw_size = stat.get("size")
+    size = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
     name = ntpath.basename(full.rstrip("/\\")) or full
+    # an unknown size stays null (not 0): the console then never previews it without a byte limit
     attachment = {"type": "file", "device_id": peer.agent_id, "path": full, "name": name, "size": size,
                   "mime": file_mime(name)}
     sent = gateway.mailbox.send(sender, to, caption, subject=f"文件：{name}"[:200], kind="file",
                                 attachments=[attachment])
     gateway.mail_sent(sent)
     return {**sent, "file": attachment,
-            "message": f"Sent {name} ({human_size(size)}) as a file card. It stays on {device} ({full}): the owner "
+            "message": f"Sent {name} ({human_size(size) if size is not None else 'size unknown'}) as a file card. It stays on {device} ({full}): the owner "
                        "previews or downloads it from that device in the console, so do not move or delete it, "
                        "and do not also paste or mail its content."}
 
