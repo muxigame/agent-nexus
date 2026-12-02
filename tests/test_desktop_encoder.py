@@ -419,19 +419,19 @@ def test_linux_vendors_come_from_the_pci_display_controllers(tmp_path):
     """Every PCI display controller (class 0x03xxxx), with or without a DRM driver: a headless server
     whose only DRM card is the ASPEED BMC still finds its NVIDIA (no nvidia-drm loaded)."""
     from agent_nexus import vnc_h264
-    _pci(tmp_path, "0000:00:02.0", "0x030000", "0x8086")
-    _pci(tmp_path, "0000:00:1f.3", "0x040300", "0x8086")  # audio: not a GPU
-    _pci(tmp_path, "0000:01:00.0", "0x030200", "0x10de")  # 3D controller (render-only)
-    _pci(tmp_path, "0000:02:00.0", "0x030000", "0x1a03")
-    (tmp_path / "0000:03:00.0").mkdir()  # no class file: skipped
+    _pci(tmp_path, "0000_00_02.0", "0x030000", "0x8086")
+    _pci(tmp_path, "0000_00_1f.3", "0x040300", "0x8086")  # audio: not a GPU
+    _pci(tmp_path, "0000_01_00.0", "0x030200", "0x10de")  # 3D controller (render-only)
+    _pci(tmp_path, "0000_02_00.0", "0x030000", "0x1a03")
+    (tmp_path / "0000_03_00.0").mkdir()  # no class file: skipped
     assert vnc_h264._linux_vendors(str(tmp_path)) == (vnc_h264.INTEL, vnc_h264.NVIDIA, 0x1A03)
     assert vnc_h264._linux_vendors(str(tmp_path / "missing")) == ()
 
 
 def test_a_headless_server_with_a_bmc_keeps_nvenc(tmp_path):
     from agent_nexus import vnc_h264
-    _pci(tmp_path, "0000:02:00.0", "0x030000", "0x1a03")
-    _pci(tmp_path, "0000:41:00.0", "0x030200", "0x10de")
+    _pci(tmp_path, "0000_02_00.0", "0x030000", "0x1a03")
+    _pci(tmp_path, "0000_41_00.0", "0x030200", "0x10de")
     vendors = vnc_h264._linux_vendors(str(tmp_path))
     assert vnc_h264.order_candidates(vnc_h264.H264Encoder.CANDIDATES["linux"], vendors) == ["h264_nvenc", "libx264"]
 
