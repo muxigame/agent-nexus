@@ -1381,6 +1381,8 @@ class _Builder:
     def __init__(self) -> None:
         self.events: list[dict] = []
         self.tools: dict[str, dict] = {}
+        #: gateway file-edit calls waiting for their result: call id -> (name, full arguments) (contract B)
+        self.calls: dict[str, tuple[str, Any]] = {}
         self.usage: dict[str, int] = {}
         #: the latest context figures (§16.3): ``{used, limit, model, turn}``; one ``usage`` event at the end
         self.context: dict | None = None
@@ -1438,6 +1440,7 @@ class _Builder:
                     event["output"] = _clip(event["output"], OUTPUT_MAX)
             events.append(event)
         max_events = max(1, int(max_events or 2000))
+        _cap_history_images(events)
         tail: list[dict] = []
         if self.context and (self.context.get("used") is not None or self.context.get("limit")) and max_events > 1:
             tail.append(usage_event(self.context.get("used"), self.context.get("limit"), self.context.get("model"),
@@ -1463,6 +1466,23 @@ class _Builder:
         for seq, event in enumerate(events, 1):
             event["seq"] = seq
         return events
+
+
+def _cap_history_images(events: list[dict]) -> None:
+    """Only the newest :data:`HISTORY_IMAGES_MAX` images keep their data; older ones become omitted stubs."""
+    kept = 0
+    for event in reversed(events):
+        images = event.get("images") if event.get("type") == "tool" else None
+        if not isinstance(images, list):
+            continue
+        for index in range(len(images) - 1, -1, -1):
+            image = images[index]
+            if not isinstance(image, dict) or "data" not in image:
+                continue
+            if kept < HISTORY_IMAGES_MAX:
+                kept += 1
+            else:
+                images[index] = {"mime": image.get("mime"), "omitted": True, "bytes": _b64_bytes(image["data"])}
 
 
 def _read_bytes(path: Path) -> tuple[bytes, int]:
@@ -1513,6 +1533,220 @@ def _diff(path: str, old: str, new: str) -> str:
     return _clip("\n".join(lines), DIFF_MAX)
 
 
+# --- tool media: images in tool results, diffs of the gateway's file tools (docs/agent-chat.md §4) -----------------
+
+#: At most this many images on one ``tool`` event; each base64 string at most :data:`IMAGE_DATA_MAX` characters
+#: (a larger one becomes ``{mime, omitted: true, bytes}``).
+IMAGES_PER_TOOL = 4
+IMAGE_DATA_MAX = 1_500_000
+#: History: only the newest this many images of a transcript keep their data; older ones become omitted stubs.
+HISTORY_IMAGES_MAX = 40
+_IMAGE_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif")
+_BASE64 = re.compile(r"[A-Za-z0-9+/_-]*={0,2}")
+_DATA_URL = re.compile(r"^data:([\w.+/-]+);base64,(.*)$", re.DOTALL)
+#: The Agent Nexus device tools that edit files (contract B): they get a ``file_change`` event like Claude's Edit.
+GATEWAY_EDIT_TOOLS = ("edit_file", "file_write", "patch_file")
+
+
+def _b64_bytes(data: str) -> int:
+    return max(0, len(data) * 3 // 4 - (len(data) - len(data.rstrip("="))))
+
+
+def image_entry(mime: Any, data: Any) -> dict | None:
+    """One ``images`` entry: ``{mime, data}``, or ``{mime, omitted: true, bytes}`` when the base64 is over
+    :data:`IMAGE_DATA_MAX` or the type is not a plain raster image. None when there is no data at all."""
+    if not isinstance(data, str) or not data:
+        return None
+    mime = str(mime or "image/png").strip().lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if "\n" in data or " " in data or "\r" in data:
+        data = "".join(data.split())
+    if len(data) > IMAGE_DATA_MAX or mime not in _IMAGE_MIMES or not _BASE64.fullmatch(data):
+        return {"mime": mime[:100], "omitted": True, "bytes": _b64_bytes(data)}
+    return {"mime": mime, "data": data}
+
+
+def _image_of(item: dict) -> dict | None:
+    """Claude ``{type: image, source: {type: base64, media_type, data}}``, MCP ``{type: image, data, mimeType}``,
+    an OpenAI-style ``{type: input_image, image_url: "data:…"}``."""
+    kind = item.get("type")
+    if kind == "image":
+        source = item.get("source")
+        if isinstance(source, dict):
+            if source.get("type") not in (None, "base64"):
+                return None
+            return image_entry(source.get("media_type") or source.get("mediaType"), source.get("data"))
+        return image_entry(item.get("mimeType") or item.get("mime_type") or item.get("media_type"), item.get("data"))
+    if kind in ("input_image", "image_url"):
+        url = item.get("image_url")
+        if isinstance(url, dict):
+            url = url.get("url")
+        match = _DATA_URL.match(url) if isinstance(url, str) else None
+        return image_entry(match.group(1), match.group(2)) if match else None
+    return None
+
+
+def tool_images(content: Any, limit: int = IMAGES_PER_TOOL) -> list[dict]:
+    """The images in a tool result's content (a list of blocks, a ``{content: [...]}`` result, ACP's
+    ``{type: content, content: {...}}`` wrappers), at most ``limit``."""
+    found: list[dict] = []
+
+    def walk(value: Any, depth: int) -> None:
+        if len(found) >= limit or depth > 4:
+            return
+        if isinstance(value, list):
+            for item in value:
+                walk(item, depth + 1)
+        elif isinstance(value, dict):
+            entry = _image_of(value)
+            if entry is not None:
+                found.append(entry)
+            elif value.get("type") in (None, "content", "tool_result", "mcp_tool_call_result") or "Ok" in value:
+                for key in ("content", "Ok", "result"):
+                    if isinstance(value.get(key), (list, dict)):
+                        walk(value[key], depth + 1)
+
+    walk(content, 0)
+    return found[:limit]
+
+
+def _gateway_base(name: str, bare: bool) -> str | None:
+    """``edit_file`` from ``mcp__<server>__edit_file`` (Claude), ``<server>.edit_file`` (Codex), ``<server>__edit_file``
+    (Codex rollouts); a bare name only when the caller knows it is the gateway's (``bare``)."""
+    name = str(name or "")
+    if name.startswith("mcp__") and "__" in name[5:]:
+        return name.rsplit("__", 1)[1]
+    if "__" in name:
+        return name.rsplit("__", 1)[1]
+    if "." in name:
+        return name.rsplit(".", 1)[1]
+    if bare:
+        return name.removeprefix("nx_")
+    return None
+
+
+def _json_arg(value: Any) -> Any:
+    if isinstance(value, str) and value.lstrip().startswith("{"):
+        parsed = _json_loads(value)
+        return parsed if isinstance(parsed, dict) else value
+    return value
+
+
+def gateway_call(name: str, args: Any, *, bare: bool = False) -> tuple[str, dict, str | None] | None:
+    """``(tool, arguments, device)`` when ``name(args)`` is a call of an Agent Nexus file-editing device tool,
+    directly or through ``tooluse(tool=…, arguments=…)``; None otherwise. ``device`` is the ``workspace_id`` (or the
+    device named in tooluse's ``mcp_id`` / ``"<device>.tool"``) when the call names one."""
+    base = _gateway_base(name, bare)
+    args = _json_arg(args)
+    if not base or not isinstance(args, dict):
+        return None
+    device = args.get("workspace_id") if isinstance(args.get("workspace_id"), str) else None
+    if base == "tooluse":
+        tool = str(args.get("tool") or args.get("name") or "")
+        inner = _json_arg(args.get("arguments"))
+        if not isinstance(inner, dict):
+            return None
+        hint = None
+        if "." in tool:
+            hint, tool = tool.rsplit(".", 1)
+        mcp_id = args.get("mcp_id") if isinstance(args.get("mcp_id"), str) else hint
+        if mcp_id and "/" in mcp_id:
+            mcp_id = mcp_id.split("/", 1)[0]
+        if mcp_id in ("nexus", "device", "workspace"):
+            mcp_id = None
+        device = inner.get("workspace_id") if isinstance(inner.get("workspace_id"), str) else device or mcp_id
+        base, args = tool, inner
+    if base == "edit_file" and isinstance(args.get("path"), str) and isinstance(args.get("old_string"), str) \
+            and isinstance(args.get("new_string"), str):
+        return base, args, device
+    if base == "file_write" and isinstance(args.get("path"), str) and isinstance(args.get("content"), str):
+        return base, args, device
+    if base == "patch_file" and isinstance(args.get("patch"), str):
+        return base, args, device
+    return None
+
+
+def _result_failed(output: Any) -> bool:
+    """A device tool answered with an error (``{"status": "error"}``, ``isError``, an ``error`` field)."""
+    parsed = _json_arg(output) if isinstance(output, str) else output
+    if not isinstance(parsed, dict):
+        return False
+    if parsed.get("isError") is True or parsed.get("is_error") is True or parsed.get("ok") is False:
+        return True
+    status = parsed.get("status")
+    if isinstance(status, str) and status.lower() in ("error", "failed", "denied"):
+        return True
+    return bool(parsed.get("error")) and status != "ok"
+
+
+def _udiff(path: str, old: str, new: str, limit: int) -> str:
+    lines = difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
+                                 fromfile=f"a/{path}", tofile=f"b/{path}", n=2)
+    text = "".join(line if line.endswith("\n") else line + "\n" for line in lines)
+    return _clip(text, limit)
+
+
+def _patch_header_path(raw: str) -> str | None:
+    value = raw.split("\t", 1)[0].strip().strip('"')
+    if value == "/dev/null" or not value:
+        return None
+    return value[2:] if value[:2] in ("a/", "b/") else value
+
+
+def unified_patch_files(patch: str, limit: int = DIFF_MAX) -> list[dict]:
+    """``[{path, kind, diff}]`` per file section of a unified diff (``---``/``+++`` headers)."""
+    out: list[dict] = []
+    lines = patch.replace("\r\n", "\n").split("\n")
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
+            old, new = _patch_header_path(line[4:]), _patch_header_path(lines[index + 1][4:])
+            body = [line, lines[index + 1]]
+            index += 2
+            while index < len(lines) and not (lines[index].startswith("--- ") and index + 1 < len(lines)
+                                              and lines[index + 1].startswith("+++ ")) \
+                    and not lines[index].startswith("diff --git "):
+                body.append(lines[index])
+                index += 1
+            while body and not body[-1].strip():
+                body.pop()
+            path = new or old
+            if path:
+                out.append({"path": path, "kind": "add" if old is None else "delete" if new is None else "edit",
+                            "diff": _clip("\n".join(body) + "\n", limit)})
+            continue
+        index += 1
+    return out
+
+
+def gateway_file_changes(name: str, args: Any, *, output: Any = "", failed: bool = False, bare: bool = False,
+                         device: str | None = None, diff_max: int = DIFF_MAX) -> list[dict]:
+    """The ``file_change`` events (contract B) of a finished gateway file-edit call: ``{type: file_change, path,
+    kind, diff, remote: true, device?}``. Nothing for other tools, failed calls and ``dry_run``."""
+    if failed:
+        return []
+    call = gateway_call(name, args, bare=bare)
+    if call is None or _result_failed(output):
+        return []
+    tool, data, named = call
+    extra: dict[str, Any] = {"remote": True}
+    if named or device:
+        extra["device"] = named or device
+    path = data.get("path")
+    if tool == "edit_file":
+        return [{"type": "file_change", "path": path, "kind": "edit",
+                 "diff": _udiff(path, data["old_string"], data["new_string"], diff_max), **extra}]
+    if tool == "file_write":
+        mode = str(data.get("mode") or "overwrite")
+        return [{"type": "file_change", "path": path, "kind": "edit" if mode == "append" else "add",
+                 "diff": _udiff(path, "", data["content"], diff_max), **extra}]
+    if data.get("dry_run") in (True, "true", 1):
+        return []
+    return [{"type": "file_change", **change, **extra} for change in unified_patch_files(data["patch"], diff_max)]
+
+
 # --- Claude ------------------------------------------------------------------------------------------------------
 
 def _claude_feed(builder: _Builder, records: list[dict]) -> None:
@@ -1529,9 +1763,15 @@ def _claude_feed(builder: _Builder, records: list[dict]) -> None:
                 for item in content:
                     if isinstance(item, dict) and item.get("type") == "tool_result":
                         output = item.get("content")
+                        images = tool_images(output)
                         output = output if isinstance(output, str) else _text_of(output)
-                        builder.tool(item.get("tool_use_id"), t, output=output,
-                                     status="error" if item.get("is_error") else "ok")
+                        failed = bool(item.get("is_error"))
+                        builder.tool(item.get("tool_use_id"), t, output=output, images=images or None,
+                                     status="error" if failed else "ok")
+                        call = builder.calls.pop(str(item.get("tool_use_id") or ""), None)
+                        if call is not None:
+                            for change in gateway_file_changes(call[0], call[1], output=output, failed=failed):
+                                builder.add(change, t)
             text = _claude_user_text(record)
             if text is not None:
                 builder.add({"type": "user", "text": text}, t)
@@ -1569,6 +1809,8 @@ def _claude_feed(builder: _Builder, records: list[dict]) -> None:
                 data = item.get("input") if isinstance(item.get("input"), dict) else {}
                 builder.tool(item.get("id"), t, name=name, title=_title_for_tool(name, data), input=_shrink(data))
                 _claude_file_change(builder, name, data, t)
+                if item.get("id") and gateway_call(name, data) is not None:
+                    builder.calls[str(item["id"])] = (name, data)
 
 
 def _claude_file_change(builder: _Builder, name: str, data: dict, t: float | None) -> None:
@@ -1665,6 +1907,12 @@ def _codex_feed(builder: _Builder, records: list[dict]) -> dict:
                     builder.context = {**found, "limit": limit, "model": model}
             elif payload.get("type") == "error" and payload.get("message"):
                 builder.add({"type": "error", "text": str(payload["message"])}, t)
+            elif payload.get("type") == "mcp_tool_call_end" and payload.get("call_id"):
+                # the MCP result in full (the response item may carry only its text): its images
+                tool = builder.tools.get(str(payload["call_id"]))
+                images = tool_images(payload.get("result"))
+                if tool is not None and images and not tool.get("images"):
+                    tool["images"] = images
             continue
         if kind not in ("response_item", None):
             continue
@@ -1675,6 +1923,13 @@ def _codex_feed(builder: _Builder, records: list[dict]) -> dict:
                 text = _codex_user_text(payload)
                 if text:
                     builder.add({"type": "user", "text": text}, t)
+                last = builder.events[-1] if builder.events else None
+                if not text and last is not None and last.get("type") == "tool" and last.get("name") == "view_image" \
+                        and not last.get("images"):
+                    # view_image: Codex hands the picture to the model as a user message right after the call
+                    images = tool_images(payload.get("content"))
+                    if images:
+                        last["images"] = images
             elif role == "assistant":
                 builder.add({"type": "message", "role": "assistant", "text": _text_of(payload.get("content"))}, t)
         elif ptype == "reasoning":
@@ -1704,9 +1959,20 @@ def _codex_feed(builder: _Builder, records: list[dict]) -> dict:
                          input=_shrink(data if isinstance(data, dict) else {"input": data}), status=status)
             for change in _patch_changes(patch or ""):
                 builder.add(change, t)
+            if call_id and gateway_call(name, data) is not None:
+                builder.calls[str(call_id)] = (name, data)
         elif ptype in ("function_call_output", "custom_tool_call_output"):
-            text, failed = _codex_output(payload.get("output"))
-            builder.tool(payload.get("call_id"), t, output=text, status="error" if failed else "ok")
+            raw = payload.get("output")
+            images = tool_images(_json_arg(raw) if isinstance(raw, str) else raw)
+            text, failed = _codex_output(raw)
+            builder.tool(payload.get("call_id"), t, output=text, status="error" if failed else "ok",
+                         images=images or None)
+            call = builder.calls.pop(str(payload.get("call_id") or ""), None)
+            if call is not None:
+                parsed = _json_arg(raw) if isinstance(raw, str) else raw
+                failed = failed or (isinstance(parsed, dict) and _result_failed(parsed))
+                for change in gateway_file_changes(call[0], call[1], output=text, failed=failed):
+                    builder.add(change, t)
         elif ptype == "web_search_call":
             action = payload.get("action") if isinstance(payload.get("action"), dict) else {}
             builder.tool(payload.get("id"), t, name="web_search", title=_title(str(action.get("query") or "")),
@@ -1915,10 +2181,11 @@ def _acp_update(builder: _Builder, update: dict, t: float | None) -> None:
                     texts.append(_text_of(item.get("content") if isinstance(item, dict) else item))
             output = "\n".join(x for x in texts if x) or None
         raw = update.get("rawInput")
+        images = tool_images(content) if isinstance(content, list) else []
         builder.tool(update.get("toolCallId"), t, name=str(update.get("kind") or "tool") if kind == "tool_call" else None,
                      title=_title(str(update.get("title") or "")) or None,
                      input=_shrink(raw) if isinstance(raw, dict) else None, output=output,
-                     status=_ACP_STATUS.get(str(update.get("status") or ""), None))
+                     status=_ACP_STATUS.get(str(update.get("status") or ""), None), images=images or None)
         for change in changes:
             builder.add(change, t)
 

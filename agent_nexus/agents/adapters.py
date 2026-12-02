@@ -119,6 +119,14 @@ def tool_title(name: str, data: Any) -> str:
     return name or ""
 
 
+def gateway_file_changes(name: str, args: Any, *, output: Any = "", failed: bool = False, bare: bool = False,
+                         device: str | None = None) -> list[dict]:
+    """``file_change`` events of a finished Agent Nexus file-edit call (edit_file / file_write / patch_file, direct
+    or through tooluse; docs/agent-chat.md §4): ``remote: true`` and the ``device`` when the call names one."""
+    return sessions.gateway_file_changes(name, args, output=output, failed=failed, bare=bare, device=device,
+                                         diff_max=DIFF_MAX)
+
+
 def unified_diff(path: str, old: str, new: str) -> str:
     lines = difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
                                  fromfile=f"a/{path}", tofile=f"b/{path}", n=2)
@@ -652,11 +660,16 @@ class ClaudeStream(Adapter):
             tool_id = str(block.get("tool_use_id") or "")
             error = bool(block.get("is_error"))
             output = text_of(block.get("content"))
-            events.append({"type": "tool", "id": tool_id, "status": "error" if error else "ok",
-                           "output": trunc(output, TOOL_OUTPUT_MAX)})
+            event = {"type": "tool", "id": tool_id, "status": "error" if error else "ok",
+                     "output": trunc(output, TOOL_OUTPUT_MAX)}
+            images = sessions.tool_images(block.get("content"))
+            if images:
+                event["images"] = images
+            events.append(event)
             tool = self.tools.pop(tool_id, None)
             if tool and not error:
                 events += _claude_file_change(tool["name"], tool["input"])
+                events += gateway_file_changes(tool["name"], tool["input"], output=output)
         return events
 
     def _result(self, obj: dict) -> list[dict]:
@@ -941,6 +954,7 @@ class CodexExec(Adapter):
             event = {"type": "tool", "id": item_id, "name": f"{server}.{tool}" if server else tool,
                      "title": tool_title(tool, arguments) if isinstance(arguments, dict) else tool,
                      "input": _small(arguments), "status": _codex_status(item.get("status"), None, done)}
+            changes: list[dict] = []
             if item.get("error"):
                 error = item["error"]
                 event["output"] = trunc(error.get("message") if isinstance(error, dict) else error, TOOL_OUTPUT_MAX)
@@ -948,8 +962,18 @@ class CodexExec(Adapter):
             elif done and item.get("result") is not None:
                 result = item["result"]
                 text = text_of(result.get("content")) if isinstance(result, dict) else text_of(result)
-                event["output"] = trunc(text or json.dumps(result, ensure_ascii=False, default=str), TOOL_OUTPUT_MAX)
-            return [event]
+                images = sessions.tool_images(result.get("content") if isinstance(result, dict) else result)
+                image_only = images and not text
+                event["output"] = trunc(text or ("" if image_only else json.dumps(result, ensure_ascii=False,
+                                                                                    default=str)), TOOL_OUTPUT_MAX)
+                if images:
+                    event["images"] = images
+                failed = event["status"] == "error" or (isinstance(result, dict) and (
+                    result.get("isError") is True or result.get("is_error") is True))
+                if failed:
+                    event["status"] = "error"
+                changes = gateway_file_changes(event["name"], arguments, output=text, failed=failed)
+            return [event, *changes]
         if kind == "web_search":
             query = str(item.get("query") or "")
             return [{"type": "tool", "id": item_id, "name": "web_search", "title": query[:200],
@@ -1742,6 +1766,9 @@ class Acp(Adapter):
             event["status"] = "running"
         events: list[dict] = []
         texts: list[str] = []
+        images: list[dict] = []
+        if update.get("rawInput") is not None:
+            known["input"] = update["rawInput"]
         for item in update.get("content") if isinstance(update.get("content"), list) else []:
             if not isinstance(item, dict):
                 continue
@@ -1753,6 +1780,9 @@ class Acp(Adapter):
                                "diff": unified_diff(item["path"], old or "", new_text)})
             elif item.get("type") == "content":
                 texts.append(text_of(item.get("content")))
+                image = sessions.tool_images(item.get("content"), 1)
+                if image and len(images) < sessions.IMAGES_PER_TOOL:
+                    images += image
             elif item.get("type") == "terminal":
                 texts.append(f"[终端 {item.get('terminalId') or ''}]")
         raw_output = update.get("rawOutput")
@@ -1761,6 +1791,16 @@ class Acp(Adapter):
         elif raw_output is not None and status in ("completed", "failed"):
             event["output"] = trunc(raw_output if isinstance(raw_output, str)
                                     else json.dumps(raw_output, ensure_ascii=False, default=str), TOOL_OUTPUT_MAX)
+        if images:
+            event["images"] = images
+        if status == "completed" and not events and not known.get("changed"):
+            # a gateway edit through an MCP tool (the title names it ``mcp__…__edit_file`` / ``server.edit_file``)
+            name = str(known.get("title") or "").split(" ", 1)[0]
+            output = "\n".join(t for t in texts if t) or (raw_output if isinstance(raw_output, str) else "")
+            changes = gateway_file_changes(name, known.get("input"), output=output)
+            if changes:
+                known["changed"] = True
+                events += changes
         return [event, *events]
 
     def reset_process(self) -> None:

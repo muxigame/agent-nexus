@@ -362,7 +362,7 @@ agent 在 `refresh()`（agent.py:317）里调用 device 插件的 `device_info` 
 | `use_device(device_id, workdir="default", session_name=None, kind=None, resume_id=None, companion_route=None, wake="auto", workspace_id=None)` | `set_workspace(agent_id, workspace, + 同样的可选参数)` | 共用同一个实现。`workspace_id` 是调用方已经持有的句柄（§8.2 第 3 层用它改名）。返回旧字段的超集 `{workspace_id, agent_id, workspace, path, mcp, address, name_source, renamed_from?, mail:{unread}, hint}` |
 
 - 配置开关 `gateway.legacy_tools`：`"listed"`（默认，新旧名都出现在 tools/list）| `"hidden"`（旧名不列出但可以调用，用 FastMCP `on_list_tools` 中间件过滤）| `"off"`。0.8.35 起默认是 `"hidden"`（§20.1），**永远不设为 `"off"`**。
-- `RESERVED_TOOLS`（federation.py:13）新增：`device_list, use_device, mail_send, mail_inbox, mail_read, mail_wait, mail_who, mail_bye, mail_status, mail_recall, ask_user`。同步修改 `tests/test_cloud.py:165` 的断言。
+- `RESERVED_TOOLS`（federation.py:13）新增：`device_list, use_device, mail_send, mail_inbox, mail_read, mail_wait, mail_who, mail_bye, mail_status, mail_recall, ask_user`（后来加了 `send_file`，§8.5）。同步修改 `tests/test_cloud.py:165` 的断言。
 - **显示名（决策 D6）**：`display_name = alias or hostname or agent_id`。备注名存在网关 `devices.alias`，由网页控制台或本机控制台设备页（`hub_call device_admin {op:"set_alias"}`）设置。所有面向 agent 的输出（`device_list`、`workspace_list`、`mail_who`、`use_device` 返回值里的 `device_display`、未读提醒、唤醒提示词、系统邮件）都显示 `display_name`，并在第一次出现时附 `(<agent_id>)`；输入侧 `device_id`/`agent_id` 参数同时接受 agent_id 和 display_name（display_name 有重名时报错并列出候选）。地址仍是 `<name>@<agent_id>`，展示时写成 `<name>@<display_name>`。
 - 网关 instructions（gateway.py:142-147）改写：先介绍 `device_list`/`use_device` 和邮箱用法；说明旧名仍然可用；要求在 `use_device` 时带上 `session_name` 和 `kind`，并且每次调用都传 `workspace_id`；不带 `session_name` 时会得到自动名，之后带 `session_name` 和手上的 `workspace_id` 再调一次即可连同邮件改名（§8.2）。
 
@@ -926,9 +926,19 @@ ask_user(workspace_id: str | None, question: str, options: list[str] | None = No
 #                    {"ask_id","state":"answered","answer":{"choice"|"text","via"}}；
 #                    等不到则返回 {"state":"open","owner_present":true|false|null,"message":…}，答案仍会以邮件送达
 # -> blocking=False：{"ask_id","message_id","state":"open"}，答案稍后以 kind=answer 的邮件送达并唤醒提问者
+
+# 把设备上的一个文件发给 owner 看（截图、报告、生成的文件）
+send_file(path: str, workspace_id: str, caption: str = "", to: str | list[str] = "me") -> dict
+# 文件在 workspace_id 所在的设备上；网关经同一条设备调用路径（gateway.call → 设备的 file_stat）核对它：
+# 不存在、是目录（"is a directory"，请先打包或逐个发送）、不是普通文件都拒绝；设备离线时报错（"offline"），什么都不发。
+# 大小不限：邮件里只是一个引用，字节不经过邮箱。然后给 to 发一封 kind=file 的邮件：
+#   subject "文件：<文件名>"，body = caption，
+#   attachments [{"type":"file","device_id":<设备 agent id>,"path":<file_stat 给出的绝对路径>,
+#                 "name":<文件名>,"size":<字节>,"mime":<按扩展名，未知为 application/octet-stream>}]
+# -> mail_send 的结果加上 "file"（上面的附件）和 "message"（说明文件留在设备上、主人从设备预览或下载，不要再贴内容或发邮件）
 ```
 
-注解：`mail_inbox`、`mail_read`、`mail_wait`、`mail_who`、`mail_status` 用 `ROUTING_READ_ONLY`（gateway.py:25）；`mail_send`、`mail_bye`、`ask_user` 设 `read_only_hint=False, destructive_hint=False, open_world_hint=True`；`mail_recall` 设 `read_only_hint=False, destructive_hint=True`（撤回不可恢复）。中文 title 加到 `tests/test_gateway_annotations.py`。
+注解：`mail_inbox`、`mail_read`、`mail_wait`、`mail_who`、`mail_status` 用 `ROUTING_READ_ONLY`（gateway.py:25）；`mail_send`、`mail_bye`、`ask_user`、`send_file` 设 `read_only_hint=False, destructive_hint=False, open_world_hint=True`；`mail_recall` 设 `read_only_hint=False, destructive_hint=True`（撤回不可恢复）。中文 title 加到 `tests/test_gateway_annotations.py`。
 
 presence：设备不在 `hub.peers` 里为 `offline`；有正在运行的唤醒任务为 `busy`；`now - last_seen_at < idle_after_s`（默认 120 秒，决策 D8），或者 hook 在这段时间内上报过 prompt，为 `active`；调用过 `mail_bye` 的为 `ended`；其余为 `idle`。`last_seen_at` 由中间件在每次带身份的调用中更新，不需要额外心跳。
 
@@ -1164,6 +1174,8 @@ for job in due(state=queued, next_at<=now):
 6a. **Agent 还在不在等**：`blocking` 只说明提问时的方式，不说明现在还在等。网关在内存里记每个 ask 的等待截止时间（`Mailbox.ask_wait`）：阻塞的 `ask_user` 在 `wait_for_answer` 期间（结束或超时即清掉）；设备轮询 `hub_call ask_get`（API 模型的循环每 3 秒、`request_user_input`）时每次顺延 15 秒（`ASK_POLL_WAIT_S`）。`ask_view` 据此给出 `waiting`（只在 open 时可能为 true），对话页的提问卡片用它决定显示「Agent 正在等你回答」还是「回答后会以邮件发给 Agent」（docs/agent-chat.md §10）。
 6b. **待回答计数**：`GET /api/inbox/asks?state=open&group=from`（inbox 操作 `asks` 带 `group:"from"`）→ `{"counts":[{"from_address","from","open"}]}`，按 `from_addr` 分组数全部 open 的 ask（`Mailbox.ask_counts`；普通的 `asks` 列表最多 50 条，会漏掉老会话）。不认识 `group` 的旧网关照旧返回 `{asks}`。
 7. **什么时候发邮件给 `me`**：提示词（agent-chat.md 的“与用户沟通”片段）、MCP instructions 和 `ask_user` / `mail_send` 的工具说明口径一致：主人一般在对话窗口里看着，进展和结果写在回复里；要决定或信息用 `ask_user`；只有 `ask_user` 超时或主人可能不在而有事必须让他看到、主人要求发邮件、或者会话无人值守（定时、后台任务）时才给 `me` 发邮件。会话之间的邮件不受影响。
+
+7a. **发文件（`send_file`，kind=`file`）**：agent 要给主人看设备上的文件时用 `send_file`，不算“邮件”，不受上一条的限制（提示词“与用户沟通”片段有一句：给用户看文件用 send_file，不要贴内容或发邮件）。它是一封 `kind=file` 的邮件（`MESSAGE_KINDS` 新增，`mail_send` 不能发这个 kind），附件只有一个 `type:"file"` 的引用（字段见 §8.5）。toast 标题为“<发件人> 发来文件 <文件名>”，正文为说明（没有说明时为路径）；收件箱线程标题取 subject“文件：<文件名>”；线程视图、`conversation`（对话页时间线，docs/agent-chat.md §10）原样带 `kind` 和 `attachments`；未读提醒的 `latest` 条目带 `kind:"file"`。控制台显示时：`image/*` 且不超过 20 MB 内联预览，其余为文件卡片（文件名、大小、“下载”按钮），两者都经控制台现有的远程下载路由 `GET /api/remote/devices/{device_id}/files/download?path=<path>` 从设备取（设备离线时卡片显示错误）。API 模型的运行经 `hub_call agent_send_file`（`{workspace_id, path, caption?, to?}`，同 `agent_mail_send` 的身份检查）调用同一实现。
 
 **并入 device 插件的 `request_user_input`**：工具名、参数和返回格式都不变（快照锁住）。网关声明 `ask/1` 且设备 manager 已连接时，device 插件通过 manager 的 `hub_call ask_create {origin:"request_user_input", …}` 创建 ask，`request_user_input` 同步等待答案，`_async` 返回 ask id，`_result` 查询网关。答案同样出现在收件箱，同样可以从 toast 或手机作答。网关不可用时退回今天的本机弹窗，作答结果只在本地。
 

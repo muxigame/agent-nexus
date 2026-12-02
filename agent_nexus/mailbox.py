@@ -46,7 +46,7 @@ ME = "me"
 ANON_SENDER = "anon"
 SYSTEM_SENDER = "system"
 KINDS = ("claude", "codex", "gpt", "dsh", "gemini", "human", "other")
-MESSAGE_KINDS = ("message", "task", "result", "system", "question", "answer")
+MESSAGE_KINDS = ("message", "task", "result", "system", "question", "answer", "file")  # file: send_file (§8.5)
 SEND_KINDS = ("message", "task", "result")
 PRIORITIES = ("normal", "urgent")
 WAKE_PERMISSIONS = ("bypass", "full-access", "inherit")
@@ -1576,7 +1576,7 @@ class Mailbox:
         meta = {"unread": len(rows), "me": address, "me_display": self.display(address),
                 "latest": [{"id": row["id"], "from": self.display(row["from_addr"]), "subject": row["subject"] or "",
                             "priority": row["priority"], "at": row["created_at"]}
-                           | ({"kind": "answer"} if row["kind"] == "answer" else {}) for row in shown]}
+                           | ({"kind": row["kind"]} if row["kind"] in ("answer", "file") else {}) for row in shown]}
         answered = [row["id"] for row in rows if row["kind"] == "answer" and row["from_addr"] == ME]
         if waiting or answered:
             meta["asks"] = {"open": len(waiting), "open_ids": [row["id"] for row in waiting],

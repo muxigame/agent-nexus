@@ -673,9 +673,16 @@ class Gateway:
             message = self.mailbox.read(ME, message_id=result["message_id"], mark_read=False)["messages"]
             if message and message[0]["kind"] != "question":  # questions toast through ask_created
                 item = message[0]
+                title = f"{item['from']}: {item['subject'] or '新邮件'}"
+                body = item["body"]
+                if item["kind"] == "file":  # send_file (design §8.5): a file card, not ordinary mail
+                    attached = next((entry for entry in item.get("attachments") or []
+                                     if isinstance(entry, dict) and entry.get("type") == "file"), {})
+                    title = f"{item['from']} 发来文件 {attached.get('name') or ''}".rstrip()
+                    body = body or str(attached.get("path") or "")
                 self.toast_all({"tag": f"anx-thread-{result['thread_id']}", "thread_id": result["thread_id"],
-                                "title": f"{item['from']}: {item['subject'] or '新邮件'}"[:256],
-                                "body": item["body"][:500], "link": f"#/inbox/{result['thread_id']}",
+                                "title": title[:256],
+                                "body": body[:500], "link": f"#/inbox/{result['thread_id']}",
                                 "level": "urgent" if item["priority"] == "urgent" else "info", "actions": []})
 
     def ask_created(self, ask_id: str) -> None:
@@ -1311,6 +1318,14 @@ class Gateway:
         self.mail_sent(result)
         return result
 
+    async def agent_send_file(self, args: Any, *, caller: str | None = None) -> dict:
+        """``send_file`` of an API model run: a file on the run's device, as a file card from the run's address
+        (``{workspace_id, path, caption?, to?}``; design §8.5)."""
+        from .mail_tools import send_file_as
+        handle, address = self._console_run_address(args, caller, "agent_send_file")
+        return await send_file_as(self, address, args.get("path"), handle, caption=args.get("caption") or "",
+                                  to=args.get("to") or "me")
+
     def api_config_get(self) -> dict:
         """The synced API provider config (docs/agent-chat.md §16.4): ``{providers, updated_at}``."""
         value, updated = self.store.setting(API_CONFIG_SETTING)
@@ -1441,6 +1456,8 @@ class Gateway:
             return self.agent_ask(args, caller=peer.agent_id)
         if op == "agent_mail_send":
             return self.agent_mail_send(args, caller=peer.agent_id)
+        if op == "agent_send_file":
+            return await self.agent_send_file(args, caller=peer.agent_id)
         if op == "mail_local":
             # The local console's inbox page (design §8.12).
             return await self.inbox.call(args.get("op"), args, via="inbox")

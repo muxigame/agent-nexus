@@ -132,6 +132,8 @@ class Outcome:
     output: str
     error: bool = False
     events: list[dict] = field(default_factory=list)  # file_change events for the chat
+    #: images of the result for the ``tool`` event (docs/agent-chat.md §4): ``{mime, data}`` / ``{mime, omitted, bytes}``
+    images: list[dict] = field(default_factory=list)
 
 
 def other_account(run_as: dict | None) -> bool:

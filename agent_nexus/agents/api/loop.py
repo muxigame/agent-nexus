@@ -33,7 +33,8 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from ..adapters import Adapter, AdapterOptions, _small, tool_title, trunc
+from .. import sessions as cli_sessions
+from ..adapters import DIFF_MAX, Adapter, AdapterOptions, _small, tool_title, trunc
 from ..registry import AgentDef
 from . import models as model_table
 from . import protocols, tools
@@ -268,11 +269,20 @@ class ApiAdapter(Adapter):
             return tools.Outcome(f"调用 {entry['name']} 失败：{exc}", error=True)
         content = getattr(result, "content", None) or []
         parts = []
+        images: list[dict] = []
         for block in content:
             text = getattr(block, "text", None)
+            if getattr(block, "type", None) == "image":
+                image = cli_sessions.image_entry(getattr(block, "mime_type", None) or getattr(block, "mimeType", None),
+                                                 getattr(block, "data", None))
+                if image is not None and len(images) < cli_sessions.IMAGES_PER_TOOL:
+                    images.append(image)
             parts.append(text if isinstance(text, str) else f"[{getattr(block, 'type', 'content')}]")
-        return tools.Outcome("\n".join(parts) or "（无输出）", error=bool(getattr(result, "is_error", None) if hasattr(result, "is_error")
-                                                                     else getattr(result, "isError", False)))
+        error = bool(getattr(result, "is_error", None) if hasattr(result, "is_error") else getattr(result, "isError", False))
+        output = "\n".join(parts) or "（无输出）"
+        changes = cli_sessions.gateway_file_changes(entry["name"], args, output=output, failed=error, bare=True,
+                                                    device=self.handle or None, diff_max=DIFF_MAX)
+        return tools.Outcome(output, error=error, events=changes, images=images)
 
     async def _request(self, http: Any, history: list[dict], ids: dict, partial: dict) -> TurnResult:
         """One streamed request, retried once on 429 after ``retry-after``."""
@@ -438,6 +448,8 @@ class ApiAdapter(Adapter):
                     tools.Outcome("工具不可用", error=True)
         done = {"type": "tool", "id": call_id, "name": name, "title": title, "status": "error" if outcome.error else "ok",
                 "output": trunc(outcome.output, TOOL_OUTPUT_MAX)}
+        if outcome.images:
+            done["images"] = outcome.images
         self._emit([done, *outcome.events])
         self._save(events=[{**running, **done}, *outcome.events])
         return {"id": call_id, "name": name, "output": outcome.output, "error": outcome.error}
