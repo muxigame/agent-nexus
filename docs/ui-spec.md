@@ -354,6 +354,7 @@
 
 - 目的：查看 agent 发给 `me` 的邮件与提问，以 `me` 回复（决策 D11）。今天的 `/inbox/` PWA 改用同一套组件。
 - 布局：页面头（视角 select：`me` / 任一地址〔只读〕，地址按设备分 `<optgroup>`（标签为设备显示名），组内与组间都按最近活动排在前面；每项写成“标题（没有标题时用 workdir 目录名）— 名字 · 最近活动 · N 未读（只读）”，鼠标悬停显示完整地址；旧的 `anon-…` 地址只有在有邮件（已读或未读，`address_view.mail` > 0）或正被查看时才列出（设计 §8.2）；select 最宽 100%，手机上截断显示；主按钮“写邮件”→ 抽屉）→ `.inbox` 双栏：左线程列表（搜索框；“待回答”置顶；未读加粗 + 蓝点；发件人、相对时间、主题、摘要）；右线程视图（标题 + 状态胶囊、参与者、消息、`.ask-card`〔推荐项第一并标“推荐”，其后其他选项，最后“其他（自由填写）”〕、底部 `.composer`）。手机：列表与线程二选一，线程顶部“返回”。
+- 归档与删除（设计 §8.12，只在视角为 `me` 且网关返回 `archive` 时显示）：`.inbox` 上方一条 `.inbox-bar`：左边分段按钮“收件箱 N | 已归档 N”，右边“已回答自动归档”开关，已归档视图里再加最右边的“清空已归档”（`btn-danger btn-sm`，确认对话框“清空已归档？将删除 N 个已归档的线程，不能撤销……”）。线程行悬停（或键盘聚焦；触屏上常显）时在右上角显示图标按钮“归档”（已归档视图里是“移回收件箱”）和“删除”，时间被遮住；线程头标题右侧同样有这两个按钮（带文字）。归档后 toast“已归档”带“撤销”（撤销后原来未读的仍是未读）；归档、删除都带上显示的最新一封（`upto`），期间有新邮件时归档只提示“有新邮件，线程留在收件箱”；清空已归档带 `as_of`；删除先确认（“删除这个线程？……不能撤销；发件的会话仍保留它们自己的副本”，有待回答的提问时说明会被取消）。回复或回答后网关自动归档时 toast“……，线程已自动归档”带“撤销归档”。已归档的空状态：“没有已归档的邮件”，正文“回复或回答过的线程会自动归档；也可以在线程上点‘归档’”。
 - 空状态：“收件箱是空的”，正文“Agent 用 mail_send 发给 me 或调用 ask_user 时会出现在这里”。
 - 地址设置（线程头更多菜单 → 抽屉）：唤醒权限 `bypass|full-access|inherit`、`wake_policy`、resume_id 纠正。
 - API（已存在，`inbox.py` 的操作，cookie 或 bearer）：
@@ -361,7 +362,11 @@
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
 | GET | `/api/inbox/summary` | — | `{"unread":3,"open_asks":1}` |
-| GET | `/api/inbox/threads` | `?viewer=me` | `{"viewer","viewer_display","threads":[{"thread_id","subject","participants","unread","last_at","snippet","has_open_ask"}]}` |
+| GET | `/api/inbox/threads` | `?viewer=me&folder=inbox\|archive` | `{"viewer","viewer_display","folder","threads":[{"thread_id","subject","participants","unread","last_at","snippet","has_open_ask","archived"}],"archive":{"count","auto_archive"}}`（`archive` 只在 `viewer=me` 时有） |
+| POST | `/api/inbox/threads/{thread_id}/archive` | `{"archived":true\|false}` | `{"thread_id","archived"}` |
+| POST | `/api/inbox/threads/{thread_id}/delete` | — | `{"thread_id","deleted":true,"cancelled_asks"}` |
+| POST | `/api/inbox/archive/clear` | — | `{"deleted","cancelled_asks"}` |
+| GET/PUT | `/api/inbox/settings` | `{"auto_archive":false}` | `{"auto_archive"}` |
 | GET | `/api/inbox/threads/{thread_id}` | `?viewer=me&mark_read=1` | `{"thread_id","participants","messages":[{"id","from","from_display","to","subject","body","kind","created_at","state","ask"?}]}` |
 | POST | `/api/inbox/send` | `{"to":["codex@pc-main"],"subject","body","reply_to"?}` | `mail_send` 的返回 |
 | GET | `/api/inbox/asks` | `?state=open` | `{"asks":[…]}` |

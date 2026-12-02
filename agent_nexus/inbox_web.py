@@ -261,11 +261,14 @@ class InboxWeb:
             op, args = "send", {**body}
         elif route == "archive":
             op = "archive"
-            args.update(thread_id=params["thread_id"], archived=body.get("archived", True) is not False)
+            args.update(thread_id=params["thread_id"], archived=body.get("archived", True) is not False,
+                        **{key: body[key] for key in ("upto",) if key in body})
         elif route == "delete":
-            op, args["thread_id"] = "delete", params["thread_id"]
+            op = "delete"
+            args.update(thread_id=params["thread_id"], **{key: body[key] for key in ("upto",) if key in body})
         elif route == "clear_archive":
             op = "clear_archive"
+            args.update({key: body[key] for key in ("as_of",) if key in body})
         elif route == "settings":
             op = "settings"
             if request.method == "PUT":

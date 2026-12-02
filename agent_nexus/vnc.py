@@ -103,9 +103,12 @@ WORK_TIMEOUT = 15.0
 #: answers: injection that took longer than the viewer's pointer interval -- SendInput behind a slow
 #: low-level hook, a secure desktop -- held them back and the picture stalled for seconds, or for good).
 #: Pointer moves waiting there are merged (the newest position wins; a button change is never merged);
-#: at most INPUT_QUEUE_MAX events wait, the newest beyond that are dropped (logged). An injection longer
-#: than INPUT_SLOW is logged.
+#: at most INPUT_QUEUE_MAX events wait: beyond that a move or a key's autorepeat makes room (the oldest
+#: one waiting, or the new one), another press is dropped (logged), a release is never dropped (a key
+#: or a button would stay down on that machine) -- up to INPUT_QUEUE_HARD. Keys and buttons still down
+#: when the session ends are released. An injection longer than INPUT_SLOW is logged.
 INPUT_QUEUE_MAX = 512
+INPUT_QUEUE_HARD = 1024
 INPUT_SLOW = 0.25
 #: per-session numbers in the log (:class:`SessionStats`): every STATS_INTERVAL seconds with frames in
 #: it, and once when the session ends. A frame interval over MOTION_GAP is a still screen, not a hitch;
@@ -776,28 +779,31 @@ class SessionStats:
                     self.total_hitches += 1
         self.last_frame = now
 
-    def flow(self, flow: "Flow") -> None:
+    def flow(self, flow: Flow) -> None:
         if flow.bytes > self.inflight_max[1] or len(flow.inflight) > self.inflight_max[0]:
             self.inflight_max = (max(len(flow.inflight), self.inflight_max[0]), max(flow.bytes, self.inflight_max[1]))
 
-    def line(self, flow: "Flow", bitrate: int, now: float | None = None) -> str:
+    def line(self, flow: Flow, bitrate: int, now: float | None = None) -> str:
         now = time.monotonic() if now is None else now
         span = max(1e-6, now - self.window_at)
-        ms = lambda s: round(s * 1000)  # noqa: E731
+
+        def ms(seconds: float) -> int:
+            return round(seconds * 1000)
+
         moving = sum(self.intervals)
         parts = [
             f"{self.frames} frames in {span:.0f} s"
             + (f", {len(self.intervals) / moving:.1f} fps while moving" if moving > 0 else ""),
-            f"frame interval p50 {ms(_percentile(self.intervals, 0.5))} / p95 {ms(_percentile(self.intervals, 0.95))}"
-            f" / max {ms(max(self.intervals, default=0.0))} ms, {self.hitches} hitches",
+            (f"frame interval p50 {ms(_percentile(self.intervals, 0.5))} / p95 {ms(_percentile(self.intervals, 0.95))}"
+             f" / max {ms(max(self.intervals, default=0.0))} ms, {self.hitches} hitches"),
             f"capture p95 {ms(_percentile(self.captures, 0.95))} / max {ms(max(self.captures, default=0.0))} ms",
             f"encode p95 {ms(_percentile(self.encodes, 0.95))} / max {ms(max(self.encodes, default=0.0))} ms",
             f"fence RTT min {ms(flow.rtt_min())} / recent {ms(flow.rtt_recent())} ms" if flow.enabled else "no fences",
-            f"in flight max {self.inflight_max[0]} updates / {self.inflight_max[1] // 1024} KB, "
-            f"window full {self.blocked:.1f} s",
+            (f"in flight max {self.inflight_max[0]} updates / {self.inflight_max[1] // 1024} KB, "
+             f"window full {self.blocked:.1f} s"),
             f"{self.bytes * 8 / span / 1e6:.1f} Mbps sent, encoder at {bitrate / 1e6:.1f} Mbps",
-            f"input {len(self.inputs)} (p95 {ms(_percentile(self.inputs, 0.95))} / max {ms(max(self.inputs, default=0.0))} ms,"
-            f" queue max {self.input_queue_max}, merged {self.merged}, dropped {self.dropped})",
+            (f"input {len(self.inputs)} (p95 {ms(_percentile(self.inputs, 0.95))} / max {ms(max(self.inputs, default=0.0))} ms,"
+             f" queue max {self.input_queue_max}, merged {self.merged}, dropped {self.dropped})"),
             f"loop lag max {ms(self.loop_lag)} ms",
         ]
         self.reset(now)
@@ -913,9 +919,18 @@ class Session:
         self.rerate = False
         #: input waits here for its own thread (:meth:`_inject`): (kind, args) in order, pointer moves merged
         self.injecting = ThreadPoolExecutor(max_workers=1, thread_name_prefix="anx-vnc-input")
+        #: (kind, args, droppable: a pointer move -- merged -- or a key's autorepeat)
         self.inputs: deque = deque()
+        self.input_mask = 0
+        self.keys_down: set[int] = set()  # as queued (an autorepeat is a down of a key already down)
+        #: as injected: released when the session ends (a press whose release never came)
+        self.held_keys: set[int] = set()
+        self.held_mask = 0
+        self.held_at = (0, 0)
         self.input_ready = asyncio.Event()
         self.input_slow_at = 0.0
+        #: a capture / encode did not come back (WORK_TIMEOUT): the session ends without waiting for it
+        self.stuck = False
         self.stats = SessionStats()
 
     async def run(self) -> None:
@@ -959,6 +974,7 @@ class Session:
             if self.stats.total_frames:
                 log.info("remote desktop session ended (%s): %s; last %s", ended, self.stats.summary(),
                          self.stats.line(self.flow, self._bitrate()))
+            self._release_held()
             self.injecting.shutdown(wait=False)
             if self.ahead is not None:
                 self.ahead.cancel()
@@ -969,7 +985,11 @@ class Session:
                     self.encoding.submit(self.encoder.close)
             self.encoding.shutdown(wait=False)
             with contextlib.suppress(Exception):
-                await loop.run_in_executor(self.capture, self.screen.close)
+                closing = loop.run_in_executor(self.capture, self.screen.close)
+                if self.stuck:  # behind a capture that does not come back: closed whenever it does
+                    closing.add_done_callback(lambda f: f.cancelled() or f.exception())
+                else:
+                    await closing
             self.capture.shutdown(wait=False)
 
     @staticmethod
@@ -1083,6 +1103,132 @@ class Session:
             else:
                 raise ValueError(f"unknown RFB message {kind}")
 
+    def _queue_input(self, kind: str, *args) -> None:
+        """An input event for the input thread (:meth:`_inject`), in order. A pointer move behind another
+        one with the same buttons takes its place (only the newest position matters); a click, a release
+        and keys always keep theirs. Full (INPUT_QUEUE_MAX, injection blocked): a move or an autorepeat
+        makes room, a release is never dropped."""
+        queue = self.inputs
+        release = False
+        if kind == "pointer":
+            # a move: the buttons as they were (a press or a release changes them, and keeps its own position)
+            droppable = args[0] == self.input_mask
+            release = bool(self.input_mask & ~args[0])
+            self.input_mask = args[0]
+        else:
+            down, keysym = args
+            droppable = down and keysym in self.keys_down  # autorepeat: the key is down already
+            release = not down
+            (self.keys_down.add if down else self.keys_down.discard)(keysym)
+        if kind == "pointer" and droppable and queue and queue[-1][0] == "pointer" and queue[-1][2]:
+            queue[-1] = (kind, args, True)
+            self.stats.merged += 1
+        elif len(queue) >= INPUT_QUEUE_MAX:
+            room = None if droppable else next((i for i, entry in enumerate(queue) if entry[2]), None)
+            if room is not None:
+                del queue[room]  # the oldest move / autorepeat waiting: the press or release keeps its place
+            elif not release or len(queue) >= INPUT_QUEUE_HARD:
+                self.stats.dropped += 1
+                if "input_full" not in self.announced:
+                    self.announced.add("input_full")
+                    log.warning("remote desktop: %d input events wait for injection (it is stuck?); dropping "
+                                "moves, autorepeats and presses (never a release)", len(queue))
+                return
+            if room is not None:
+                self.stats.dropped += 1
+            queue.append((kind, args, droppable))
+        else:
+            queue.append((kind, args, droppable))
+        self.stats.input_queue_max = max(self.stats.input_queue_max, len(queue))
+        self.input_ready.set()
+
+    def _held(self, kind: str, args) -> None:
+        """What is down on that machine once this event is injected (released when the session ends)."""
+        if kind == "key":
+            (self.held_keys.add if args[0] else self.held_keys.discard)(args[1])
+        else:
+            self.held_mask, self.held_at = args[0], (args[1], args[2])
+
+    def _release_held(self) -> None:
+        """The session ends with keys or buttons down (their release was still waiting, or never came):
+        release them on the input thread, after whatever it is injecting."""
+        keys, mask, at, target = sorted(self.held_keys), self.held_mask, self.held_at, self.input
+        if target is None or not (keys or mask):
+            return
+
+        def release():
+            for keysym in keys:
+                with contextlib.suppress(Exception):
+                    target.key(False, keysym)
+            if mask:
+                with contextlib.suppress(Exception):
+                    target.pointer(0, *at)
+        log.info("remote desktop: releasing %d key(s)%s still down at the end of the session", len(keys),
+                 " and the mouse buttons" if mask else "")
+        self.held_keys, self.held_mask = set(), 0
+        with contextlib.suppress(RuntimeError):
+            self.injecting.submit(release)
+
+    async def _inject(self) -> None:
+        """Inject the queued input on the input thread, one event at a time (SendInput can block: a slow
+        low-level hook, a secure desktop) -- the messages behind it, the fence answers, are read meanwhile."""
+        loop = asyncio.get_running_loop()
+        while True:
+            await self.input_ready.wait()
+            self.input_ready.clear()
+            while self.inputs:
+                kind, args, _droppable = self.inputs.popleft()
+                self._held(kind, args)
+                target = self.input.key if kind == "key" else self.input.pointer
+                started = time.monotonic()
+                try:
+                    await loop.run_in_executor(self.injecting, target, *args)
+                except Exception as exc:
+                    if "input_error" not in self.announced:
+                        self.announced.add("input_error")
+                        log.warning("remote desktop: input injection failed (%s)", exc)
+                took = time.monotonic() - started
+                self.stats.inputs.append(took)
+                if took > INPUT_SLOW and time.monotonic() - self.input_slow_at > 10.0:
+                    self.input_slow_at = time.monotonic()
+                    log.warning("remote desktop: injecting one input event took %.0f ms (%d waiting)",
+                                took * 1000, len(self.inputs))
+                self._touched()
+
+    async def _watch(self) -> None:
+        """Every 0.1 s: how late the event loop ran (a GC pause, a blocking call), the bytes in flight; the
+        per-session numbers in the log every STATS_INTERVAL seconds with frames in them."""
+        tick = 0.1
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(tick)
+            now = time.monotonic()
+            self.stats.loop_lag = max(self.stats.loop_lag, now - last - tick)
+            last = now
+            self.stats.flow(self.flow)
+            if now - self.stats.window_at >= STATS_INTERVAL:
+                if self.stats.frames:
+                    log.info("remote desktop stats: %s", self.stats.line(self.flow, self._bitrate(), now))
+                else:
+                    self.stats.reset(now)
+
+    async def _bounded(self, awaitable, what: str):
+        """A capture / encode / pointer-shape query, which must come back within WORK_TIMEOUT."""
+        try:
+            return await asyncio.wait_for(awaitable, WORK_TIMEOUT)
+        except TimeoutError:
+            log.warning("remote desktop: the %s did not come back in %.0f s (its thread is stuck); ending the "
+                        "session so the viewer reconnects", what, WORK_TIMEOUT)
+            self.stuck = True
+            raise _Stuck(f"the {what} is stuck") from None
+
+    async def _drain(self) -> None:
+        """Wait for the link to take what was written -- at most STALL_TIMEOUT."""
+        try:
+            await asyncio.wait_for(self.writer.drain(), STALL_TIMEOUT)
+        except TimeoutError:
+            raise ConnectionError(f"the link took nothing for {STALL_TIMEOUT:.0f} s") from None
+
     def _touched(self) -> None:
         """An input event went in: wake the idle look at the screen (the app repaints in a few ms -- the
         first move after a pause no longer waits for the next poll), and poll fast for a while."""
@@ -1158,8 +1304,9 @@ class Session:
         body = struct.pack(">BxH", 0, len(rects)) + b"".join(rects)
         if self.flow.enabled:
             body += self.flow.fence(len(body))
+            self.stats.flow(self.flow)
         self.writer.write(body)
-        await self.writer.drain()
+        await self._drain()
         self.last_sent = time.monotonic()
 
     async def _pace(self) -> None:
@@ -1220,6 +1367,7 @@ class Session:
         span = now - self.control_at
         if span < 1.0 or not self.flow.enabled:
             return
+        self.stats.blocked += self.flow.blocked
         blocked, self.flow.blocked = self.flow.blocked / span, 0.0
         self.control_at = now
         cap = self._cap()
@@ -1274,11 +1422,13 @@ class Session:
                 if raw:
                     return await self._grab_raw(wait)
                 self.looked_at = time.monotonic()
-                image = await loop.run_in_executor(self.capture, self.screen.grab)
+                image = await self._bounded(loop.run_in_executor(self.capture, self.screen.grab), "screen capture")
                 if image.size != self.fb:
                     from PIL import Image
                     image = await asyncio.to_thread(image.resize, self.fb, Image.BILINEAR)
                 return image
+            except _Stuck:
+                raise  # the capture thread does not come back: a new capture would queue behind it
             except Exception as exc:  # lock screen / UAC (secure desktop), display change
                 await self._recapture(exc)
 
@@ -1286,19 +1436,21 @@ class Session:
         ahead, self.ahead = self.ahead, None
         carried = False
         if ahead is not None:
-            started, picture, size, changed, cost = await ahead
+            started, picture, size, changed, cost = await self._bounded(ahead, "screen capture")
             if picture is not None:
                 self.capture_cost = 0.8 * self.capture_cost + 0.2 * cost
+                self.stats.captures.append(cost)
                 if time.monotonic() - started <= max(0.05, 2 * self._interval()):
                     self.last_capture = started
                     return picture, size, changed  # captured while the last frame was encoded and sent
                 carried = changed  # too old to show; its change is not lost with it
-        started, picture, size, changed, cost = await asyncio.get_running_loop().run_in_executor(
-            self.capture, self._capture_job, 0.0, 0.0, wait, self.last_raw)
+        started, picture, size, changed, cost = await self._bounded(asyncio.get_running_loop().run_in_executor(
+            self.capture, self._capture_job, 0.0, 0.0, wait, self.last_raw), "screen capture")
         if picture is None:
             return None, None, False
         self.last_capture = started
         self.capture_cost = 0.8 * self.capture_cost + 0.2 * cost
+        self.stats.captures.append(cost)
         return picture, size, changed or carried
 
     def _capture_job(self, slot: float, due: float, wait: float, reference):
@@ -1379,7 +1531,7 @@ class Session:
             return
         self.beat_at = now
         self.writer.write(self.flow.fence(0))
-        await self.writer.drain()
+        await self._drain()
 
     def _repeat_due(self) -> bool:
         """The optional decoder keep-warm repeat (REPEAT_HZ) is due."""
@@ -1416,6 +1568,7 @@ class Session:
         if self.continuous:
             self.pending.set()
         await self._send([payload] + ([cursor] if cursor else []))
+        self.stats.frame(len(payload), self._interval())
 
     async def _encoder(self) -> H264Encoder:
         """The encoder for the current framebuffer: the one opened during the handshake, or a new one."""
@@ -1513,8 +1666,13 @@ class Session:
             self._schedule()  # the screen is moving: the next picture is likely needed soon
 
         try:
-            data = await loop.run_in_executor(self.encoding, encoder.encode, raw, size, keyframe)
+            started = time.monotonic()
+            data = await self._bounded(loop.run_in_executor(self.encoding, encoder.encode, raw, size, keyframe),
+                                       f"{encoder.name} encode")
+            self.stats.encodes.append(time.monotonic() - started)
             self.encode_failures = 0
+        except _Stuck:
+            raise
         except Exception as exc:
             self.encode_failures += 1
             log.warning("remote desktop: %s failed (%s)", encoder.name, exc)
@@ -1548,13 +1706,18 @@ class Session:
         if self.continuous:
             self.pending.set()
         await self._send(rects)
+        self.stats.frame(len(data), self._interval())
 
     async def _recapture(self, exc: Exception) -> None:
-        """Capture failed: wait, then start a new capture (the desktop may have switched)."""
+        """Capture failed: wait, then start a new capture (the desktop may have switched). The heartbeat
+        goes on meanwhile: a lock screen or a UAC prompt can last minutes, and a viewer that hears
+        nothing for STUCK_MS (desktop-protocol.js) takes the session for wedged and reconnects."""
         if "capture" not in self.announced:
             self.announced.add("capture")
             log.warning("remote desktop: screen capture failed (%s); retrying", exc)
+        await self._heartbeat()
         await asyncio.sleep(0.5)
+        await self._heartbeat()
         if self.ahead is not None:
             self.ahead.cancel()
             self.ahead = None
@@ -1582,7 +1745,7 @@ class Session:
             query = self._cursor_query()
         if query is None:
             return None
-        shape = await query
+        shape = await self._bounded(query, "pointer-shape query")
         if shape is None or shape[0] == self.cursor_key:
             return None
         self.cursor_key, (hot_x, hot_y), image = shape

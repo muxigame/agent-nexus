@@ -1,12 +1,16 @@
 """Release regression tests use tiny fixtures and a fake compiler, never services or keys."""
 from __future__ import annotations
 
+import base64
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -236,6 +240,49 @@ class BuildPipelineTests(unittest.TestCase):
         self.assertEqual((self.out / "agent-nexus_0.2.0_x64-setup.exe").read_bytes(), b"MZsigned-setup")
         self.assertEqual((self.out / "agent-nexus_0.2.0_x64-setup.exe.sig").read_text(), "fixture-signature")
         self.assertNotIn(secret, self.output.getvalue())
+
+    def test_macos_build_signs_with_the_self_signed_certificate_and_keeps_it_from_tauri(self):
+        self.write("desktop/src-tauri/tauri.conf.json", json.dumps({"bundle": {"icon": ["icons/32x32.png"]}}).encode())
+        sha1 = "0123456789ABCDEF0123456789ABCDEF01234567"
+        secret = "fixture-p12-password-" + "y" * 20
+        seen = {}
+
+        @contextlib.contextmanager
+        def keychain(env, scratch):
+            seen["keychain_env"] = env
+            seen["inside"] = True
+            yield sha1
+            seen["inside"] = False
+
+        def tauri_build(command, *, cwd, env, check):
+            seen.update(command=command, env=env, inside_during_build=seen["inside"])
+            target = Path(command[command.index("--target-dir") + 1])
+            (target / "release/bundle/macos/Agent Nexus.app").mkdir(parents=True, exist_ok=True)
+            (target / "release/agent-nexus").write_bytes(b"\xcf\xfa\xed\xfe" + Path(env["ANX_RUNTIME_ARCHIVE"]).read_bytes())
+
+        def check(app, identity=None):
+            seen["checked"] = identity
+            return "self-signed"
+
+        with patch.dict(os.environ, {"CARGO_BUILD_TARGET": "", "APPLE_SIGNING_IDENTITY": "",
+                                     "MACOS_SELFSIGN_P12": "UEsx", "MACOS_SELFSIGN_PASSWORD": secret}), \
+                patch.object(desktop, "MACOS", True), \
+                patch.object(desktop, "mac_icon", lambda target: target / "icon.icns"), \
+                patch.object(desktop, "selfsign_keychain", keychain), \
+                patch.object(desktop, "check_mac_signature", check), \
+                patch.object(desktop, "collect_macos", lambda *args: []), \
+                patch.object(desktop.subprocess, "run", side_effect=tauri_build):
+            desktop.build(self.out, uv=self.uv)
+        self.assertTrue(seen["inside_during_build"])  # the keychain lives exactly as long as the Tauri build
+        self.assertFalse(seen["inside"])
+        self.assertEqual(seen["keychain_env"]["MACOS_SELFSIGN_PASSWORD"], secret)
+        config = json.loads(seen["command"][seen["command"].index("--config") + 1])
+        self.assertEqual(config["bundle"]["macOS"], {"signingIdentity": sha1, "hardenedRuntime": False})
+        self.assertNotIn("MACOS_SELFSIGN_P12", seen["env"])
+        self.assertNotIn("MACOS_SELFSIGN_PASSWORD", seen["env"])
+        self.assertEqual(seen["checked"], sha1)
+        self.assertNotIn(secret, " ".join(seen["command"]) + self.output.getvalue())
+        self.assertIn("self-signed certificate", self.output.getvalue())
 
     def test_signed_build_requires_the_signature(self):
         def unsigned(command, *, cwd, env, check):
@@ -505,14 +552,159 @@ class MacosBuildTests(unittest.TestCase):
                 calls.append(command[:2])
                 if command[1] == "--verify":
                     return types.SimpleNamespace(returncode=verified, stdout="", stderr="" if not verified else "invalid")
+                if command[2] == "-r-":
+                    return types.SimpleNamespace(returncode=0, stdout=f'designated => anchor apple generic and identifier "{identifier}"\n', stderr="")
                 details = f"Executable=/x\nIdentifier={identifier}\n" + ("Signature=adhoc\n" if adhoc else "Authority=Developer ID\n")
                 return types.SimpleNamespace(returncode=0, stdout="", stderr=details)
             return fake
 
         self.assertEqual(desktop.check_mac_signature("A.app", run(desktop.MAC_BUNDLE_ID)), "adhoc")
-        self.assertEqual(desktop.check_mac_signature("A.app", run(desktop.MAC_BUNDLE_ID, adhoc=False)), "developer-id")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(desktop.check_mac_signature("A.app", run(desktop.MAC_BUNDLE_ID, adhoc=False)), "developer-id")
         self.assertEqual(calls[0], ["codesign", "--verify"])
         with self.assertRaisesRegex(RuntimeError, "not signed as"):
             desktop.check_mac_signature("A.app", run("agent-nexus"))
         with self.assertRaisesRegex(RuntimeError, "not validly signed"):
             desktop.check_mac_signature("A.app", run(desktop.MAC_BUNDLE_ID, verified=1))
+
+    def test_signing_mode_prefers_developer_id_then_the_self_signed_certificate_then_ad_hoc(self):
+        p12 = {desktop.SELFSIGN_P12_ENV: "UEsx", desktop.SELFSIGN_PASSWORD_ENV: "pw"}
+        self.assertEqual(desktop.mac_signing_mode({}), "adhoc")
+        self.assertEqual(desktop.mac_signing_mode(p12), "self-signed")
+        self.assertEqual(desktop.mac_signing_mode({**p12, "APPLE_SIGNING_IDENTITY": "Developer ID Application: X"}),
+                         "developer-id")
+        # set-but-blank secrets are absent (the workflow unsets them too)
+        self.assertEqual(desktop.mac_signing_mode({desktop.SELFSIGN_P12_ENV: " \n", desktop.SELFSIGN_PASSWORD_ENV: ""}),
+                         "adhoc")
+        for half in ({desktop.SELFSIGN_P12_ENV: "UEsx"}, {desktop.SELFSIGN_PASSWORD_ENV: "pw"}):
+            with self.assertRaisesRegex(ValueError, "must be set together"):
+                desktop.mac_signing_mode(half)
+        sha1 = "AB" * 20
+        # signed by the certificate's SHA-1, without the hardened runtime (nothing is notarized)
+        self.assertEqual(desktop.mac_signing(p12, sha1), {"signingIdentity": sha1, "hardenedRuntime": False})
+        with self.assertRaisesRegex(ValueError, "SHA-1"):
+            desktop.mac_signing(p12)
+        self.assertEqual(desktop.mac_signing({**p12, "APPLE_SIGNING_IDENTITY": "Developer ID Application: X"}, sha1), {})
+
+    def test_self_signed_certificate_goes_through_a_temporary_keychain_that_is_removed(self):
+        sha1 = "0123456789ABCDEF0123456789ABCDEF01234567"
+        listing = ('Policy: Code Signing\n  Matching identities\n'
+                   f'  1) {sha1} "Agent Nexus Self-Signed Code Signing" (CSSMERR_TP_NOT_TRUSTED)\n'
+                   '     1 identities found\n\n  Valid identities only\n     0 valid identities found\n')
+        self.assertEqual(desktop.selfsign_identity(listing), sha1)
+        with self.assertRaisesRegex(RuntimeError, "found 0"):
+            desktop.selfsign_identity("     0 identities found\n")
+        env = {desktop.SELFSIGN_P12_ENV: "cDEy\nZGF0YQ==\n", desktop.SELFSIGN_PASSWORD_ENV: "p12-secret"}
+        with tempfile.TemporaryDirectory() as scratch:
+            calls, seen = [], {}
+
+            def run(command, **_):
+                calls.append(command)
+                verb = command[1]
+                if verb == "import":
+                    seen["p12"] = Path(command[2]).read_bytes()
+                    seen["mode"] = Path(command[2]).stat().st_mode & 0o777
+                stdout = {"find-identity": listing}.get(verb, "")
+                if verb == "list-keychains" and "-s" not in command:
+                    stdout = '    "/Users/runner/Library/Keychains/login.keychain-db"\n'
+                return types.SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+            with desktop.selfsign_keychain(env, scratch, run) as identity:
+                self.assertEqual(identity, sha1)
+                self.assertEqual(seen["p12"], b"p12data")
+                if os.name == "posix":
+                    self.assertEqual(seen["mode"], 0o600)
+            verbs = [command[1] for command in calls]
+            self.assertEqual(verbs, ["list-keychains", "create-keychain", "set-keychain-settings", "unlock-keychain",
+                                     "import", "set-key-partition-list", "list-keychains", "find-identity",
+                                     "list-keychains", "delete-keychain"])
+            keychain = calls[1][-1]
+            self.assertIn(keychain, calls[6])  # on the search list for codesign, ahead of login
+            self.assertEqual(calls[6][-1], "/Users/runner/Library/Keychains/login.keychain-db")
+            self.assertEqual(calls[8][-1], "/Users/runner/Library/Keychains/login.keychain-db")  # restored
+            self.assertNotIn(keychain, calls[8])
+            self.assertIn("p12-secret", calls[4])
+            self.assertIn("/usr/bin/codesign", calls[4])
+            self.assertEqual(list(Path(scratch).iterdir()), [])  # the decoded .p12 is gone
+
+            # a failing step names the verb only, never an argument, and still cleans up
+            calls.clear()
+
+            def failing(command, **kwargs):
+                if command[1] == "import":
+                    calls.append(command)
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="bad password p12-secret")
+                return run(command, **kwargs)
+
+            with self.assertRaises(RuntimeError) as caught:
+                with desktop.selfsign_keychain(env, scratch, failing):
+                    self.fail("the body must not run")
+            self.assertEqual(str(caught.exception), "security import failed (exit 1)")
+            self.assertEqual(calls[-1][1], "delete-keychain")
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+        with self.assertRaisesRegex(ValueError, "not base64"):
+            with desktop.selfsign_keychain({**env, desktop.SELFSIGN_P12_ENV: "not base64!"}, "unused", run):
+                pass
+
+    def test_self_signed_bundle_must_carry_the_stable_designated_requirement(self):
+        sha1 = "0123456789ABCDEF0123456789ABCDEF01234567"
+
+        def run(requirement, adhoc=False):
+            def fake(command, **_):
+                if command[1] == "--verify":
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                if command[2] == "-r-":
+                    return types.SimpleNamespace(returncode=0, stdout=f"designated => {requirement}\n",
+                                                 stderr="Executable=/x\n")
+                details = f"Identifier={desktop.MAC_BUNDLE_ID}\n" + ("Signature=adhoc\n" if adhoc else "")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr=details)
+            return fake
+
+        stable = f'identifier "{desktop.MAC_BUNDLE_ID}" and certificate leaf = H"{sha1.lower()}"'
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(desktop.check_mac_signature("A.app", run(stable), identity=sha1), "self-signed")
+            self.assertEqual(desktop.check_mac_signature("A.app", run(stable)), "self-signed")
+            self.assertEqual(desktop.check_mac_signature(
+                "A.app", run(f'anchor apple generic and identifier "{desktop.MAC_BUNDLE_ID}"')), "developer-id")
+            with self.assertRaisesRegex(RuntimeError, "expected"):
+                desktop.check_mac_signature("A.app", run(stable.replace(sha1.lower(), "f" * 40)), identity=sha1)
+            with self.assertRaisesRegex(RuntimeError, "signed ad hoc"):
+                desktop.check_mac_signature("A.app", run(stable, adhoc=True), identity=sha1)
+            with self.assertRaisesRegex(RuntimeError, "unexpected"):
+                desktop.check_mac_signature("A.app", run('cdhash H"00"'))
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is not installed")
+    def test_selfsign_script_makes_a_ten_year_code_signing_certificate_without_printing_secrets(self):
+        selfsign = load_script("macos_selfsign")
+        with tempfile.TemporaryDirectory() as scratch:
+            out = Path(scratch) / "cert"
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                self.assertEqual(selfsign.main(["--out", str(out)]), 0)
+            p12 = (out / selfsign.P12_NAME).read_bytes()
+            self.assertEqual(base64.b64decode((out / "MACOS_SELFSIGN_P12.txt").read_bytes()), p12)
+            password = (out / "MACOS_SELFSIGN_PASSWORD.txt").read_text()
+            self.assertGreaterEqual(len(password), 32)
+            if os.name == "posix":
+                for path in out.iterdir():
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            text = printed.getvalue()
+            self.assertNotIn(password, text)
+            self.assertNotIn((out / "MACOS_SELFSIGN_P12.txt").read_text()[:40], text)
+            env = dict(os.environ, PW=password)
+            info = subprocess.run(["openssl", "pkcs12", "-in", str(out / selfsign.P12_NAME), "-passin", "env:PW",
+                                   "-info", "-nokeys"], capture_output=True, text=True, env=env, check=True)
+            self.assertIn("pbeWithSHA1And3-KeyTripleDES-CBC", info.stderr + info.stdout)  # macOS `security import` reads it
+            cert = subprocess.run(["openssl", "x509", "-noout", "-text", "-fingerprint", "-sha1", "-enddate"],
+                                  input=info.stdout, capture_output=True, text=True, check=True).stdout
+            self.assertRegex(cert, r"Key Usage: critical\s+Digital Signature")
+            self.assertRegex(cert, r"Extended Key Usage: critical\s+Code Signing")
+            self.assertIn("CA:FALSE", cert)
+            sha1 = cert.split("Fingerprint=", 1)[1].split()[0].replace(":", "")
+            self.assertIn(f'certificate leaf = H"{sha1.lower()}"', text)
+            not_after = cert.split("notAfter=", 1)[1].strip().split()[-2]
+            self.assertGreaterEqual(int(not_after) - datetime.date.today().year, 9)
+            # never replaces an existing certificate
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                selfsign.main(["--out", str(out)])
+            self.assertEqual((out / selfsign.P12_NAME).read_bytes(), p12)

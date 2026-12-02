@@ -231,8 +231,11 @@ class GatewayStore:
         # The owner's archive and delete marks on mail threads (design §8.12 "归档与删除"). Outside the numbered
         # migrations for the same reason: an older gateway ignores the table and simply shows every thread again.
         # ``*_upto`` is the newest message id the mark covers (ids are monotonic ULIDs, so later mail is newer).
+        # ``archived_unread``: the JSON list of message ids that were unread when archived (移回收件箱 restores them).
         db.execute("CREATE TABLE IF NOT EXISTS thread_marks(thread_id TEXT PRIMARY KEY, archived_upto TEXT, "
-                   "archived_at REAL, deleted_upto TEXT, deleted_at REAL)")
+                   "archived_at REAL, deleted_upto TEXT, deleted_at REAL, archived_unread TEXT)")
+        if "archived_unread" not in {row[1] for row in db.execute("PRAGMA table_info(thread_marks)")}:
+            db.execute("ALTER TABLE thread_marks ADD COLUMN archived_unread TEXT")
         self._db = db
         return db
 

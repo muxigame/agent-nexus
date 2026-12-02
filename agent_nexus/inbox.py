@@ -53,16 +53,18 @@ class InboxService:
                       "open_asks": mailbox.asks(state="open"), "unread": mailbox.unread_count(viewer)}
             if viewer == ME:
                 # present only for the owner: the page shows 归档/删除 when the gateway has them
-                result["archive"] = {"count": mailbox.archived_count(), "auto_archive": mailbox.auto_archive()}
+                result["archive"] = {"count": mailbox.archived_count(), "auto_archive": mailbox.auto_archive(),
+                                     "as_of": mailbox.clock()}   # 清空已归档 sends it back
             return result
         if op in ("archive", "delete", "clear_archive") and args.get("viewer") not in (None, "", ME):
             raise RoutingError("only me's own mail can be archived or deleted (other mailboxes are read-only)")
         if op == "archive":
-            return mailbox.archive_thread(args.get("thread_id"), archived=args.get("archived", True) is not False)
+            return mailbox.archive_thread(args.get("thread_id"), archived=args.get("archived", True) is not False,
+                                          upto=args.get("upto"))
         if op == "delete":
-            return mailbox.delete_thread(args.get("thread_id"))
+            return mailbox.delete_thread(args.get("thread_id"), upto=args.get("upto"))
         if op == "clear_archive":
-            return mailbox.clear_archive()
+            return mailbox.clear_archive(args.get("as_of"))
         if op == "settings":
             if "auto_archive" in args:
                 mailbox.set_auto_archive(args.get("auto_archive"))

@@ -97,8 +97,11 @@ jobs:
 
   # One build per architecture: the runtime carries native CPython, packages and muxi-p2p-agent.
   # Developer ID signing and notarization run when the APPLE_* secrets exist (Tauri reads them);
-  # without them the app is ad-hoc signed and the first open needs System Settings >
-  # Privacy & Security > Open Anyway. Updates are verified by the updater's own signature either way.
+  # without them the app is signed with the self-signed certificate when MACOS_SELFSIGN_P12 and
+  # MACOS_SELFSIGN_PASSWORD exist (scripts/macos_selfsign.py, once; build_desktop.py imports it into a
+  # temporary keychain), so the Screen Recording / Accessibility grants survive updates; else ad hoc.
+  # Neither is notarized: the first open needs System Settings > Privacy & Security > Open Anyway.
+  # Updates are verified by the updater's own signature either way.
   # Best effort (see the top): the jobs after it accept a failed or skipped macOS build.
   macos:
     needs: version-gate
@@ -150,6 +153,8 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_SELFSIGN_P12: ${{ secrets.MACOS_SELFSIGN_P12 }}
+          MACOS_SELFSIGN_PASSWORD: ${{ secrets.MACOS_SELFSIGN_PASSWORD }}
         run: |
           set -eu
           if [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]; then
@@ -157,10 +162,15 @@ jobs:
             exit 1
           fi
           # Tauri treats a set-but-empty APPLE_* variable as configured; drop the missing ones.
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID MACOS_SELFSIGN_P12 MACOS_SELFSIGN_PASSWORD; do
             if [ -z "$(printenv "$name" || true)" ]; then unset "$name"; fi
           done
-          if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then echo "::warning::no Apple Developer ID: the app is not notarized"; fi
+          if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "::warning::no Apple Developer ID: the app is not notarized"
+            if [ -z "${MACOS_SELFSIGN_P12:-}" ]; then
+              echo "::warning::no MACOS_SELFSIGN_P12: the app is signed ad hoc and loses its Screen Recording / Accessibility grants on update"
+            fi
+          fi
           uv run python scripts/build_desktop.py --out artifacts --runtime artifacts/agent-nexus-runtime.zip
       - name: Collect
         run: |

@@ -342,7 +342,7 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
 
 - run 绑定邮箱地址 `<name>@<device>`（kind = CLI kind），`$address` 注入提示词。
 - 聊天区时间线 = run 事件 + 该地址发给 me 的邮件 + 该地址的 ask（open 的显示为可回答的卡片，回答走现有 `answer_ask`）。
-- 前端轮询 `/api/inbox/conversation?address=` （新 op：`me` 与该地址之间的消息 + asks，按时间）。
+- 前端轮询 `/api/inbox/conversation?address=` （新 op：`me` 与该地址之间的消息 + asks，按时间）。owner 在收件箱里删除的线程（设计 §8.12“归档与删除”）不再出现在这里，被删线程里的提问也一起去掉；归档不影响对话页。
 
 ## 11. 界面
 

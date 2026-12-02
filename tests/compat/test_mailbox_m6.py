@@ -480,9 +480,26 @@ async def test_mail_to_me_inbox_reply_and_toast_fallback(tmp_path, monkeypatch):
             changed = (await http.put(f"/api/addresses/alpha@{AGENT_ID}", json={"wake_permission": "inherit"})).json()
             assert changed["address"]["wake_permission"] == "inherit"
             assert (await http.put(f"/api/addresses/alpha@{AGENT_ID}", json={"wake_permission": "root"})).status_code == 400
+            # The reply answered the thread: it was archived (§8.12 "归档与删除").
+            assert reply["auto_archived"] is True
+            assert (await http.get("/api/inbox/threads")).json()["threads"] == []
             # The local console's inbox goes through hub_call mail_local.
-            local = await hub.call("mail_local", {"op": "threads"})
-            assert local["threads"][0]["thread_id"] == sent["thread_id"]
+            local = await hub.call("mail_local", {"op": "threads", "folder": "archive"})
+            assert local["threads"][0]["thread_id"] == sent["thread_id"] and local["archive"]["count"] == 1
+            # The gateway's own API: back to the inbox, the setting, delete, 清空已归档.
+            moved = await http.post(f"/api/inbox/threads/{sent['thread_id']}/archive", json={"archived": False})
+            assert moved.json() == {"thread_id": sent["thread_id"], "archived": False, "filed": True}
+            assert (await http.get("/api/inbox/threads")).json()["threads"][0]["thread_id"] == sent["thread_id"]
+            assert (await http.put("/api/inbox/settings", json={"auto_archive": False})).json() == {"auto_archive": False}
+            assert (await http.get("/api/inbox/settings")).json() == {"auto_archive": False}
+            assert (await http.post("/api/inbox/archive/clear", json={})).json() == {"deleted": 0, "cancelled_asks": 0}
+            gone = await http.post(f"/api/inbox/threads/{sent['thread_id']}/delete", json={})
+            assert gone.json()["deleted"] is True
+            assert (await http.get("/api/inbox/threads")).json()["threads"] == []
+            assert (await http.post("/api/inbox/threads/t_missing/delete", json={})).status_code == 404
+            # The sender still has its copy and the owner's reply.
+            mine = (await client.call_tool("mail_read", {"workspace_id": ha, "thread_id": sent["thread_id"]})).data
+            assert [m["body"] for m in mine["messages"]] == ["PR #12", "LGTM"]
             assert (await http.get("/api/inbox/threads", headers={"Authorization": "Bearer wrong"})).status_code == 401
 
 

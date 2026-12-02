@@ -1342,9 +1342,12 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         elif name == "send":
             args.update(body)
         elif name == "archive":
-            args.update(thread_id=params["thread_id"], archived=body.get("archived", True) is not False)
+            args.update(thread_id=params["thread_id"], archived=body.get("archived", True) is not False,
+                        **{key: body[key] for key in ("upto",) if key in body})
         elif name == "delete":
-            args["thread_id"] = params["thread_id"]
+            args.update(thread_id=params["thread_id"], **{key: body[key] for key in ("upto",) if key in body})
+        elif name == "clear_archive":
+            args.update({key: body[key] for key in ("as_of",) if key in body})
         elif name == "settings" and request.method == "PUT":
             args.update({key: body[key] for key in ("auto_archive",) if key in body})
         elif name == "asks":
