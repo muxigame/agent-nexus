@@ -187,15 +187,11 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
         def update_busy() -> list[str]:
             return auto_update.busy_reasons(agents=agents_state.get("hub"), remote=p2p_state.get("hub"),
-                                            terminals=terminals, copies=copy_jobs)
+                                            terminals=terminals, copies=copy_jobs, share=file_share,
+                                            transfers=lambda: file_moves["n"])
 
-        async def update_notice(payload: dict):
-            show = getattr(hub, "local_notify", None)  # the device plugin's notify (agent.run_agent)
-            if show is None:
-                raise RuntimeError("no gateway connection: the device plugin's notify is not reachable")
-            return await show(payload)
-
-        tasks.append(asyncio.create_task(auto_update.loop(sup.cfg.root, busy=update_busy, notify=update_notice)))
+        tasks.append(asyncio.create_task(auto_update.loop(sup.cfg.root, busy=update_busy,
+                                                          notify=auto_update.hub_notify(hub))))
         if lifecycle is not None:
             tasks.append(asyncio.create_task(lifecycle.beat_loop()))
         mcp_link.start()  # the agent-nexus entries: shortly after start, then every 6 hours
@@ -1168,6 +1164,17 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         except Exception as exc:
             return files_error(exc)
 
+    #: downloads / uploads this console runs to another device right now (auto_update: not while busy)
+    file_moves = {"n": 0}
+
+    async def counted(chunks):
+        file_moves["n"] += 1
+        try:
+            async for chunk in chunks:
+                yield chunk
+        finally:
+            file_moves["n"] -= 1
+
     async def remote_files_download(request: Request):
         from urllib.parse import quote as _quote
         device_id = request.path_params["device_id"]
@@ -1196,9 +1203,16 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{_quote(name)}",
                    "Content-Length": str(int(meta.get("size") or 0)), "X-ANX-Route": _quote(route),
                    "Cache-Control": "no-store"}
-        return StreamingResponse(chunks, media_type="application/octet-stream", headers=headers)
+        return StreamingResponse(counted(chunks), media_type="application/octet-stream", headers=headers)
 
     async def remote_files_upload(request: Request) -> JSONResponse:
+        file_moves["n"] += 1
+        try:
+            return await _remote_files_upload(request)
+        finally:
+            file_moves["n"] -= 1
+
+    async def _remote_files_upload(request: Request) -> JSONResponse:
         device_id = request.path_params["device_id"]
         query = request.query_params
         name = query.get("name", "")
@@ -1511,9 +1525,18 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     async def app_update_verb(request: Request) -> JSONResponse:
         verb = "--apply-update" if request.url.path.endswith("/apply") else "--check-update"
-        from . import auto_update, linux_update
-        if verb == "--apply-update":
-            auto_update.forget(sup.cfg.root)  # the owner's 立即更新 never waits for the device to be idle
+        from . import auto_update
+        if verb == "--check-update":
+            return await _app_update_verb(verb)
+        if auto_update.installing(sup.cfg.root):
+            return JSONResponse({"error": "自动更新正在安装，请稍候"}, status_code=409)
+        # The owner's 立即更新 never waits for the device to be idle; the automatic round stands
+        # aside meanwhile (and keeps the start of its wait, should this install fail).
+        with auto_update.by_hand(sup.cfg.root):
+            return await _app_update_verb(verb)
+
+    async def _app_update_verb(verb: str) -> JSONResponse:
+        from . import linux_update
         if desktop.desktop_app() is None and linux_update.supported():
             # The Ubuntu package: check through the gateway, install with pkexec apt-get.
             try:

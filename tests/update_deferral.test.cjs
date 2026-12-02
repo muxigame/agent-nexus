@@ -43,3 +43,10 @@ test("after the longest wait: installs within minutes even while busy", async ()
     deadline: at(-100), install_at: at(200) } };
   assert.equal(deferralText(update, NOW), "有新版本 v0.8.42，已等待 24 小时，将在 4 分钟内自动安装");
 });
+
+test("the automatic round running the installer: says so", async () => {
+  const { deferralText } = await load();
+  const update = { deferral: { deferred: true, version: "0.8.42", busy: [], installing: true, since: at(-600),
+    deadline: at(86000) } };
+  assert.equal(deferralText(update, NOW), "有新版本 v0.8.42，正在自动安装");
+});

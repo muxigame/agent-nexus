@@ -120,10 +120,7 @@ fn reparse_point(path: &Path) -> bool {
 
 /// Per-user roots on this machine: `C:\Users\*\AppData\Local\AgentNexus` with a configuration.
 fn user_roots() -> Vec<PathBuf> {
-    let users = env::var_os("SystemDrive").map(|d| PathBuf::from(format!("{}\\Users", d.to_string_lossy())))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
-    let Ok(entries) = fs::read_dir(users) else { return Vec::new(); };
-    entries.flatten().map(|e| e.path().join(r"AppData\Local\AgentNexus")).filter(|p| has_config(p)).collect()
+    user_data_dirs().into_iter().filter(|p| has_config(p)).collect()
 }
 
 fn joined(root: &Path) -> bool { root.join(r"secrets\cloud\device-token").is_file() }
@@ -389,7 +386,7 @@ fn sweep_asides(root: &Path, name: &str) {
 fn users_of(dir: &Path) -> String {
     #[cfg(target_os = "windows")]
     {
-        let base = format!("'{}\\'", dir.display().to_string().trim_end_matches('\\').replace('\'', "''"));
+        let base = crate::firewall::ps_literal(&format!("{}\\", dir.display().to_string().trim_end_matches('\\')));
         let script = format!(concat!(
             "$ErrorActionPreference='SilentlyContinue';$d={base};",
             "Get-CimInstance Win32_Process | Where-Object {{ ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase)) -or ",
@@ -416,7 +413,7 @@ fn describe_stuck(dir: &Path, stuck: &[String]) -> String {
 /// user runs from the runtime (`anx exec`, a plugin) is touched. The new core starts helpers again.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn session_helper_script(root: &Path) -> String {
-    let base = format!("'{}\\runtime\\'", root.display().to_string().trim_end_matches(['\\', '/']).replace('\'', "''"));
+    let base = crate::firewall::ps_literal(&format!("{}\\runtime\\", root.display().to_string().trim_end_matches(['\\', '/'])));
     format!(concat!(
         "$ErrorActionPreference='SilentlyContinue';$d={base};",
         "Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) -and ",
@@ -428,7 +425,7 @@ fn session_helper_script(root: &Path) -> String {
 /// printing their pids: they would hold the folder [`setup_p2p`] replaces.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn p2p_agents_script(root: &Path) -> String {
-    let base = format!("'{}\\tools\\p2p\\'", root.display().to_string().trim_end_matches(['\\', '/']).replace('\'', "''"));
+    let base = crate::firewall::ps_literal(&format!("{}\\tools\\p2p\\", root.display().to_string().trim_end_matches(['\\', '/'])));
     format!(concat!(
         "$ErrorActionPreference='SilentlyContinue';$d={base};",
         "Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }} | ",
@@ -445,7 +442,10 @@ fn setup_p2p(root: &Path) {
     set_p2p_protected(false);
     let program = crate::firewall::program(root);
     match crate::firewall::allow(&program) {
-        Ok(()) => say(&format!("firewall: inbound rule \"{}\" allows {}", crate::firewall::RULE_NAME, program.display())),
+        Ok(purged) => {
+            say(&format!("firewall: inbound rule \"{}\" allows {}", crate::firewall::RULE_NAME, program.display()));
+            if !purged.is_empty() { say(&format!("firewall: deleted the block rules on it: {}", purged.join(", "))); }
+        }
         Err(error) => say(&format!("firewall: {error}")),
     }
     match fresh_p2p_dir(root) {
@@ -839,7 +839,31 @@ fn configure(root: &Path, exe: &Path) -> Result<(), String> {
     logon_entry(exe, true);
     retire_user_logon_entries();
     retire_user_install();
+    retire_user_firewall_rules();
     secured
+}
+
+/// The per-user installs' inbound rules (`%LOCALAPPDATA%\AgentNexus\tools\p2p\muxi-p2p-agent.exe`,
+/// added through 设置 or by Windows' own dialog): per-user installs are retired on this machine, and
+/// that path stays writable by its user (the data root survives the uninstall), so a rule left on it
+/// would admit whatever is put there later. Only the rules go -- the folder is the user's, and deleting
+/// in it as SYSTEM could be redirected by a junction.
+fn retire_user_firewall_rules() {
+    for root in user_data_dirs() {
+        match crate::firewall::remove(&crate::firewall::program(&root)) {
+            Ok(purged) if !purged.is_empty() => say(&format!("firewall: deleted the per-user rules {} ({})", purged.join(", "), root.display())),
+            Ok(_) => {}
+            Err(error) => say(&format!("firewall: {} ({error})", root.display())),
+        }
+    }
+}
+
+/// Every `C:\Users\*\AppData\Local\AgentNexus` on this machine, configured or not.
+fn user_data_dirs() -> Vec<PathBuf> {
+    let users = env::var_os("SystemDrive").map(|d| PathBuf::from(format!("{}\\Users", d.to_string_lossy())))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
+    let Ok(entries) = fs::read_dir(users) else { return Vec::new(); };
+    entries.flatten().map(|e| e.path().join(r"AppData\Local\AgentNexus")).filter(|p| p.is_dir()).collect()
 }
 
 /// `--remove-system`: the uninstaller removes the service; the data stays in %ProgramData%.
@@ -849,7 +873,8 @@ pub fn remove() {
     if let Ok(exe) = env::current_exe() { logon_entry(&exe, false); }
     let _ = fs::remove_file(system_root().join(MARKER));
     match crate::firewall::remove(&crate::firewall::program(&system_root())) {
-        Ok(()) => say(&format!("firewall: removed the rule \"{}\"", crate::firewall::RULE_NAME)),
+        Ok(purged) => say(&format!("firewall: removed the rule \"{}\"{}", crate::firewall::RULE_NAME,
+            if purged.is_empty() { String::new() } else { format!(" and {}", purged.join(", ")) })),
         Err(error) => say(&format!("firewall: {error}")),
     }
     set_p2p_protected(false);

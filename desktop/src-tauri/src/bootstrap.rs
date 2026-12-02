@@ -1483,6 +1483,11 @@ pub fn run() {
         let code = match resolve_root() { Ok(root) => crate::firewall::verb(&root, add), Err(error) => { eprintln!("{error}"); 1 } };
         std::process::exit(code);
     }
+    if args.iter().any(|value| value == "--has-firewall-rule") {
+        // The per-user uninstaller: exit 0 when some inbound rule names <root>\tools\p2p\muxi-p2p-agent.exe, so
+        // it offers --remove-firewall (UAC) only then. Read only.
+        std::process::exit(match resolve_root() { Ok(root) if crate::firewall::has_rule(&root) => 0, _ => 1 });
+    }
     if args.iter().any(|value| value == "--remove-cli") {
         crate::cli_path::remove();
         std::process::exit(0);

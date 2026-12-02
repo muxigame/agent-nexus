@@ -81,7 +81,8 @@ def same_file(source: Path, target: Path) -> bool:
 
 def _replace(source: Path, target: Path) -> None:
     """``source`` to ``target`` through ``<target>.new`` and a rename; a ``target`` in use (a running
-    agent, a loaded DLL: renamed, not overwritten) goes to ``<target>.old`` first."""
+    agent, a loaded DLL: renamed, not overwritten) goes to ``<target>.old`` first -- or
+    ``<target>.<pid>.old`` while an earlier ``.old`` is itself still in use (:func:`_sweep` takes both)."""
     staged = target.with_name(target.name + ".new")
     old = target.with_name(target.name + ".old")
     staged.unlink(missing_ok=True)
@@ -95,7 +96,11 @@ def _replace(source: Path, target: Path) -> None:
     try:
         old.unlink(missing_ok=True)
     except OSError:
-        pass
+        old = target.with_name(f"{target.name}.{os.getpid()}.old")
+        try:
+            old.unlink(missing_ok=True)
+        except OSError:
+            pass
     try:
         if target.exists():
             os.replace(target, old)
@@ -156,13 +161,21 @@ def launch_path(exe: str | None, root: Path | None, *, platform: str | None = No
 
 # -- the rule's state and the UAC request (设置 › P2P 防火墙) --
 
+_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
+def ps_literal(text: str) -> str:
+    """A PowerShell single-quoted literal (firewall.rs ``ps_literal``): ``'`` and the four quotes
+    PowerShell also reads as one doubled, so no path ends the string early."""
+    return "'" + "".join(c * 2 if c in _QUOTES else c for c in text) + "'"
+
+
 def status_script(program: str) -> str:
     """PowerShell printing, as UTF-8, ``allow`` for an enabled inbound allow rule named
     :data:`RULE_NAME` for ``program``, and ``block<TAB><name>`` for each enabled inbound block rule
     on it (the answer 取消 in Windows' own dialog leaves one; a block rule wins over any allow)."""
-    path = program.replace("'", "''")
     return ("$ErrorActionPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
-            f"$p='{path}';$n='{RULE_NAME}';"
+            f"$p={ps_literal(program)};$n={ps_literal(RULE_NAME)};"
             "(New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object { $_.Enabled -and $_.Direction -eq 1 -and "
             "$_.ApplicationName -and [string]::Equals($_.ApplicationName, $p, [StringComparison]::OrdinalIgnoreCase) } | "
             "ForEach-Object { if ($_.Action -eq 1) { if ($_.Name -eq $n) { 'allow' } } else { \"block`t$($_.Name)\" } }")
@@ -201,13 +214,21 @@ def status(root: Path) -> dict:
 def verb_args(root: Path, add: bool) -> str:
     """The elevated command line: the verb and this core's root (the administrator who approves may be
     someone else, whose own data folder is not this one)."""
-    folder = str(Path(root)).rstrip("\\/") or str(Path(root))  # a trailing \ would escape the closing quote
+    folder = str(root)
+    # backslashes before the closing quote are doubled (CommandLineToArgvW reads 2n of them as n): a
+    # drive root stays ``C:\`` (``C:`` alone would mean that drive's current directory)
+    tail = len(folder) - len(folder.rstrip("\\"))
+    folder += "\\" * tail
     return f'{"--allow-firewall" if add else "--remove-firewall"} --root "{folder}"'
 
 
-def run_elevated(app: Path, parameters: str, timeout_s: float = 120.0) -> int | None:
+PENDING = "pending"
+
+
+def run_elevated(app: Path, parameters: str, timeout_s: float = 120.0) -> int | str | None:
     """``app parameters`` through UAC (ShellExecuteEx ``runas``), waited for: its exit code, ``None``
-    when the person declined (ERROR_CANCELLED) or it could not start."""
+    when the person declined (ERROR_CANCELLED) or it could not start, :data:`PENDING` when it is still
+    running after ``timeout_s`` (its exit code would read STILL_ACTIVE, 259)."""
     import ctypes
     from ctypes import wintypes
 
@@ -225,7 +246,9 @@ def run_elevated(app: Path, parameters: str, timeout_s: float = 120.0) -> int | 
     if not shell32.ShellExecuteExW(ctypes.byref(info)) or not info.hProcess:
         return None
     try:
-        kernel32.WaitForSingleObject(info.hProcess, int(timeout_s * 1000))
+        WAIT_TIMEOUT = 0x102
+        if kernel32.WaitForSingleObject(info.hProcess, int(timeout_s * 1000)) == WAIT_TIMEOUT:
+            return PENDING
         code = wintypes.DWORD()
         kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
         return code.value
@@ -246,6 +269,8 @@ def request(root: Path, add: bool) -> dict:
     code = run_elevated(app, verb_args(root, add))
     if code is None:
         return {"ok": False, "cancelled": True, "error": "没有获得管理员授权", "code": "cancelled"}
+    if code == PENDING:
+        return {"ok": False, "pending": True, "error": "还在等待管理员授权或仍在执行，稍后刷新查看规则状态", "code": "pending"}
     if code != 0:
         return {"ok": False, "error": f"防火墙规则没有{'添加' if add else '删除'}成功（退出码 {code}）", "code": "failed"}
     return {"ok": True}

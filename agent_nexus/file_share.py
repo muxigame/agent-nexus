@@ -276,6 +276,8 @@ class FileShare:
         self._names_cache: dict[str, tuple[float, list[str]]] = {}
         #: folder -> when its old parts were last swept
         self._swept: dict[str, float] = {}
+        #: when a file chunk was last read (monotonic): a download is under way (auto_update)
+        self.read_at = 0.0
 
     # -- where ------------------------------------------------------------------------
     def home(self) -> Path:
@@ -653,6 +655,7 @@ class FileShare:
             raise self._denied(path, exc) from None
         except OSError as exc:
             raise FileShareError(f"读取失败：{exc}") from None
+        self.read_at = time.monotonic()
         return {"data": base64.b64encode(data).decode("ascii"), "offset": offset, "size": size,
                 "name": path.name, "eof": offset + len(data) >= size, "mtime_ns": mtime_ns}
 

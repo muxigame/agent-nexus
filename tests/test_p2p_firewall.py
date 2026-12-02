@@ -84,6 +84,29 @@ def test_a_running_agent_is_renamed_aside_then_replaced(tmp_path, monkeypatch):
     assert not (folder / (fw.EXE + ".old")).exists(), "swept once free"
 
 
+def test_an_old_copy_still_in_use_goes_aside_under_another_name(tmp_path, monkeypatch):
+    exe = runtime(tmp_path, "0.8.41-a")
+    folder = fw.stable_dir(tmp_path)
+    fw.sync(exe, folder)
+    exe.write_bytes(b"agent v3")
+    (folder / (fw.EXE + ".old")).mkdir()  # cannot be deleted: still "in use"
+    (folder / (fw.EXE + ".old") / "held").write_bytes(b"agent v1")
+    real = os.replace
+    held = {"first": True}
+
+    def windows_replace(src, dst):
+        if str(dst).endswith(fw.EXE) and str(src).endswith(".new") and held["first"]:
+            held["first"] = False
+            raise PermissionError("in use")
+        return real(src, dst)
+
+    monkeypatch.setattr(fw.os, "replace", windows_replace)
+    monkeypatch.setattr(fw, "_sweep", lambda folder: None)
+    assert fw.sync(exe, folder)[1] == [fw.EXE]
+    assert (folder / fw.EXE).read_bytes() == b"agent v3", "still the stable path, not the runtime's"
+    assert (folder / f"{fw.EXE}.{os.getpid()}.old").is_file()
+
+
 def test_a_failed_copy_still_starts_the_agent(tmp_path, monkeypatch):
     exe = str(runtime(tmp_path, "0.8.41-a"))
 
@@ -122,7 +145,28 @@ def test_rule_status_script_and_its_answer():
 
 def test_the_elevated_command_names_this_root():
     assert fw.verb_args(r"C:\Users\a\AppData\Local\AgentNexus", True) == r'--allow-firewall --root "C:\Users\a\AppData\Local\AgentNexus"'
-    assert fw.verb_args("D:/Data/AgentNexus/", False) == '--remove-firewall --root "D:/Data/AgentNexus"'
+    assert fw.verb_args("D:/Data/AgentNexus/", False) == '--remove-firewall --root "D:/Data/AgentNexus/"'
+    # backslashes before the closing quote are doubled (CommandLineToArgvW): a drive root stays a drive root
+    assert fw.verb_args("C:\\", True) == '--allow-firewall --root "C:\\\\"'
+    assert fw.verb_args("D:\\Data\\", True) == '--allow-firewall --root "D:\\Data\\\\"'
+
+
+def test_powershell_literals_double_the_unicode_quotes_too():
+    assert fw.ps_literal("O'Neil") == "'O''Neil'"
+    assert fw.ps_literal("a\u2019b\u2018c\u201ad\u201be") == "'a\u2019\u2019b\u2018\u2018c\u201a\u201ad\u201b\u201be'"
+    script = fw.status_script("C:\\Users\\李\u2019s\\x.exe")
+    assert "$p='C:\\Users\\李\u2019\u2019s\\x.exe';" in script
+
+
+def test_an_elevation_still_running_is_pending_not_failed(monkeypatch):
+    from agent_nexus import desktop
+    monkeypatch.setattr(fw.sys, "platform", "win32")
+    monkeypatch.setattr(desktop, "desktop_app", lambda: "agent-nexus.exe")
+    monkeypatch.setattr(fw, "run_elevated", lambda *args: fw.PENDING)
+    answer = fw.request("C:/Users/a/AppData/Local/AgentNexus", True)
+    assert answer["code"] == "pending" and not answer["ok"] and "259" not in answer["error"]
+    monkeypatch.setattr(fw, "run_elevated", lambda *args: 1)
+    assert fw.request("C:/Users/a/AppData/Local/AgentNexus", True)["code"] == "failed"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the non-Windows answer")

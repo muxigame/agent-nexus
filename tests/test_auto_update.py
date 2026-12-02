@@ -87,23 +87,28 @@ class Clock:
         return self.now
 
 
-def _drive(monkeypatch, tmp_path, *, busy, until, found=None, notify=None, ticks=400):
-    """Run auto_update.loop on a fake clock; ``busy(clock)`` gives the labels, ``until(state)`` stops it.
+def _drive(monkeypatch, tmp_path, *, busy, until, found=None, notify=None, ticks=400, available=None, mode=None):
+    """Run auto_update.loop on a fake clock (monotonic and wall alike); ``busy(t)`` gives the labels,
+    ``until(applies)`` stops it. ``found(t)`` / ``available(t)`` / ``mode(t)`` vary the check, the
+    recorded update and the switch over time (``t``: seconds since the start).
 
     Returns (applies as clock times, checks as clock times, clock)."""
     clock = Clock()
     applies, checks = [], []
-    monkeypatch.setattr(auto_update, "mode", lambda root: "auto")
+    monkeypatch.setattr(auto_update, "mode", lambda root: mode(clock.now - 1000.0) if mode else "auto")
     monkeypatch.setattr(auto_update.linux_update, "ANDROID", False)
-    monkeypatch.setattr(desktop, "read_update", lambda root, current=None: {"available": True, "version": "9.9.9"})
+    monkeypatch.setattr(desktop, "read_update", lambda root, current=None: {
+        "available": available(clock.now - 1000.0) if available else True, "version": "9.9.9"})
 
     async def check_once(root):
         checks.append(clock.now)
+        if callable(found):
+            return dict(found(clock.now - 1000.0))
         return dict(found or {"result": "available", "version": "9.9.9", "via": "package"})
 
     async def apply_once(root, via):
         applies.append(clock.now)
-        return {"result": "installed", "version": "9.9.9"}
+        return {"result": "installed", "version": auto_update.deferral_status(root).get("version")}
 
     monkeypatch.setattr(auto_update, "check_once", check_once)
     monkeypatch.setattr(auto_update, "apply_once", apply_once)
@@ -116,7 +121,8 @@ def _drive(monkeypatch, tmp_path, *, busy, until, found=None, notify=None, ticks
             raise asyncio.CancelledError
     monkeypatch.setattr(auto_update.asyncio, "sleep", sleep)
     try:
-        asyncio.run(auto_update.loop(tmp_path, busy=lambda: busy(clock.now - 1000.0), notify=notify, clock=clock))
+        asyncio.run(auto_update.loop(tmp_path, busy=lambda: busy(clock.now - 1000.0), notify=notify, clock=clock,
+                                     wall=clock))
     except asyncio.CancelledError:
         pass
     return applies, checks, clock
@@ -131,7 +137,9 @@ def test_a_busy_device_postpones_the_install_until_idle_for_two_minutes(tmp_path
     """Busy (an agent turn, a remote session...) for 10 minutes: the update waits, then 2 idle minutes."""
     applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_AGENT] if t < 600 else [],
                                 until=lambda a: a)
-    assert len(checks) == 1  # pending: no new checks while it waits
+    # still checking while it waits (a newer release would replace the one found first)
+    assert checks == [1000.0 + auto_update.FIRST_CHECK_S + i * auto_update.INTERVAL_S for i in range(len(checks))]
+    assert len(checks) >= 2
     # idle from the sample at 600 s, installs two idle minutes later
     assert applies == [1000.0 + 600 + auto_update.IDLE_S]
 
@@ -163,7 +171,7 @@ def test_the_wait_is_capped_with_a_warning_first(tmp_path, monkeypatch):
     assert len(notices) == 1
     warned, payload = notices[0]
     assert found + auto_update.MAX_DEFER_S <= warned < found + auto_update.MAX_DEFER_S + auto_update.TICK_S
-    assert "5 分钟后" in payload["title"] and "远程桌面已连接" in payload["body"] and payload["level"] == "warn"
+    assert "5 分钟后" in payload["title"] and "远程桌面已连接" in payload["body"] and "level" not in payload
     assert applies == [warned + auto_update.WARN_S]
 
 
@@ -193,14 +201,128 @@ def test_the_deferral_is_shown_and_cleared(tmp_path, monkeypatch):
 
 
 def test_installing_by_hand_clears_the_wait(tmp_path, monkeypatch):
-    """立即更新 bypasses the deferral (forget), and a state file without the update ends the wait too."""
-    state = auto_update.Deferral(clock=lambda: 50.0)
+    """立即更新 bypasses the deferral (forget), but keeps the start of the wait for a failed install."""
+    wall = {"t": 5000.0}
+    state = auto_update.Deferral(clock=lambda: 50.0, wall=lambda: wall["t"], root=tmp_path)
     auto_update._deferrals[tmp_path] = state
     state.sample([auto_update.BUSY_AGENT])
     state.hold("9.9.9", "app")
     assert auto_update.deferral_status(tmp_path)["deferred"]
     auto_update.forget(tmp_path)
-    assert auto_update.deferral_status(tmp_path) == {"deferred": False, "busy": ["Agent 对话进行中"]}
+    assert auto_update.deferral_status(tmp_path) == {"deferred": False, "busy": ["Agent 对话进行中"], "installing": False}
+    assert state.next_check >= 50.0 + auto_update.INTERVAL_S  # the round stands aside for a check interval
+    wall["t"] += 3600  # the manual install failed (pkexec dismissed): the next check holds it again
+    state.hold("9.9.9", "app")
+    assert state.pending_wall == 5000.0 and state.waited() == 3600
+
+
+def test_the_wait_survives_a_restart(tmp_path, monkeypatch):
+    """The 24 hours are wall-clock time kept on disk: a restart (or a night asleep) does not reset them."""
+    from agent_nexus import __version__
+    first = auto_update.Deferral(clock=lambda: 10.0, wall=lambda: 1_000_000.0, root=tmp_path)
+    first.hold("9.9.9", "package")
+    saved = json.loads((tmp_path / auto_update.DEFERRAL_FILE).read_text(encoding="utf-8"))
+    assert saved == {"from": __version__, "version": "9.9.9", "since": 1_000_000.0}
+    later = auto_update.Deferral(clock=lambda: 3.0, wall=lambda: 1_000_000.0 + 20 * 3600, root=tmp_path)
+    later.hold("9.9.9", "package")
+    assert later.pending_wall == 1_000_000.0 and later.waited() == 20 * 3600
+    # a record written by another version is from before an install: a new wait
+    saved["from"] = "0.0.1"
+    (tmp_path / auto_update.DEFERRAL_FILE).write_text(json.dumps(saved), encoding="utf-8")
+    fresh = auto_update.Deferral(clock=lambda: 3.0, wall=lambda: 2_000_000.0, root=tmp_path)
+    fresh.hold("9.9.9", "package")
+    assert fresh.pending_wall == 2_000_000.0
+    fresh.clear()
+    assert not (tmp_path / auto_update.DEFERRAL_FILE).exists()
+
+
+def test_a_restarted_manager_warns_at_once_after_the_cap(tmp_path, monkeypatch):
+    """The wait began a day ago in an earlier run: the first round after the restart warns."""
+    from agent_nexus import __version__
+    (tmp_path / ".anx").mkdir()
+    (tmp_path / auto_update.DEFERRAL_FILE).write_text(json.dumps(
+        {"from": __version__, "version": "9.9.9", "since": 1000.0 - auto_update.MAX_DEFER_S}), encoding="utf-8")
+    notices = []
+
+    async def notify(payload):
+        notices.append(payload)
+        return {"shown": True}
+    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_AGENT], until=lambda a: a,
+                                notify=notify)
+    assert len(notices) == 1 and applies == [checks[0] + auto_update.WARN_S]
+
+
+def test_a_newer_release_found_while_waiting_replaces_the_first(tmp_path, monkeypatch):
+    """A hotfix out during the wait: that one is installed, and the wait is not restarted."""
+    def found(t):
+        return {"result": "available", "version": "9.9.9" if t < 1000 else "9.9.10", "via": "package"}
+    seen = []
+
+    def until(applies):
+        status = auto_update.deferral_status(tmp_path)
+        if status.get("deferred"):
+            seen.append((status["version"], status["since"]))
+        return bool(applies)
+    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_DESKTOP] if t < 2000 else [],
+                                until=until, found=found)
+    assert seen[0] == ("9.9.9", checks[0]) and seen[-1] == ("9.9.10", checks[0])
+    saved = json.loads((tmp_path / auto_update.DEFERRAL_FILE).read_text(encoding="utf-8"))
+    assert saved["version"] == "9.9.10" and saved["since"] == checks[0]
+
+
+def test_an_update_installed_meanwhile_ends_the_wait(tmp_path, monkeypatch):
+    """The record stops showing the update (installed by hand): the wait ends and a new check follows."""
+    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_AGENT],
+                                available=lambda t: not 300 <= t < 330, until=lambda a: a, ticks=6)
+    assert checks[0] == 1000.0 + auto_update.FIRST_CHECK_S
+    # the sample at 300 s saw no update: checked at once, not at the next interval (420 s)
+    assert checks[1] == 1000.0 + 300
+    assert not applies
+
+
+def test_switching_away_from_auto_drops_the_wait(tmp_path, monkeypatch):
+    seen = []
+
+    def until(applies):
+        seen.append(auto_update.deferral_status(tmp_path)["deferred"])
+        return len(seen) > 10
+    _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_AGENT], until=until,
+           mode=lambda t: "auto" if t < 400 else "notify")
+    assert True in seen and seen[-1] is False
+    assert not (tmp_path / auto_update.DEFERRAL_FILE).exists()
+
+
+def test_the_notice_goes_through_the_gateway_links_notify():
+    hub = type("Hub", (), {"local_notify": None})()
+    notice = auto_update.hub_notify(hub)
+    try:
+        asyncio.run(notice({"title": "x"}))
+    except RuntimeError as exc:
+        assert "notify" in str(exc)
+    else:
+        raise AssertionError("no channel, no error")
+    shown = []
+
+    async def local_notify(payload):
+        shown.append(payload)
+        return {"shown": True}
+    hub.local_notify = local_notify  # agent.run_agent while connected
+    assert asyncio.run(notice({"title": "x"})) == {"shown": True} and shown == [{"title": "x"}]
+    assert asyncio.run(auto_update._notify(notice, {"title": "x"})) is True
+
+
+def test_a_notice_that_was_not_shown_is_logged(caplog):
+    async def refused(payload):
+        return {"shown": False, "reason": "no device plugin on this machine"}
+
+    async def shown(payload):
+        return {"shown": True}
+    payload = auto_update.warning_notice("9.9.9", [auto_update.BUSY_AGENT])
+    with caplog.at_level("WARNING", logger="agent_nexus.auto_update"):
+        assert asyncio.run(auto_update._notify(refused, payload)) is False
+        assert asyncio.run(auto_update._notify(None, payload)) is False
+    assert "no device plugin" in caplog.text
+    assert asyncio.run(auto_update._notify(shown, payload)) is True
 
 
 def test_the_manual_apply_route_never_waits(tmp_path, monkeypatch):
@@ -214,7 +336,7 @@ def test_the_manual_apply_route_never_waits(tmp_path, monkeypatch):
     monkeypatch.setattr(desktop, "desktop_app", lambda: tmp_path / "agent-nexus.exe")
     monkeypatch.setattr(desktop, "read_update", lambda root, current=None: {"available": True, "version": "9.9.9"})
     verbs = []
-    monkeypatch.setattr(desktop, "run_verb", lambda *args: verbs.append(args) or True)
+    monkeypatch.setattr(desktop, "run_verb", lambda *args: verbs.append((*args, waiting.manual)) or True)
     waiting = auto_update.Deferral()
     auto_update._deferrals[sup.cfg.root] = waiting
     waiting.sample([auto_update.BUSY_AGENT])
@@ -225,20 +347,27 @@ def test_the_manual_apply_route_never_waits(tmp_path, monkeypatch):
     assert status["deferral"]["deferred"] is True and status["deferral"]["busy"] == ["Agent 对话进行中"]
     assert client.get("/api/services", headers=headers).json()["manager"]["app_update"]["deferral"]["deferred"] is True
     response = client.post("/api/app/update/apply", headers=headers)
-    assert response.status_code == 200 and verbs == [("--apply-update",)]
-    assert auto_update.deferral_status(sup.cfg.root)["deferred"] is False
+    # run at once, with the automatic round standing aside meanwhile (manual == 1)
+    assert response.status_code == 200 and verbs == [("--apply-update", 1)]
+    assert auto_update.deferral_status(sup.cfg.root)["deferred"] is False and waiting.manual == 0
+    waiting.applying = True  # the automatic round is running the installer: no second one
+    response = client.post("/api/app/update/apply", headers=headers)
+    assert response.status_code == 409 and "自动更新正在安装" in response.json()["error"]
+    assert len(verbs) == 1
 
 
 def test_decide():
     d = auto_update.decide
     idle, cap, warn = auto_update.IDLE_S, auto_update.MAX_DEFER_S, auto_update.WARN_S
-    assert d(100.0, busy=True, pending_since=0.0, idle_since=None, warned_at=None) == "wait"
-    assert d(100.0, busy=False, pending_since=0.0, idle_since=100.0 - idle + 1, warned_at=None) == "wait"
-    assert d(100.0, busy=False, pending_since=0.0, idle_since=100.0 - idle, warned_at=None) == "apply"
-    assert d(cap, busy=True, pending_since=0.0, idle_since=None, warned_at=None) == "warn"
-    assert d(cap + 60, busy=True, pending_since=0.0, idle_since=None, warned_at=cap) == "wait"
-    assert d(cap + warn, busy=True, pending_since=0.0, idle_since=None, warned_at=cap) == "apply"
-    assert d(cap + 60, busy=False, pending_since=0.0, idle_since=cap + 60, warned_at=cap) == "apply"
+    assert d(100.0, busy=True, waited=100.0, idle_since=None, warned_at=None) == "wait"
+    assert d(100.0, busy=False, waited=100.0, idle_since=100.0 - idle + 1, warned_at=None) == "wait"
+    assert d(100.0, busy=False, waited=100.0, idle_since=100.0 - idle, warned_at=None) == "apply"
+    assert d(cap, busy=True, waited=cap, idle_since=None, warned_at=None) == "warn"
+    assert d(cap + 60, busy=True, waited=cap + 60, idle_since=None, warned_at=cap) == "wait"
+    assert d(cap + warn, busy=True, waited=cap + warn, idle_since=None, warned_at=cap) == "apply"
+    assert d(cap + 60, busy=False, waited=cap + 60, idle_since=cap + 60, warned_at=cap) == "apply"
+    # the cap counts wall time: a short monotonic span after a restart is still past it
+    assert d(5.0, busy=True, waited=cap + 1, idle_since=None, warned_at=None) == "warn"
 
 
 class _Adapter:
@@ -289,6 +418,14 @@ def test_busy_reasons_reads_every_source():
     assert reasons(terminals=terms, now=now) == ["远程终端已连接"]
     assert reasons(copies=_Copies(True), now=now) == ["文件复制进行中"]
     assert reasons(copies=_Copies(False), now=now) == []
+    share = type("Share", (), {"read_at": now - 10, "uploads": {}})()
+    assert reasons(share=share, now=now) == ["文件传输进行中"]  # a relayed download being served
+    share.read_at = now - auto_update.TRANSFER_RECENT_S - 1
+    assert reasons(share=share, now=now) == []
+    share.uploads = {"u": type("Up", (), {"touched": now - 5})()}
+    assert reasons(share=share, now=now) == ["文件传输进行中"]
+    assert reasons(transfers=lambda: 1, now=now) == ["文件传输进行中"]  # this console downloading
+    assert reasons(transfers=lambda: 0, now=now) == []
 
 
 def test_a_broken_source_counts_as_idle():

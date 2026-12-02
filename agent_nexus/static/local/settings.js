@@ -280,11 +280,18 @@ async function cliPathCard() {
 
 // P2P 防火墙 (agent_nexus/p2p_firewall.py, desktop/src-tauri/src/firewall.rs): Windows only. The tunnel agent runs from a
 // path that survives updates, so Windows' own dialog asks at most once; the rule answers it in advance. Per user that
-// needs an administrator: the button starts the UAC prompt, nothing else ever does.
-async function firewallCard() {
-  let data;
-  try { data = await fetchJSON("/api/p2p/firewall", { quiet: true }); } catch { return null; }
-  if (!data.supported) return null;
+// needs an administrator: the button starts the UAC prompt, nothing else ever does. Reading the rules takes PowerShell
+// seconds: the page does not wait for it -- an empty placeholder is replaced by the card once the answer is in (and
+// stays empty off Windows).
+function firewallCard() {
+  const holder = el("div", { style: { display: "none" } });
+  fetchJSON("/api/p2p/firewall", { quiet: true }).then((data) => {
+    if (data.supported) holder.replaceWith(firewallBody(data));
+  }, () => { /* no card */ });
+  return holder;
+}
+
+function firewallBody(data) {
   const body = el("div", { class: "stack" });
   const act = async (action, button) => {
     button.disabled = true;
@@ -294,6 +301,7 @@ async function firewallCard() {
       toast(action === "allow" ? "已允许 P2P 通过防火墙" : "已删除 P2P 防火墙规则");
     } catch (error) {
       if (error.data?.code === "cancelled") toast("没有获得管理员授权，规则未更改");
+      else if (error.data?.code === "pending") toast(error.message);
       else toast(error.message, { type: "bad" });
       try { data = await fetchJSON("/api/p2p/firewall", { quiet: true }); } catch { /* keep */ }
     }
@@ -305,14 +313,17 @@ async function firewallCard() {
       const b = el("button", { class: `btn btn-sm${variant ? ` ${variant}` : ""}`, type: "button", onclick: () => act(action, b) }, icon("shield-check", { size: 14 }), label);
       return b;
     };
-    const control = !data.can_request ? null : data.allowed ? button("删除规则", "remove", "btn-ghost") : button("允许 P2P 通过防火墙", "allow", "btn-primary");
+    // a block rule left on the program (取消 in Windows' dialog) is deleted by allowing again (firewall.rs allow)
+    const control = !data.can_request ? null : data.allowed && !data.blocked?.length ? button("删除规则", "remove", "btn-ghost") : button("允许 P2P 通过防火墙", "allow", "btn-primary");
     mount(body,
       setting("P2P 直连防火墙规则", el("span", {}, el("span", { class: `pill ${state[0]}` }, state[1]), " ",
         data.system ? "为所有用户安装：安装和每次更新时自动添加（规则缺失时重新运行安装程序）"
           : "远程终端、远程桌面的 P2P 直连需要接收入站连接。添加后 Windows 不再弹出防火墙确认窗口；需要管理员授权一次"), control),
       el("div", { class: "field" }, el("label", {}, "程序"), tokenField(data.program)),
       data.blocked?.length ? el("p", { class: "small" }, icon("triangle-alert", { size: 14 }), " ",
-        `防火墙里有阻止这个程序的规则（${data.blocked.join("、")}），会让直连失败；请在“高级安全 Windows Defender 防火墙”的入站规则里删除或停用它。`) : null,
+        `防火墙里有阻止这个程序的规则（${data.blocked.join("、")}），会让直连失败；`,
+        data.can_request ? "点“允许 P2P 通过防火墙”会一并删除它们（如果仍然存在，请在“高级安全 Windows Defender 防火墙”的入站规则里删除或停用）。"
+          : "重新运行安装程序会删除它们，也可以在“高级安全 Windows Defender 防火墙”的入站规则里删除或停用。") : null,
       el("p", { class: "faint xs" }, "程序固定在数据目录的 tools\\p2p 下，更新时只替换文件、路径不变，所以 Windows 最多询问一次。没有规则时直连仍可尝试，失败会自动改走网关中转。"));
   }
   render();
@@ -407,7 +418,7 @@ export async function settingsPage(ctx) {
   const mcp = await mcpCard();
   const cliConfig = mcp ? await cliConfigCard() : null;
   const cliPath = await cliPathCard();
-  const firewall = await firewallCard();
+  const firewall = firewallCard();
   page.append(el("div", { class: "stack lg", style: { maxWidth: "820px" } },
     card("启动", setting("开机自动启动", system ? "核心是系统服务：开机即运行，不需要任何人登录；界面在登录后自动出现"
       : autostart.enabled === null ? "只有 Windows 桌面应用支持" : "登录 Windows 后在后台启动，托盘里显示状态", el("label", { class: "switch" }, autostartBox, el("span")))),

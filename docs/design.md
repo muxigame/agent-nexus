@@ -1262,14 +1262,18 @@ for job in due(state=queued, next_at<=now):
 | Agent 对话（`agents.hub.AgentHub` 的 runs） | 有 run 正在一轮里（`busy`：CLI 在跑或在等上一轮的进程退出 `settling`）、有待批准的操作，或最后一次对话活动在 5 分钟内（主人在读回答、打下一句） | Agent 对话进行中 |
 | 远程桌面（`RemoteHub.active["desktop"]`） | 有连接着的远程桌面会话（直连或经中继，包括 Windows 服务模式下经会话助手的） | 远程桌面已连接 |
 | 远程终端（`RemoteHub.active["terminal"]`、`Terminals.sessions`） | 有 P2P 终端连接，或 90 秒内有人读过的终端会话（网关中转的终端、本机控制台的终端页，长轮询 20～25 秒一次） | 远程终端已连接 |
-| 文件传输（`RemoteHub.active["files"]`） | 有连接着的文件会话（直连下载、上传） | 文件传输进行中 |
+| 文件传输（`RemoteHub.active["files"]`、`FileShare`、控制台的下载/上传） | 有连接着的 P2P 文件会话；别的设备经网关中转（或直连）读本机文件 60 秒内读过一块（`FileShare.read_at`），或有上传 60 秒内写过（`_Upload.touched`）；本机控制台正在向别的设备下载或上传（`/api/remote/devices/{id}/files/download|upload`，直连和中转都算） | 文件传输进行中 |
 | 复制任务（`CopyJobs.running()`，§18） | 有运行中的 `file_copy` 任务 | 文件复制进行中 |
 
 不算忙：这台设备只是替别人中继的流（`relay` 服务，中继角色常年有流量，会一直推迟；断开的一方会换路由重连）；`anx exec` / `exec_command` 的命令（在设备插件进程里跑，manager 重启不影响它们；由本机 Agent 发起的已经算在 Agent 对话里）。某个来源读取出错时按不忙处理。
 
-节奏：每 60 秒采样一次。没有待装的更新时照常每 5 分钟检查；查到新版本后记为待装（不再重复检查，待装期间状态文件里的更新消失——比如主人手动装过——就清掉重新检查），连续 2 分钟采样都不忙才安装。从没忙过的设备在第一次检查时就满足（启动后已空闲 2 分钟），和以前一样立即安装。最多等 24 小时：到时如果不忙立即安装；还忙就先通过设备插件的 `notify`（与网关 toast 同一通道，`HubLink.local_notify`，没加入网关时只写日志）提醒“Agent Nexus 将在 5 分钟后更新到 vX”，5 分钟后不论忙不忙都安装。以前只有复制任务会推迟，最多 6 小时。
+节奏：每 60 秒采样一次。照常每 5 分钟检查，待装期间也继续检查：等待中发布了更新的版本（热修复）就改装那个版本，等待的起点不变；检查结果是已是最新、或状态文件里的更新消失（比如主人手动装过），就清掉待装并立即重新检查。连续 2 分钟采样都不忙才安装。从没忙过的设备在第一次检查时就满足（启动后已空闲 2 分钟），和以前一样立即安装。最多等 24 小时：到时如果不忙立即安装；还忙就先通过设备插件的 `notify`（与网关 toast 同一通道，`HubLink.local_notify`）提醒“Agent Nexus 将在 5 分钟后更新到 vX”，5 分钟后不论忙不忙都安装。提醒没送达（没加入网关、没有设备插件、服务在 session 0 时 `show` 答 `shown:false`）只写一条 warning 日志，照样 5 分钟后安装。以前只有复制任务会推迟，最多 6 小时。
 
-显示：`GET /api/app/update` 和 `/api/services` 的 `app_update` 多一个 `deferral`：`{deferred, version, busy: [标签], since, deadline, install_at?}`（时间是 epoch 秒）。设置页的版本行和概览“应用”卡的横幅显示“有新版本 vX，等对话/远程会话结束后自动安装（…）”/“设备空闲，约 N 分钟后自动安装”/“已等待 24 小时，将在 N 分钟内自动安装”（`static/ui/update-state.js`），按钮变成“立即更新”。**手动安装从不推迟**：设置页、概览横幅、托盘的“立即更新 / 更新到 vX”直接执行（`POST /api/app/update/apply` 同时清掉待装状态），“检查更新”只检查。
+24 小时按墙上时间算，起点存在 `.anx/update-deferral.json`（`{from: 当前版本, version, since}`）：manager 重启、Windows 每用户版注销再登录、笔记本睡一夜都不会让 24 小时重新计时（Linux 的 `CLOCK_MONOTONIC` 睡眠时不走）。`from` 不是当前版本的记录是安装之前留下的，作废；查到已是最新、或把 `desktop.update.mode` 改成不是 `auto` 时删除这个文件。2 分钟空闲窗口和 5 分钟提醒仍用单调时钟。
+
+手动和自动不会同时装：手动“立即更新”期间（`auto_update.by_hand`）自动轮次不检查也不安装，结束后至少等一个检查间隔；自动轮次正在跑安装程序时手动安装答 409“自动更新正在安装，请稍候”，控制台显示“…，正在自动安装”（`deferral.installing`）。手动安装只清掉内存里的待装，不删等待起点：安装失败或被取消（`--apply-update` 失败、pkexec 被关掉）后自动轮次再查到同一更新，从原来的起点继续算 24 小时。自动安装没成功（没有 root、出错）同理，下一次检查时接着等。
+
+显示：`GET /api/app/update` 和 `/api/services` 的 `app_update` 多一个 `deferral`：`{deferred, version, busy: [标签], since, deadline, install_at?, installing}`（时间是 epoch 秒）。设置页的版本行和概览“应用”卡的横幅显示“有新版本 vX，等对话/远程会话结束后自动安装（…）”/“设备空闲，约 N 分钟后自动安装”/“已等待 24 小时，将在 N 分钟内自动安装”（`static/ui/update-state.js`），按钮变成“立即更新”。**手动安装从不推迟**：设置页、概览横幅、托盘的“立即更新 / 更新到 vX”直接执行（`POST /api/app/update/apply` 同时清掉内存里的待装状态，见上一段），“检查更新”只检查。
 
 ### 9.5 runtime 版本化解压（修复锁文件和旧文件残留）
 
@@ -1364,14 +1368,17 @@ for job in due(state=queued, next_at<=now):
 
 问题：`muxi-p2p-agent.exe`（P2P 隧道代理，`p2p.py` 的 `AgentSidecar` / `Connector` 启动，监听打洞用的 UDP/TCP）第一次监听时 Windows 防火墙会弹出“允许访问”确认窗口，而防火墙规则按**程序路径**记。以前它从版本化运行环境 `runtime\<tag>\tools\` 直接启动，每次更新都是一个新路径，确认窗口每次更新后都会再弹（常被别的窗口挡住，没人点，直连就一直不通，退回网关中转）。
 
-- **固定路径**：核心启动时 `p2p_firewall.launch_path` 把当前运行环境的 `muxi-p2p-agent.exe` 和旁边的 `msquic.dll`（只这两个，`FILES`）复制到 `<数据根>\tools\p2p\`，从那里启动。只在内容变了时复制（大小 + 修改时间相同即视为相同，修改时间不同再比 SHA-256）；先写 `<名>.new` 再改名替换，目标正在运行（运行中的 exe、已加载的 DLL 不能覆盖，但能改名）时先改名为 `<名>.old`，下次再清掉。复制失败就照旧从运行环境启动（只是防火墙会再问）。`ANX_MUXI_P2P` 显式指定的程序、macOS / Linux / Android 都不变。单靠这一点，确认窗口就最多弹一次（之后路径不变，Windows 记得答案）。
+- **固定路径**：核心启动时 `p2p_firewall.launch_path` 把当前运行环境的 `muxi-p2p-agent.exe` 和旁边的 `msquic.dll`（只这两个，`FILES`）复制到 `<数据根>\tools\p2p\`，从那里启动。只在内容变了时复制（大小 + 修改时间相同即视为相同，修改时间不同再比 SHA-256）；先写 `<名>.new` 再改名替换，目标正在运行（运行中的 exe、已加载的 DLL 不能覆盖，但能改名）时先改名为 `<名>.old`（上一次的 `.old` 还被占用、删不掉时改用 `<名>.<pid>.old`，不放弃固定路径），下次再清掉。复制只在内容变化时发生（平时只比较大小和修改时间），所以在核心启动时做（`AgentSidecar` 和 `Connector` 都用这个路径）。复制失败就照旧从运行环境启动（只是防火墙会再问）。`ANX_MUXI_P2P` 显式指定的程序、macOS / Linux / Android 都不变。单靠这一点，确认窗口就最多弹一次（之后路径不变，Windows 记得答案）。
   - 为所有用户安装（核心是服务，以 SYSTEM 运行代理）：这个目录在 `tools` 里，`tools` 已被 `--setup-system` 接管为只有 SYSTEM、Administrators 可写（§9.7），新建的子目录创建时就继承只读授权，普通用户不能往里放 DLL 或替换程序。`--setup-system` 每次（服务已停）先结束从 `tools\p2p\` 运行的代理进程，把整个旧目录挪进新建的 `tools\p2p.untrusted-<pid>` 删掉（挪不动就报占用者、不用这个目录），再新建、从当前运行环境复制，成功后才在 HKLM\Software\AgentNexus 记 `P2PProtected=1`；`tools\p2p` 在 `Untrusted_tools` 列表里、`tools` 是重解析点、接管没完成（没有 `RuntimeProtected`）时都不记。核心（`ANX_SYSTEM_SERVICE=1`）只有看到这个值才用 `tools\p2p`，否则仍从运行环境启动，绝不以 SYSTEM 启动普通用户可能放进去的程序。卸载（`--remove-system`）删掉这个值。
   - 仅为我安装：`%LOCALAPPDATA%\AgentNexus\tools\p2p\`，核心以用户身份复制和启动；卸载、更新时 `shutdown.rs` 按 `tools` 结束残留进程（`PROGRAM_DIRS`）。
-- **防火墙规则**：入站、允许、任何协议（QUIC/UDP 和 TCP）、所有配置文件，名为 `Agent Nexus P2P`，`program=` 固定路径（`netsh advfirewall firewall add rule name=... dir=in action=allow program=... enable=yes profile=any edge=deferuser`）。添加前先按**名字加程序**删除（`delete rule name=... program=...`），重复执行结果相同，也不会删掉同一台电脑上其他用户仅为我安装的同名规则。
+- **防火墙规则**：入站、允许、任何协议（QUIC/UDP 和 TCP）、所有配置文件，名为 `Agent Nexus P2P`，`program=` 固定路径（`netsh advfirewall firewall add rule name=... dir=in action=allow program=... enable=yes profile=any edge=no`；不需要 Teredo 边缘穿越，`edge=deferuser` 反而会再询问用户）。添加前先按**名字加程序**删除（`delete rule name=... program=...`），重复执行结果相同，也不会删掉同一台电脑上其他用户仅为我安装的同名规则。
+  - **阻止规则**：在 Windows 自己的确认窗口里点“取消”会给这个程序留下入站阻止规则，阻止优先于任何允许；路径固定后，一次“取消”就会永久挡住直连。所以添加允许规则（已提权：`--setup-system` 或 `--allow-firewall`）时同时删除**程序正好是这个路径**的入站阻止规则（PowerShell `Get-NetFirewallApplicationFilter` → `Get-NetFirewallRule` → `Remove-NetFirewallRule`，逐条按实例删除，不按名字：Windows 生成的规则以文件名命名，其他路径的同名规则不动）。删除（`--remove-system`、`--remove-firewall`）删掉这个程序的**所有**入站规则（我们的和 Windows 确认窗口生成的）。删除的规则名写进日志 / 输出。netsh 根本无法运行时返回错误，不再记成“已删除”。
+  - PowerShell 字符串里的路径一律用 `ps_literal`（`firewall.rs` / `p2p_firewall.py`）：单引号和 PowerShell 同样当作单引号的 U+2018–U+201B 都加倍。
   - 为所有用户安装：`--setup-system`（已提权）每次都添加，结果写进 `setup-system.log`；`--remove-system` 删除。
-  - 仅为我安装：安装程序不提权，所以由用户在控制台“设置 → P2P 防火墙”点“允许 P2P 通过防火墙”：核心用 `ShellExecuteEx runas` 启动 `agent-nexus.exe --allow-firewall --root "<数据根>"`，Windows 弹出 UAC，等它结束拿退出码；拒绝授权（ERROR_CANCELLED）只提示，不重试。`--root` 明确传入，因为批准 UAC 的管理员可能是另一个账户，他的数据目录不是这个。只有这一次点击会请求授权，启动时不会自动、也不会反复提权。同一页还有“删除规则”（`--remove-firewall`）。卸载程序不提权，不删这条规则（它指向已删除的程序，无害）。
-  - 状态（`GET /api/p2p/firewall`）：PowerShell 读 `HNetCfg.FwPolicy2`（UTF-8 输出，路径里有中文用户名也能比较），看是否有启用的、名为 `Agent Nexus P2P`、程序是这个路径的入站允许规则；同时列出针对这个程序的启用的入站**阻止**规则（在 Windows 自己的确认窗口里点了“取消”会留下，阻止规则优先于任何允许规则），页面提示到“高级安全 Windows Defender 防火墙”里删除。`POST {action: allow|remove}` 需要控制台的 `X-ANX` 头；服务模式下返回 409（服务在 session 0，弹不出 UAC），页面只显示状态和“重新运行安装程序”的说明。
-- 测试：`firewall.rs`（路径、规则参数、按内容复制、来源只取 `runtime\current` 指向的可信运行环境）、`system.rs`（`tools\p2p` 每次新建、旧内容不留，只结束固定目录里的代理）、`tests/test_p2p_firewall.py`（换运行环境路径不变、内容不变不复制、运行中的程序改名替换、复制失败照旧启动、服务模式没有 `P2PProtected` 不用该目录、状态脚本和解析、提权命令行、非 Windows 和服务模式从不请求 UAC）。**还没在真实 Windows 上验证** UAC 流程和 `netsh` 规则的效果。
+  - 仅为我安装：安装程序不提权，所以由用户在控制台“设置 → P2P 防火墙”点“允许 P2P 通过防火墙”：核心用 `ShellExecuteEx runas` 启动 `agent-nexus.exe --allow-firewall --root "<数据根>"`，Windows 弹出 UAC，等它结束拿退出码；拒绝授权（ERROR_CANCELLED）只提示，不重试。`--root` 明确传入，因为批准 UAC 的管理员可能是另一个账户，他的数据目录不是这个。只有这一次点击会请求授权，启动时不会自动、也不会反复提权。同一页还有“删除规则”（`--remove-firewall`）；有阻止规则时按钮仍是“允许…”，点它会一并删除阻止规则。`--root` 的值以反斜杠结尾时把结尾的反斜杠加倍（`CommandLineToArgvW` 规则），盘符根目录 `C:\` 不会变成 `C:`。等待提权进程最多 120 秒，超时（`WAIT_TIMEOUT`）返回 `pending`（“还在等待…稍后刷新”），不把仍在运行的 259 当成失败。
+  - 规则不会留下：数据根在卸载后仍在，`tools\p2p` 是这个用户可写的路径，残留的允许规则会让以后放到那里的任何程序接收入站连接。仅为我安装的卸载程序（非静默、真正卸载）先用 `agent-nexus.exe --has-firewall-rule --root ...`（只读，COM 查有没有入站规则指向这个程序）判断，有才询问“删除 P2P 防火墙规则？”，同意后用 `ExecShellWait runas` 运行 `--remove-firewall`；卸载后删除 `%LOCALAPPDATA%\AgentNexus\tools\p2p`。改为所有用户安装时，`--setup-system`（已提权）对本机每个 `C:\Users\*\AppData\Local\AgentNexus` 删除这个程序的入站规则（不以 SYSTEM 删用户目录里的文件：可能被联接点重定向）。静默卸载仅为我安装（不是 `--setup-system` 触发的）时规则会留下，可手动运行 `--remove-firewall`。
+  - 状态（`GET /api/p2p/firewall`）：PowerShell 读 `HNetCfg.FwPolicy2`（UTF-8 输出，路径里有中文用户名也能比较），看是否有启用的、名为 `Agent Nexus P2P`、程序是这个路径的入站允许规则；同时列出针对这个程序的启用的入站**阻止**规则（在 Windows 自己的确认窗口里点了“取消”会留下，阻止规则优先于任何允许规则），页面提示（仅为我安装：再点一次“允许”即删除；所有用户：重新运行安装程序）。读取规则要启动 PowerShell（几秒），设置页不等它：先放一个隐藏的占位，结果回来再换成卡片（非 Windows 不显示）。`POST {action: allow|remove}` 需要控制台的 `X-ANX` 头；服务模式下返回 409（服务在 session 0，弹不出 UAC），页面只显示状态和“重新运行安装程序”的说明。
+- 测试：`firewall.rs`（路径、规则参数含 `edge=no`、`ps_literal` 和删除阻止 / 全部规则的脚本、`.old` 被占用时改名、按内容复制、来源只取 `runtime\current` 指向的可信运行环境）、`system.rs`（`tools\p2p` 每次新建、旧内容不留，只结束固定目录里的代理）、`tests/test_p2p_firewall.py`（换运行环境路径不变、内容不变不复制、运行中的程序改名替换、复制失败照旧启动、服务模式没有 `P2PProtected` 不用该目录、状态脚本和解析、Unicode 单引号、提权命令行（含盘符根目录）、提权超时为 pending、`.old` 被占用时改名、非 Windows 和服务模式从不请求 UAC）。**还没在真实 Windows 上验证** UAC 流程和 `netsh` 规则的效果。
 
 ## 10. 版本管理
 

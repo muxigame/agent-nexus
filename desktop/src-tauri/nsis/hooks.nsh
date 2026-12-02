@@ -132,6 +132,20 @@ FunctionEnd
     ${EndIf}
     !insertmacro ANX_STOP_SYSTEM
   ${Else}
+    ; The inbound rule 设置 › 允许 P2P 通过防火墙 added (or Windows' own dialog) names
+    ; %LOCALAPPDATA%\AgentNexus\tools\p2p\muxi-p2p-agent.exe, a path this user can write, and the data root
+    ; outlives the uninstall: offered for deletion (UAC) only when such a rule exists, and never in a
+    ; silent run (--setup-system deletes them when it retires a per-user install; firewall.rs).
+    ${If} $UpdateMode <> 1
+    ${AndIfNot} ${Silent}
+    ${AndIf} ${FileExists} "$INSTDIR\agent-nexus.exe"
+      nsExec::Exec '"$INSTDIR\agent-nexus.exe" --has-firewall-rule --root "$LOCALAPPDATA\AgentNexus"'
+      Pop $0
+      ${If} $0 == 0
+      ${AndIf} ${Cmd} `MessageBox MB_YESNO|MB_ICONQUESTION "删除 Agent Nexus 的 P2P 防火墙规则？$\r$\n需要管理员授权；保留的话，以后放在原路径的程序仍能接收入站连接。" IDYES`
+        ExecShellWait "runas" "$INSTDIR\agent-nexus.exe" '--remove-firewall --root "$LOCALAPPDATA\AgentNexus"' SW_HIDE
+      ${EndIf}
+    ${EndIf}
     !insertmacro ANX_SHUTDOWN_MANAGER
   ${EndIf}
 !macroend
@@ -147,6 +161,10 @@ FunctionEnd
     Delete "$INSTDIR\bin\anx"
     Delete "$INSTDIR\bin\anx.cmd"
     RMDir "$INSTDIR\bin"
+    ; the per-user copy of the P2P agent (the stable path its firewall rule names; firewall.rs)
+    ${If} $MultiUser.InstallMode != "AllUsers"
+      RMDir /r "$LOCALAPPDATA\AgentNexus\tools\p2p"
+    ${EndIf}
   ${EndIf}
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
