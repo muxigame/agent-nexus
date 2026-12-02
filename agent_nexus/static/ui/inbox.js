@@ -7,6 +7,7 @@
 // cleared (清空已归档, top right of the 已归档 view); shown only when the gateway's /threads reports `archive`.
 
 import { el, mount, icon, iconHTML, fetchJSON, toast, relTime, emptyState, skeletonRows, pill, drawer, confirmDialog } from "./ui.js";
+import { fileMessageNode } from "./file-message.js";
 
 /** Question-card order: the recommended option first, the others in order, then the free answer. */
 export function orderOptions(ask) {
@@ -15,7 +16,7 @@ export function orderOptions(ask) {
   return options;
 }
 
-const KIND_TEXT = { question: "提问", answer: "回答", system: "系统", notice: "提醒", reply: "回复" };
+const KIND_TEXT = { question: "提问", answer: "回答", system: "系统", notice: "提醒", reply: "回复", file: "文件" };
 
 function answerText(answer) {
   if (!answer) return "";
@@ -278,13 +279,15 @@ export function mountInbox(target, { base = "/api/inbox", threadId = null, onUnr
   }
 
   function messageNode(message, ask) {
+    // a file an Agent sent (send_file, kind "file"): an image preview or a card with 下载, read from its device on demand
+    const file = message.kind === "file" && !ask ? fileMessageNode(message) : null;
     return el("div", { class: "message", dataset: { message: message.id } },
       el("div", { class: "message-head" }, el("span", { class: `avatar sm ${message.mine ? "accent" : ""}` }, initial(message.from)),
         el("span", { class: "strong truncate" }, message.from_display || message.from),
         el("span", { class: "faint xs" }, `${message.to ? `→ ${[].concat(message.to).join("、")} · ` : ""}${relTime(message.created_at)}`),
         message.kind && message.kind !== "message" ? el("span", { class: "tag" }, KIND_TEXT[message.kind] || message.kind) : null,
         message.priority === "urgent" ? el("span", { class: "pill bad plain" }, "紧急") : null),
-      message.body && !ask ? el("div", { class: "message-body" }, message.body) : null,
+      file || (message.body && !ask ? el("div", { class: "message-body" }, message.body) : null),
       message.mine && Array.isArray(message.recipients) && message.recipients.length
         ? el("div", { class: "row wrap" }, message.recipients.map((r) => el("span", { class: "tag" }, `${r.to_display || r.to}：${r.status}`))) : null,
       ask ? questionCard(ask) : null);

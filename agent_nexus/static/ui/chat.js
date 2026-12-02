@@ -34,7 +34,8 @@ import { isNetworkPath, parseBlocks, stableCut } from "./markdown.js";
 import { mergeCatalog, mountSlashMenu, previewCommand, routeCommand } from "./slash-menu.js";
 import { sessionSections, sessionKey, forkMenuItems } from "./session-tree.js";
 import { mountSideResize } from "./side-resize.js";
-import { toolDisplay, formatToolInput, formatToolOutput, baseName } from "./tool-format.js";
+import { toolDisplay, formatToolInput, formatToolOutput, baseName, toolImages, viewPrefs } from "./tool-format.js";
+import { fileMessageNode, imagePlaceholder, showImageModal } from "./file-message.js";
 
 const PERMISSIONS = [
   ["ask", "需要审批", "改文件、运行命令前先问你"],
@@ -368,7 +369,7 @@ function popover(anchor, content, { align = "start", role = "dialog", label = ""
   return openPop;
 }
 
-/** items: [{label, desc, icon, checked, disabled, danger, hint, onClick} | "sep" | {heading}] */
+/** items: [{label, desc, icon, checked, toggle, disabled, danger, hint, onClick} | "sep" | {heading}] (toggle: a checkbox item) */
 function menu(anchor, items, opts = {}) {
   let pop;
   const nodes = items.map((item) => {
@@ -377,7 +378,7 @@ function menu(anchor, items, opts = {}) {
     const radio = item.checked !== undefined;
     return el("button", {
       class: `menu-item chat-menu-item ${item.danger ? "danger" : ""} ${item.desc ? "two-line" : ""}`, type: "button",
-      role: radio ? "menuitemradio" : "menuitem", "aria-checked": radio ? String(!!item.checked) : null, disabled: !!item.disabled, title: item.title || null,
+      role: radio ? (item.toggle ? "menuitemcheckbox" : "menuitemradio") : "menuitem", "aria-checked": radio ? String(!!item.checked) : null, disabled: !!item.disabled, title: item.title || null,
       onclick: () => { pop.close(); item.onClick?.(); },
     },
     item.icon ? xicon(item.icon, { size: 15 }) : radio ? el("span", { class: "chat-menu-tick" }, item.checked ? xicon("check", { size: 14 }) : null) : null,
@@ -441,6 +442,8 @@ function mdNode(n, ctx) {
     case "link": return SAFE_HREF.test(n.href) ? el("a", { href: n.href, target: "_blank", rel: "noopener noreferrer" }, kids()) : el("span", {}, kids());
     case "file": return ctx.file ? ctx.file(n, n.children ? kids() : null) : el("span", { class: `chat-path${n.code ? " mono" : ""}` }, n.children ? kids() : n.text);
     case "img": {
+      // 显示图片 off (§11): one line per image; a click shows that one (external images already wait for a click)
+      if (ctx.hideImages && !n.external) return imagePlaceholder(() => mdNode(n, { ...ctx, hideImages: false }), n.alt || n.path || "");
       if (n.data) return typeof n.src === "string" && n.src.length <= DATA_IMAGE_MAX && DATA_IMAGE.test(n.src) ? el("img", { class: "chat-img", alt: n.alt || "", src: n.src }) : document.createTextNode(n.alt || "[图片]");
       if (n.external) return externalImage(n, ctx);
       return ctx.image ? ctx.image(n) : el("span", { class: "chat-path mono" }, n.alt ? `[图片：${n.alt}] ` : "[图片] ", n.path);
@@ -467,7 +470,7 @@ function mdNode(n, ctx) {
   }
 }
 
-/** DOM nodes for a parsed tree (block or inline nodes). `ctx`: {file(n, kids), image(n), externalImages}. */
+/** DOM nodes for a parsed tree (block or inline nodes). `ctx`: {file(n, kids), image(n), externalImages, hideImages}. */
 export function renderTree(nodes, ctx = {}) {
   const out = [];
   for (const n of nodes || []) { const node = mdNode(n, ctx); if (node) out.push(node); }
@@ -476,6 +479,11 @@ export function renderTree(nodes, ctx = {}) {
 
 export function renderMarkdown(text, ctx = {}) {
   return el("div", { class: "chat-md" }, renderTree(parseBlocks(text), ctx));
+}
+
+/** 富文本显示 off (§11): a message's text exactly as written, preformatted (no markdown at all). */
+export function plainText(text) {
+  return el("div", { class: "chat-plain" }, String(text || ""));
 }
 
 function diffView(diff) {
@@ -558,6 +566,8 @@ export function mountChat(container, api, opts = {}) {
   };
   { const stored = store.read().modelByKind; if (stored && typeof stored === "object") S.modelByKind = { ...stored }; }
   { const stored = store.read().effortBy; if (stored && typeof stored === "object") S.effortBy = { ...stored }; }
+  // 显示图片 / 富文本显示 (⋯ menu, §11): this viewer's own, both on by default
+  let view = viewPrefs(store.read());
   const installs = new Map();   // kind -> {watch, job}
   let convTimer = null;
   let fellBack = false;         // the "device offline, using another" toast is said once
@@ -2078,7 +2088,17 @@ export function mountChat(container, api, opts = {}) {
       { label: "临时目录…", icon: "folder-open", onClick: () => tmpDrawer() },
       "sep",
       { label: "新对话", icon: "square-pen", onClick: () => newChat() },
+      "sep",
+      { heading: "显示" },
+      { label: "显示图片", toggle: true, checked: view.showImages, desc: "工具结果、文件和消息里的图片", onClick: () => setView({ showImages: !view.showImages }) },
+      { label: "富文本显示", toggle: true, checked: view.richText, desc: "关闭后消息按原文显示", onClick: () => setView({ richText: !view.richText }) },
     ], { align: "end", label: "更多设置" });
+  }
+  /** Changes a view setting and re-renders the blocks on screen (others are built with it when they come back). */
+  function setView(patch) {
+    view = { ...view, ...patch };
+    store.write(patch);
+    rerenderStream();
   }
 
   function editPrompts() {
@@ -2276,7 +2296,7 @@ export function mountChat(container, api, opts = {}) {
   }
   function mdCtx() {
     const target = fileTarget();
-    return { externalImages: !!api.externalImages, file: (n, kids) => fileSpan(n, kids, target), image: (n) => imageSpan(n, target) };
+    return { externalImages: !!api.externalImages, hideImages: !view.showImages, file: (n, kids) => fileSpan(n, kids, target), image: (n) => imageSpan(n, target) };
   }
   function cacheStat(key, res) {
     statCache.delete(key);
@@ -2726,6 +2746,7 @@ export function mountChat(container, api, opts = {}) {
       case "thinking": return () => thinkingNode(ev.text, false);
       case "tool": return () => toolNode(ev);
       case "file_change": return () => fileNode(ev);
+      case "mail": return () => mailNode(ev);
       default: return null;
     }
   }
@@ -2778,6 +2799,35 @@ export function mountChat(container, api, opts = {}) {
       renderNewer();
     }
     renderEarlier();
+  }
+
+  /** 显示图片 / 富文本显示 changed: rebuilds the blocks on screen from their events, the one read stays in place. */
+  function rerenderStream() {
+    const kids = Array.from(stream.children);
+    let anchor = null, anchorTop = 0;
+    if (!stick) {
+      const top = scroller.getBoundingClientRect().top;
+      anchor = kids.find((k) => k.getBoundingClientRect().bottom > top) || null;
+      anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
+    }
+    for (const node of kids) {
+      const entry = entryOf.get(node);
+      const make = entry?.ev && remake(entry);
+      if (!make) continue;
+      const fresh = make();
+      keepOpen(node, fresh);
+      if (node.dataset.t) fresh.dataset.t = node.dataset.t;
+      node.replaceWith(fresh);
+      entryOf.delete(node);
+      entryOf.set(fresh, entry);
+      entry.node = fresh;
+      entry.md = null;
+      streaming.delete(entry);
+      if (anchor === node) anchor = fresh;
+    }
+    if (stick) scrollToEnd();
+    else if (anchor?.isConnected) { scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop; autoTop = scroller.scrollTop; }
+    wantScan();
   }
 
   function keepOpen(oldNode, newNode) {
@@ -3102,6 +3152,16 @@ export function mountChat(container, api, opts = {}) {
   function streamText(item) {
     if (!item.node) { item.build = () => assistantNode(item.ev.text); item.md = null; return; }   // not built yet
     const text = String(item.ev.text || "");
+    if (!view.richText) {   // 富文本显示 off: the text as it is, no stable-cut bookkeeping
+      const plain = item.node.querySelector?.(":scope > .chat-plain");
+      if (plain && !item.md) { plain.textContent = text; return; }
+      const fresh = assistantNode(text);
+      if (item.node.isConnected) item.node.replaceWith(fresh);
+      entryOf.set(fresh, item);
+      item.node = fresh;
+      item.md = null;
+      return;
+    }
     let md = item.md;
     if (!md || !text.startsWith(md.prefix)) {
       md = item.md = { prefix: "", root: el("div", { class: "chat-md" }), tail: [], ctx: mdCtx() };
@@ -3134,7 +3194,7 @@ export function mountChat(container, api, opts = {}) {
     // an expanded command (§20): what was typed, and the template text that was sent
     const more = expanded ? lazyDetails(el("details", { class: "chat-cmd-expanded" }, el("summary", {}, xicon("file-text", { size: 13 }), "已展开")),
       () => el("pre", { class: "chat-cmd-expanded-body" }, String(expanded))) : null;
-    return el("div", { class: "chat-user" }, el("div", { class: "chat-bubble" }, String(text || "").trim() ? renderMarkdown(text, mdCtx()) : null, list, more));
+    return el("div", { class: "chat-user" }, el("div", { class: "chat-bubble" }, String(text || "").trim() ? messageBody(text) : null, list, more));
   }
   /** Output of a command that did not come from the model (§20): a block of its own, no model badge, no usage. */
   function commandOutputNode(text) {
@@ -3185,7 +3245,11 @@ export function mountChat(container, api, opts = {}) {
       el("button", { class: "chat-msg-att-dl", type: "button", "aria-label": `下载 ${name}`, title: "下载", onclick: () => download(res) }, icon("download", { size: 13 })));
   }
   function assistantNode(text) {
-    return el("div", { class: "chat-assistant" }, renderMarkdown(text, mdCtx()));
+    return el("div", { class: "chat-assistant" }, messageBody(text));
+  }
+  /** A message's text: markdown, or (富文本显示 off) the text as written. Tool rows, diffs and command output stay. */
+  function messageBody(text, ctx = null) {
+    return view.richText ? renderMarkdown(text, ctx || mdCtx()) : plainText(text);
   }
   /** A <details> whose body is built the first time it opens (most never are; tool output dominates memory). */
   function lazyDetails(details, makeBody) {
@@ -3216,7 +3280,8 @@ export function mountChat(container, api, opts = {}) {
     const shown = toolDisplay(ev);
     const output = ev.output === undefined || ev.output === null ? "" : String(ev.output);
     const input = formatToolInput(ev.input, { name: shown.tool });
-    const hasBody = !!(input.text || output);
+    const images = toolImages(ev.images);   // §4: images in the result (validated raster data:, or "too large" stubs)
+    const hasBody = !!(input.text || output || images.length);
     const title = shown.title;
     // the file a tool read or wrote (Read/Edit/Write: input.file_path; others: input.path) can be opened
     const file = shown.file && shown.file.length <= 1024 ? shown.file.trim() : "";
@@ -3228,11 +3293,27 @@ export function mountChat(container, api, opts = {}) {
       el("span", { class: "chat-tool-name", title: nameTip, "aria-label": `${shown.label}（${nameTip}）` }, shown.label),
       titleNode,
       ev.status === "error" ? el("span", { class: "chat-tool-flag" }, "失败") : null,
-      hasBody ? icon("chevron-right", { size: 14, cls: "chat-caret" }) : null);
-    return lazyDetails(el("details", { class: `chat-tool ${hasBody ? "" : "no-body"}`, dataset: { status: ev.status || "ok" } }, summary),
-      hasBody ? () => toolBody(ev, shown, input, output) : null);
+      hasBody ? icon("chevron-right", { size: 14, cls: "chat-caret" }) : null,
+      // the images stay visible under the one-line row while it is collapsed (a second line of the summary)
+      images.length ? el("span", { class: "chat-tool-thumbs" }, images.map((image, i) => toolImage(image, shown, i, "thumb"))) : null);
+    return lazyDetails(el("details", { class: `chat-tool ${hasBody ? "" : "no-body"} ${images.length ? "has-images" : ""}`, dataset: { status: ev.status || "ok" } }, summary),
+      hasBody ? () => toolBody(ev, shown, input, output, images) : null);
   }
-  function toolBody(ev, shown, input, output) {
+  /** One image of a tool result: a thumbnail (in the row) or a larger view (in the body); a click opens it full size.
+   *  A stub says it was too large; with 显示图片 off a one-line placeholder shows it on click. */
+  function toolImage(image, shown, i, size) {
+    if (image.omitted) return el("span", { class: "chat-tool-omitted" }, icon("image", { size: 13 }), image.text);
+    const title = `${shown.label}${shown.title ? ` · ${shown.title}` : ""} · 图片 ${i + 1}`;
+    const make = () => {
+      const img = el("img", { class: `chat-tool-img ${size}`, src: image.src, alt: title, title: `${title}（点击查看大图）`, tabindex: "0", draggable: "false" });
+      const open = (event) => { event.preventDefault(); event.stopPropagation(); showImageModal(image.src, title); };
+      img.addEventListener("click", open);
+      img.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") open(event); });
+      return img;
+    };
+    return view.showImages ? make() : imagePlaceholder(make, title);
+  }
+  function toolBody(ev, shown, input, output, images = []) {
     const out = output ? formatToolOutput(output, { name: shown.tool, exitCode: ev.exit_code }) : null;
     const inputNode = input.blocks.length || input.fields.length
       ? el("div", { class: "chat-tool-args" },
@@ -3246,21 +3327,37 @@ export function mountChat(container, api, opts = {}) {
         // red: only the chip that says it failed (a non-zero 退出码, 出错), never the shell name or the time
         out.meta.length ? el("div", { class: "chat-tool-meta" }, out.meta.map((m, i) => el("span", { class: `chat-tool-chip ${i === out.badChip ? "bad" : ""}` }, m))) : null,
         out.text ? el("pre", { class: `chat-tool-output ${out.json ? "json" : ""}` }, out.text) : el("div", { class: "faint xs" }, "没有输出"))
-        : el("div", { class: "faint xs" }, ev.status === "running" ? "等待输出…" : "没有输出"),
+        : images.length ? null : el("div", { class: "faint xs" }, ev.status === "running" ? "等待输出…" : "没有输出"),
+      images.length ? el("div", { class: "chat-tool-images" }, images.map((image, i) => toolImage(image, shown, i, "full"))) : null,
       // nothing is lost: the full tool name and the arguments exactly as the Agent sent them
       el("details", { class: "chat-tool-raw" }, el("summary", {}, "原始调用"),
         el("div", { class: "chat-tool-raw-name mono" }, shown.raw, shown.server ? el("span", { class: "faint" }, `（${shown.server}）`) : null),
         input.text ? el("pre", {}, input.text) : null));
   }
+  /** The device of a remote file_change (§4: `device` is a workspace id or a device hint): {name, id} -- id only
+   *  when it is a device this console knows, so its file can be opened through that device. */
+  function remoteDevice(hint) {
+    const id = typeof hint === "string" ? hint.trim() : "";
+    if (!id) return { name: "远程设备", id: null };
+    const known = targetOf(id) || S.devices.find((d) => d.id === id || (d.gid && d.gid === id));
+    if (known) return { name: known.name || id, id: known.gid && known.gid === id ? known.gid : known.id };
+    const name = knownName(id);
+    return { name: name || (id.length > 24 ? `${id.slice(0, 12)}…` : id), id: name ? id : null };
+  }
   function fileNode(ev) {
     const { add, del } = diffStats(ev.diff);
     const kind = { add: ["新增", "ok"], delete: ["删除", "bad"], edit: ["修改", "info"] }[ev.kind] || ["修改", "info"];
     const path = typeof ev.path === "string" ? ev.path : "";
-    return lazyDetails(el("details", { class: "chat-tool chat-file" },
+    // an edit an Agent Nexus device tool made (edit_file / file_write / patch_file through the gateway): the device
+    // first; its path is that device's, so it opens through that device (never as a file of the run device), if known
+    const remote = ev.remote === true ? remoteDevice(ev.device) : null;
+    const target = remote ? (remote.id ? { device: remote.id, base: null } : null) : fileTarget();
+    return lazyDetails(el("details", { class: `chat-tool chat-file ${remote ? "remote" : ""}` },
       el("summary", {}, xicon("file-diff", { size: 15, cls: "faint" }),
         el("span", { class: `chat-file-kind tone-${kind[1]}` }, kind[0]),
-        path && ev.kind !== "delete" && path.length <= 1024
-          ? fileSpan({ path: path.trim(), text: path, code: true, line: null }, null, fileTarget(), "chat-tool-title truncate")
+        remote ? el("span", { class: "chat-file-device truncate", title: ev.device ? `经网关修改 · ${ev.device}` : "经网关修改" }, icon("monitor", { size: 12 }), remote.name) : null,
+        path && ev.kind !== "delete" && path.length <= 1024 && target
+          ? fileSpan({ path: path.trim(), text: path, code: true, line: null }, null, target, "chat-tool-title truncate")
           : el("span", { class: "chat-tool-title mono truncate", title: path }, path),
         ev.diff ? el("span", { class: "chat-file-stat" }, el("span", { class: "add" }, `+${add}`), el("span", { class: "del" }, `−${del}`)) : null,
         ev.diff ? el("span", { class: "chat-file-toggle" }, "查看改动", icon("chevron-right", { size: 14, cls: "chat-caret" })) : null)),
@@ -3370,14 +3467,18 @@ export function mountChat(container, api, opts = {}) {
       ask.waiting ? "Agent 正在等你回答" : "回答后会以邮件发给 Agent");
   }
   function mailNode(ev) {
-    const body = String(ev.body || "");
+    // a file the Agent sent (send_file, kind "file"): the preview / card instead of a mail body; the caption is its body
+    const file = ev.kind === "file" ? fileMessageNode(ev, { showImages: view.showImages, deviceName: targetName }) : null;
+    const body = file ? "" : String(ev.body || "");
     const long = body.length > 600;
-    const bodyNode = el("div", { class: `chat-mail-body ${long ? "clamped" : ""}` }, renderMarkdown(body, { externalImages: !!api.externalImages }));
-    return el("div", { class: "chat-mail" },
-      el("div", { class: "chat-mail-head" }, icon("mail", { size: 15 }),
+    const bodyNode = el("div", { class: `chat-mail-body ${long ? "clamped" : ""}` },
+      messageBody(body, { externalImages: !!api.externalImages, hideImages: !view.showImages }));
+    return el("div", { class: `chat-mail ${file ? "chat-mail-file" : ""}` },
+      el("div", { class: "chat-mail-head" }, file ? xicon("paperclip", { size: 15 }) : icon("mail", { size: 15 }),
         el("span", { class: "mono small" }, ev.from || ""), el("span", { class: "faint xs" }, "→ 你"),
         el("span", { class: "spacer" }), el("span", { class: "faint xs" }, ev.t ? relTime(ev.t) : "")),
       ev.subject ? el("div", { class: "chat-mail-subject" }, ev.subject) : null,
+      file,
       body ? bodyNode : null,
       long ? el("button", { class: "btn btn-ghost btn-sm chat-mail-more", type: "button", onclick: (e) => { bodyNode.classList.remove("clamped"); e.currentTarget.remove(); } }, "展开全文") : null);
   }
@@ -3707,7 +3808,8 @@ export function mountChat(container, api, opts = {}) {
         for (const m of result.messages || []) {
           if (m.to && m.to !== "me" && !String(m.to).startsWith("me")) continue;
           if (m.ask_id) continue;
-          ingest({ type: "mail", message_id: m.id || m.message_id, from: m.from_display || m.from, subject: m.subject, body: m.body, t: m.t || m.created_at });
+          ingest({ type: "mail", message_id: m.id || m.message_id, from: m.from_display || m.from, subject: m.subject, body: m.body, t: m.t || m.created_at,
+            kind: m.kind || "", attachments: Array.isArray(m.attachments) ? m.attachments : undefined });
         }
         for (const a of result.asks || []) ingest({ ...a, type: "ask", t: a.t || a.created_at });
       } catch { /* the gateway may be unreachable (本机 + 云端断开): the chat still works */ }

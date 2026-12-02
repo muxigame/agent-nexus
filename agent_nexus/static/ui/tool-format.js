@@ -332,3 +332,82 @@ export function formatToolInput(input, { name = "" } = {}) {
   }
   return { blocks, fields, text };
 }
+
+// ---------------------------------------------------------------- images, files and view settings (§4, §11)
+// Pure helpers for what tool results and file messages show: chat.js and inbox.js build the DOM from them.
+
+/** Raster images only (never svg: a data: svg may carry script-like content and is never rendered). */
+export const SAFE_IMAGE_MIME = /^image\/(?:png|jpeg|gif|webp|bmp|avif)$/;
+/** At most this many images per tool call, each base64 string at most this long (the events contract). */
+export const TOOL_IMAGES_MAX = 4;
+export const TOOL_IMAGE_B64_MAX = 1_500_000;
+/** A file message's image is previewed inline up to this size; larger (or not an image): a file card. */
+export const FILE_PREVIEW_MAX = 20 * 1024 * 1024;
+const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export function safeImageMime(mime) {
+  return typeof mime === "string" && SAFE_IMAGE_MIME.test(mime.trim().toLowerCase());
+}
+
+/** Bytes for people: "512 B", "3.4 KB", "12 MB" (one decimal under 10). */
+export function fileSize(n) {
+  const value0 = Number(n);
+  if (!Number.isFinite(value0) || value0 < 0) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = value0, index = 0;
+  while (value >= 1024 && index < units.length - 1) { value /= 1024; index += 1; }
+  return `${index === 0 || value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[index]}`;
+}
+
+/** The line shown instead of an image that was too large to carry: "图片过大，未显示（3.2 MB）". */
+export function omittedImageText(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "图片过大，未显示";
+  const mb = n / (1024 * 1024);
+  return `图片过大，未显示（${mb >= 10 ? Math.round(mb) : Math.max(0.1, Math.round(mb * 10) / 10).toFixed(1)} MB）`;
+}
+
+/**
+ * A tool event's `images` as what can be shown: [{src, mime}] for a valid raster image (a data: URL built here),
+ * [{omitted: true, text, bytes}] for a stub; anything else (svg, a bad mime, data that is not base64, over the
+ * cap) is dropped. At most TOOL_IMAGES_MAX.
+ */
+export function toolImages(images) {
+  const out = [];
+  for (const image of Array.isArray(images) ? images : []) {
+    if (out.length >= TOOL_IMAGES_MAX) break;
+    if (!isObj(image)) continue;
+    const mime = str(image.mime).trim().toLowerCase();
+    if (image.omitted) { out.push({ omitted: true, mime, bytes: Number(image.bytes) || 0, text: omittedImageText(image.bytes) }); continue; }
+    const data = str(image.data).replace(/\s+/g, "");
+    if (!safeImageMime(mime) || !data || data.length > TOOL_IMAGE_B64_MAX || !B64.test(data)) continue;
+    out.push({ mime, src: `data:${mime};base64,${data}` });
+  }
+  return out;
+}
+
+/** The file a mailbox message of kind "file" refers to (the first usable attachment), or null. */
+export function fileAttachment(message) {
+  const list = Array.isArray(message?.attachments) ? message.attachments : [];
+  for (const a of list) {
+    if (!isObj(a) || (a.type && a.type !== "file")) continue;
+    const path = str(a.path), device = str(a.device_id);
+    if (!path || !device) continue;
+    const size = Number(a.size);
+    return { device, path, name: str(a.name) || baseName(path), size: Number.isFinite(size) && size >= 0 ? size : null, mime: str(a.mime).toLowerCase() };
+  }
+  return null;
+}
+
+/** "image" when a file message's file is previewed inline (a raster image up to FILE_PREVIEW_MAX), else "card". */
+export function filePreviewKind(att) {
+  if (!att || !safeImageMime(att.mime)) return "card";
+  return att.size !== null && att.size !== undefined && att.size > FILE_PREVIEW_MAX ? "card" : "image";
+}
+
+/** The chat window's view settings (⋯ menu, stored per viewer): both on unless turned off. */
+export const VIEW_DEFAULTS = Object.freeze({ showImages: true, richText: true });
+export function viewPrefs(stored) {
+  const st = isObj(stored) ? stored : {};
+  return { showImages: st.showImages !== false, richText: st.richText !== false };
+}

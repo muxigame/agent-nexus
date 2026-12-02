@@ -1206,6 +1206,39 @@ details[open] > summary .chat-caret { transform: rotate(90deg); }
 .chat-mail-body { font-size: var(--fs-sm); color: var(--text-2); line-height: 1.65; }
 .chat-mail-body.clamped { max-height: 150px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 60%, transparent); mask-image: linear-gradient(#000 60%, transparent); }
 .chat-mail-more { align-self: flex-start; margin-left: -10px; }
+/* images in tool results (§4): a strip under the one-line row (visible while collapsed), larger in the body */
+.chat-tool.has-images > summary { flex-wrap: wrap; row-gap: 4px; }
+.chat-tool-thumbs { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; padding: 0 0 3px 23px; min-width: 0; }
+.chat-tool-img { display: block; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-2); cursor: zoom-in; object-fit: contain; }
+.chat-tool-img.thumb { max-height: 120px; max-width: min(240px, 100%); }
+.chat-tool-img.full { max-width: 100%; max-height: 420px; }
+.chat-tool-img:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.chat-tool-images { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.chat-tool-omitted { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border: 1px dashed var(--border-strong); border-radius: var(--radius-md); color: var(--text-3); font-size: 12px; }
+/* 显示图片 off: one line per image, a click shows it */
+.img-hidden { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 2px 8px; border: 1px dashed var(--border-strong); border-radius: var(--radius-md);
+  background: none; color: var(--text-3); font: inherit; font-size: 12px; cursor: pointer; vertical-align: middle; }
+.img-hidden:hover { color: var(--text-2); background: var(--surface-2); }
+/* 富文本显示 off: a message's text as written */
+.chat-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-bubble .chat-plain { font-size: inherit; }
+/* a file edited through the gateway (file_change remote): the device before the path */
+.chat-file-device { flex: none; display: inline-flex; align-items: center; gap: 4px; max-width: 32%; height: 18px; padding: 0 6px; border-radius: var(--radius-xs);
+  background: var(--surface-2); color: var(--text-2); font-size: 11px; line-height: 18px; }
+/* a file an Agent sent (mailbox kind "file"): chat stream and inbox */
+.file-msg { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.file-msg-caption { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); font-size: var(--fs-sm); }
+.file-msg-preview { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.file-msg-img { display: flex; align-items: center; gap: 8px; min-height: 60px; max-width: 100%; }
+.file-msg-img.loading { padding: 10px 12px; border: 1px dashed var(--border); border-radius: var(--radius-md); }
+.file-msg-img img { display: block; max-width: 100%; max-height: 360px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-2); cursor: zoom-in; }
+.file-msg-card { display: flex; align-items: center; gap: 10px; max-width: 460px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-2); }
+.file-msg-icon { flex: none; display: inline-flex; color: var(--text-3); }
+.file-msg-meta { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.file-msg-name { font-weight: var(--fw-medium); color: var(--text); }
+.file-msg-sub { font-size: 12px; color: var(--text-3); }
+.file-msg-note { font-size: 12px; color: var(--bad); }
+.file-msg-note:empty { display: none; }
 .chat-turn-end, .chat-history-mark { display: flex; align-items: center; gap: var(--sp-3); font-size: 11.5px; color: var(--text-3); margin: 2px 0; }
 .chat-turn-end::before, .chat-turn-end::after, .chat-history-mark::before, .chat-history-mark::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 .chat-turn-end.failed { color: var(--bad); }

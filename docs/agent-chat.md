@@ -114,7 +114,9 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 {"seq": 12, "t": 1764150000.1, "type": "message", "role": "assistant", "text": "…"}
 {"type": "thinking", "text": "…"}
 {"type": "tool", "id": "call_1", "name": "Bash", "title": "npm test", "input": {…}, "status": "running|ok|error", "output": "…(截断)"}
+{"type": "tool", "id": "call_2", "status": "ok", "output": "…", "images": [{"mime": "image/png", "data": "<base64>"}, {"mime": "image/png", "omitted": true, "bytes": 3145728}]}
 {"type": "file_change", "path": "src/a.ts", "kind": "edit|add|delete", "diff": "…"}
+{"type": "file_change", "path": "/srv/app/a.py", "kind": "edit", "diff": "…", "remote": true, "device": "<workspace_id>"}
 {"type": "approval", "id": "ap_1", "tool": "Bash", "summary": "rm -rf build", "state": "pending|allowed|denied"}
 {"type": "ask", "ask_id": "q_…", "title": "…", "options": […], "state": "open|answered"}
 {"type": "mail", "message_id": "m_…", "from": "codex@pc", "subject": "…", "body": "…"}
@@ -122,6 +124,25 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 {"type": "error", "text": "…"}
 {"type": "user", "text": "…"}
 ```
+
+**工具结果里的图片**（`tool.images`，实时和历史回放都有）：工具结果里的图片原样带给界面，文字仍在 `output`。
+来源：Claude Code stream-json / jsonl 的 `tool_result` 内容块 `{type: image, source: {type: base64, media_type, data}}`；
+MCP 结果的 `{type: image, data, mimeType}`（Codex `mcp_tool_call` 的 `result.content`、ACP 工具的 `content`、API 模型调用本机 MCP 的结果，
+Codex 历史里 `function_call_output` 和 `mcp_tool_call_end` 的结果）；Codex 历史里 view_image 之后那条只有图片的用户消息（`input_image` 的 data URL）
+挂到这次 view_image 调用上。每次调用最多 4 张，每张 base64 最多 1,500,000 个字符；更大的、或不是 png / jpeg / gif / webp / bmp / avif 的，
+只留 `{mime, omitted: true, bytes}`（`bytes` 是解码后的大小），不带数据。历史回放一次最多保留最新的 40 张（`HISTORY_IMAGES_MAX`），
+更早的同样变成 omitted 占位。实现：`sessions.tool_images` / `sessions.image_entry`。
+
+**经网关改文件的 diff**（`file_change` 带 `remote: true`）：Agent Nexus 的设备工具 `edit_file(path, old_string, new_string, replace_all)`、
+`file_write(path, content, mode)`、`patch_file(patch, workdir, dry_run)` 成功后，适配器像 Claude 的 Edit / Write 一样发 `file_change`，
+另带 `remote: true` 和 `device`（调用里的 `workspace_id`，tooluse 里内层参数的 `workspace_id` 或 `mcp_id` / `"<设备>.tool"` 的前缀；
+API 模型用的是这次运行的 workspace 句柄；都没有时不带）。认得直接调用（Claude `mcp__<server>__edit_file`、Codex `<server>.edit_file`、
+Codex 历史里的 `mcp__<server>__edit_file` / `<server>__edit_file`、API 模型的 `edit_file` / `nx_edit_file`、ACP 标题是这些名字的工具）和
+`tooluse(tool="edit_file", arguments={…})`；参数形状也要对（别的 MCP 同名但参数不同的工具不算）。diff：edit_file 是 old → new；
+file_write 的 overwrite / create 是 `kind: add`、从空内容起的 diff（不知道旧内容），append 是 `kind: edit`、只有 `+` 行；
+patch_file 就是补丁本身，按 `---` / `+++` 头每个文件一条（路径取补丁头，`/dev/null` 一侧决定 add / delete，其余 edit）。
+失败的调用（`is_error` / `isError`、Codex 的 `error` 或 failed 状态、设备返回 `{"status": "error"}`）和 `dry_run` 不发。
+历史回放（Claude jsonl、Codex rollout）同样在拿到成功结果后补出这些事件。实现：`sessions.gateway_file_changes`（`adapters.gateway_file_changes` 包一层）。
 
 **工具卡片怎么显示**（`ui/tool-format.js`，纯函数，`tests/tool_format.test.cjs`）：
 - 名称：去掉 MCP 前缀（`mcp__<server>__<tool>`，server 本身可以带 `_` / `-`，如 `claude_ai_agent-nexus`；Codex 的 `<server>.<tool>`；`<server>/<tool>`），
