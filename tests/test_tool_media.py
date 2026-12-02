@@ -283,6 +283,15 @@ def test_map_handle_devices():
     assert events[1]["device"] == "other" and events[2]["device"] == "f" * 32
 
 
+def test_session_meta_keeps_run_handles(tmp_path):
+    meta = sessions.SessionMeta(tmp_path / "root")
+    for index in range(10):
+        meta.set("claude", "s1", handle={"handle": f"h{index}", "device": "gw-pc", "name": "工作站"})
+    meta.set("claude", "s1", handle=None)
+    handles = meta.get("claude", "s1")["handles"]
+    assert len(handles) == 8 and handles[-1] == {"handle": "h9", "device": "gw-pc", "name": "工作站"}
+
+
 def test_api_store_history_caps_images(tmp_path):
     from agent_nexus.agents.api.store import SessionStore
     store = SessionStore(tmp_path)
