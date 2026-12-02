@@ -275,6 +275,8 @@ class InboxWeb:
                 args.update({key: body[key] for key in ("auto_archive",) if key in body})
         elif route == "asks":
             op, args["state"] = "asks", query.get("state", "open")
+            if query.get("group") == "from":
+                args["group"] = "from"
         elif route == "ask":
             op, args["ask_id"] = "ask", params["ask_id"]
         elif route == "answer":

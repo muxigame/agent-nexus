@@ -19,8 +19,9 @@
 //   devicesNote()           -> string (optional): a line under the 运行设备 menu, e.g. why remote devices are missing
 //   conversation(address)   -> Promise<{messages, asks}>   (me ↔ the run's mailbox address, §10)
 //   answerAsk(id, answer)   -> Promise<result>             answer = {choice} | {choices} | {text}
-//   openAsks()              -> Promise<{asks}> (optional)  the owner's open asks (§3 待回答); without it the chat reads
-//                                                 GET /api/inbox/asks?state=open itself when `conversation` exists
+//   openAsks()              -> Promise<{counts} | {asks}> (optional)  the owner's open asks (§3 待回答); without it
+//                                                 the chat reads GET /api/inbox/asks?state=open&group=from itself
+//                                                 when `conversation` exists
 
 import { el, icon, mount, toast, modal, drawer, confirmDialog, relTime, copy, bytes, fetchJSON } from "./ui.js";
 import {
@@ -498,13 +499,20 @@ function compact(n) {
   return v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}k` : String(v);
 }
 
-/** Open asks ({from_address | asker | from}) counted per mailbox address: the session list's 待回答 badges (§3). */
+/**
+ * Open asks counted per mailbox address: the session list's 待回答 badges (§3). Takes the asks themselves
+ * ({from_address | asker, from}) or the gateway's per-asker counts ({from_address, from, open}). Each is counted
+ * under both its raw address (name@<agent_id>) and its display form (name@<alias or hostname>, what session and
+ * run rows carry), once per distinct form.
+ */
 export function askCounts(asks) {
   const counts = new Map();
   for (const a of Array.isArray(asks) ? asks : []) {
     if (!a || (a.state && a.state !== "open")) continue;
-    const address = String(a.from_address || a.asker || a.from || "");
-    if (address) counts.set(address, (counts.get(address) || 0) + 1);
+    const n = a.open === undefined ? 1 : Number(a.open) || 0;
+    if (n <= 0) continue;
+    const forms = new Set([a.from_address || a.asker, a.from].filter((x) => typeof x === "string" && x));
+    for (const address of forms) counts.set(address, (counts.get(address) || 0) + n);
   }
   return counts;
 }
@@ -2851,6 +2859,14 @@ export function mountChat(container, api, opts = {}) {
         const prev = blocks.get(key)?.ev;
         const merged = { ...(prev || {}), ...ask };
         if (prev && sameEvent(prev, merged)) return;   // the mailbox poll repeats it every few seconds
+        // only whether the Agent still waits changed: update that line, keep what the owner is typing
+        const entry = blocks.get(key);
+        if (prev && entry?.node && merged.state === "open" && sameEvent({ ...prev, waiting: false }, { ...merged, waiting: false })) {
+          entry.ev = merged;
+          const line = entry.node.querySelector?.(".chat-ask-wait");
+          if (line) { entry.node.classList.toggle("waiting", !!merged.waiting); line.replaceWith(askWaitLine(merged)); }
+          return;
+        }
         put(key, askNode(merged), merged, { at: prev ? null : t });
         break;
       }
@@ -3199,7 +3215,7 @@ export function mountChat(container, api, opts = {}) {
   function toolNode(ev) {
     const shown = toolDisplay(ev);
     const output = ev.output === undefined || ev.output === null ? "" : String(ev.output);
-    const input = formatToolInput(ev.input);
+    const input = formatToolInput(ev.input, { name: shown.tool });
     const hasBody = !!(input.text || output);
     const title = shown.title;
     // the file a tool read or wrote (Read/Edit/Write: input.file_path; others: input.path) can be opened
@@ -3224,11 +3240,11 @@ export function mountChat(container, api, opts = {}) {
         input.blocks.map((b) => el("div", { class: "chat-tool-block" }, b.label ? el("div", { class: "chat-tool-block-label" }, b.label) : null,
           el("pre", { class: "chat-tool-input" }, b.text))))
       : null;
-    const bad = ev.status === "error" || (out && Number.isInteger(out.exitCode) && out.exitCode !== 0);
     return el("div", { class: "chat-tool-body" },
       inputNode,
       out ? el("div", { class: "chat-tool-result" },
-        out.meta.length ? el("div", { class: "chat-tool-meta" }, out.meta.map((m, i) => el("span", { class: `chat-tool-chip ${i === 0 && bad ? "bad" : ""}` }, m))) : null,
+        // red: only the chip that says it failed (a non-zero 退出码, 出错), never the shell name or the time
+        out.meta.length ? el("div", { class: "chat-tool-meta" }, out.meta.map((m, i) => el("span", { class: `chat-tool-chip ${i === out.badChip ? "bad" : ""}` }, m))) : null,
         out.text ? el("pre", { class: `chat-tool-output ${out.json ? "json" : ""}` }, out.text) : el("div", { class: "faint xs" }, "没有输出"))
         : el("div", { class: "faint xs" }, ev.status === "running" ? "等待输出…" : "没有输出"),
       // nothing is lost: the full tool name and the arguments exactly as the Agent sent them
@@ -3340,14 +3356,18 @@ export function mountChat(container, api, opts = {}) {
         toast(error.message || "回答没有送达", { type: "bad" });
       }
     } }, "回答");
-    card.classList.toggle("waiting", !!ask.blocking);
+    card.classList.toggle("waiting", !!ask.waiting);
     card.append(
       options.length ? el("div", { class: "chat-opts", role: multi ? "group" : "radiogroup" }, optionButtons) : null,
       el("div", { class: "chat-ask-reply" }, other, submit),
-      // a blocking ask_user holds the Agent's turn until it is answered; else the answer arrives as mail
-      el("div", { class: "chat-ask-wait", role: "status" }, ask.blocking ? el("span", { class: "chat-live", "aria-hidden": "true" }) : null,
-        ask.blocking ? "Agent 正在等你回答" : "回答后会以邮件发给 Agent"));
+      askWaitLine(ask));
     return card;
+  }
+  // `waiting`: the gateway knows the asker is waiting right now (a blocking ask_user still in its wait, or a device
+  // polling for the answer); `blocking` only says how it was asked, and after the wait the answer arrives as mail
+  function askWaitLine(ask) {
+    return el("div", { class: "chat-ask-wait", role: "status" }, ask.waiting ? el("span", { class: "chat-live", "aria-hidden": "true" }) : null,
+      ask.waiting ? "Agent 正在等你回答" : "回答后会以邮件发给 Agent");
   }
   function mailNode(ev) {
     const body = String(ev.body || "");
@@ -3700,24 +3720,30 @@ export function mountChat(container, api, opts = {}) {
   // --- open asks of every mailbox address: the session list's 待回答 badges (§3). Every 15 s while the chat is
   // shown (none while the page is hidden or another page has the chat), right away after an answer; quiet on errors.
   const ASK_POLL_MS = 15000;
-  let askTimer = null, askBusy = false;
+  let askTimer = null, askBusy = false, askAgain = false;
   function readOpenAsks() {
     if (typeof api.openAsks === "function") return api.openAsks();
     if (!api.conversation) return null;   // a transport without the owner's inbox
-    return fetchJSON("/api/inbox/asks?state=open", { quiet: true });
+    // grouped per asker: every open ask counts (a plain list stops at 50); an older gateway answers {asks}
+    return fetchJSON("/api/inbox/asks?state=open&group=from", { quiet: true });
   }
   async function refreshAsks() {
     clearTimeout(askTimer);
     askTimer = null;
     if (!alive()) return;
-    if (!isHidden() && root.isConnected && !askBusy) {
+    // a read in flight may predate what asked for this one (an answer): read again right after it
+    if (askBusy) { askAgain = true; return; }
+    if (!isHidden() && root.isConnected) {
       askBusy = true;
+      askAgain = false;
       try {
         const result = await readOpenAsks();
-        const next = askCounts(result?.asks);
+        if (!alive()) return;
+        const next = askCounts(result?.counts || result?.asks);
         if (result && !result.error && !sameCounts(next, openAsks)) { openAsks = next; renderKinds(); renderSessions(); }
       } catch { /* the inbox may be unreachable (本机 + 云端断开): no badges then */ }
       finally { askBusy = false; }
+      if (askAgain && alive()) { refreshAsks(); return; }
     }
     if (alive() && !askTimer) askTimer = setTimeout(refreshAsks, ASK_POLL_MS);
   }

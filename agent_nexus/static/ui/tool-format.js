@@ -4,7 +4,7 @@
 // tests/tool_format.test.cjs tests them from node. Nothing is lost: `raw` keeps the full name for the tooltip.
 //
 //   toolDisplay(ev)                 -> {label, tool, server, raw, title, detail, file, device, inner}
-//   formatToolOutput(output, {name}) -> {text, exitCode, meta: [chips], lang, json}
+//   formatToolOutput(output, {name}) -> {text, exitCode, meta: [chips], lang, json, badChip}
 //   formatToolInput(input, {name})   -> {blocks: [{label, text, code}], fields: [[key, value]], text}
 
 /** Short Chinese verbs; keys are lower-case tool names with any MCP server prefix stripped. */
@@ -202,28 +202,39 @@ function execResult(v) {
   const wall = seconds(v.wall_time_seconds);
   if (wall) meta.push(wall);
   if (typeof v.shell === "string" && v.shell) meta.push(v.shell);
-  if (typeof v.error === "string" && v.error && !v.output) return { text: v.error, exitCode, meta, lang: "", json: false };
+  const badChip = exitCode !== null && exitCode !== 0 ? 0 : -1;
+  if (typeof v.error === "string" && v.error && !v.output) return { text: v.error, exitCode, meta, lang: "", json: false, badChip };
   if (v.original_token_count) meta.push(`已截断（约 ${v.original_token_count} tokens）`);
-  return { text: v.output, exitCode, meta, lang: "", json: false };
+  return { text: v.output, exitCode, meta, lang: "", json: false, badChip };
 }
+
+// An integer literal JSON.parse would round (beyond 2^53): such output is shown as is, not re-serialized.
+const BIG_INT = /(^|[^\d.eE+-])-?\d{16,}(?![\d.eE])/;
 
 // The gateway's exec_text header: "[exit 0 · 2.4s · pc-a · bash]\n<output>" / "[running · session 3 · ...] ...".
 const EXEC_HEAD = /^\[(exit (-?\d+)|running · session (\S+)|error · [^\]]*)((?: · [^\]·]+)*)\]([^\n]*)(?:\n|$)/;
 
-/** Tool output as the chat shows it: an exec result's own text with chips, pretty JSON, or the text as is. */
+/**
+ * Tool output as the chat shows it: an exec result's own text with chips, pretty JSON, or the text as is.
+ * `badChip` is the index of the chip that says it failed (a non-zero 退出码, 出错), else -1.
+ */
 export function formatToolOutput(output, { name = "", exitCode = null } = {}) {
   void name;
   const raw = output === null || output === undefined ? "" : typeof output === "string" ? output : JSON.stringify(output, null, 2);
   let value = tryJSON(raw);
+  let source = raw;
   const inner = value !== undefined ? contentText(value) : null;
   if (inner !== null) {
     const again = tryJSON(inner);
     value = again !== undefined ? again : undefined;
-    if (value === undefined) return withCode({ text: inner, exitCode: null, meta: [], lang: "", json: false }, exitCode);
+    source = inner;
+    if (value === undefined) return withCode({ text: inner, exitCode: null, meta: [], lang: "", json: false, badChip: -1 }, exitCode);
   }
   if (value !== undefined) {
     if (isExec(value)) return withCode(execResult(value), exitCode);
-    return withCode({ text: JSON.stringify(value, null, 2), exitCode: null, meta: [], lang: "json", json: true }, exitCode);
+    // pretty-printing would round an integer beyond 2^53: keep the text exactly as the tool returned it
+    if (BIG_INT.test(source)) return withCode({ text: source, exitCode: null, meta: [], lang: "", json: false, badChip: -1 }, exitCode);
+    return withCode({ text: JSON.stringify(value, null, 2), exitCode: null, meta: [], lang: "json", json: true, badChip: -1 }, exitCode);
   }
   const head = EXEC_HEAD.exec(raw);
   if (head) {
@@ -239,17 +250,27 @@ export function formatToolOutput(output, { name = "", exitCode = null } = {}) {
     }
     const rest = raw.slice(head[0].length);
     const tail = head[5].trim();
-    // an error / a running command says its message (or the exec_wait hint) after the bracket
-    const text = [error || head[3] !== undefined ? tail : "", rest === "(no output)" ? "" : rest].filter(Boolean).join("\n");
-    return withCode({ text, exitCode: code, meta: meta.filter(Boolean), lang: "", json: false }, exitCode);
+    const finished = !error && head[3] === undefined;
+    // a finished command's notes after the bracket (gateway exec_text: " (truncated from ~N tokens)", " (<note>)")
+    // become chips; an error / a running command says its message (or the exec_wait hint) there: body text
+    if (finished && tail) {
+      const t = /^\(truncated from ~?([\d,]+) tokens\)\s*/.exec(tail);
+      if (t) meta.push(`已截断（约 ${t[1]} tokens）`);
+      const note = (t ? tail.slice(t[0].length) : tail).trim();
+      if (note) meta.push(note);   // kept as written
+    }
+    const text = [finished ? "" : tail, rest === "(no output)" ? "" : rest].filter(Boolean).join("\n");
+    const badChip = error || (code !== null && code !== 0) ? 0 : -1;
+    return withCode({ text, exitCode: code, meta: meta.filter(Boolean), lang: "", json: false, badChip }, exitCode);
   }
-  return withCode({ text: raw, exitCode: null, meta: [], lang: "", json: false }, exitCode);
+  return withCode({ text: raw, exitCode: null, meta: [], lang: "", json: false, badChip: -1 }, exitCode);
 }
 
 function withCode(result, exitCode) {
   if (result.exitCode === null && Number.isInteger(exitCode)) {
     result.exitCode = exitCode;
     result.meta = [`退出码 ${exitCode}`, ...result.meta];
+    result.badChip = exitCode !== 0 ? 0 : result.badChip >= 0 ? result.badChip + 1 : -1;
   }
   return result;
 }
@@ -260,9 +281,12 @@ function withCode(result, exitCode) {
 const QUIET_KEYS = new Set(["workspace_id"]);
 // Long text arguments shown as their own block, under this label.
 const BLOCK_KEYS = {
-  cmd: "命令", command: "命令", content: "内容", old_string: "原文", new_string: "改为", patch: "补丁", input: "补丁",
+  cmd: "命令", command: "命令", content: "内容", old_string: "原文", new_string: "改为", patch: "补丁",
   body: "正文", prompt: "提示", context: "说明", new_source: "内容", chars: "输入",
 };
+// Codex apply_patch sends its patch as `input`; any other tool's `input` keeps its own name as the label.
+const PATCH_TOOLS = new Set(["apply_patch", "applypatch"]);
+const blockLabel = (key, tool) => (key === "input" ? (PATCH_TOOLS.has(tool) ? "补丁" : "input") : BLOCK_KEYS[key]);
 
 function fieldText(value) {
   if (value === null || value === undefined) return String(value);
@@ -276,7 +300,8 @@ function fieldText(value) {
  * Tool input as the chat shows it: the command / content as code blocks, other arguments as "key: value" lines.
  * `text` is the pretty JSON fallback (also what "原始参数" shows).
  */
-export function formatToolInput(input) {
+export function formatToolInput(input, { name = "" } = {}) {
+  const tool = String(name || "").toLowerCase();
   if (input === null || input === undefined || input === "") return { blocks: [], fields: [], text: "" };
   if (typeof input === "string") {
     const parsed = tryJSON(input);
@@ -296,8 +321,9 @@ export function formatToolInput(input) {
   for (const [key, value] of Object.entries(args)) {
     if (QUIET_KEYS.has(key) || value === undefined) continue;
     const textValue = key === "cmd" || key === "command" ? cmdText(value) || fieldText(value) : fieldText(value);
-    if (BLOCK_KEYS[key] && typeof value !== "boolean" && typeof value !== "number" && (textValue.includes("\n") || textValue.length > 60 || key === "cmd" || key === "command")) {
-      blocks.push({ label: BLOCK_KEYS[key], text: textValue, code: true });
+    const label = blockLabel(key, tool);
+    if (label && typeof value !== "boolean" && typeof value !== "number" && (textValue.includes("\n") || textValue.length > 60 || key === "cmd" || key === "command")) {
+      blocks.push({ label, text: textValue, code: true });
     } else if (typeof value === "string" && value.includes("\n")) {
       blocks.push({ label: key, text: value, code: true });
     } else {

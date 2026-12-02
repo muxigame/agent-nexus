@@ -428,6 +428,7 @@ async def test_ask_user_cards_toasts_answers_and_blocking(tmp_path, monkeypatch)
                 if open_asks:
                     break
                 await asyncio.sleep(0.05)
+            assert open_asks[0]["waiting"] is True   # the blocking call is still in its wait (the chat's card)
             await http.post(f"/api/inbox/asks/{open_asks[0]['ask_id']}/answer", json={"choice": "yes"})
             result = (await asyncio.wait_for(blocking, 10)).data
             assert result["state"] == "answered" and result["answer"]["choice"] == "yes"
@@ -453,6 +454,9 @@ async def test_ask_user_cards_toasts_answers_and_blocking(tmp_path, monkeypatch)
             assert 'ONE mail to "me"' in data["message"]
             # ... and the notice after it names the open questions (three are still waiting).
             assert last_text(away).startswith(NOTICE) and "3 个提问还在等主人回答" in last_text(away)
+            # the 待回答 badges' counts: every open ask of each asker
+            grouped = (await http.get("/api/inbox/asks?state=open&group=from")).json()["counts"]
+            assert {item["from_address"]: item["open"] for item in grouped}[address] == 3
             anonymous = await client.call_tool_mcp("ask_user", {"question": "who am I?"})
             assert anonymous.is_error and "workspace_id" in anonymous.content[0].text
 

@@ -1375,6 +1375,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             args.update({key: body[key] for key in ("auto_archive",) if key in body})
         elif name == "asks":
             args["state"] = query.get("state", "open")
+            if query.get("group") == "from":
+                args["group"] = "from"
         elif name == "ask":
             args["ask_id"] = params["ask_id"]
         elif name == "answer":

@@ -298,7 +298,7 @@ def test_wait_hint_says_curl_exe_for_windows():
     assert wait_urls.wait_hint("http://h/wait/t") == "curl -sN http://h/wait/t"
     assert wait_urls.wait_hint("http://h/wait/t", windows=True) == "curl.exe -sN http://h/wait/t"
     from agent_nexus.gateway import INSTRUCTIONS, exec_text
-    assert "curl.exe" in INSTRUCTIONS and len(INSTRUCTIONS) < 800
+    assert "curl.exe" in INSTRUCTIONS and len(INSTRUCTIONS) < 700
     text, _ = exec_text({"session_id": 3, "output": "", "wait_url": "http://h/wait/t"}, "pc", windows=True)
     assert "wait: curl.exe -sN http://h/wait/t" in text
 

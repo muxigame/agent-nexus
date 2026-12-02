@@ -981,9 +981,9 @@ class MailNoticeMiddleware(Middleware):
 用 mail_read(workspace_id="…", message_id="…") 阅读，mail_inbox 查看全部。
 ```
 
-- **提问提醒**：提醒也覆盖调用方自己的提问。已有回答但还没读的 `kind=answer` 邮件本来就是未读之一，这一行改写成“- m_… 你的提问「…」已有回答：用 mail_read 查看 3 分钟前”（不重复计数）；还在等回答的提问（`asks.state=open`，按 `from_addr` 查一次）另加一行“- 另有 1 个提问「…」还在等主人回答；回答会作为邮件（kind=answer）送到，不用重复问。”；没有未读时提醒只有这一句（“[agent-nexus 邮箱] X 有 1 个提问「…」还在等主人回答；…”）。`on_change` 判断的集合同时包含未读邮件 id 和未答提问 id。
+- **提问提醒**：提醒也覆盖调用方自己的提问。已有回答但还没读的 `kind=answer` 邮件本来就是未读之一，这一行改写成“- m_… 你的提问「…」已有回答：用 mail_read 查看 3 分钟前”（不重复计数）；还在等回答的提问（`asks.state=open`，按 `from_addr` 查一次）在“用 mail_read… 阅读”之后另加一行“另有 1 个提问「…」还在等主人回答；回答会作为邮件（kind=answer）送到，不用重复问。”；没有未读时提醒只有这一句（“[agent-nexus 邮箱] X 有 1 个提问「…」还在等主人回答；…”）。超过 `max_chars` 时截掉的是邮件条目，结尾的阅读说明和提问行总是保留。`on_change` 分开记未读邮件 id 和未答提问 id：有新的或变了的未读邮件（还有未读时）、或者未答提问的集合变了才提醒；读掉一封不相干的邮件、只剩同样的未答提问时不再重复那一行。
 - `meta` 结构：`{"unread":3,"me":"…","latest":[{"id","from","subject","priority","at","kind"?}],"asks"?:{"open","open_ids","answered_unread"}}`；`kind` 只在回答邮件上出现（`"answer"`），`asks` 只在有未答提问或未读回答时出现。
-- 重复策略：`notice.repeat="every"`（默认，按用户要求每个结果都附加）或 `"on_change"`。`deliveries.noticed_count` 记录提示次数。
+- 重复策略：`notice.repeat="on_change"`（默认，只在上面说的集合变化时附加，见 §20）或 `"every"`（每个结果都附加）。`deliveries.noticed_count` 记录提示次数。
 - **客户端实测**（评审 gap）：M6 验收时，在真实的 ChatGPT 和 Claude.ai 上各做一次：给自己发一封信，然后调用 `toolsearch`，让模型原样复述结果末尾的提醒。分别记录 content、structuredContent、`_meta` 三种通道哪个能被模型看到，写进 `docs/compat-clients.md`，并据此调整 `notice.structured` 的默认值。
 
 ### 8.7 唤醒路由与离线队列
@@ -1098,7 +1098,7 @@ for job in due(state=queued, next_at<=now):
 ```json
 "mailbox": {
   "enabled": true, "db": "/var/lib/agent-nexus/gateway.sqlite3",
-  "notice": {"repeat": "every", "max_items": 3, "max_chars": 600, "structured": "auto", "meta": true,
+  "notice": {"repeat": "on_change", "max_items": 3, "max_chars": 600, "structured": "auto", "meta": true,
              "fallback": "client_id", "fallback_window_s": 1800},
   "presence": {"idle_after_s": 120, "end_after_days": 30},
   "wake": {"enabled": true, "debounce_s": 5, "expire_s": 86400, "max_attempts": 20, "ack_timeout_s": 600,
@@ -1159,8 +1159,10 @@ for job in due(state=queued, next_at<=now):
 2. 问题卡片：**推荐项排第一**并标“推荐”，其后按原顺序列出其他选项，最后是自由填写的“其他”。没有 options 时只有自由填写框。
 3. 作答（收件箱、PWA、toast、`anx ask answer <id>` 任一处）后：`asks.state=answered`；网关以 `me` 的身份给提问者回一封 `kind=answer` 的邮件（`reply_to` 为 question 邮件，正文为“已选择：…”或自由文本，`_meta` 带结构化答案），按 §8.7 唤醒提问者；`blocking=true` 且调用仍在等待时直接在返回值里交回答案（此时仍然发邮件，但不唤醒，因为提问者正处于 active）。
 4. 同一问题只接受第一个答案，之后的作答返回“已由 <via> 回答”。`inbox.ask_expire_days` 后未答的 ask 记为 `expired`，并通知提问者。
-5. **默认阻塞与超时结果**：`blocking` 默认 `true`（上限仍是 50 秒或客户端的 `wait_max`）。等不到回答时返回 `state=open`、`owner_present` 和一句 `message`：主人 N 秒没有回答（`owner_present=false` 时说“probably away”，`true` 时说对话窗口开着、可能在忙，不要发邮件）；问题留在收件箱，回答会作为 `kind=answer` 邮件送到、也会出现在未读提醒里；先做不依赖它的事、不要重复提问；主人不在而又有必须让他回来后看到的事，只给 `me` 发**一封**邮件。
-6. **主人在不在（`owner_present`）**：只用现成的信号——agent 对话窗口打开时每 4–12 秒轮询一次这个地址的 `conversation`（docs/agent-chat.md §10），网关在内存里记下每个地址最后一次被轮询的时间（`Mailbox.owner_watching`）。45 秒内轮询过为 `true`；以前轮询过、之后停了（窗口关掉或隐藏超过 10 分钟）为 `false`；本进程从没见过（终端里的会话、网关刚重启）为 `null`，表示不知道。这是推测而不是事实：隐藏的窗口在前 10 分钟仍会轮询，所以措辞一律是“probably”。
+5. **默认阻塞与超时结果**：`blocking` 默认 `true`（上限仍是 50 秒或客户端的 `wait_max`）。等不到回答时返回 `state=open`、`owner_present` 和一句 `message`：主人 N 秒没有回答（`owner_present=false` 时说“probably away”，`true` 时说对话窗口开着、可能在忙，不要发邮件；主人开着控制台但在看别的会话时 `owner_present=true` 加 `owner_view:"other_session"`，说他在控制台、看得到你在等，不要发邮件）；问题留在收件箱，回答会作为 `kind=answer` 邮件送到、也会出现在未读提醒里；先做不依赖它的事、不要重复提问；没有别的事可做时结束这一轮并在回复里说明在等什么（回答邮件会唤醒它），或者用 `mail_wait` 等；主人不在而又有必须让他回来后看到的事，只给 `me` 发**一封**邮件。
+6. **主人在不在（`owner_present`）**：只用现成的信号——agent 对话窗口打开时每 4–12 秒轮询一次这个地址的 `conversation`（docs/agent-chat.md §10），网关在内存里记下每个地址最后一次被轮询的时间（`Mailbox.owner_watching`）。45 秒内轮询过为 `true`；以前轮询过、之后停了（窗口关掉或隐藏超过 10 分钟）为 `false`；本进程从没见过（终端里的会话、网关刚重启）为 `null`，表示不知道。另外记一个“控制台最后一次轮询”的时间（`Mailbox.owner_at_console`）：任何地址的 `conversation`，以及会话列表「待回答」标签每 15 秒一次的 `asks?group=from`。提问者自己的地址不是 `true`、但控制台 45 秒内轮询过时，主人在看别的会话：结果按上一条的 `other_session` 处理，而不是“probably away”。这是推测而不是事实：隐藏的窗口在前 10 分钟仍会轮询，所以措辞一律是“probably”。
+6a. **Agent 还在不在等**：`blocking` 只说明提问时的方式，不说明现在还在等。网关在内存里记每个 ask 的等待截止时间（`Mailbox.ask_wait`）：阻塞的 `ask_user` 在 `wait_for_answer` 期间（结束或超时即清掉）；设备轮询 `hub_call ask_get`（API 模型的循环每 3 秒、`request_user_input`）时每次顺延 15 秒（`ASK_POLL_WAIT_S`）。`ask_view` 据此给出 `waiting`（只在 open 时可能为 true），对话页的提问卡片用它决定显示「Agent 正在等你回答」还是「回答后会以邮件发给 Agent」（docs/agent-chat.md §10）。
+6b. **待回答计数**：`GET /api/inbox/asks?state=open&group=from`（inbox 操作 `asks` 带 `group:"from"`）→ `{"counts":[{"from_address","from","open"}]}`，按 `from_addr` 分组数全部 open 的 ask（`Mailbox.ask_counts`；普通的 `asks` 列表最多 50 条，会漏掉老会话）。不认识 `group` 的旧网关照旧返回 `{asks}`。
 7. **什么时候发邮件给 `me`**：提示词（agent-chat.md 的“与用户沟通”片段）、MCP instructions 和 `ask_user` / `mail_send` 的工具说明口径一致：主人一般在对话窗口里看着，进展和结果写在回复里；要决定或信息用 `ask_user`；只有 `ask_user` 超时或主人可能不在而有事必须让他看到、主人要求发邮件、或者会话无人值守（定时、后台任务）时才给 `me` 发邮件。会话之间的邮件不受影响。
 
 **并入 device 插件的 `request_user_input`**：工具名、参数和返回格式都不变（快照锁住）。网关声明 `ask/1` 且设备 manager 已连接时，device 插件通过 manager 的 `hub_call ask_create {origin:"request_user_input", …}` 创建 ask，`request_user_input` 同步等待答案，`_async` 返回 ask id，`_result` 查询网关。答案同样出现在收件箱，同样可以从 toast 或手机作答。网关不可用时退回今天的本机弹窗，作答结果只在本地。

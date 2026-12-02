@@ -145,15 +145,18 @@ EXEC_WAIT_DESCRIPTION = ("Wait for a command exec_command left running: returns 
                          "once it exits. timeout_ms default 30000, max 50000; still running after it: call "
                          "exec_wait again with the same session_id.")
 
+#: A device's ``ask_get`` poll keeps its ask "waiting" (the chat's ask card) this long.
+ASK_POLL_WAIT_S = 15.0
+
 INSTRUCTIONS = (
     "Agent Nexus runs tools on the owner's devices. device_list lists them (shells: default first); "
     "use_device(device_id, session_name, kind) returns a workspace_id: pass it on every call for that "
-    "device, mail_* and ask_user included. Without it a call goes to this device (local MCP) or the "
-    "default device. exec_command runs a shell command; still running: exec_wait, or for long jobs wait "
-    "on its wait URL with your own shell (curl -sN URL; curl.exe on Windows), in the background if you can. "
+    "device, mail_* and ask_user included; without it: this device (local MCP) or the default one. "
+    "exec_command runs a shell command; still running: exec_wait, or for long jobs wait "
+    "on its wait URL with your own shell (curl -sN URL; curl.exe on Windows), ideally in the background. "
     "Desktop control, watchers, plugins, connectors: toolsearch(query), then tooluse(tool, arguments). "
-    "Report progress in your reply, not by mail; for decisions use ask_user (it waits). Mail \"me\" only if "
-    "that timed out or the owner is away, if asked, or when unattended. Nothing is retried automatically."
+    "mail_*: other sessions. Owner: progress in replies, not by mail; decisions: ask_user (it waits). "
+    "Nothing is retried automatically."
 )
 
 
@@ -641,6 +644,7 @@ class Gateway:
         budget = self.wait_budget(timeout_s)
         future = asyncio.get_running_loop().create_future()
         self._ask_waiters.setdefault(ask_id, []).append(future)
+        self.mailbox.ask_wait(ask_id, budget)   # the chat's card says "Agent 正在等你回答" meanwhile
         try:
             current = self.mailbox.ask_get(ask_id)
             if current["state"] == "answered":
@@ -660,6 +664,7 @@ class Gateway:
                 waiters.remove(future)
             if not waiters:
                 self._ask_waiters.pop(ask_id, None)
+                self.mailbox.ask_wait_done(ask_id)
 
     def mail_sent(self, result: dict) -> None:
         """After any send: wake waiters; mail for the owner also toasts on the devices."""
@@ -1454,7 +1459,13 @@ class Gateway:
             self.ask_created(created["ask_id"])
             return created
         if op == "ask_get":
-            return self.mailbox.ask_get(str(args.get("ask_id") or ""))
+            # A device polls this while its asker waits (the API model loop every few seconds,
+            # request_user_input): the asker counts as waiting a little beyond each poll.
+            ask = self.mailbox.ask_get(str(args.get("ask_id") or ""))
+            if ask["state"] == "open":
+                self.mailbox.ask_wait(ask["ask_id"], ASK_POLL_WAIT_S)
+                ask["waiting"] = True
+            return ask
         if op == "wake_report":
             # The device that ran a wake job reports its process (design §8.7).
             return self.wake.report(peer.agent_id, args)

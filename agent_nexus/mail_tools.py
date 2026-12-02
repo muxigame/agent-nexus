@@ -137,21 +137,30 @@ def register(server: "FastMCP", gateway: "Gateway") -> None:
             answered = await gateway.wait_for_answer(created["ask_id"], timeout_s)
         if answered is None:
             present = mailbox.owner_watching(sender)
-            return {**created, "state": "open", "owner_present": present,
-                    "message": ask_timeout_message(round(loop.time() - started), present)}
+            # at the console but looking at another session: they see the 待回答 badge, not away
+            elsewhere = present is not True and mailbox.owner_at_console()
+            return {**created, "state": "open", "owner_present": True if elsewhere else present,
+                    **({"owner_view": "other_session"} if elsewhere else {}),
+                    "message": ask_timeout_message(round(loop.time() - started), present, elsewhere=elsewhere)}
         return {"ask_id": created["ask_id"], "message_id": created["message_id"], "state": "answered",
                 "answer": answered}
 
 
-def ask_timeout_message(waited_s: int, present: bool | None) -> str:
+def ask_timeout_message(waited_s: int, present: bool | None, *, elsewhere: bool = False) -> str:
     """What a blocking ask_user that got no answer tells the agent (design §8.12): where the answer will
-    come from, to go on meanwhile, and when (not) to mail the owner."""
+    come from, to go on meanwhile, what to do when nothing else can be done, and when (not) to mail the owner.
+    ``elsewhere``: the owner's console is open on another session (they see this one's 待回答 badge)."""
     if present is True:
         head = (f"No answer in {waited_s} s; the owner's chat window is open, so they are probably busy. "
                 "Do not mail them about it: they see the question.")
+    elif elsewhere:
+        head = (f"No answer in {waited_s} s; the owner is at the console but looking at another session (they "
+                "see that you are waiting). Do not mail them about it.")
     else:
         head = f"No answer in {waited_s} s" + ("; the owner is probably away." if present is False else ".")
         head += (" If there is something they must know when they are back, send ONE mail to \"me\" "
                  "(mail_send), not repeated mails.")
     return (head + " The question stays in their inbox; the answer will arrive as mail (kind=answer) and in the "
-            "mailbox notice. Continue with work that does not depend on it; do not ask the same question again.")
+            "mailbox notice. Continue with work that does not depend on it; do not ask the same question again. "
+            "If nothing else can be done, end your turn saying what you are waiting for (the answer mail wakes "
+            "you), or wait with mail_wait.")

@@ -140,6 +140,50 @@ test("askCounts counts open asks per mailbox address", async () => {
     { from_address: "c@pc", state: "answered" }, null]);
   assert.deepEqual([...counts], [["a@pc", 2], ["b@nas", 1]]);
   assert.equal(askCounts(undefined).size, 0);
+  // sessions and runs carry the display address (name@<hostname>), asks the raw one (name@<agent_id>): both count,
+  // each ask once per form
+  const both = askCounts([{ from_address: "claude@dev_3f9a", from: "claude@pc-a", state: "open" },
+    { from_address: "claude@dev_3f9a", from: "claude@pc-a" }, { from_address: "x@pc", from: "x@pc" }]);
+  assert.equal(both.get("claude@pc-a"), 2);
+  assert.equal(both.get("claude@dev_3f9a"), 2);
+  assert.equal(both.get("x@pc"), 1);
+  // the gateway's per-asker counts (GET /api/inbox/asks?group=from)
+  const grouped = askCounts([{ from_address: "claude@dev_3f9a", from: "claude@pc-a", open: 73 }, { from_address: "y@pc", from: "y@pc", open: 0 }]);
+  assert.deepEqual([...grouped], [["claude@dev_3f9a", 73], ["claude@pc-a", 73]]);
+});
+
+test("formatToolOutput keeps the gateway header's notes and marks only the failing chip", async () => {
+  const { formatToolOutput } = await load();
+  const cut = formatToolOutput("[exit 0 · 2.4s · pc-a · bash] (truncated from ~9000 tokens)\nhello");
+  assert.deepEqual(cut.meta, ["退出码 0", "2.4 s", "pc-a", "bash", "已截断（约 9000 tokens）"]);
+  assert.equal(cut.text, "hello");
+  assert.equal(cut.badChip, -1);
+  const noted = formatToolOutput("[exit 2 · 1s · bash] (truncated from ~500 tokens) (stdin closed)\nx");
+  assert.deepEqual(noted.meta.slice(-2), ["已截断（约 500 tokens）", "(stdin closed)"]);
+  assert.equal(noted.badChip, 0);
+  assert.equal(formatToolOutput("[error · pc-a] device offline").badChip, 0);
+  // a failed exec without an exit code: the shell chip is not the failure
+  assert.equal(formatToolOutput(JSON.stringify({ output: "", error: "boom", shell: "bash" })).badChip, -1);
+  assert.equal(formatToolOutput(JSON.stringify({ output: "x", exit_code: 1, shell: "bash" })).badChip, 0);
+  assert.equal(formatToolOutput("[running · session 3 · bash] exec_wait(session_id=3) to continue\n").badChip, -1);
+  // Codex's own exit_code goes first: the chip indexes follow
+  assert.equal(formatToolOutput("plain", { exitCode: 1 }).badChip, 0);
+});
+
+test("formatToolOutput shows JSON with integers beyond 2^53 as written", async () => {
+  const { formatToolOutput } = await load();
+  const big = formatToolOutput('{"id": 12345678901234567890}');
+  assert.equal(big.text, '{"id": 12345678901234567890}');
+  assert.equal(big.json, false);
+  assert.equal(formatToolOutput('{"id": 12345, "t": 1.5e3}').json, true);
+});
+
+test("formatToolInput labels `input` as a patch only for apply_patch", async () => {
+  const { formatToolInput } = await load();
+  const patch = "*** Begin Patch\n*** Update File: a.py\n@@\n-x\n+y\n*** End Patch\n";
+  assert.equal(formatToolInput({ input: patch }, { name: "apply_patch" }).blocks[0].label, "补丁");
+  const other = formatToolInput({ input: "x".repeat(80) }, { name: "some_tool" });
+  assert.equal(other.blocks[0].label, "input");
 });
 
 test("the chat renders tool rows and the approval card through tool-format.js", () => {
@@ -147,6 +191,6 @@ test("the chat renders tool rows and the approval card through tool-format.js", 
   assert.ok(chat.includes('from "./tool-format.js"'));
   assert.ok(/function toolNode\(ev\) \{\s*const shown = toolDisplay\(ev\)/.test(chat));
   assert.ok(chat.includes("function approvalName(ev)"));
-  assert.ok(chat.includes("/api/inbox/asks?state=open"));
+  assert.ok(chat.includes("/api/inbox/asks?state=open&group=from"));
   assert.ok(chat.includes("Agent 正在等你回答") && chat.includes("回答后会以邮件发给 Agent"));
 });

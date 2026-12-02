@@ -219,6 +219,11 @@ def test_agent_handle_binds_an_address_and_the_conversation_shows_mail_and_asks(
             assert [m["direction"] for m in body["messages"]][:2] == ["in", "out"]
             assert body["messages"][0]["body"] == "进度：测试都过了"
             assert [a_["ask_id"] for a_ in body["asks"]] == [asked["ask_id"]]
+            # the 待回答 badges: open asks counted per asker, raw and display address both given
+            counts = client.get("/api/inbox/asks?state=open&group=from", headers=OWNER).json()["counts"]
+            assert {"from_address": address, "from": mailbox.display(address), "open": 1} in counts
+            local_counts = hub_call(b, "mail_local", {"op": "asks", "group": "from"})["result"]["counts"]
+            assert local_counts == counts
             assert any(m.get("ask_id") == asked["ask_id"] for m in body["messages"])
             # the display form works too, and unknown addresses are a 404
             display = mailbox.display(address)

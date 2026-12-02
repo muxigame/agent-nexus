@@ -91,7 +91,7 @@ async def test_tools_list_is_less_than_half_of_the_0834_size_and_full_mode_keeps
     assert exec_command["_meta"] == {"anx/capability": "exec"} and "outputSchema" not in exec_command
     assert "exec_wait" in exec_command["description"] and "max 50000" in exec_command["description"]
     assert exec_command["inputSchema"]["properties"]["yield_time_ms"] == {"type": "number"}
-    assert len(gateway_mod.INSTRUCTIONS) < 800
+    assert len(gateway_mod.INSTRUCTIONS) < 700
 
 
 def test_compact_schema_flattens_nullable_parameters_only():
