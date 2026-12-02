@@ -19,8 +19,10 @@
 //   devicesNote()           -> string (optional): a line under the 运行设备 menu, e.g. why remote devices are missing
 //   conversation(address)   -> Promise<{messages, asks}>   (me ↔ the run's mailbox address, §10)
 //   answerAsk(id, answer)   -> Promise<result>             answer = {choice} | {choices} | {text}
+//   openAsks()              -> Promise<{asks}> (optional)  the owner's open asks (§3 待回答); without it the chat reads
+//                                                 GET /api/inbox/asks?state=open itself when `conversation` exists
 
-import { el, icon, mount, toast, modal, drawer, confirmDialog, relTime, copy, bytes } from "./ui.js";
+import { el, icon, mount, toast, modal, drawer, confirmDialog, relTime, copy, bytes, fetchJSON } from "./ui.js";
 import {
   xicon, KINDS, KIND_ORDER, kindLabel as baseLabel, kindShort as baseShort, kindMark as baseMark, callOp, normalizeAgents, agentStatus, notReadyReason,
   watchInstall, progressBar, jobActive, loginCommand, shortPath, toSeconds, mountTmpManager,
@@ -31,6 +33,7 @@ import { isNetworkPath, parseBlocks, stableCut } from "./markdown.js";
 import { mergeCatalog, mountSlashMenu, previewCommand, routeCommand } from "./slash-menu.js";
 import { sessionSections, sessionKey, forkMenuItems } from "./session-tree.js";
 import { mountSideResize } from "./side-resize.js";
+import { toolDisplay, formatToolInput, formatToolOutput, baseName } from "./tool-format.js";
 
 const PERMISSIONS = [
   ["ask", "需要审批", "改文件、运行命令前先问你"],
@@ -495,13 +498,17 @@ function compact(n) {
   return v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}k` : String(v);
 }
 
-function formatInput(input) {
-  if (input === null || input === undefined || input === "") return "";
-  if (typeof input === "string") return input;
-  if (typeof input.command === "string") return input.command;
-  if (Array.isArray(input.command)) return input.command.join(" ");
-  try { return JSON.stringify(input, null, 2); } catch { return String(input); }
+/** Open asks ({from_address | asker | from}) counted per mailbox address: the session list's 待回答 badges (§3). */
+export function askCounts(asks) {
+  const counts = new Map();
+  for (const a of Array.isArray(asks) ? asks : []) {
+    if (!a || (a.state && a.state !== "open")) continue;
+    const address = String(a.from_address || a.asker || a.from || "");
+    if (address) counts.set(address, (counts.get(address) || 0) + 1);
+  }
+  return counts;
 }
+const sameCounts = (a, b) => a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
 
 // ---------------------------------------------------------------- attachments (§18)
 
@@ -525,6 +532,7 @@ export function toB64(buf) {
 
 export function mountChat(container, api, opts = {}) {
   const store = chatStore(opts.storageKey || "anx-chat:local");
+  let openAsks = new Map();   // mailbox address → open asks (§3 待回答, refreshAsks)
   const S = {
     devices: [], device: null, agents: [], dirs: null, presets: [], runs: [],
     kind: null, workdir: "", permission: "ask", preset: "default", context: { mode: "direct", device: "", workdir: "" },
@@ -1246,11 +1254,16 @@ export function mountChat(container, api, opts = {}) {
       return tpl.content.firstElementChild;
     };
     // a narrow list (ui.css: @container chat-side) shows a CLI tab as its mark and count; the name stays its label
+    // a CLI whose sessions have open asks (§3 待回答) gets a dot, and says how many in its name
+    const asking = {};
+    for (const s of S.sessions) if (!s.hidden) { const n = asksOf(s.address); if (n) asking[tabKind(s.kind)] = (asking[tabKind(s.kind)] || 0) + n; }
     const tab = (key, label, count) => el("button", {
       class: "chat-kind", type: "button", role: "tab", "aria-selected": String(S.filterKind === key), dataset: { kind: key },
-      title: key === "all" ? null : `${label}（${count}）`, "aria-label": key === "all" ? null : `${label} ${count}`,
+      title: key === "all" ? null : `${label}（${count}）${asking[key] ? ` · ${asking[key]} 个提问待回答` : ""}`,
+      "aria-label": key === "all" ? null : `${label} ${count}${asking[key] ? `，有 ${asking[key]} 个提问等你回答` : ""}`,
       onclick: () => { S.filterKind = key; renderKinds(); renderSessions(); },
-    }, glyph(key), el("span", { class: "chat-kind-label" }, label), key === "all" ? null : el("span", { class: "count" }, String(count)));
+    }, glyph(key), el("span", { class: "chat-kind-label" }, label), key === "all" ? null : el("span", { class: "count" }, String(count)),
+    key !== "all" && asking[key] ? el("span", { class: "chat-kind-ask", "aria-hidden": "true" }) : null);
     mount(kindTabs, tab("all", "全部", 0), kinds.map((k) => tab(k, k === "api" ? "API" : kindShort(k, agentInfo(k)), counts[k] || 0)));
   }
 
@@ -1347,6 +1360,15 @@ export function mountChat(container, api, opts = {}) {
     return cwd || "";
   }
 
+  // §3 待回答: the Agent of this row asked the owner something (ask_user) that is still open
+  function asksOf(address) { return address ? openAsks.get(address) || 0 : 0; }
+  function askBadge(address) {
+    const n = asksOf(address);
+    if (!n) return null;
+    return el("span", { class: "chat-sess-ask", role: "img", title: `有 ${n} 个提问等你回答`, "aria-label": `有 ${n} 个提问等你回答` },
+      icon("circle-question-mark", { size: 11 }), el("span", { "aria-hidden": "true" }, n > 1 ? `待回答 ${n}` : "待回答"));
+  }
+
   function runItem(run, showKind) {
     const active = S.rid === run.rid;
     const busy = ["starting", "running"].includes(active ? S.runState : run.state);
@@ -1354,7 +1376,7 @@ export function mountChat(container, api, opts = {}) {
       el("button", { class: "chat-sess-main", type: "button", "aria-current": active ? "true" : null, onclick: () => attachRun(run) },
         showKind ? kindMark(run.kind, { label: kindLabel(run.kind, agentInfo(run.kind)) }) : null,
         el("span", { class: "chat-sess-body" },
-          el("span", { class: "chat-sess-title" }, busy ? el("span", { class: "chat-live", title: "进行中" }) : null, el("span", { class: "truncate" }, run.title || "新对话")),
+          el("span", { class: "chat-sess-title" }, busy ? el("span", { class: "chat-live", title: "进行中" }) : null, el("span", { class: "truncate" }, run.title || "新对话"), askBadge(run.address)),
           el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(run.context, run.workdir, run.where)), el("span", { class: "chat-sess-time" }, busy ? "进行中" : "空闲")))));
   }
 
@@ -1368,7 +1390,8 @@ export function mountChat(container, api, opts = {}) {
     const title = el("span", { class: "chat-sess-title" },
       running && ["starting", "running"].includes(running.rid === S.rid ? S.runState : running.state) ? el("span", { class: "chat-live", title: "进行中" }) : null,
       s.pinned ? xicon("pin", { size: 12, cls: "chat-pin" }) : null,
-      el("span", { class: "truncate" }, sessionTitle(s)));
+      el("span", { class: "truncate" }, sessionTitle(s)),
+      askBadge(s.address || running?.address));
     const node = el("div", { class: `chat-sess ${active ? "active" : ""} ${s.archived ? "archived" : ""} ${depth ? "child" : ""}`, role: "listitem",
       "aria-level": row ? String(row.level) : null, style: depth ? `--depth:${depth}` : null, dataset: { id: s.id, kind: s.kind } },
       el("button", { class: "chat-sess-main", type: "button", "aria-current": active ? "true" : null, title: whereTitle(s.context, s.cwd, s.where), onclick: () => openSession(s) },
@@ -2819,7 +2842,7 @@ export function mountChat(container, api, opts = {}) {
         const key = `ap:${ev.id}`;
         const merged = { ...(blocks.get(key)?.ev || {}), ...ev };
         put(key, () => approvalNode(merged), merged);
-        if (merged.state === "pending" && !history) live.textContent = `需要你的批准：${merged.tool || ""} ${merged.summary || ""}`;
+        if (merged.state === "pending" && !history) live.textContent = `需要你的批准：${merged.tool ? toolDisplay({ name: merged.tool }).label : ""} ${merged.summary || ""}`;
         break;
       }
       case "ask": {
@@ -3170,25 +3193,48 @@ export function mountChat(container, api, opts = {}) {
     if (status === "error" || status === "failed") return icon("circle-x", { size: 15, cls: "chat-tool-bad", label: "失败" });
     return icon("circle-check", { size: 15, cls: "chat-tool-ok", label: "完成" });
   }
+  // A tool call (§4): a short localized name (tool-format.js; the full name stays in its tooltip and the body), the
+  // argument that matters as its title, and in the body the input readably (the command as code, other arguments
+  // as key: value lines) and the output (an exec result's own text with 退出码 / 用时 / shell chips, JSON pretty).
   function toolNode(ev) {
-    const inputText = formatInput(ev.input);
-    const output = String(ev.output ?? "");
-    const hasBody = !!(inputText || output);
-    const title = ev.title || (typeof ev.input?.command === "string" ? ev.input.command : "");
+    const shown = toolDisplay(ev);
+    const output = ev.output === undefined || ev.output === null ? "" : String(ev.output);
+    const input = formatToolInput(ev.input);
+    const hasBody = !!(input.text || output);
+    const title = shown.title;
     // the file a tool read or wrote (Read/Edit/Write: input.file_path; others: input.path) can be opened
-    const file = [ev.input?.file_path, ev.input?.path].find((p) => typeof p === "string" && p.trim() && p.length <= 1024) || "";
-    const titleNode = file && (!title || title === file || title.endsWith(file))
-      ? fileSpan({ path: file.trim(), text: title || file, code: false, line: null }, null, fileTarget(), "chat-tool-title truncate")
-      : el("span", { class: "chat-tool-title truncate" }, title);
+    const file = shown.file && shown.file.length <= 1024 ? shown.file.trim() : "";
+    const titleNode = file
+      ? fileSpan({ path: file, text: title || baseName(file), code: false, line: null }, null, fileTarget(), "chat-tool-title truncate")
+      : el("span", { class: "chat-tool-title truncate", title: shown.detail || title || null }, title);
+    const nameTip = shown.inner ? `${shown.raw} → ${shown.inner.raw}` : shown.raw;
     const summary = el("summary", {}, statusIcon(ev.status),
-      el("span", { class: "chat-tool-name" }, ev.name || "工具"),
+      el("span", { class: "chat-tool-name", title: nameTip, "aria-label": `${shown.label}（${nameTip}）` }, shown.label),
       titleNode,
       ev.status === "error" ? el("span", { class: "chat-tool-flag" }, "失败") : null,
       hasBody ? icon("chevron-right", { size: 14, cls: "chat-caret" }) : null);
     return lazyDetails(el("details", { class: `chat-tool ${hasBody ? "" : "no-body"}`, dataset: { status: ev.status || "ok" } }, summary),
-      hasBody ? () => el("div", { class: "chat-tool-body" },
-        inputText && inputText !== ev.title ? el("pre", { class: "chat-tool-input" }, inputText) : null,
-        output ? el("pre", { class: "chat-tool-output" }, output) : el("div", { class: "faint xs" }, ev.status === "running" ? "等待输出…" : "没有输出")) : null);
+      hasBody ? () => toolBody(ev, shown, input, output) : null);
+  }
+  function toolBody(ev, shown, input, output) {
+    const out = output ? formatToolOutput(output, { name: shown.tool, exitCode: ev.exit_code }) : null;
+    const inputNode = input.blocks.length || input.fields.length
+      ? el("div", { class: "chat-tool-args" },
+        input.fields.length ? el("dl", { class: "chat-tool-fields" }, input.fields.flatMap(([key, value]) => [el("dt", {}, key), el("dd", {}, value)])) : null,
+        input.blocks.map((b) => el("div", { class: "chat-tool-block" }, b.label ? el("div", { class: "chat-tool-block-label" }, b.label) : null,
+          el("pre", { class: "chat-tool-input" }, b.text))))
+      : null;
+    const bad = ev.status === "error" || (out && Number.isInteger(out.exitCode) && out.exitCode !== 0);
+    return el("div", { class: "chat-tool-body" },
+      inputNode,
+      out ? el("div", { class: "chat-tool-result" },
+        out.meta.length ? el("div", { class: "chat-tool-meta" }, out.meta.map((m, i) => el("span", { class: `chat-tool-chip ${i === 0 && bad ? "bad" : ""}` }, m))) : null,
+        out.text ? el("pre", { class: `chat-tool-output ${out.json ? "json" : ""}` }, out.text) : el("div", { class: "faint xs" }, "没有输出"))
+        : el("div", { class: "faint xs" }, ev.status === "running" ? "等待输出…" : "没有输出"),
+      // nothing is lost: the full tool name and the arguments exactly as the Agent sent them
+      el("details", { class: "chat-tool-raw" }, el("summary", {}, "原始调用"),
+        el("div", { class: "chat-tool-raw-name mono" }, shown.raw, shown.server ? el("span", { class: "faint" }, `（${shown.server}）`) : null),
+        input.text ? el("pre", {}, input.text) : null));
   }
   function fileNode(ev) {
     const { add, del } = diffStats(ev.diff);
@@ -3204,6 +3250,12 @@ export function mountChat(container, api, opts = {}) {
         ev.diff ? el("span", { class: "chat-file-toggle" }, "查看改动", icon("chevron-right", { size: 14, cls: "chat-caret" })) : null)),
     ev.diff ? () => el("div", { class: "chat-tool-body" }, diffView(ev.diff)) : null);
   }
+  /** The approval card's tool name: short like a tool row's, the full name in its tooltip. */
+  function approvalName(ev) {
+    if (!ev.tool) return el("span", { class: "chat-tool-name" }, "");
+    const shown = toolDisplay({ name: ev.tool });
+    return el("span", { class: "chat-tool-name", title: shown.raw }, shown.label);
+  }
   function approvalNode(ev) {
     const state = ev.state || "pending";
     if (state !== "pending") {
@@ -3211,7 +3263,7 @@ export function mountChat(container, api, opts = {}) {
       return el("div", { class: `chat-approval done ${allowed ? "allowed" : "denied"}` },
         icon(allowed ? "circle-check" : "circle-x", { size: 15 }),
         el("span", {}, allowed ? (ev.remembered ? "已总是允许" : "已允许") : ev.timeout ? "超时未批准，已拒绝" : "已拒绝"),
-        el("span", { class: "chat-tool-name" }, ev.tool || ""),
+        approvalName(ev),
         el("span", { class: "chat-tool-title truncate" }, ev.summary || ""));
     }
     const canRemember = ev.remember === true || (Array.isArray(ev.options) && ev.options.some((o) => /always/.test(o.kind || o)));
@@ -3230,14 +3282,14 @@ export function mountChat(container, api, opts = {}) {
     const card = el("div", { class: "chat-approval", role: "group", "aria-label": "需要批准" },
       el("div", { class: "chat-approval-head" }, xicon("shield-alert", { size: 16 }),
         el("span", { class: "strong" }, "需要你的批准"),
-        el("span", { class: "chat-tool-name" }, ev.tool || "")),
+        approvalName(ev)),
       ev.summary ? el("pre", { class: "chat-approval-cmd" }, ev.summary) : null,
       ev.reason ? el("p", { class: "small muted" }, ev.reason) : null,
       el("div", { class: "chat-approval-actions" },
         el("button", { class: "btn btn-sm btn-primary", type: "button", onclick: (e) => answer(true, false, e.currentTarget) }, "允许"),
         canRemember ? el("button", { class: "btn btn-sm", type: "button",
           title: ev.remember_scope === "command" ? "本次对话里完全相同的命令不再询问（别的命令仍会询问）"
-            : ev.remember_scope === "tool" ? `本次对话里 ${ev.tool || "这个工具"} 不再询问` : "按 Agent 自己的规则记住这类操作",
+            : ev.remember_scope === "tool" ? `本次对话里 ${ev.tool ? toolDisplay({ name: ev.tool }).label : "这个工具"} 不再询问` : "按 Agent 自己的规则记住这类操作",
           onclick: (e) => answer(true, true, e.currentTarget) }, ev.remember_scope === "command" ? "总是允许此命令" : "总是允许") : null,
         el("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: (e) => answer(false, false, e.currentTarget) }, "拒绝"),
         el("span", { class: "chat-approval-hint" }, S.rid ? "10 分钟内不回应会自动拒绝" : "")));
@@ -3281,15 +3333,20 @@ export function mountChat(container, api, opts = {}) {
         const result = await api.answerAsk(ask.ask_id, answer);
         if (result?.error) throw new Error(result.error);
         ingest({ ...ask, state: "answered", answer });
+        refreshAsks();
         toast(result?.already ? "已经有人回答过了" : "已回答，Agent 会继续", { type: result?.already ? "warn" : "ok", timeout: 2000 });
       } catch (error) {
         submit.disabled = false;
         toast(error.message || "回答没有送达", { type: "bad" });
       }
     } }, "回答");
+    card.classList.toggle("waiting", !!ask.blocking);
     card.append(
       options.length ? el("div", { class: "chat-opts", role: multi ? "group" : "radiogroup" }, optionButtons) : null,
-      el("div", { class: "chat-ask-reply" }, other, submit));
+      el("div", { class: "chat-ask-reply" }, other, submit),
+      // a blocking ask_user holds the Agent's turn until it is answered; else the answer arrives as mail
+      el("div", { class: "chat-ask-wait", role: "status" }, ask.blocking ? el("span", { class: "chat-live", "aria-hidden": "true" }) : null,
+        ask.blocking ? "Agent 正在等你回答" : "回答后会以邮件发给 Agent"));
     return card;
   }
   function mailNode(ev) {
@@ -3640,6 +3697,31 @@ export function mountChat(container, api, opts = {}) {
   }
   function stopConversation() { clearTimeout(convTimer); convTimer = null; }
 
+  // --- open asks of every mailbox address: the session list's 待回答 badges (§3). Every 15 s while the chat is
+  // shown (none while the page is hidden or another page has the chat), right away after an answer; quiet on errors.
+  const ASK_POLL_MS = 15000;
+  let askTimer = null, askBusy = false;
+  function readOpenAsks() {
+    if (typeof api.openAsks === "function") return api.openAsks();
+    if (!api.conversation) return null;   // a transport without the owner's inbox
+    return fetchJSON("/api/inbox/asks?state=open", { quiet: true });
+  }
+  async function refreshAsks() {
+    clearTimeout(askTimer);
+    askTimer = null;
+    if (!alive()) return;
+    if (!isHidden() && root.isConnected && !askBusy) {
+      askBusy = true;
+      try {
+        const result = await readOpenAsks();
+        const next = askCounts(result?.asks);
+        if (result && !result.error && !sameCounts(next, openAsks)) { openAsks = next; renderKinds(); renderSessions(); }
+      } catch { /* the inbox may be unreachable (本机 + 云端断开): no badges then */ }
+      finally { askBusy = false; }
+    }
+    if (alive() && !askTimer) askTimer = setTimeout(refreshAsks, ASK_POLL_MS);
+  }
+
   // ============================================================ lifecycle
 
   let destroyed = false;
@@ -3662,6 +3744,7 @@ export function mountChat(container, api, opts = {}) {
     if (isHidden()) { if (!hiddenSince) hiddenSince = Date.now(); return; }
     hiddenSince = 0;
     for (const wake of wakers.splice(0)) wake();
+    refreshAsks();
   }
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("mcpmvisibilitychange", onVisibility);
@@ -3678,6 +3761,7 @@ export function mountChat(container, api, opts = {}) {
     S.gen += 1;
     saveDraft();
     stopConversation();
+    clearTimeout(askTimer);
     for (const entry of installs.values()) entry.watch?.stop();
     installs.clear();
     closePop();
@@ -3691,7 +3775,7 @@ export function mountChat(container, api, opts = {}) {
     if (destroyed) return;
     requestAnimationFrame(() => { chipsEdge(); if (stick) scrollToEnd(true); else jump.hidden = false; });
     if (!S.loading && S.device !== undefined) {
-      refreshSessions(); refreshRuns();
+      refreshSessions(); refreshRuns(); refreshAsks();
       // back from Agent 设置 (a key set, models added or enabled there): the pickers and the composer re-read it
       // (re-probing the CLIs only when coming back from 设置密钥; else the device's cached probe is enough)
       refreshAgents({ fresh: apiBack }).then(() => agentMenu.refill?.());
@@ -3707,6 +3791,7 @@ export function mountChat(container, api, opts = {}) {
 
   renderAll();
   let ready = init(opts.want || {}).catch(() => {});
+  refreshAsks();
 
   return {
     destroy, attached, detached,

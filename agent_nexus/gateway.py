@@ -152,7 +152,8 @@ INSTRUCTIONS = (
     "default device. exec_command runs a shell command; still running: exec_wait, or for long jobs wait "
     "on its wait URL with your own shell (curl -sN URL; curl.exe on Windows), in the background if you can. "
     "Desktop control, watchers, plugins, connectors: toolsearch(query), then tooluse(tool, arguments). "
-    "mail_* exchange mail with other sessions; ask_user asks the owner. Nothing is retried automatically."
+    "Report progress in your reply, not by mail; for decisions use ask_user (it waits). Mail \"me\" only if "
+    "that timed out or the owner is away, if asked, or when unattended. Nothing is retried automatically."
 )
 
 

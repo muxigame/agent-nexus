@@ -7,6 +7,7 @@ destructive (a recalled message cannot be restored).
 """
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any, Literal
 
 from fastmcp import Context
@@ -45,7 +46,9 @@ def register(server: "FastMCP", gateway: "Gateway") -> None:
                         attachments: list[dict[str, Any]] | None = None) -> dict:
         """Send mail to other sessions or the owner. to: name@device, a bare name, "me", @all, @device:<d>,
         @kind:<k>, @team:<t>, or a list. Pass workspace_id so it comes from your address; reply_to answers
-        in its thread. wake: auto (wakes idle recipients), always, never."""
+        in its thread. wake: auto (wakes idle recipients), always, never. The owner reads your reply in the
+        chat: mail "me" only when ask_user timed out or says they are away, they asked for mail, or you run
+        unattended; for a decision use ask_user."""
         sender = await me(workspace_id, required=False) or ANON_SENDER
         if kind not in ("message", "task", "result"):
             raise RoutingError("kind must be message, task or result")
@@ -112,10 +115,12 @@ def register(server: "FastMCP", gateway: "Gateway") -> None:
 
     @server.tool(title="Ask the owner", annotations=MAIL_WRITE)
     async def ask_user(question: str, workspace_id: str | None = None, options: list[str] | None = None,
-                       recommended: str | None = None, context: str = "", blocking: bool = False,
+                       recommended: str | None = None, context: str = "", blocking: bool = True,
                        timeout_s: int = 50) -> dict:
-        """Ask the owner a question (inbox card and toast). blocking=false returns at once and the answer
-        arrives as mail (kind=answer); blocking=true waits up to timeout_s (max 50) for it."""
+        """Ask the owner for a decision or information (chat card, inbox and toast): one question, 2-4
+        options and the one you recommend. Waits up to timeout_s (max 50) for the answer; if none comes, the
+        result says whether the owner seems away, and the answer later arrives as mail (kind=answer).
+        blocking=false returns at once."""
         sender = await me(workspace_id, required=False) or ANON_SENDER
         if sender == ANON_SENDER:
             raise RoutingError("ask_user needs your workspace_id: call use_device first and pass the workspace_id it "
@@ -125,12 +130,28 @@ def register(server: "FastMCP", gateway: "Gateway") -> None:
         gateway.ask_created(created["ask_id"])
         if not blocking:
             return created
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         # While it blocks, the asker is in use: nobody takes its address (and the answer mail) over.
         with mailbox.in_use(await gateway.caller_handle(workspace_id)):
             answered = await gateway.wait_for_answer(created["ask_id"], timeout_s)
         if answered is None:
-            return {**created, "state": "open",
-                    "message": "No answer yet; it will arrive as mail (kind=answer) in your inbox."}
+            present = mailbox.owner_watching(sender)
+            return {**created, "state": "open", "owner_present": present,
+                    "message": ask_timeout_message(round(loop.time() - started), present)}
         return {"ask_id": created["ask_id"], "message_id": created["message_id"], "state": "answered",
                 "answer": answered}
 
+
+def ask_timeout_message(waited_s: int, present: bool | None) -> str:
+    """What a blocking ask_user that got no answer tells the agent (design §8.12): where the answer will
+    come from, to go on meanwhile, and when (not) to mail the owner."""
+    if present is True:
+        head = (f"No answer in {waited_s} s; the owner's chat window is open, so they are probably busy. "
+                "Do not mail them about it: they see the question.")
+    else:
+        head = f"No answer in {waited_s} s" + ("; the owner is probably away." if present is False else ".")
+        head += (" If there is something they must know when they are back, send ONE mail to \"me\" "
+                 "(mail_send), not repeated mails.")
+    return (head + " The question stays in their inbox; the answer will arrive as mail (kind=answer) and in the "
+            "mailbox notice. Continue with work that does not depend on it; do not ask the same question again.")

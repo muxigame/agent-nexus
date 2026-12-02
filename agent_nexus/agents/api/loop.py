@@ -482,8 +482,9 @@ class ApiAdapter(Adapter):
             if answer.get("choice") and answer.get("text"):
                 text = f"{answer['choice']}：{answer['text']}"
             return tools.Outcome(f"主人回答：{text}")
-        return tools.Outcome(f"主人 {int(self.ask_wait_s // 60)} 分钟内没有回答（问题还在收件箱里）；先按你的判断继续，"
-                             "或者告诉用户你在等什么", error=True)
+        return tools.Outcome(f"主人 {int(self.ask_wait_s // 60)} 分钟内没有回答，可能不在（问题还在收件箱里）。"
+                             "先做不依赖这个回答的事，不要重复提问；有必须让主人回来后看到的事，用 mail_send 给 \"me\" "
+                             "发一封（只发一封）", error=True)
 
     async def _approve(self, name: str, args: dict, call_id: str) -> str | None:
         """None when allowed, else the reason the model is told."""

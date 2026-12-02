@@ -85,15 +85,17 @@ SPECS: list[dict] = [
 ]
 
 GATEWAY_SPECS: list[dict] = [
-    {"name": "ask_user", "description": "Ask the owner a question and wait for the answer (it appears as a question "
-     "card in the chat and the inbox). Give options when the answer is a choice.",
+    {"name": "ask_user", "description": "Ask the owner for a decision or information and wait for the answer (it "
+     "appears as a question card in the chat and the inbox). One question; give 2-4 options and the one you "
+     "recommend. Report progress in your reply, not by mail.",
      "parameters": _schema({"question": {"type": "string"},
                             "options": {"type": "array", "items": {"type": "string"},
                                         "description": "Choices to offer (the owner may still answer freely)"},
                             "recommended": {"type": "string", "description": "The option you recommend"},
                             "context": {"type": "string", "description": "Background the owner needs"}}, ["question"])},
     {"name": "mail_send", "description": "Send mail to another agent session (name@device, a bare name, a group such "
-     "as @all) or to the owner (\"me\").",
+     "as @all) or to the owner (\"me\"). The owner reads your reply in the chat: mail \"me\" only when ask_user "
+     "got no answer and they must see something later (one mail), or when they asked for mail.",
      "parameters": _schema({"to": {"type": "string"}, "body": {"type": "string"}, "subject": {"type": "string"},
                             "kind": {"type": "string", "enum": ["message", "task", "result"]}}, ["to", "body"])},
 ]
