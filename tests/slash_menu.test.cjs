@@ -23,7 +23,15 @@ test("a path or text is never a command; // sends a literal /", async () => {
   assert.equal(parseCommandLine("hello /new", CODEX), null);
   assert.equal(parseCommandLine("/home/user/x 帮我看看", CODEX), null);
   assert.deepEqual(routeCommand("/home/user/x 帮我看看", CODEX), { type: "message", text: "/home/user/x 帮我看看" });
-  assert.deepEqual(routeCommand("//new", CODEX), { type: "message", text: "/new" });
+  // "//x" is text: a zero-width space keeps the CLI from running /x itself (even a command greyed or mapped here)
+  assert.deepEqual(routeCommand("//new", CODEX), { type: "message", text: "\u200b/new" });
+  const claude = [rec("config", "unsupported", { reason: "设置" }), rec("model", "local", { target: "model" })];
+  for (const typed of ["//config", "//model opus", "//compact now"]) {
+    const route = routeCommand(typed, claude);
+    assert.equal(route.type, "message");
+    assert.ok(!route.text.startsWith("/") && route.text.trimStart() === route.text && route.text.slice(1) === typed.slice(1), route.text);
+  }
+  assert.deepEqual(routeCommand("//home/x 看看", CODEX), { type: "message", text: "/home/x 看看" });   // a path stays as typed
   assert.deepEqual(routeCommand("/unknown thing", CODEX), { type: "message", text: "/unknown thing" });
   const parsed = parseCommandLine("/model  gpt-5 high", CODEX);
   assert.equal(parsed.name, "model");

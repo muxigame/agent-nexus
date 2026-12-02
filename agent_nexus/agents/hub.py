@@ -35,6 +35,7 @@ from .installs import InstallError, Installs, npm_latest
 from .mcp_probe import NAME as MCP_NAME
 from .mcp_probe import codex_models, codex_models_cache
 from .prompts import Prompts
+from . import runner as runner_mod
 from .runner import RunError, Runs
 from . import tmpdirs
 from .tmpdirs import TmpDirs
@@ -1626,6 +1627,34 @@ class AgentHub:
                                "project": bool(workdir)}
         if run is not None and getattr(run, "commands", None):
             out["live"] = run.commands
+        else:  # a new chat: the list this CLI announced last for this account (in this folder, else anywhere),
+            # until it says its own; another folder's list without that folder's project commands and skills
+            seen = getattr(self.runs, "commands_seen", {})
+            here = seen.get(runner_mod.commands_key(kind, home, workdir)) if workdir else None
+            if here:
+                out["live"] = here["live"]
+            elif (other := seen.get(runner_mod.commands_key(kind, home, ""))):
+                live = await asyncio.to_thread(self._without_project, kind, d.adapter, other, home, env)
+                if live:
+                    out["live"] = live
+        return out
+
+    @staticmethod
+    def _without_project(kind: str, adapter: str, seen: dict, home: Path, env: dict) -> dict | None:
+        """A list announced in another folder (§20), less the names of that folder's project commands and skills:
+        they do not exist in this chat's folder (or in none), and are not shown outside their repository."""
+        live, folder = seen.get("live"), seen.get("workdir")
+        if not isinstance(live, dict):
+            return None
+        if not folder or not os.path.isdir(folder):
+            return live if not folder else None
+        project = commands_mod.project_names(kind, home, folder, env, adapter=adapter)
+        out = dict(live)
+        for key in ("names", "skills"):
+            if isinstance(out.get(key), list):
+                out[key] = [n for n in out[key] if n not in project]
+        if isinstance(out.get("items"), list):
+            out["items"] = [i for i in out["items"] if not (isinstance(i, dict) and i.get("name") in project)]
         return out
 
     async def _expand_command(self, kind: str, command: Any, workdir: str | None, context: Any) -> dict:

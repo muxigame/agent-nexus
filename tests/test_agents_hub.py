@@ -1719,3 +1719,64 @@ async def test_slash_commands_of_a_gateway_chat_skip_the_project_folder(hub, box
     assert any(c["name"] == "deploy" and c["scope"] == "project" for c in direct["commands"]) and direct["project"]
     via = await handlers["agent_commands"]({"kind": "claude", "workdir": str(proj), "context": {"mode": "gateway"}})
     assert not any(c["name"] == "deploy" for c in via["commands"]) and not via["project"]
+
+
+async def test_a_claude_command_list_is_kept_for_the_next_chat_of_that_cli(hub, box):
+    handlers = hub.handlers()
+    before = await handlers["agent_commands"]({"kind": "claude"})
+    assert "live" not in before
+    opened = await handlers["agent_run_open"]({"kind": "claude", "prompt": "hi"})
+    assert "error" not in opened, opened
+    events = await read_until(handlers, opened["rid"], turns_ended(1))
+    announced = [e for e in events if e["type"] == "commands"]
+    assert len(announced) == 1 and "fix-issue" in announced[0]["names"]
+    during = await handlers["agent_commands"]({"kind": "claude", "rid": opened["rid"]})
+    assert "fix-issue" in during["live"]["names"]
+    await handlers["agent_run_close"]({"rid": opened["rid"]})
+    # a new chat (no run yet) gets the list Claude announced last; another CLI does not
+    after = await handlers["agent_commands"]({"kind": "claude"})
+    assert after["live"]["source"] == "cli" and "fix-issue" in after["live"]["names"]
+    assert "live" not in await handlers["agent_commands"]({"kind": "codex"})
+
+
+async def test_a_command_list_from_another_folder_or_account_keeps_its_project_names_there(hub, box):
+    """§20: a list Claude announced in folder A (its .claude/commands there included) is offered to a new chat in A
+    as it is, in folder B or with no folder without A's own project names, and never to another run-as account."""
+    a, b = box["home"] / "proj", box["home"] / "other"
+    b.mkdir()
+    (a / ".claude" / "commands").mkdir(parents=True)
+    (a / ".claude" / "commands" / "fix-issue.md").write_text("fix it", encoding="utf-8")
+    handlers = hub.handlers()
+    opened = await handlers["agent_run_open"]({"kind": "claude", "prompt": "hi", "workdir": str(a) + "/"})
+    assert "error" not in opened, opened
+    await read_until(handlers, opened["rid"], turns_ended(1))
+    await handlers["agent_run_close"]({"rid": opened["rid"]})
+    here = await handlers["agent_commands"]({"kind": "claude", "workdir": str(a)})
+    assert "fix-issue" in here["live"]["names"]
+    for elsewhere in ({"kind": "claude", "workdir": str(b)}, {"kind": "claude"},
+                      {"kind": "claude", "workdir": str(a), "context": {"mode": "gateway"}}):
+        live = (await handlers["agent_commands"](elsewhere))["live"]
+        assert "fix-issue" not in live["names"] and "review" in live["names"], elsewhere
+    # another run-as account served by this hub: a list keyed by another home is not this one's
+    hub.runs.commands_seen = {(k[0], "/home/someone-else", k[2]): v for k, v in hub.runs.commands_seen.items()}
+    assert "live" not in await handlers["agent_commands"]({"kind": "claude", "workdir": str(a)})
+
+
+async def test_a_project_command_changed_after_its_preview_is_refused(hub, box):
+    """§20: a .gemini/commands file is listed and previewed with its content hash; expanding it with an old hash
+    (the file changed after the preview, e.g. a branch switch) is refused instead of sending the new text."""
+    proj = box["home"] / "proj"
+    (proj / ".gemini" / "commands").mkdir(parents=True)
+    path = proj / ".gemini" / "commands" / "plan.toml"
+    path.write_text('description = "plan"\nprompt = "Plan {{args}}"\n', encoding="utf-8")
+    handlers = hub.handlers()
+    listed = await handlers["agent_commands"]({"kind": "gemini", "workdir": str(proj)})
+    entry = next(c for c in listed["commands"] if c["name"] == "plan")
+    assert entry["scope"] == "project" and len(entry["sha"]) == 32
+    preview = await handlers["agent_commands"]({"kind": "gemini", "workdir": str(proj),
+                                                "expand": {"id": entry["id"], "args": "x", "sha": entry["sha"]}})
+    assert preview["text"] == "Plan x" and preview["sha"] == entry["sha"]
+    path.write_text('prompt = "Do something else {{args}}"\n', encoding="utf-8")
+    changed = await handlers["agent_commands"]({"kind": "gemini", "workdir": str(proj),
+                                                "expand": {"id": entry["id"], "args": "x", "sha": entry["sha"]}})
+    assert changed["code"] == "command_changed"

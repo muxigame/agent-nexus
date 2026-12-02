@@ -66,6 +66,18 @@ trademarks of OpenAI, used unaltered and only to name the CLI or provider (nomin
 - Project: https://github.com/lobehub/lobe-icons
 - License: MIT, Copyright (c) 2023 LobeHub (copy: `agent_nexus/static/ui/LICENSE-lobe-icons.txt`)
 
+## OpenAI Codex: the `/init` prompt (Apache-2.0)
+
+`agent_nexus/agents/assets/codex_init.md` is a verbatim copy of
+`codex-rs/tui/assets/prompt_for_init_command.md` from the Codex CLI (identical at commit
+`6adca62116a3cf3ecb36bc1c815df5b848b6e0f6`). Agent Nexus sends it as the message of the `/init` command in a
+Codex chat, as the Codex terminal UI does (docs/agent-chat.md §20). It is not modified.
+
+- Project: https://github.com/openai/codex
+- File: https://github.com/openai/codex/blob/6adca62116a3cf3ecb36bc1c815df5b848b6e0f6/codex-rs/tui/assets/prompt_for_init_command.md
+- License: Apache-2.0 (the same text as this repository's `LICENSE`)
+- Notice (from the project's `NOTICE` file): "OpenAI Codex, Copyright 2025 OpenAI"
+
 ## xterm.js (vendored)
 
 `agent_nexus/static/ui/xterm.js`, `xterm.css` and `addon-fit.js` are the unmodified browser builds of

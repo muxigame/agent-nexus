@@ -9,7 +9,8 @@ Every command the menu offers is one record (the same shape in the hub, the RPC 
      "target": "model" | "new" | "status" | … | None,   # what a ``local`` command opens
      "reason": "…" | None,                              # why an ``unsupported`` one is greyed
      "id": "codex:user:prompts:fix" | None,             # the handle an ``expand`` command is sent with
-     "insert": "$skill " | None}                        # what picking it puts in the composer instead of ``/name ``
+     "insert": "$skill " | None,                        # what picking it puts in the composer instead of ``/name ``
+     "sha": "…" | absent}                               # an ``expand`` file's content hash (the project preview)
 
 * ``pass``: ``/name args`` goes to the CLI as it is (Claude Code in stream-json mode and ACP agents run their own
   commands). ``local``: the console's own feature, no model turn. ``expand``: a prompt template filled in here
@@ -23,6 +24,7 @@ Every command the menu offers is one record (the same shape in the hub, the RPC 
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import tomllib
@@ -36,7 +38,8 @@ EXPANDED_MAX = 100 * 1024
 NAME_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 ACTIONS = ("pass", "local", "api", "expand", "unsupported")
 ASSETS = Path(__file__).resolve().parent / "assets"
-#: the bundled text of Codex ``/init`` (codex-rs ``tui/assets/prompt_for_init_command.md``, Apache-2.0)
+#: the bundled text of Codex ``/init`` (codex-rs ``tui/assets/prompt_for_init_command.md``, Apache-2.0,
+#: Copyright 2025 OpenAI; see THIRD_PARTY_NOTICES.md)
 CODEX_INIT = ASSETS / "codex_init.md"
 
 TERMINAL_ONLY = "只在终端界面里可用"
@@ -176,17 +179,36 @@ def frontmatter(text: str) -> tuple[dict[str, str], str]:
     return {}, text  # no closing fence: not frontmatter
 
 
-def _read(path: Path) -> str | None:
+def _read(path: Path, root: Path | None = None) -> str | None:
+    """The text of a command file, at most :data:`FILE_MAX`. With ``root``: the file's real path is opened without
+    following a final symlink, and what was opened must still be that path inside ``root`` (a swapped symlink or
+    folder between the check and the read is refused)."""
     try:
-        if path.stat().st_size > FILE_MAX:
+        target = os.path.realpath(path) if root is not None else path
+        if root is not None and not _inside(Path(target), root):
             return None
-        with open(path, "rb") as handle:
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        with open(fd, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if opened.st_size > FILE_MAX or not os.path.isfile(target):
+                return None
+            if root is not None:
+                now = os.stat(target, follow_symlinks=False)
+                if (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino) or os.path.realpath(target) != target \
+                        or not _inside(Path(target), root):
+                    return None
             data = handle.read(FILE_MAX + 1)
-    except OSError:
+    except (OSError, ValueError):
         return None
     if len(data) > FILE_MAX:
         return None
     return data.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def _sha(text: str) -> str:
+    """The content hash of a command file (as :func:`_read` returns it): a preview of a project command is confirmed
+    for this text, and :func:`expand` refuses a ``sha`` that no longer matches."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -246,7 +268,7 @@ def _skills(root: Path) -> list[tuple[str, Path, dict[str, str]]]:
         path = Path(entry.path) / "SKILL.md"
         if entry.name.startswith(".") or not path.is_file() or not _inside(path, root):
             continue
-        meta, _ = frontmatter(_read(path) or "")
+        meta, _ = frontmatter(_read(path, root) or "")
         name = meta.get("name") or entry.name
         if NAME_RE.fullmatch(name):
             out.append((name, path, meta))
@@ -290,15 +312,18 @@ def _file_entries(kind_family: str, home: Path, workdir: str | None, env: dict |
         if kind_family == "codex":  # ~/.codex/prompts/*.md, top level only; invoked as /prompts:<name>
             files = [(name, path) for name, path in _walk(root, ".md") if ":" not in name]
             for name, path in files:
-                meta, _ = frontmatter(_read(path) or "")
+                text = _read(path, root)
+                if text is None:
+                    continue
+                meta, _ = frontmatter(text)
                 full = f"prompts:{name}"
                 out.append({**_cmd(full, "expand", meta.get("description", "") or "自定义提示词",
                                    hint=meta.get("argument-hint", ""), source="file", id=f"codex:{scope}:{full}"),
-                            "scope": scope, "path": path, "root": root})
+                            "scope": scope, "path": path, "root": root, "sha": _sha(text)})
             continue
         suffix = ".toml" if kind_family == "gemini" else ".md"
         for name, path in _walk(root, suffix):
-            text = _read(path)
+            text = _read(path, root)
             if text is None:
                 continue
             if kind_family == "gemini":
@@ -312,8 +337,10 @@ def _file_entries(kind_family: str, home: Path, workdir: str | None, env: dict |
                 description = data.get("description") if isinstance(data.get("description"), str) else ""
                 entry = _cmd(name, "expand", description[:300] or "自定义指令", hint="[参数]", source="file",
                              id=f"gemini:{scope}:{name}")
+                entry["sha"] = _sha(text)
                 if "!{" in prompt or "@{" in prompt:
                     entry.update(action="unsupported", reason=SHELL_REFUSED, id=None)
+                    del entry["sha"]
             else:  # Claude: passed through, the CLI expands it under its own rules
                 meta, _ = frontmatter(text)
                 entry = _cmd(name, "pass", meta.get("description", "") or "自定义指令",
@@ -334,7 +361,7 @@ def _merge(kind_family: str, files: list[dict]) -> list[dict]:
         chosen[entry["name"]] = entry
     out = builtins
     for name, entry in chosen.items():
-        if name in names:
+        if name in names and not entry.get("insert"):  # a Codex skill is a $mention: it shadows no /command
             if kind_family == "claude" and entry["source"] == "skill" and name not in GUARDED:
                 out[names[name]] = entry
             continue
@@ -357,6 +384,16 @@ def discover(kind: str, home: Path, workdir: str | None = None, env: dict | None
                 entry["where"] = "项目" if entry["scope"] == "project" else "用户"
         out.append(entry)
     return out
+
+
+def project_names(kind: str, home: Path, workdir: str, env: dict | None = None, *, adapter: str = "") -> set[str]:
+    """The names only ``workdir``'s own command files and skills give (none of the account's has that name): what
+    a list the CLI announced in that folder holds that another folder does not have."""
+    fam = family(kind, adapter)
+    if fam not in ("claude", "codex", "gemini"):
+        return set()
+    files = _file_entries(fam, Path(home), workdir or None, env)
+    return {e["name"] for e in files if e["scope"] == "project"} - {e["name"] for e in files if e["scope"] == "user"}
 
 
 # -- arguments and substitution ---------------------------------------------------------------------------------
@@ -414,9 +451,10 @@ class CommandError(ValueError):
 
 def expand(kind: str, command: Any, home: Path, workdir: str | None = None, env: dict | None = None, *,
            adapter: str = "") -> dict:
-    """``command = {id, args}`` → ``{name, text, scope, shown}``: the template the handle names in a fresh
-    discovery, read again under its root, arguments substituted. Anything else (a path, a template, an unknown or
-    non-expand handle) is refused with :class:`CommandError`."""
+    """``command = {id, args, sha?}`` → ``{name, text, scope, shown, sha?}``: the template the handle names in a
+    fresh discovery, read again under its root, arguments substituted. Anything else (a path, a template, an unknown
+    or non-expand handle) is refused with :class:`CommandError`; so is a ``sha`` (the content hash the client
+    listed or previewed) that the file no longer has (``command_changed``)."""
     if not isinstance(command, dict) or not isinstance(command.get("id"), str):
         raise CommandError("指令格式不对")
     handle = command["id"]
@@ -437,9 +475,12 @@ def expand(kind: str, command: Any, home: Path, workdir: str | None = None, env:
         path, root = entry.get("path"), entry.get("root")
         if not isinstance(path, Path) or not isinstance(root, Path) or not _inside(path, root):
             raise CommandError("这个指令文件不在指令目录里", "unknown_command")
-        raw = _read(path)
+        raw = _read(path, root)
         if raw is None:
             raise CommandError("读不到这个指令文件（或者它超过 64 KiB）", "unknown_command")
+        sha = _sha(raw)
+        if isinstance(command.get("sha"), str) and command["sha"] and command["sha"] != sha:
+            raise CommandError(f"/{entry['name']} 的指令文件在预览之后改过了：请重新发送，确认新的内容", "command_changed")
         if fam == "gemini":
             try:
                 template = tomllib.loads(raw).get("prompt")
@@ -455,8 +496,11 @@ def expand(kind: str, command: Any, home: Path, workdir: str | None = None, env:
         raise CommandError("展开后是空的", "empty")
     if len(text.encode("utf-8")) > EXPANDED_MAX:
         raise CommandError("展开后的内容超过 100 KiB", "too_long")
-    return {"name": entry["name"], "text": text, "scope": entry.get("scope"), "shown": shown}
+    out = {"name": entry["name"], "text": text, "scope": entry.get("scope"), "shown": shown}
+    if handle != "codex:builtin:init":
+        out["sha"] = sha
+    return out
 
 
 __all__ = ["BUILTINS", "CommandError", "codex_substitute", "discover", "expand", "family", "frontmatter",
-           "gemini_substitute", "split_args"]
+           "gemini_substitute", "project_names", "split_args"]

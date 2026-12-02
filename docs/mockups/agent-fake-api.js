@@ -351,8 +351,9 @@ export function createFakeApi({ activeRun = true } = {}) {
       cmd("deploy", "pass", "Ship the current branch", { source: "skill", scope: "project", where: "项目", label: "$deploy", insert: "$deploy " }),
       cmd("compact", "unsupported", "", { reason: "codex exec 没有压缩指令，Codex 会自动压缩上下文（app-server 方式在第二期）" }),
       cmd("review", "unsupported", "", { reason: "第二期：将通过 codex exec review 实现" }), cmd("goal", "unsupported", "", { reason: "需要 Codex app-server（交互界面），codex exec 没有" })];
-    if (kind === "gemini") return [...LOCAL.filter((c) => c.name !== "help"), ...["memory", "extensions", "init", "restore", "about", "help"].map((n) => cmd(n, "pass", "", { source: "acp" })),
+    if (kind === "gemini") return [...LOCAL.filter((c) => c.name !== "help"), ...[["memory", "管理记忆（GEMINI.md）"], ["extensions", "已安装的扩展"], ["init", "分析项目并生成 GEMINI.md"], ["restore", "恢复检查点"], ["about", "版本信息"], ["help", "Gemini CLI 的帮助"]].map(([n, d]) => cmd(n, "pass", d, { source: "acp" })),
       cmd("explain", "expand", "解释一段代码", { source: "file", scope: "user", where: "用户", id: "gemini:user:explain", hint: "[参数]" }),
+      cmd("plan", "expand", "先列计划再动手", { source: "file", scope: "project", where: "项目", id: "gemini:project:plan", hint: "[参数]", sha: "5f1c0de2a9b84e7d3c6a0b91f2e4d8c7" }),
       cmd("diffsum", "unsupported", "", { source: "file", scope: "project", where: "项目", reason: "含 !{…}/@{…}，Agent Nexus 不执行命令或读文件" }),
       cmd("compress", "unsupported", "", { reason: "ACP 下不可用（Gemini 会自动压缩）" })];
     return [...LOCAL, cmd("compact", "unsupported", "", { reason: "ACP 模式下不支持斜杠指令，只能在它自己的命令行里用" })];
@@ -360,6 +361,7 @@ export function createFakeApi({ activeRun = true } = {}) {
   const SLASH_EXPAND = {
     "codex:builtin:init": (args) => ({ name: "init", shown: `/init${args ? ` ${args}` : ""}`, text: "Generate a file named AGENTS.md that serves as a contributor guide for this repository.\n…" }),
     "codex:user:prompts:fix": (args) => ({ name: "prompts:fix", shown: `/prompts:fix${args ? ` ${args}` : ""}`, text: `Fix the bug described here: ${args}\nAdd a regression test first, then the fix.` }),
+    "gemini:project:plan": (args) => ({ name: "plan", shown: `/plan${args ? ` ${args}` : ""}`, sha: "5f1c0de2a9b84e7d3c6a0b91f2e4d8c7", text: `Before changing anything, write a numbered plan for: ${args}\nWait for my go-ahead.` }),
     "gemini:user:explain": (args) => ({ name: "explain", shown: `/explain${args ? ` ${args}` : ""}`, text: `Explain the following code step by step: ${args}` }),
   };
   function userEvent(prompt, attachments) {

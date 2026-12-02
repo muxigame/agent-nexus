@@ -5,7 +5,7 @@
 // (expand: a prompt template filled in on the run device and sent as an ordinary message) or 不可用 (greyed, with
 // the reason). The catalog comes from the device (agent_commands: the built-in table and the command files there)
 // and the CLI's own list once it announces one ({type: "commands"} events). Text whose first word is no known
-// command (a path like /home/x) is an ordinary message; "//x" sends "/x".
+// command (a path like /home/x) is an ordinary message; "//x" sends "/x" as text, never as a command of the CLI.
 //
 // The pure helpers (parseCommandLine, mergeCatalog, matchCommands, routeCommand) are tested from node
 // (tests/slash_menu.test.cjs); mountSlashMenu is the menu itself, attached to the composer by chat.js.
@@ -106,6 +106,15 @@ export function matchCommands(list, query) {
   return best.map((s) => s[2]);
 }
 
+/** "//x" sent as the text "/x": when "x…" could be a command name, a zero-width space goes first, so the CLI (Claude
+ *  Code, an ACP agent) reads plain text and runs none of its commands (not even ones greyed or handled here). */
+export const LITERAL_GUARD = "\u200b";
+export function literalText(rest) {
+  const value = String(rest ?? "");
+  const word = /^\/(\S+)/.exec(value)?.[1];
+  return word && NAME_RE.test(word) ? `${LITERAL_GUARD}${value}` : value;
+}
+
 /**
  * The composer text as a command: null when it is no command line at all (it does not start with "/", or its first
  * word is no command name, e.g. a path), {literal} for "//text", else {name, args, entry} (entry null: unknown).
@@ -113,7 +122,7 @@ export function matchCommands(list, query) {
 export function parseCommandLine(text, catalog) {
   const value = String(text ?? "").replace(/^\s+/, "");
   if (!value.startsWith("/")) return null;
-  if (value.startsWith("//")) return { literal: value.slice(1) };
+  if (value.startsWith("//")) return { literal: literalText(value.slice(1)) };
   const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(value);
   if (!match || !NAME_RE.test(match[1])) return null;
   const name = match[1];
@@ -122,7 +131,7 @@ export function parseCommandLine(text, catalog) {
 }
 
 /**
- * What sending `text` does: {type: "message", text} (an ordinary message: no command, unknown, "//x" → "/x"),
+ * What sending `text` does: {type: "message", text} (an ordinary message: no command, unknown, "//x" → "/x" as text),
  * {type: "pass", text} (to the CLI as typed; a Codex skill becomes its $mention), {type: "local", target, args},
  * {type: "expand", command: {id, args}, shown, scope}, or {type: "unsupported", reason}: nothing is sent.
  */
@@ -159,7 +168,7 @@ export function previewCommand({ name, text, workdir = "" }) {
     let answer = false;
     modal({
       title: `使用项目指令 /${name}？`, size: "md",
-      description: `这是${workdir ? ` ${workdir} 里` : "项目文件夹里"}的指令文件（仓库内容）。确认后，下面的内容会作为消息发给 Agent；以后在这个目录使用它不再询问。`,
+      description: `这是${workdir ? ` ${workdir} 里` : "项目文件夹里"}的指令文件（仓库内容）。确认后，下面的内容会作为消息发给 Agent；以后在这个目录使用它不再询问，除非文件内容变了。`,
       body: el("pre", { class: "chat-slash-preview" }, text),
       onClose: () => resolve(answer),
       actions: [{ label: "取消", onClick: () => { answer = false; } }, { label: "发送", variant: "primary", onClick: () => { answer = true; } }],
@@ -241,7 +250,7 @@ export function mountSlashMenu({ input, host, load, submit }) {
       input.setAttribute("aria-activedescendant", `${id}-o${active}`);
       list.querySelector(".chat-slash-row.active")?.scrollIntoView?.({ block: "nearest" });
     } else input.removeAttribute("aria-activedescendant");
-    foot.textContent = current?.action === "unsupported" ? `不可用：${current.reason || ""}` : "↑↓ 选择 · Enter 执行 · Tab 补全 · Esc 关闭 · // 开头发送普通的 /";
+    foot.textContent = current?.action === "unsupported" ? `不可用：${current.reason || ""}` : "↑↓ 选择 · Enter 执行 · Tab 补全 · Esc 关闭 · 以 // 开头：把 /… 当作普通文字发送";
   }
 
   function update() {

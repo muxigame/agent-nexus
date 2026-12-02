@@ -925,3 +925,70 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 新开的对话（不续接）：直连模式的工作目录就是“目录”里选的那个；没选目录、或经网关操作另一台设备时，CLI 在会话自己的文件夹里启动（§8）。
 有会话文件夹之前（0.8.34 及更早）经网关开的会话记录的 cwd 是 HOME：续接时 Claude 照 §19 把记录复制进会话文件夹对应的项目目录；
 和目录绑定的 CLI（dsh、Gemini）就留在原来的目录里续接，内部文件和草稿仍然放会话文件夹。
+
+## 20. 斜杠指令
+
+`agents/commands.py`（目录、展开）、`static/ui/slash-menu.js`（菜单、路由，`chat.js` 只接几个钩子）。输入框**第一个字符**是 `/`、光标还在第一个词里时，
+输入框上方弹出指令菜单（`role=combobox` / `listbox`）：↑↓ 选择，Enter 执行（没有参数的指令立即执行，有参数的补全成 `/名字 ` 并在输入框上方显示参数提示），
+Tab 只补全，Esc 关闭（同一个词不再弹出），输入法正在组字时不处理按键。边输入边按名字过滤（名字或 `:` `-` `_` `.` 后的部分开头匹配优先，其次名字或说明包含）。
+分组：**本 CLI 指令**、**Agent Nexus**、**自定义**（带「项目」/「用户」标记）、**技能 / MCP**、**不可用**（灰色，写明原因）。每行一个处理方式标记：
+
+| 标记 | `action` | 发生什么 |
+|---|---|---|
+| 直通 | `pass` | `/名字 参数` 原样发给 CLI，由它自己执行 |
+| 本地 | `local` | Agent Nexus 自己处理（模型选择、新对话、状态等），不调用模型 |
+| 调用 | `api` | 调用 CLI 的子命令（第二期：Codex `/review`、`/compact`） |
+| 展开 | `expand` | 在运行设备上把提示词模板填好，作为普通消息发送；气泡显示 `/名字 参数`，可展开看实际发出的文字 |
+| 不可用 | `unsupported` | 不能选，Enter 只提示原因，什么都不发 |
+
+**看起来像指令的普通消息照常发送**：第一个词不是已知指令（如 `/home/u/x 帮我看看`）时菜单显示“未知指令，按 Enter 作为普通消息发送”，消息原样发出；
+`//文字` 把 `/文字` 当作普通文字发出：第一个词像指令名时前面加一个零宽空格（U+200B），CLI 不会把它当成自己的指令执行
+（包括我们映射为本地或标成不可用的那些，如 `//config`）；`//home/x` 这样的路径原样发出 `/home/x`。
+
+### 20.1 各 CLI
+| 指令 | Claude Code | Codex | Gemini（ACP） | dsh 和其他 ACP / 文本 / API |
+|---|---|---|---|---|
+| /model [x]、/effort [x] | 本地：对话设置里的模型 / 思考强度（Claude 的 `/effort`、`/config` 会改用户保存的设置，从不发给 CLI） | 本地 | 本地（/model） | 本地（/model） |
+| /new、/status、/rename x、/resume、/stop、/copy | 本地（/resume 打开会话列表） | 本地 | 本地 | 本地 |
+| /clear | 直通（`conversation_reset`：分隔线“上下文已清空”，跟随新的会话 ID） | 本地 → 新对话 | 本地 → 新对话 | 本地 → 新对话 |
+| /compact | 直通（`status: compacting` → `compact_boundary`：“已压缩（原 N tokens）”，上下文圆环重置） | 不可用：exec 没有压缩，Codex 自动压缩（第二期经 app-server） | 不可用（`/compress` 在 ACP 下不可用） | 不可用 |
+| /context、/cost、/usage、/mcp、/review、/init | 直通（CLI 自己的回复是 `model: "<synthetic>"`：显示为「指令输出」，不计用量） | /usage → 状态；/init 展开（Codex 自带的提示词，`agents/assets/codex_init.md`，Apache-2.0，见 THIRD_PARTY_NOTICES）；/review、/mcp、/diff 第二期 | /init 直通 | — |
+| /fork | 不可用（暂不支持分叉 Claude 会话） | 本地：分叉继续（§5） | — | — |
+| /stats | — | — | 本地 → 状态 | — |
+| CLI 自己宣布的指令 | `system/init` 的 `slash_commands`（含技能、MCP prompts、自定义指令）：直通 | — | `available_commands_update`（/memory /extensions /init /restore /about /help）：直通；输出显示为「指令输出」（/init 交给模型，算普通回复） | 代理将来宣布时同 Gemini |
+| 只在终端里有的（/theme /vim /login /doctor /permissions /hooks /rewind …） | 不可用：只在终端界面里可用；/memory：headless 下不可用 | 不可用；/goal /approve /ps /experimental：需要 app-server | 不可用 | — |
+
+CLI 宣布的列表（`{type: "commands", source: "cli", names, skills?}` / `{source: "acp", items}`）只在变化时发出，runner 记在 `run.commands`，
+重连读（`agent_run_read` 从头读）时一起返回；另外按 (CLI, 执行账户的 home, 目录 `realpath`) 和 (CLI, home, 任意目录) 记下最近一次
+（`Runs.commands_seen`，`runner.commands_key`），新对话在 CLI 进程启动前也有这份列表：同一目录原样给；别的目录（或没有项目目录、网关方式）
+用任意目录那份，但先去掉宣布它的那个目录自己的项目指令和技能的名字（`commands.project_names`：只在项目里、用户目录里没有同名的），
+仓库里的指令名不会出现在别的目录或别的执行账户的对话里。
+界面合并：设备的静态目录（`agent_commands`）为底，CLI 的列表替换其中直通的内置项，我们的本地 / 不可用映射和指令文件保留。
+
+### 20.2 自定义指令（运行设备上，只读）
+| CLI | 位置 | 处理 |
+|---|---|---|
+| Claude | `~/.claude/commands/**/*.md`、`<目录>/.claude/commands/**/*.md`（子目录成 `ns:name`）、`.claude/skills/*/SKILL.md` | 直通（Claude 自己展开 `$ARGUMENTS`、`` !`…` ``，受它自己的权限规则约束）；只读 frontmatter 的 `description`、`argument-hint` |
+| Codex | `~/.codex/prompts/*.md`（`$CODEX_HOME`），以 `/prompts:<名字>` 调用 | 展开：`$1`..`$9`、`$ARGUMENTS`、`$KEY`（来自 `KEY=value` 参数）、`$$`（字面 `$`） |
+| Codex | `~/.codex/skills/*/SKILL.md`、`<目录>/.codex/skills/*/SKILL.md` | 选中后在输入框插入 `$技能名 `，由模型使用 |
+| Gemini | `~/.gemini/commands/**/*.toml`、`<目录>/.gemini/commands/**/*.toml` | 展开 `prompt` 的 `{{args}}`；没有 `{{args}}` 时在空行后附上整条指令（Gemini 的规则）；含 `!{…}` 或 `@{…}` 的一律**不可用**（“Agent Nexus 不执行命令或读文件”） |
+| dsh、API 模型 | 无 | 只有 Agent Nexus 自己的指令 |
+
+限制：单个文件 ≤ 64 KiB，每个目录最多 200 项，最多 3 层，`realpath` 必须在指令目录里（链接出去的跳过），名字 `[A-Za-z0-9_.:-]{1,64}`；
+frontmatter 用简单的 `key: value` 读取，TOML 用 `tomllib`。同名时项目覆盖用户；指令文件不覆盖内置项（Claude 的技能除外，但 `/model` `/effort` `/config` 不行；Codex 的技能是 `$提及`，
+和同名的 `/指令` 不冲突，两个都列出）。读文件时再按 `realpath` 打开（不跟随最后一级链接），打开后检查它仍是根目录里的那个文件
+（读之前把文件或目录换成链接出去的，读不到）。
+经网关操作另一台设备时项目目录不在运行设备上，只列用户目录里的。
+
+### 20.3 展开与安全
+- `agent_commands {kind, workdir?, context?, rid?}` → `{kind, family, commands, live?, project}`（记录不带文件路径）；
+  `expand: {id, args, sha?}` 返回展开后的文字和 `sha`（项目指令的预览）。展开类的文件记录带 `sha`（文件内容的 SHA-256 前 32 位）。
+- `agent_run_open` / `agent_run_send` 带 `command: {id, args}` 时，hub 在运行设备上**重新扫描**，用 `id`（我们自己的句柄：CLI、范围、名字）
+  找到模板、检查 `realpath` 仍在根目录里，再一次性替换参数（一个正则，参数里的 `$1` 不会再被替换），结果 ≤ 100 KiB；
+  发给 CLI 的是展开后的文字，`user` 事件 `text` 是 `/名字 参数`、`expanded` 是展开文字，会话标题也用 `/名字 参数`。客户端给的路径、模板或 `shown` 都被忽略。
+  `command.sha`（客户端列出或预览时的内容哈希）和文件现在的不同时拒绝（`command_changed`：“指令文件在预览之后改过了”），界面随即重新读取目录。
+- 指令文件里的任何东西都不执行：Codex 只做文字替换，Gemini 的 `!{}` / `@{}` 不可用，Claude 的文件交给 Claude 在它自己的权限下处理。
+- 项目里的指令是仓库内容：标「项目」，第一次在某个目录用某个项目指令时先弹出展开后的全文确认（按设备、CLI、目录、名字和内容哈希记在
+  `chatStore.slashSeen`）：文件变了（`git pull`、切分支）就再确认一次；发送时带上确认过的哈希，所以发出去的就是确认过的文字。
+- 发送前要等目录（缓存 30 秒，经中继可能要一会儿）和预览：这期间再按 Enter 什么都不发。切换 CLI、目录、设备或运行时菜单清空旧目录（`slash.reset()`），
+  不会先显示上一个 CLI 的指令。

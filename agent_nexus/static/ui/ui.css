@@ -1626,7 +1626,7 @@ details.chat-notice { display: block; }
 .chat-slash-desc { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
 .chat-slash-where { flex: none; padding: 0 6px; border-radius: var(--radius-pill); font-size: 11px; line-height: 18px; background: var(--neutral-bg); color: var(--neutral); }
 .chat-slash-where.project { background: var(--warn-bg); color: var(--warn); }
-.chat-slash-badge { flex: none; min-width: 36px; padding: 0 6px; border-radius: var(--radius-xs); font-size: 11px; line-height: 18px; text-align: center;
+.chat-slash-badge { flex: none; margin-left: auto; min-width: 36px; padding: 0 6px; border-radius: var(--radius-xs); font-size: 11px; line-height: 18px; text-align: center;
   border: 1px solid var(--neutral-border); background: var(--neutral-bg); color: var(--neutral); }
 .chat-slash-badge.pass { border-color: var(--info-border); background: var(--info-bg); color: var(--info); }
 .chat-slash-badge.local { border-color: var(--ok-border); background: var(--ok-bg); color: var(--ok); }

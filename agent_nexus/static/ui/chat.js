@@ -732,10 +732,16 @@ export function mountChat(container, api, opts = {}) {
     return mergeCatalog(hit.list, (S.rid && slashLive.get(S.rid)) || hit.live);
   }
   const slash = mountSlashMenu({ input, host: composer, load: slashCatalog, submit: () => send() });
+  let slashFor = "";   // the CLI / folder / device / run the menu's catalog is for (renderComposer resets it on a change)
+  function slashScope() {
+    const key = `${S.device ?? ""}|${S.kind || ""}|${gatewayCtx() ? "" : S.workdir || ""}|${S.rid || ""}`;
+    if (key !== slashFor) { if (slashFor) slash.reset(); slashFor = key; }
+  }
   /** The composer's text as it is sent ({text, command?}), or null when a command was handled (or refused) here. */
   async function slashRoute(text) {
     if (!text.startsWith("/")) return { text };
-    if (!slash.catalog().length) await slash.refresh();
+    await slash.refresh();   // this CLI's, folder's and run's list (cached above): never another chat's
+    slash.close();           // (the refresh repaints the menu for the text being sent)
     const route = routeCommand(text, slash.catalog());
     if (route.type === "message" || route.type === "pass") return { text: route.text };
     if (route.type === "unsupported") { toast(`/${route.entry?.name || ""} 不可用：${route.reason}`, { type: "info", timeout: 3600 }); return null; }
@@ -744,19 +750,26 @@ export function mountChat(container, api, opts = {}) {
       await slashLocal(route);
       return null;
     }
+    // the content hash of the file the catalog listed: the device refuses to expand a file changed since then
+    const command = route.entry?.sha ? { ...route.command, sha: route.entry.sha } : route.command;
     if (route.scope === "project") {
-      // repository content: its expansion is shown once per folder and command before it is sent
-      const seenKey = `${S.device ?? ""}|${S.kind}|${S.workdir}|${route.entry.name}`;
+      // repository content: its expansion is shown before it is sent, again whenever the file changed (its hash)
+      const seenKey = `${S.device ?? ""}|${S.kind}|${S.workdir}|${route.entry.name}|${route.entry.sha || ""}`;
       const seen = store.read().slashSeen && typeof store.read().slashSeen === "object" ? store.read().slashSeen : {};
-      if (!seen[seenKey]) {
+      if (!seen[seenKey] || !route.entry.sha) {
         let preview;
-        try { preview = await call("agent_commands", { kind: S.kind, workdir: S.workdir, rid: S.rid || undefined, expand: route.command }); }
-        catch (error) { toast(`没能展开 /${route.entry.name}：${error.message}`, { type: "warn" }); return null; }
+        try { preview = await call("agent_commands", { kind: S.kind, workdir: S.workdir, rid: S.rid || undefined, expand: command }); }
+        catch (error) {
+          if (error.code === "command_changed") slashCache.clear();
+          toast(`没能展开 /${route.entry.name}：${error.message}`, { type: "warn" });
+          return null;
+        }
         if (!(await previewCommand({ name: route.entry.name, text: preview.text || "", workdir: S.workdir }))) return null;
-        store.write({ slashSeen: Object.fromEntries(Object.entries({ ...seen, [seenKey]: 1 }).slice(-200)) });
+        if (preview.sha) command.sha = preview.sha;   // what is sent is what was shown, or it is refused
+        if (route.entry.sha) store.write({ slashSeen: Object.fromEntries(Object.entries({ ...seen, [seenKey]: 1 }).slice(-200)) });
       }
     }
-    return { text: route.shown, command: route.command };
+    return { text: route.shown, command };
   }
   /** The console's own commands (本地): no model turn. */
   async function slashLocal({ target, args, entry }) {
@@ -2150,6 +2163,7 @@ export function mountChat(container, api, opts = {}) {
   }
 
   function renderComposer() {
+    slashScope();
     const blocked = blockedReason();
     const running = ["starting", "running"].includes(S.runState);
     const name = S.kind ? kindShort(S.kind, agentInfo()) : "Agent";
@@ -3486,12 +3500,19 @@ export function mountChat(container, api, opts = {}) {
     }
   }
 
+  let slashBusy = false;
   async function send() {
     let text = input.value.trim();
     const items = liveAtts();
     if (!text && !items.length) return;
-    // a slash command (§20): handled here (本地 / 不可用), or sent as typed, or with its template to expand
-    const routed = text.startsWith("/") ? await slashRoute(text) : { text };
+    // a slash command (§20): handled here (本地 / 不可用), or sent as typed, or with its template to expand; a
+    // second Enter while its catalog or preview is awaited sends nothing
+    if (slashBusy) return;
+    let routed = { text };
+    if (text.startsWith("/")) {
+      slashBusy = true;
+      try { routed = await slashRoute(text); } finally { slashBusy = false; }
+    }
     if (!routed) return;
     text = routed.text;
     const command = routed.command || null;
@@ -3576,6 +3597,7 @@ export function mountChat(container, api, opts = {}) {
       setRunState("idle");
       if (pendingUser.includes(text)) pendingUser.splice(pendingUser.indexOf(text), 1);
       if (items.length && !liveAtts().length) { att.items = items; renderAtts(); renderComposer(); }
+      if (error.code === "command_changed") slashCache.clear();   // §20: listed again, and previewed again
       if (error.data?.attached && error.data.rid && !S.rid) {
         attachRun({ rid: error.data.rid, kind: S.kind, workdir: S.workdir, state: "running", session_id: S.session?.id });
       }

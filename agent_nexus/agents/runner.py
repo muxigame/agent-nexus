@@ -491,6 +491,8 @@ class Run:
     last_shown: str = ""
     #: the CLI's own slash commands, its latest ``commands`` event (§20): kept for a reconnecting reader
     commands: dict | None = None
+    #: the run-as account's home (the key of :attr:`Runs.commands_seen`, with the folder)
+    home: str = ""
     closed: bool = False
     timers: list = field(default_factory=list)
     known_session: str = ""  # the session id last reported to Runs.on_session
@@ -569,6 +571,13 @@ def _remember_key(tool: str, data: dict) -> str:
     return tool
 
 
+def commands_key(kind: str, home: Any, workdir: Any) -> tuple[str, str, str]:
+    """The key of :attr:`Runs.commands_seen`: the CLI, the run-as account's home and the real path of the folder
+    ("" for the any-folder entry), so the hub (``abspath``) and a run (its own ``workdir``) agree."""
+    return (kind, os.path.realpath(str(home)) if home else "",
+            os.path.realpath(str(workdir)) if isinstance(workdir, str) and workdir else "")
+
+
 def _codex_lookup(account: Any, env: dict) -> Callable[[str], dict | None]:
     """``session_id -> context figures`` from the run-as account's Codex rollouts (the same HOME the hub uses)."""
     home = getattr(account, "home", None) or (env.get("USERPROFILE") if WINDOWS else None) or env.get("HOME") \
@@ -614,6 +623,10 @@ class Runs:
         self.approval_timeout_s, self.acp_timeout_s, self.stop_grace_s = approval_timeout_s, acp_timeout_s, stop_grace_s
         self.max_events, self.max_bytes = max_events, max_bytes
         self.runs: dict[str, Run] = {}
+        #: The CLIs' own slash-command lists (§20), the latest ``commands`` event by (kind, home, folder) and by
+        #: (kind, home, ""): a new chat with that CLI has the list before its process exists (Claude says it only
+        #: once it runs). Each value is ``{"live": event, "workdir": folder}``; :func:`commands_key` makes the key.
+        self.commands_seen: dict[tuple[str, str, str], dict] = {}
         #: Hooks for the hub (docs/agent-chat.md §8, §3): ``on_session(run)`` when a run learns or changes its
         #: session id, ``on_close(run)`` when a run is closed (by the console, the idle reaper or shutdown).
         self.on_session: Callable[[Run], None] | None = None
@@ -650,6 +663,12 @@ class Runs:
             run.state = event["state"]
         if event.get("type") == "commands":
             run.commands = {k: v for k, v in event.items() if k not in ("seq", "t", "type")}
+            seen = {"live": run.commands, "workdir": run.workdir}
+            for key in (commands_key(run.kind, run.home, run.workdir), commands_key(run.kind, run.home, "")):
+                self.commands_seen.pop(key, None)
+                self.commands_seen[key] = seen
+            while len(self.commands_seen) > 64:  # oldest first
+                self.commands_seen.pop(next(iter(self.commands_seen)))
         run.active = time.monotonic()
         self._wake(run)
         session_id = run.adapter.session_id
@@ -1236,7 +1255,9 @@ class Runs:
         opts.tmpdir = str(tmpdir)
         run = Run(rid=rid, d=d, adapter=adapters.make(d, opts), opts=opts, workdir=workdir, env=run_env,
                   run_as=popen, prefix=prefix, batch=batch, permission=permission, address=address,
-                  title=str(params.get("title") or "")[:200], tmpdir=str(tmpdir), own_tmpdir=own)
+                  title=str(params.get("title") or "")[:200], tmpdir=str(tmpdir), own_tmpdir=own,
+                  home=str(getattr(account, "home", None) or (run_env.get("USERPROFILE") if WINDOWS else None)
+                           or run_env.get("HOME") or Path.home()))
         attach = opts.extra.get("mcp_attach") if isinstance(opts.extra.get("mcp_attach"), dict) else None
         if d.adapter == "claude-stream" and (permission == "ask" or attach):
             url = None

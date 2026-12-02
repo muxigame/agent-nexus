@@ -139,6 +139,21 @@ def test_codex_skills_become_mentions(tmp_path):
     found = by_name(commands.discover("codex", home, str(work)))
     assert found["deploy"]["insert"] == "$deploy " and found["deploy"]["action"] == "pass"
     assert found["lint"]["scope"] == "project"
+    # a $mention shadows no /command: a skill named like a built-in is listed beside it, and "/init" stays ours
+    write(home / ".codex/skills/init/SKILL.md", "---\nname: init\ndescription: Set up\n---\n")
+    found = commands.discover("codex", home, str(work))
+    inits = [c for c in found if c["name"] == "init"]
+    assert [c["source"] for c in inits] == ["builtin", "skill"] and inits[1]["insert"] == "$init "
+
+
+def test_project_names_are_only_the_folders_own(tmp_path):
+    home, work = tmp_path / "home", tmp_path / "work"
+    write(home / ".claude/commands/both.md", "x")
+    write(work / ".claude/commands/both.md", "x")
+    write(work / ".claude/commands/mine.md", "x")
+    write(work / ".claude/skills/tool/SKILL.md", "---\nname: tool\n---\n")
+    assert commands.project_names("claude", home, str(work)) == {"mine", "tool"}
+    assert commands.project_names("plain", home, str(work)) == set()
 
 
 def test_codex_home_and_claude_config_dir_are_honoured(tmp_path):
@@ -169,7 +184,12 @@ def test_expand_codex_prompt_and_refuse_forged_ids(tmp_path):
     home = tmp_path / "home"
     write(home / ".codex/prompts/fix.md", "---\ndescription: d\n---\nFix $1 in $FILE\n")
     done = commands.expand("codex", {"id": "codex:user:prompts:fix", "args": "bug FILE=a.py"}, home)
+    sha = done.pop("sha")
     assert done == {"name": "prompts:fix", "text": "Fix bug in a.py", "scope": "user", "shown": "/prompts:fix bug FILE=a.py"}
+    assert sha == by_name(commands.discover("codex", home))["prompts:fix"]["sha"]
+    with pytest.raises(commands.CommandError) as changed:   # the file is not the one the client listed / previewed
+        commands.expand("codex", {"id": "codex:user:prompts:fix", "args": "", "sha": "0" * 32}, home)
+    assert changed.value.code == "command_changed"
     for forged in ({"id": "codex:user:prompts:../../etc/passwd"}, {"id": str(home / ".codex/prompts/fix.md")},
                    {"id": "codex:user:prompts:nope"}, {"id": "codex:builtin:new"}, {"path": "x"}, "fix", None,
                    {"id": "claude:user:fix"}):
@@ -190,6 +210,25 @@ def test_expand_rereads_the_file_under_its_root(tmp_path):
     os.symlink(write(tmp_path / "secret.toml", 'prompt = "secret"'), target)
     with pytest.raises(commands.CommandError):
         commands.expand("gemini", {"id": "gemini:user:t", "args": ""}, home)
+
+
+def test_read_opens_the_checked_path_only(tmp_path):
+    """The read itself re-checks the real path under its root: a symlink (or a folder swapped for one) leading out
+    is refused at open time, not only at discovery; a link that stays inside the root is read."""
+    root = tmp_path / "root"
+    inside = write(root / "a.md", "inside")
+    os.symlink(inside, root / "alias.md")
+    assert commands._read(root / "alias.md", root) == "inside"
+    outside = write(tmp_path / "out" / "a.md", "secret")
+    os.symlink(outside, root / "evil.md")
+    assert commands._read(root / "evil.md", root) is None
+    (root / "sub").mkdir()
+    write(root / "sub" / "b.md", "b")
+    assert commands._read(root / "sub" / "b.md", root) == "b"
+    os.rename(root / "sub", tmp_path / "gone")
+    os.symlink(tmp_path / "out", root / "sub")       # the folder swapped for a link out between check and read
+    write(tmp_path / "out" / "b.md", "secret")
+    assert commands._read(root / "sub" / "b.md", root) is None
 
 
 # -- the adapters' events -----------------------------------------------------------------------------------------
