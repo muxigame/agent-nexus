@@ -215,7 +215,32 @@ fn lock_down(path: &Path, grants: &[&str]) {
 /// inherited ACL lets every user create files below it, so a planted `.pth`, `sitecustomize.py` or DLL in
 /// the venv would run as SYSTEM (and as any administrator who runs `anx`).
 fn protect_read_only(path: &Path) {
-    if path.is_dir() { lock_down(path, &["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX"]); }
+    if path.is_dir() { lock_down(path, &READ_ONLY_GRANTS); }
+}
+
+const READ_ONLY_GRANTS: [&str; 3] = ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX"];
+
+/// [`protect_read_only`] for the folder itself only: owner and the inheritable read-only grants, without
+/// walking the tree. Once `runtime` / `tools` were locked down (the HKLM mark), everything created below
+/// them later -- a new runtime extracted by the installer -- inherits the grants on creation, so the
+/// recursive `takeown /R` + `icacls /T` over every runtime kept (tens of thousands of files) is not needed
+/// again: it made each update take ~8 minutes more with the service down (seen live, 0.8.40).
+fn protect_read_only_top(path: &Path) {
+    if !path.is_dir() { return; }
+    let target = path.display().to_string();
+    let (ok, out) = run("icacls", &[&target, "/setowner", "*S-1-5-32-544", "/C", "/Q"]);
+    if !ok { say(&format!("icacls {target} /setowner: {out}")); }
+    let mut args = vec![target.as_str(), "/inheritance:r", "/grant:r"];
+    args.extend_from_slice(&READ_ONLY_GRANTS);
+    args.push("/Q");
+    let (ok, out) = run("icacls", &args);
+    if !ok { say(&format!("icacls {target}: {out}")); }
+}
+
+/// Recursive lock-down only the first time (no mark yet: whatever is below may have been written by
+/// anyone); afterwards the folder itself is checked and new content inherits.
+fn protect_runtime_dir(path: &Path, fresh: bool) {
+    if fresh { protect_read_only(path) } else { protect_read_only_top(path) }
 }
 
 /// `HKLM\Software\AgentNexus` value: `runtime` and `tools` have been locked down (and emptied) once.
@@ -486,7 +511,7 @@ fn secure_runtime_dirs(root: &Path) -> Result<(), (String, bool)> {
             errors.push(why);
             listed &= all_listed;
         }
-        protect_read_only(&dir);
+        protect_runtime_dir(&dir, fresh);
     }
     if !errors.is_empty() { return Err((errors.join("；"), listed)); }
     set_protected(true);
@@ -710,6 +735,7 @@ fn configure(root: &Path, exe: &Path) -> Result<(), String> {
     // A failure is reported at the end: the runtime is still prepared (untrusted entries are listed and
     // avoided), otherwise the service would build it on its first start, for minutes -- but not when
     // something untrusted may be left unlisted in them (the list could not be written).
+    let fresh = !protected_before();
     let secured = secure_runtime_dirs(&root);
     if let Err((error, _)) = &secured { say(&format!("securing the runtime folders: {error}")); }
     let secured = match secured {
@@ -721,7 +747,9 @@ fn configure(root: &Path, exe: &Path) -> Result<(), String> {
         }
     };
     default_account(&root);
-    protect_read_only(&root.join("runtime"));  // what extraction created: owned by Administrators too
+    // What extraction created: inherited the grants of `runtime` already; walked again only on the first
+    // takeover (see protect_runtime_dir).
+    protect_runtime_dir(&root.join("runtime"), fresh);
     fs::write(root.join(MARKER), "1\n").map_err(|e| e.to_string())?;
     register_service(exe)?;
     logon_entry(exe, true);
