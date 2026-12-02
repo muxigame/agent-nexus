@@ -28,6 +28,7 @@ const EXTRA_ICONS = {
   lightbulb: '<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5 .7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/>',
   "file-diff": '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M9 10h6"/><path d="M12 13V7"/><path d="M9 17h6"/>',
   "shield-alert": '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
+  brain: '<path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/><path d="M17.997 5.125a4 4 0 0 1 2.526 5.77"/><path d="M18 18a4 4 0 0 0 2-7.464"/><path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517"/><path d="M6 18a4 4 0 0 1-2-7.464"/><path d="M6.003 5.125a4 4 0 0 0-2.526 5.77"/>',
   cpu: '<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>',
   paperclip: '<path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"/>',
   file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
@@ -168,6 +169,17 @@ export function progressBar(value = 0, { label = "安装进度" } = {}) {
   bar.set = (n) => { const p = percent(n); fill.style.width = `${p}%`; bar.setAttribute("aria-valuenow", String(p)); };
   bar.set(value);
   return bar;
+}
+
+const BINARY_SOURCE = { path: "PATH", npm: "npm", native: "独立安装", app: "桌面版自带", scoop: "scoop", bun: "bun", winget: "winget", pnpm: "pnpm", config: "配置文件指定", console: "手动选择" };
+/** "npm · 自动选了最新版本" etc.: why this install of the CLI is the one used (agent_info.binary, §16.7). */
+export function binaryNote(binary) {
+  if (!binary) return "";
+  const source = BINARY_SOURCE[binary.source] || binary.source || "";
+  const why = binary.chosen === "explicit" ? (binary.source === "console" ? "手动选择" : "配置文件指定")
+    : binary.chosen === "newest" && (binary.candidates || []).length > 1 ? `找到 ${binary.candidates.length} 个，用版本最新的` : "";
+  const gone = binary.choice_missing ? `手动选择的 ${shortPath(binary.choice_missing)} 已不存在，暂用自动选择` : "";
+  return [binary.chosen === "explicit" ? "" : source, why, gone].filter(Boolean).join(" · ");
 }
 
 function shortPath(path) {
@@ -335,9 +347,18 @@ export function mountCliManager(container, api, { device = null, onLogin = null 
       if (status.state === "login") actions.append(el("button", { class: "btn btn-sm", type: "button", onclick: () => login(kind, info) }, icon("terminal", { size: 14 }), "在终端登录"));
       actions.append(el("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: () => install(kind, true) }, icon("refresh-cw", { size: 14 }), "更新"));
     }
+    // several installs (npm, the desktop app's own copy...): which one runs, the others with their versions (§16.7)
+    const others = (info.binary?.candidates || []).filter((c) => c.path !== info.path);
+    const note = binaryNote(info.binary);
     const facts = el("dl", { class: "aa-cli-facts" },
       el("dt", {}, "版本"), el("dd", {}, info.version ? shortVersion(info.version) : "—"),
       el("dt", {}, "路径"), el("dd", { class: "mono truncate", title: info.path || "" }, info.path ? shortPath(info.path) : "—"),
+      note ? [el("dt", {}, "来源"), el("dd", { class: "aa-cli-source" }, el("span", {}, note),
+        info.binary?.source === "console" || info.binary?.choice_missing ? el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => useBinary(kind, null) }, "恢复自动选择") : null)] : null,
+      others.length ? [el("dt", {}, "其他安装"), el("dd", { class: "aa-cli-others" }, others.map((c) => el("div", { class: "row aa-cli-other" },
+        el("span", { class: "mono truncate grow", title: c.path }, `${shortPath(c.path)}`),
+        el("span", { class: "faint xs" }, c.version ? `v${shortVersion(c.version)}` : c.error || "无法运行"),
+        c.version ? el("button", { class: "btn btn-ghost btn-sm", type: "button", title: `改用 ${c.path}`, onclick: () => useBinary(kind, c.path) }, "使用") : null)))] : null,
       el("dt", {}, "登录"), el("dd", {}, info.installed ? ({ ok: "已登录", missing: "未登录", unknown: "无法确认（首次对话时会提示）" }[info.login] || "—") : "—"));
     const bar = busy ? progressBar(job.progress) : null;
     const showLog = job && (busy || job.state === "failed") && job.lines?.length;
@@ -355,6 +376,16 @@ export function mountCliManager(container, api, { device = null, onLogin = null 
     rows.set(kind, node);
     if (old?.isConnected) old.replaceWith(node);
     return node;
+  }
+
+  async function useBinary(kind, path) {
+    try {
+      await callOp(api, "agent_binary_use", { kind, path }, device);
+      toast(path ? `已改用 ${shortPath(path)}` : "已恢复自动选择（版本最新的那个）", { type: "ok" });
+      load({ quiet: true });
+    } catch (error) {
+      toast(error.message, { type: "bad", title: "没能切换" });
+    }
   }
 
   function login(kind, info) {

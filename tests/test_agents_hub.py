@@ -18,7 +18,7 @@ import pytest
 
 from agent_nexus import agent_cli
 from agent_nexus.agents import hub as hub_mod
-from agent_nexus.agents import registry, sessions
+from agent_nexus.agents import model_catalog, registry, sessions
 from agent_nexus.agents.hub import OPS, AgentHub
 
 FAKES = Path(__file__).parent / "fixtures" / "fake_agents"
@@ -120,8 +120,12 @@ async def test_handlers_are_exactly_the_spec_ops_and_never_raise(hub):
         "agent_session_meta", "agent_run_open", "agent_run_send", "agent_run_read", "agent_run_answer",
         "agent_run_stop", "agent_run_close", "agent_run_list", "agent_dirs", "agent_prompts", "agent_prompt_save",
         "agent_prompt_preview", "agent_tmp_list", "agent_tmp_clean", "agent_models",
+        # §16.7: a model the CLI in use does not list; which install of a CLI to use
+        "agent_model_check", "agent_binary_use",
         # §17: paths named in messages
         "agent_file_stat", "agent_file_read",
+        # §20: slash commands
+        "agent_commands",
         # §18: attachments
         "agent_attach_begin", "agent_attach_put", "agent_attach_drop",
         # §8: a session's folder on the device a gateway run works on
@@ -508,6 +512,7 @@ async def test_a_fork_moves_the_session_metadata_to_the_new_thread(hub, box, mon
     assert hub._live_run("codex", "busy-thread") is None
     meta = hub.meta.get("codex", new)
     assert meta["rid"] == opened["rid"] and meta.get("managed") and meta.get("alias") == "我的会话"
+    assert meta.get("forked_from") == "busy-thread", "the list nests the fork under its source (§3)"
     assert not hub.meta.get("codex", "busy-thread").get("rid"), "the old session is no longer this run's"
     # reopening the new id attaches to the run
     again = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "resume_id": new})
@@ -898,18 +903,251 @@ async def test_codex_model_list_is_asked_once_at_a_time_and_a_failure_is_not_ret
     handlers = hub.handlers()
     results = await asyncio.gather(*(handlers["agent_models"]({"kind": "codex"}) for _ in range(4)))
     assert len(calls) == 1 and all(r["source"] == "hints" for r in results)
-    assert results[0]["note"] == "app-server 没有回答"
+    assert results[0]["note"] == "app-server 没有回答" and results[0]["cli_version"] == "2.3.4"
     await handlers["agent_models"]({"kind": "codex", "fresh": True})
     assert len(calls) == 1  # fresh: not within MODELS_RETRY_S of the last ask
-    good = {"models": [{"id": "gpt-6", "label": "GPT-6"}]}
+    good = {"models": [{"id": "gpt-6", "label": "GPT-6", "efforts": [{"id": "high"}]}]}
     monkeypatch.setattr(hub_module, "codex_models", lambda binary, env, popen: calls.append(binary) or good)
-    key = next(iter(hub._models_cache))
-    stamp, payload, ok = hub._models_cache[key]
-    hub._models_cache[key] = (stamp - hub_module.MODELS_RETRY_S - 1, payload, ok)
+    key = next(iter(hub._models_tried))
+    stamp, error = hub._models_tried[key]
+    hub._models_tried[key] = (stamp - hub_module.MODELS_RETRY_S - 1, error)
     listed = await handlers["agent_models"]({"kind": "codex"})
     assert listed["source"] == "cli" and listed["models"][0]["id"] == "gpt-6" and len(calls) == 2
-    assert (await handlers["agent_models"]({"kind": "codex", "fresh": True}))["models"][0]["id"] == "gpt-6"
+    assert listed["effort"] is True and listed["models"][0]["efforts"] == [{"id": "high"}]
+    again = await handlers["agent_models"]({"kind": "codex", "fresh": True})
+    assert again["models"][0]["id"] == "gpt-6" and again["source"] == "saved" and len(calls) == 2
+
+
+async def test_codex_catalog_is_kept_on_disk_per_cli_version_and_never_lost(box, monkeypatch):
+    """Stale-while-revalidate (§16.7): a restart answers from disk at once; a stale catalog is asked again in the
+    background; a failure keeps the last good list; another CLI version is a stale fallback, models_cache.json next."""
+    from agent_nexus.agents import hub as hub_module
+    calls = []
+    answers = {"now": {"models": [{"id": "gpt-6.1-terra", "label": "GPT-6.1 Terra", "default": True,
+                                   "efforts": [{"id": "low"}, {"id": "xhigh"}], "default_effort": "medium"}]}}
+    monkeypatch.setattr(hub_module, "codex_models", lambda binary, env, popen: calls.append(binary) or answers["now"])
+    monkeypatch.setattr(hub_module, "codex_models_cache", lambda home, env: [{"id": "from-cache", "label": "c"}])
+    hub = make_hub(box)
+    first = await hub.handlers()["agent_models"]({"kind": "codex"})
+    assert first["source"] == "cli" and first["cli_version"] == "2.3.4" and first["stale"] is False
+    assert first["binary"]["path"].endswith("codex") and len(calls) == 1
+    saved = json.loads((box["root"] / ".anx" / "model-catalog.json").read_text())
+    assert saved["|codex"]["2.3.4"]["models"][0]["id"] == "gpt-6.1-terra"
+    hub.close()
+    # a restart: from disk, no app-server
+    hub = make_hub(box)
+    handlers = hub.handlers()
+    second = await handlers["agent_models"]({"kind": "codex"})
+    assert second["source"] == "saved" and second["stale"] is False and len(calls) == 1
+    assert second["models"][0]["efforts"][1]["id"] == "xhigh"
+    # stale: answered from disk at once, refreshed in the background; a failed refresh keeps the list
+    answers["now"] = {"error": "boom"}
+    hub.catalog.put("", "codex", "2.3.4", second["models"])
+    data = json.loads(hub.catalog.path.read_text())
+    data["|codex"]["2.3.4"]["checked_at"] -= hub_module.MODELS_TTL_S + 5
+    hub.catalog.path.write_text(json.dumps(data))
+    stale = await handlers["agent_models"]({"kind": "codex"})
+    assert stale["source"] == "saved" and stale["stale"] is True and stale["models"][0]["id"] == "gpt-6.1-terra"
+    for _ in range(50):
+        if not hub._models_refresh:
+            break
+        await asyncio.sleep(0.02)
     assert len(calls) == 2
+    kept = await handlers["agent_models"]({"kind": "codex"})
+    assert kept["models"][0]["id"] == "gpt-6.1-terra" and len(calls) == 2  # not asked again within MODELS_RETRY_S
+    # a new CLI version that fails: the other version's catalog (stale), never the empty hints
+    os.environ["FAKE_VERSION"] = "2.4.0"
+    try:
+        registry.invalidate()
+        other = await handlers["agent_models"]({"kind": "codex"})
+        assert other["cli_version"] == "2.4.0" and other["catalog_version"] == "2.3.4" and other["stale"] is True
+        assert other["models"][0]["id"] == "gpt-6.1-terra" and "2.3.4" in other["note"]
+    finally:
+        os.environ.pop("FAKE_VERSION", None)
+    hub.close()
+    # nothing saved at all: Codex's own models_cache.json
+    (box["root"] / ".anx" / "model-catalog.json").unlink()
+    hub = make_hub(box)
+    cached = await hub.handlers()["agent_models"]({"kind": "codex"})
+    assert cached["source"] == "cache" and cached["models"][0]["id"] == "from-cache" and cached["note"] == "boom"
+    hub.close()
+
+
+def write_codex_login(home: Path, account_id: str, plan: str = "plus", api_key: str | None = None) -> None:
+    import base64
+    claims = {"sub": "user-1", "https://api.openai.com/auth": {"chatgpt_account_id": account_id,
+                                                                "chatgpt_plan_type": plan}}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    (home / ".codex").mkdir(exist_ok=True)
+    (home / ".codex" / "auth.json").write_text(json.dumps({
+        "OPENAI_API_KEY": api_key, "tokens": {"id_token": f"e30.{payload}.sig", "access_token": "secret-token",
+                                              "account_id": account_id}}))
+
+
+async def test_codex_catalog_follows_the_codex_login(box, monkeypatch):
+    """Another ChatGPT account / plan / an API key under the same OS user is asked again, never answered with the
+    previous login's models; the token itself is never part of the key."""
+    from agent_nexus.agents import hub as hub_module
+    calls = []
+    lists = {"acct-a": [{"id": "gpt-6.1-terra"}], "acct-b": [{"id": "gpt-6.1-terra"}, {"id": "gpt-6.2-sol"}]}
+    login = {"now": "acct-a"}
+    monkeypatch.setattr(hub_module, "codex_models",
+                        lambda binary, env, popen: calls.append(login["now"]) or {"models": lists[login["now"]]})
+    write_codex_login(box["home"], "acct-a")
+    hub = make_hub(box)
+    handlers = hub.handlers()
+    try:
+        assert [m["id"] for m in (await handlers["agent_models"]({"kind": "codex"}))["models"]] == ["gpt-6.1-terra"]
+        assert (await handlers["agent_model_check"]({"kind": "codex", "model": "gpt-6.2-sol"}))["known"] is False
+        login["now"] = "acct-b"
+        write_codex_login(box["home"], "acct-b", plan="pro")
+        assert (await handlers["agent_model_check"]({"kind": "codex", "model": "gpt-6.2-sol"}))["known"] is True
+        assert calls == ["acct-a", "acct-b"]
+        raw = hub.catalog.path.read_text()
+        assert "secret-token" not in raw and "acct-b" not in raw and len(json.loads(raw)) == 2
+        # back to the first login: its saved list, no app-server
+        login["now"] = "acct-a"
+        write_codex_login(box["home"], "acct-a")
+        again = await handlers["agent_models"]({"kind": "codex"})
+        assert again["source"] == "saved" and len(calls) == 2
+    finally:
+        hub.close()
+    fp = model_catalog.login_fingerprint
+    assert fp(box["home"], {}) != fp(box["home"], {"CODEX_HOME": str(box["tmp"] / "nowhere")}) == ""
+    write_codex_login(box["home"], "acct-a", api_key="sk-1")
+    with_key = fp(box["home"], {})
+    write_codex_login(box["home"], "acct-a", api_key="sk-2")
+    assert fp(box["home"], {}) != with_key
+
+
+async def test_a_partial_model_list_is_shown_but_never_saved_or_trusted(box, monkeypatch):
+    from agent_nexus.agents import hub as hub_module
+    calls = []
+    monkeypatch.setattr(hub_module, "codex_models", lambda binary, env, popen: calls.append(binary) or {
+        "models": [{"id": "gpt-6.1-terra"}], "source": "cli", "partial": True})
+    hub = make_hub(box)
+    handlers = hub.handlers()
+    try:
+        listed = await handlers["agent_models"]({"kind": "codex"})
+        assert listed["partial"] is True and listed["models"][0]["id"] == "gpt-6.1-terra"
+        assert not hub.catalog.path.exists()
+        checked = await handlers["agent_model_check"]({"kind": "codex", "model": "gpt-6.2-sol"})
+        assert checked["known"] is None and checked["ok"] is True
+        assert len(calls) == 1   # kept in memory for MODELS_RETRY_S: no second app-server
+    finally:
+        hub.close()
+
+
+async def test_a_borrowed_catalog_of_a_newer_codex_is_flagged(box, monkeypatch):
+    from agent_nexus.agents import hub as hub_module
+    monkeypatch.setattr(hub_module, "codex_models", lambda binary, env, popen: {"error": "boom"})
+    hub = make_hub(box)
+    try:
+        hub.catalog.put("", "codex", "9.0.0", [{"id": "gpt-6.2-sol", "efforts": [{"id": "ultra"}]}])
+        listed = await hub.handlers()["agent_models"]({"kind": "codex"})
+        assert listed["catalog_version"] == "9.0.0" and listed["catalog_newer"] is True and "更新" in listed["note"]
+        hub.catalog.put("", "codex", "1.0.0", [{"id": "gpt-5"}])
+        hub._models_tried.clear()
+        older = await hub.handlers()["agent_models"]({"kind": "codex"})
+        assert older["catalog_version"] == "1.0.0" and "catalog_newer" not in older
+    finally:
+        hub.close()
+
+
+async def test_binary_choices_are_read_once_per_change(box):
+    hub = make_hub(box)
+    try:
+        old = str(box["bin"] / "codex")
+        handlers = hub.handlers()
+        await asyncio.gather(handlers["agent_binary_use"]({"kind": "codex", "path": old}),
+                             handlers["agent_binary_use"]({"kind": "claude", "path": str(box["bin"] / "claude")}))
+        assert hub._binary_choices() == {"codex": old, "claude": str(box["bin"] / "claude")}
+        stamp = hub._choices_cache[0]
+        hub._binary_choices()
+        assert hub._choices_cache[0] == stamp
+    finally:
+        hub.close()
+
+
+async def test_model_check_says_so_and_offers_a_newer_install_or_an_npm_upgrade(box, monkeypatch):
+    from agent_nexus.agents import hub as hub_module
+    catalogs = {"old": [{"id": "gpt-6.1-sol", "label": "GPT-6.1 Sol"}],
+                "new": [{"id": "gpt-6.1-sol"}, {"id": "gpt-6.2-sol", "label": "GPT-6.2 Sol"}]}
+    newer = box["tmp"] / "app" / "codex"
+    newer.parent.mkdir()
+    newer.write_text(f'#!/bin/sh\nFAKE_VERSION=0.171.0-alpha.13.2 exec "{sys.executable}" "{FAKES / "hub_cli.py"}" codex "$@"\n')
+    newer.chmod(0o755)
+    monkeypatch.setattr(hub_module, "codex_models",
+                        lambda binary, env, popen: {"models": catalogs["new" if binary == str(newer) else "old"]})
+    monkeypatch.setattr(hub_module, "npm_latest", lambda package, env, popen: "0.172.0")
+    hub = make_hub(box)
+    handlers = hub.handlers()
+    os.environ["FAKE_VERSION"] = "0.164.0"
+    try:
+        # only the PATH's codex (0.164.0): the model is not there, nothing else to offer (not an npm install)
+        checked = await handlers["agent_model_check"]({"kind": "codex", "model": "gpt-6.2-sol"})
+        assert checked["ok"] is False and checked["known"] is False and checked["cli_version"] == "0.164.0"
+        assert checked["message"].startswith("当前 Codex 0.164.0 不支持 gpt-6.2-sol")
+        assert "alternative" not in checked and "upgrade" not in checked
+        assert (await handlers["agent_model_check"]({"kind": "codex", "model": "GPT-6.1-SOL"}))["known"] is True
+        assert (await handlers["agent_model_check"]({"kind": "claude", "model": "opus"}))["known"] is None
+        assert (await handlers["agent_model_check"]({"kind": "codex", "model": "-x"}))["code"] == "bad_model"
+        # the desktop app's newer codex is found too: the automatic choice takes it, and it lists the model
+        monkeypatch.setattr(agent_cli, "candidates", lambda name, env: [(str(newer), "app")] if name == "codex" else [])
+        registry.invalidate()
+        listed = await handlers["agent_models"]({"kind": "codex"})
+        assert listed["cli_version"] == "0.171.0-alpha.13.2" and listed["binary"]["path"] == str(newer)
+        assert (await handlers["agent_model_check"]({"kind": "codex", "model": "gpt-6.2-sol"}))["known"] is True
+        # the PATH's one chosen by hand: the check names the newer install, agent_binary_use switches
+        old = str(box["bin"] / "codex")
+        assert (await handlers["agent_binary_use"]({"kind": "codex", "path": old}))["ok"]
+        assert (await handlers["agent_binary_use"]({"kind": "codex", "path": "/bin/sh"}))["code"] == "unknown_binary"
+        checked = await handlers["agent_model_check"]({"kind": "codex", "model": "gpt-6.2-sol"})
+        assert checked["ok"] is False and checked["alternative"]["path"] == str(newer)
+        assert "0.171.0-alpha.13.2" in checked["message"]
+        info = await handlers["agent_info"]({"kind": "codex"})
+        assert info["agents"][0]["path"] == old and info["agents"][0]["binary"]["source"] == "console"
+        assert (await handlers["agent_binary_use"]({"kind": "codex", "path": None}))["path"] is None
+        info = await handlers["agent_info"]({"kind": "codex", "fresh": True})
+        codex = info["agents"][0]
+        assert codex["path"] == str(newer) and codex["binary"]["chosen"] == "newest"
+        assert {c["version"] for c in codex["binary"]["candidates"]} == {"0.164.0", "0.171.0-alpha.13.2"}
+        # an npm install older than npm's latest: the upgrade is offered (never run by itself)
+        monkeypatch.setattr(registry, "_npm_source", lambda path, d: path == old)
+        monkeypatch.setattr(hub_module, "codex_models", lambda binary, env, popen: {"models": catalogs["old"]})
+        hub.catalog.path.unlink()
+        hub._models_tried.clear()
+        checked = await handlers["agent_model_check"]({"kind": "codex", "model": "gpt-6.2-sol"})
+        assert checked["upgrade"] == {"method": "npm", "current": "0.164.0", "latest": "0.172.0",
+                                      "command": "npm install -g @openai/codex@latest"}
+        assert "升级 Codex CLI" in checked["message"]
+    finally:
+        os.environ.pop("FAKE_VERSION", None)
+        hub.close()
+
+
+async def test_effort_reaches_codex_and_claude_and_is_refused_when_malformed(box):
+    hub = make_hub(box, FakeGateway())
+    handlers = hub.handlers()
+    log = box["tmp"] / "argv-effort.jsonl"
+    os.environ["FAKE_ARGV_LOG"] = str(log)
+    try:
+        bad = await handlers["agent_run_open"]({"kind": "codex", "workdir": str(box["home"] / "proj"), "prompt": "hi",
+                                                "effort": "--yolo"})
+        assert bad["code"] == "bad_effort"
+        opened, _events, argv = await open_and_argv(handlers, log, {
+            "kind": "codex", "workdir": str(box["home"] / "proj"), "prompt": "hi", "effort": "xhigh"})
+        assert opened["effort"] == "xhigh" and 'model_reasoning_effort="xhigh"' in argv
+        sid = "019a6f2e-3c4d-7e8f-9a0b-1c2d3e4f5a6b"
+        await open_and_argv(handlers, log, {"kind": "codex", "workdir": str(box["home"] / "proj"), "prompt": "hi",
+                                            "resume_id": sid, "effort": "low"})
+        assert hub.meta.get("codex", sid).get("effort") == "low"
+        models = await handlers["agent_models"]({"kind": "claude"})
+        assert models["effort"] is True and [e["id"] for e in models["efforts"]] == ["low", "medium", "high", "xhigh", "max"]
+        assert (await handlers["agent_models"]({"kind": "dsh"}))["effort"] is False
+    finally:
+        os.environ.pop("FAKE_ARGV_LOG", None)
+        hub.close()
 
 
 async def test_runs_get_a_private_anx_and_the_devices_cli_hint_only_where_it_works(box):
@@ -1426,3 +1664,119 @@ def test_gateway_folder_hint_names_the_real_cwd_of_a_session_kept_in_its_old_fol
     assert "当前目录 /home/u/.agent-nexus/chats/k1 是" not in kept and "Mac 上的 /data/exp" in kept
     moved = hub_mod.folder_hint({**v, "workdir": v["tmpdir"]}, scratch=True)
     assert "当前目录 /home/u/.agent-nexus/chats/k1 是本会话在 笔记本 上的草稿文件夹" in moved
+
+
+# ---------------------------------------------------------------------------------------------- slash commands (§20)
+
+async def test_slash_commands_are_listed_and_expanded_on_the_run_device(hub, box):
+    handlers = hub.handlers()
+    prompts = box["home"] / ".codex" / "prompts"
+    prompts.mkdir(parents=True, exist_ok=True)
+    (prompts / "fix.md").write_text("---\ndescription: 修 bug\n---\nFix $1 carefully\n", encoding="utf-8")
+    listed = await handlers["agent_commands"]({"kind": "codex", "workdir": str(box["home"] / "proj")})
+    names = {c["name"]: c for c in listed["commands"]}
+    assert listed["family"] == "codex" and names["prompts:fix"]["action"] == "expand" and names["new"]["action"] == "local"
+    assert all("path" not in c for c in listed["commands"])
+    preview = await handlers["agent_commands"]({"kind": "codex", "expand": {"id": "codex:user:prompts:fix", "args": "x"}})
+    assert preview["text"] == "Fix x carefully" and preview["shown"] == "/prompts:fix x"
+    assert (await handlers["agent_commands"]({"kind": "codex", "expand": {"id": "/etc/passwd"}}))["code"] == "unknown_command"
+    assert (await handlers["agent_commands"]({"kind": "nope"}))["code"] == "unknown_kind"
+
+    log = box["tmp"] / "argv-cmd.jsonl"
+    os.environ["FAKE_ARGV_LOG"] = str(log)
+    try:
+        opened = await handlers["agent_run_open"]({"kind": "codex", "prompt": "/prompts:fix a", "shown": "/forged",
+                                                   "command": {"id": "codex:user:prompts:fix", "args": "a"}})
+        assert "error" not in opened, opened
+        assert opened["expanded"] == "Fix a carefully"
+        events = await read_until(handlers, opened["rid"], turns_ended(1))
+        assert json.loads(log.read_text().splitlines()[-1])["prompt"] == "Fix a carefully"
+        user = next(e for e in events if e["type"] == "user")
+        assert user["text"] == "/prompts:fix a" and user["expanded"] == "Fix a carefully"
+        session_id = next(e["session_id"] for e in events if e.get("session_id"))
+        assert hub.meta.get("codex", session_id).get("first_prompt") == "/prompts:fix a"
+        sent = await handlers["agent_run_send"]({"rid": opened["rid"], "prompt": "/init", "command": {"id": "codex:builtin:init"}})
+        assert sent["ok"] and sent["expanded"].startswith("Generate a file named AGENTS.md")
+        await read_until(handlers, opened["rid"], turns_ended(2))
+        assert json.loads(log.read_text().splitlines()[-1])["prompt"].startswith("Generate a file named AGENTS.md")
+        # an ordinary send never shows other text than it sends
+        await handlers["agent_run_send"]({"rid": opened["rid"], "prompt": "plain", "shown": "/fake"})
+        events = await read_until(handlers, opened["rid"], turns_ended(3))
+        assert [e["text"] for e in events if e["type"] == "user"][-1] == "plain"
+        bad = await handlers["agent_run_send"]({"rid": opened["rid"], "prompt": "/x", "command": {"id": "codex:user:prompts:gone"}})
+        assert bad["code"] == "unknown_command"
+        await handlers["agent_run_close"]({"rid": opened["rid"]})
+    finally:
+        os.environ.pop("FAKE_ARGV_LOG", None)
+
+
+async def test_slash_commands_of_a_gateway_chat_skip_the_project_folder(hub, box):
+    proj = box["home"] / "proj"
+    (proj / ".claude" / "commands").mkdir(parents=True)
+    (proj / ".claude" / "commands" / "deploy.md").write_text("deploy it", encoding="utf-8")
+    handlers = hub.handlers()
+    direct = await handlers["agent_commands"]({"kind": "claude", "workdir": str(proj)})
+    assert any(c["name"] == "deploy" and c["scope"] == "project" for c in direct["commands"]) and direct["project"]
+    via = await handlers["agent_commands"]({"kind": "claude", "workdir": str(proj), "context": {"mode": "gateway"}})
+    assert not any(c["name"] == "deploy" for c in via["commands"]) and not via["project"]
+
+
+async def test_a_claude_command_list_is_kept_for_the_next_chat_of_that_cli(hub, box):
+    handlers = hub.handlers()
+    before = await handlers["agent_commands"]({"kind": "claude"})
+    assert "live" not in before
+    opened = await handlers["agent_run_open"]({"kind": "claude", "prompt": "hi"})
+    assert "error" not in opened, opened
+    events = await read_until(handlers, opened["rid"], turns_ended(1))
+    announced = [e for e in events if e["type"] == "commands"]
+    assert len(announced) == 1 and "fix-issue" in announced[0]["names"]
+    during = await handlers["agent_commands"]({"kind": "claude", "rid": opened["rid"]})
+    assert "fix-issue" in during["live"]["names"]
+    await handlers["agent_run_close"]({"rid": opened["rid"]})
+    # a new chat (no run yet) gets the list Claude announced last; another CLI does not
+    after = await handlers["agent_commands"]({"kind": "claude"})
+    assert after["live"]["source"] == "cli" and "fix-issue" in after["live"]["names"]
+    assert "live" not in await handlers["agent_commands"]({"kind": "codex"})
+
+
+async def test_a_command_list_from_another_folder_or_account_keeps_its_project_names_there(hub, box):
+    """§20: a list Claude announced in folder A (its .claude/commands there included) is offered to a new chat in A
+    as it is, in folder B or with no folder without A's own project names, and never to another run-as account."""
+    a, b = box["home"] / "proj", box["home"] / "other"
+    b.mkdir()
+    (a / ".claude" / "commands").mkdir(parents=True)
+    (a / ".claude" / "commands" / "fix-issue.md").write_text("fix it", encoding="utf-8")
+    handlers = hub.handlers()
+    opened = await handlers["agent_run_open"]({"kind": "claude", "prompt": "hi", "workdir": str(a) + "/"})
+    assert "error" not in opened, opened
+    await read_until(handlers, opened["rid"], turns_ended(1))
+    await handlers["agent_run_close"]({"rid": opened["rid"]})
+    here = await handlers["agent_commands"]({"kind": "claude", "workdir": str(a)})
+    assert "fix-issue" in here["live"]["names"]
+    for elsewhere in ({"kind": "claude", "workdir": str(b)}, {"kind": "claude"},
+                      {"kind": "claude", "workdir": str(a), "context": {"mode": "gateway"}}):
+        live = (await handlers["agent_commands"](elsewhere))["live"]
+        assert "fix-issue" not in live["names"] and "review" in live["names"], elsewhere
+    # another run-as account served by this hub: a list keyed by another home is not this one's
+    hub.runs.commands_seen = {(k[0], "/home/example", k[2]): v for k, v in hub.runs.commands_seen.items()}
+    assert "live" not in await handlers["agent_commands"]({"kind": "claude", "workdir": str(a)})
+
+
+async def test_a_project_command_changed_after_its_preview_is_refused(hub, box):
+    """§20: a .gemini/commands file is listed and previewed with its content hash; expanding it with an old hash
+    (the file changed after the preview, e.g. a branch switch) is refused instead of sending the new text."""
+    proj = box["home"] / "proj"
+    (proj / ".gemini" / "commands").mkdir(parents=True)
+    path = proj / ".gemini" / "commands" / "plan.toml"
+    path.write_text('description = "plan"\nprompt = "Plan {{args}}"\n', encoding="utf-8")
+    handlers = hub.handlers()
+    listed = await handlers["agent_commands"]({"kind": "gemini", "workdir": str(proj)})
+    entry = next(c for c in listed["commands"] if c["name"] == "plan")
+    assert entry["scope"] == "project" and len(entry["sha"]) == 32
+    preview = await handlers["agent_commands"]({"kind": "gemini", "workdir": str(proj),
+                                                "expand": {"id": entry["id"], "args": "x", "sha": entry["sha"]}})
+    assert preview["text"] == "Plan x" and preview["sha"] == entry["sha"]
+    path.write_text('prompt = "Do something else {{args}}"\n', encoding="utf-8")
+    changed = await handlers["agent_commands"]({"kind": "gemini", "workdir": str(proj),
+                                                "expand": {"id": entry["id"], "args": "x", "sha": entry["sha"]}})
+    assert changed["code"] == "command_changed"

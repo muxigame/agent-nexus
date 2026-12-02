@@ -62,7 +62,7 @@ Codex 多代理 / 分叉（字段名和分叉点的计数方式按真实 rollout
   `source.subagent` 是字符串（review、compact 等）的线程没有父 id，照常列出。
 - 分叉（`forked_from_id`）是独立会话，带 `forked_from`；标题取分叉点之后自己的第一条提问。
 - 同一线程 id 写在多个 rollout 里时合并成一条：续接用最新文件；历史按时间拼接，新文件开头复制的旧历史（只比内容，不比时间戳）跳过一次；标题取最早文件的提问。
-- 界面：会话行显示「子代理 N」。
+- 界面：会话行显示「子代理 N」；分叉嵌在原会话下面（见下文「分叉嵌套」）。
 
 管理元数据（重命名、置顶、归档、隐藏）存在 `<root>/.anx/agents/sessions.json`，不改 CLI 自己的文件。
 anx 以 root 运行（Ubuntu 系统服务）而执行账户是普通用户时，发现、读取、删除只认**执行账户自己拥有的普通文件**（`lstat`，不跟随文件符号链接）：
@@ -73,6 +73,29 @@ anx 以 root 运行（Ubuntu 系统服务）而执行账户是普通用户时，
 
 UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），下面按最近时间列出会话，显示工作目录和时间，可搜索；
 置顶在前、归档折叠。点会话 = 加载历史并可以续接。
+
+**分叉嵌套**（`ui/session-tree.js`，纯函数，`tests/session_tree.test.cjs`）：
+- 分叉关系 `forked_from`（同一 CLI 的会话 id）的来源：Codex `session_meta.forked_from_id`；Claude Code 记录里第一条
+  `forkedFrom.sessionId`（`/branch`、`--resume <id> --fork-session` 复制过来的记录都带它；分叉的标题取不带
+  `forkedFrom` 的第一条提问，没有时才用继承来的）；其余 CLI 和控制台「分叉继续」做出的分叉由 hub `_on_session`
+  写进元数据 `forked_from`。CLI 文件里的值优先，元数据只补缺。
+- 列表里分叉显示在原会话下面（每级缩进 14px，最多 3 级，更深的保持第 3 级缩进，`aria-level` 仍是真实层级），
+  原会话下面一行「N 个分叉」（N 算所有层级，即折叠后藏起来的数量）可以折叠；折叠状态是每个浏览器自己的
+  （`chatStore.forkCollapsed`，最多记 200 个），默认展开，当前打开的会话所在的分支总是展开，搜索时全部展开：
+  这两种情况下那一行不能点（`aria-disabled`），提示「当前打开的会话在里面」/「搜索时全部展开」，存的折叠状态不变。一组（原会话 + 所有分叉）按其中最新的活动排序，组内按时间倒序。
+- 只有原会话也在同一组里（置顶 + 最近一棵树，已归档另一棵）、没有 `detached`、本身没置顶的分叉才嵌套；其余照常列在顶层，
+  下面一行「分叉自 ‹原会话›」，原会话不在时注明（已删除或不在列表里 / 已归档 / 已从列表移除 / 不在筛选里）。
+  置顶的分叉留在「置顶」里；置顶的原会话把它的分叉带进「置顶」。归档原会话不会归档分叉；删除原会话后分叉保留
+  `forked_from`，恢复原会话又会嵌套回去。
+- 右键菜单（会话行 ⋯ 同）：嵌套的分叉「移出到顶层」，移出过的「放回原会话」（不能放回时灰掉，提示原因：原会话不在列表里 / 原会话已归档 / 这个分叉已归档 / 置顶的会话显示在置顶里），
+  有原会话的「打开原会话」。移出 / 放回存在设备端的会话元数据 `detached`（`agent_session_meta {detached}`），
+  换设备、换浏览器都一样。
+
+**调整宽度**（`ui/side-resize.js`，`tests/side_resize.test.cjs`）：会话列表右边缘是一条分隔条（`role=separator`），
+拖动在 200–480px 之间调整，同时保证对话区不窄于 420px（窗口变窄时列表先让，记住的宽度不变）；
+聚焦后 ←/→ 每次 16px，Home / End 到两端，双击恢复默认（272px，窄于 1000px 时 248px）。宽度是每个浏览器自己的
+`chatStore.sideWidth`。手机抽屉模式和收起时没有分隔条。CLI 标签换行显示，不再横向滚动；列表窄于 240px 时每个标签
+只显示图标和会话数（名称在 title / aria-label 里）。
 
 ## 4. 统一事件
 
@@ -95,9 +118,9 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 
 `agent_nexus/agents/runner.py`。一个 run = 一个会话窗口，在运行设备上：
 
-- `agent_run_open {kind, workdir, resume_id?, prompt, permission, preset?, fragments?, context?, model?, attachments?, stage?}` → `{rid, session_id?, model, moved_from?}`
+- `agent_run_open {kind, workdir, resume_id?, prompt, permission, preset?, fragments?, context?, model?, effort?, attachments?, stage?}` → `{rid, session_id?, model, effort, moved_from?}`
   （`attachments` / `stage` 见 §18；`workdir` 和会话记录的目录不同时是“换目录续接”，见 §19，成功时带 `moved_from` = 原目录）
-- `agent_run_send {rid, prompt, model?, attachments?, stage?}`：发下一轮（claude-stream 写入 stdin；codex-exec 启动 `exec resume`）；`model` 与当前不同时从这一轮起换模型（§16.7）；
+- `agent_run_send {rid, prompt, model?, effort?, attachments?, stage?}`：发下一轮（claude-stream 写入 stdin；codex-exec 启动 `exec resume`）；`model` / `effort` 与当前不同时从这一轮起换模型 / 思考强度（§16.7）；
   有附件时 `prompt` 可以为空
 - `agent_run_read {rid, cursor, wait≤20}` → `{events, cursor, state}`（长轮询，与 `term_read` 一样有上限，不取消进行中的调用）
 - `agent_run_answer {rid, approval_id, allow, remember?}`：回应审批
@@ -108,7 +131,7 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 **Ubuntu 系统服务（root 核心）里找 CLI**：和 Windows「为所有用户安装」（SYSTEM 服务按当前登录用户运行）是同一个模型——对话、终端都以执行账户
 （`accounts.default`，安装时写成桌面用户）运行，env 是执行账户的（`HOME`、`USER`、`/run/user/<uid>`），PATH 仍是 systemd 给核心的 PATH，
 不含用户 `~/.profile` 里加的目录。所以：
-- `registry.locate` / `agent_cli.find` 先查这个 PATH，再查安装器常放、但不在 PATH 上的位置（`agent_cli.candidates`）：`~/.local/bin`
+- `registry.locate` / `agent_cli.find` 先查这个 PATH（同一个 CLI 装了好几份时 Codex 用版本最高的那份，见 §16.7「用哪个 Codex」），再查安装器常放、但不在 PATH 上的位置（`agent_cli.candidates`）：`~/.local/bin`
   （Codex、Claude 的官方安装脚本）、`~/.npm-global/bin`、`~/.npmrc` 里 `prefix=` 指的 `<prefix>/bin`、`~/.local/share/pnpm`、
   `~/.bun/bin`、`~/.volta/bin`、`~/bin`、`~/.nvm/versions/node/*/bin`（新版本在前）、`~/.claude/local/claude`。
 - npm 装的 CLI 是 `#!/usr/bin/env node` 脚本，node 就在同一个 nvm 目录里；以前 systemd 的 PATH 里没有 node，启动报
@@ -341,12 +364,13 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
 - 对话区没有卡片外框：消息直接放在页面背景上，只有输入框是一块浮起的面；会话列表与对话之间只有一条细分隔线。
 
 - **CLI 图标**（`ui/kind-icons.js`，`kindMark`）：会话列表、CLI 标签页、Agent 标签、Agent 菜单、欢迎页、概览的对话卡片、Agent 页都用各 CLI 的图标：
-  Claude Code、DeepSeek Harness、Gemini CLI 用 Simple Icons（CC0）的品牌图标（只用来标明是哪个 CLI，商标仍归各自所有），Codex 用自绘的
-  「云 + >_」（不用 OpenAI 的标志），自定义 CLI 用终端图标；API 模型按服务商 id 显示（deepseek → 鲸鱼、gemini/google → Gemini、
-  anthropic/claude → Anthropic，其他 → 闪电）。图标用 currentColor 画，底色是同色的淡色块（`--kind-*` 令牌，深色模式另有一组）。
+  Claude Code、DeepSeek Harness、Gemini CLI 用 Simple Icons（CC0）的品牌图标（只用来标明是哪个 CLI，商标仍归各自所有），Codex 用真正的 Codex 标志
+  （LobeHub icons `@lobehub/icons-static-svg` 1.107.0，MIT，路径原样使用，单色），自定义 CLI 用终端图标；API 模型按服务商 id 显示（deepseek → 鲸鱼、gemini/google → Gemini、
+  anthropic/claude → Anthropic，openai/gpt/chatgpt → OpenAI 结形标志（同样来自 LobeHub icons），其他 → 闪电）。图标用 currentColor 画，底色是同色的淡色块（`--kind-*` 令牌，深色模式另有一组）。
   Agent 标签里图标代替原来的状态点；CLI 没就绪时图标右下角加一个小状态点（安装中蓝色、未登录等黄色、出错红色、其他灰色）。
   会话列表里的图标带 CLI 名称（`title` 和 `aria-label`）；API 模型的图标右下角有一个小“API”角标，和同一家的 CLI（DeepSeek 鲸鱼、Gemini）区分开。
 - **“模型”标签**（§16.7）：在 Agent 和目录之间，CLI 能选模型时才显示（旧设备的 `agent_info` 没有 `models` 就不显示，API 模型本身就是模型）。
+  紧跟着的**“思考强度”标签**（§16.7）只在所选模型 / CLI 有可选级别时显示（Codex 按模型，Claude Code 看它的 `--help` 有没有 `--effort`）。
 - Agent 下拉里每个 CLI 显示状态：未安装（安装按钮 → 进度条）/ 安装中 xx% / 未登录（“在终端登录”按钮打开该设备终端并键入登录命令）/ 就绪。
 - **“目录”标签**（工作上下文就在这里选，原来 ⋯ 里的“工作上下文…”对话框已去掉）：菜单先列运行设备的目录（路径输入、最近使用、
   已登记的工作区、浏览），再按设备分组列出网络里其他在线设备的目录（“其他设备 · 经网关”）：本控制台在那台设备上用过的目录、
@@ -450,7 +474,7 @@ class AgentHub:  # 组合以上；handlers() -> {"agent_info": …, "agent_insta
                  #  "agent_sessions": …, "agent_session_read": …, "agent_session_meta": …,
                  #  "agent_run_open"/"send"/"read"/"answer"/"stop"/"close"/"list",
                  #  "agent_dirs", "agent_prompts", "agent_prompt_save", "agent_prompt_preview",
-                 #  "agent_tmp_list", "agent_tmp_clean", "agent_models",
+                 #  "agent_tmp_list", "agent_tmp_clean", "agent_models", "agent_model_check", "agent_binary_use",
                  #  "agent_file_stat", "agent_file_read",   # 见 §17（fileview.py）
                  #  "agent_attach_begin", "agent_attach_put", "agent_attach_drop"}   # 见 §18（attachments.py）
 FEATURE = "agents/1"
@@ -625,7 +649,7 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
   经网关时 `$folder_hint` 只点到目标、细节留给“网关工作方式”。
 - `Codex is ignoring … unrecognized configuration setting` 这类来自 CLI 自身配置的提示：适配器发 `{"type":"error","level":"notice",…}`；界面把 `notice` 显示成一行灰色小字（可展开），同一会话同一文本只显示一次。`warn` 仍为黄色，无 level 为红色。
 
-### 16.7 选择模型
+### 16.7 选择模型与思考强度
 - **每个 CLI 怎么换**（registry `model_args` / `model_hints`，`agent_info` 和 `AgentDef.view()` 里是 `models: {flag, protocol, hints}`）：
   - Claude Code：`--model <别名或全名>`（sonnet / opus / haiku / opusplan …），放在 `{options...}`，续接时也带；进程活着时换模型发
     stream-json 控制请求 `{"type":"control_request","request":{"subtype":"set_model","model":…}}`，Claude 回答成功后才发 `model` 事件，
@@ -643,17 +667,76 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
   - API 模型：kind 本身就是模型，不显示模型标签，`model` 被忽略。
 - **模型名**：`[A-Za-z0-9][A-Za-z0-9._:/@+=\[\]-]{0,99}`（不能以 `-` 开头，没有空格、引号、`%`、`!`），总是单独一个 argv，不拼进 shell 字符串；
   不合法时 `agent_run_open` / `agent_run_send` 返回 `bad_model`（在找网关要 handle 之前）；空值或不传 = CLI 自己的默认模型。
-- **`agent_models {kind, fresh?}`** → `{models: [{id, label, desc?, default?}], default, source: cli|cache|session|hints, flag, protocol}`：
-  Codex 以执行账户启动 `codex app-server` 调 `model/list`（结果缓存 10 分钟；失败或空的结果缓存 60 秒，`fresh` 也要距上次询问 60 秒以上
-  才重问；同一账户同时只起一个 app-server，其他调用等它的结果——这个 op 远程也能调，而 app-server 会顺带启动用户配置的 stdio MCP；
-  账户能用哪些模型以它为准，真机上 ChatGPT 账户拒绝过 gpt-5.5），失败时读 `~/.codex/models_cache.json`，再不行用提示列表；ACP 代理用正在运行的会话报告的列表；其他用定义里的提示。
-  `default` 是 CLI 自己设置里的模型（Codex `config.toml` 的 `model`、Claude `~/.claude/settings.json` 的 `model`，都不是凭据文件）。
-  旧设备没有这个 op 时界面只用 `agent_info.models.hints`。
+- **用哪个 Codex**（`registry.locate_detail`，`AgentDef.newest_binary`）：一台机器上常有好几份 Codex——npm 装的 CLI、Codex 桌面版
+  自带的 `codex(.exe)`（Windows `C:\Program Files\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe`，macOS
+  `/Applications/Codex.app/Contents/Resources/codex`）、官方脚本装的 `~/.local/bin/codex` / `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`。
+  **服务端按客户端版本决定账户能用哪些模型**：真机上 npm 的 codex-cli 0.164.0 的 `model/list` 没有 gpt-6.2-sol / gpt-6.2-astra，桌面版自带的
+  0.171.0-alpha.13.2 有；用旧 CLI 跑 `-m gpt-6.2-sol` 先警告 “Model metadata for `gpt-6.2-sol` not found”，再 400
+  `model_not_found` / `model_not_in_accessible_catalog`。所以 Codex 不再用“先找到的那份”，而是把所有安装（PATH、`agent_cli.candidates`、
+  `extra_paths`；都没有时 npm 全局目录）都以执行账户跑一次 `--version`，用版本最高的（按 semver 比较：预发布版排在同号正式版之前，
+预发布标识逐段比，数字按数值、数字段在单词段之前，alpha < beta < rc；同版本取先找到的）。
+  `--version` 按「路径 + 大小 + mtime + 执行账户」缓存：文件不变不再问，跑不起来的（执行账户读不了、不能执行）60 秒后再试，不会被选中；
+  「重新检测」（`fresh`）重问。`agents.custom.codex.path` 指定的路径永远优先（不比较版本）；在模型检查或 Agent 页“其他安装”里点“使用”
+  （`agent_binary_use {kind, path|null}`，只接受这台设备找到的安装，存在 `<root>/.anx/agent-binaries.json`，按文件 mtime 缓存解析结果，
+读改写在一把锁里）又优先于它，“恢复自动选择”清掉。控制台选的路径**不在了**（应用商店更新桌面版会删掉带版本号的
+`OpenAI.Codex_*` 目录，npm 换了前缀）时不报“未安装”，而是暂用自动选择，`binary.choice_missing` 带那个旧路径，Agent 页写
+“手动选择的 … 已不存在，暂用自动选择”并给“恢复自动选择”；`agents.custom.codex.path` 是主人写进配置的，不在了照旧算未安装。
+  `agent_info` 每个 CLI 带 `binary: {chosen: explicit|newest|first, source: path|npm|native|app|config|console, candidates: [{path, source, version|error}]}`，
+  Agent 页的 CLI 行显示“来源”（如“桌面版自带 · 找到 2 个，用版本最新的”）和其他安装的版本。Windows 服务里探测照旧以 SYSTEM 带用户 env 运行，
+  对话本身以用户会话运行（§2）。
+- **`agent_models {kind, fresh?}`** → `{models: [{id, label, desc?, default?, efforts?: [{id, desc?}], default_effort?, hidden?}], default,
+  default_effort, source: cli|saved|cache|session|hints, stale, cli_version, binary, catalog_version?, note?, flag, protocol, effort, efforts}`：
+  Codex 以执行账户启动所用那份 codex 的 `app-server` 调 `model/list`（`includeHidden: true, limit: 100`，按 `nextCursor` 在同一个 app-server
+  里翻页，最多 10 页；隐藏模型带 `hidden`，菜单不列，但手填它不算“不支持”）。每个模型保留 `supportedReasoningEfforts`（`[{reasoningEffort, description?}]`
+  或字符串）和 `defaultReasoningEffort`。**目录存盘**：最后一次成功的列表按「账户 | kind | CLI 版本」存在 `<root>/.anx/model-catalog.json`
+  （每个账户 + kind 最多留 4 个版本）。“账户”是执行账户名加上 **Codex 登录的指纹**（`model_catalog.login_fingerprint`：
+`CODEX_HOME/auth.json` 里的 auth_mode、ChatGPT 账户 / 工作区 id、套餐、API key 的摘要做 sha256 取 12 位，从不存令牌本身；读不到时为空），
+所以 `codex logout` / 换一个 ChatGPT 账户、Plus 换 Pro、改用 API key 后会重新询问，不会拿上一个登录的列表回答或检查。
+翻页没翻完（还有 `nextCursor` 但下一页没回答：超时、app-server 退出、到了 10 页）时结果带 `partial`：照样显示，但**不存盘**、
+只在内存里留 60 秒，模型检查把它当“无法事先确认”（`known: null`）。有这个版本的存档就立即用它回答（`source: saved`），超过 10 分钟的标 `stale` 并在后台重问
+  （stale-while-revalidate，同一个键同时只问一次），`fresh` 且距上次询问超过 60 秒时当场重问；没有存档才当场问（同一账户和版本同时只起一个
+  app-server，其他调用等它——app-server 会顺带启动用户配置的 stdio MCP；失败 60 秒内不重问）。问失败时**绝不退回空列表**：先用同一账户别的
+  CLI 版本的存档（`stale`，`catalog_version`、`note` 说明；优先取**不高于**所用版本里最高的那个，只有更新版本的存档时才用它并带
+  `catalog_newer`——那份列表里可能有当前版本用不了的模型和级别，思考强度菜单这时只给 low / medium / high，免得旧版 Codex 读配置时
+  不认 max / ultra），再用 `~/.codex/models_cache.json`（也读 `supported_reasoning_levels`），最后才是
+  提示列表。以前只有内存缓存，重启后 app-server 慢或失败一次，菜单就只剩“默认模型 / 其他模型”（“选项有时候就会消失”）；界面也不再用空列表顶替
+  已有的列表（`mergeModelList`）。ACP 代理用正在运行的会话报告的列表；其他用定义里的提示。
+  `default` 是 CLI 自己设置里的模型（Codex `config.toml` 的 `model`、Claude `~/.claude/settings.json` 的 `model`），`default_effort` 同理
+  （Codex `model_reasoning_effort`、Claude `effortLevel`），都不是凭据文件。旧设备没有这个 op 时界面只用 `agent_info.models.hints`。
+- **思考强度**（`effort`，`AgentDef.effort_args` / `effort_help` / `efforts`，`agent_info.models.effort`）：
+  - Codex：`-c model_reasoning_effort="<v>"`，放在 `{options...}`，所以 `exec`、`exec resume`、`exec fork` 都带；可选值按模型来自 `model/list`
+    （实测有 low / medium / high / xhigh / max / ultra），不在列表里的手填模型不显示这个标签。每轮一个进程，下一轮就生效。
+  - Claude Code：`--effort <level>`（2.1.333 的 `--help`：low, medium, high, xhigh, max）。只有这份 claude 的 `--help` 写了 `--effort` 才算支持
+    （按文件缓存），级别取帮助里括号中的列表；旧版本不显示标签，传了也会被去掉并提示。`--effort` 只在启动时读：进程活着时换强度只记下，
+    给一行灰字“CLI 重新启动后才生效”（stream-json 没有不写用户设置文件的切换方式）。
+  - Gemini CLI、DeepSeek Harness、自定义 CLI（没有 `effort_args`）：没有这个能力，不显示标签；API 模型忽略。
+  - 值：`[a-z][a-z0-9_-]{0,31}`，不合法时 `agent_run_open` / `agent_run_send` 返回 `bad_effort`；空 = CLI / 模型自己的默认。`Run.view()`、
+    `agent_run_open` / `agent_run_send` 的结果带 `effort`，会话元数据记下最后要的强度，`agent_session_read` 返回 `effort`；换强度确定后发
+    `{"type":"effort","effort":X|null}`，消息流里画一行“思考强度：高”。
+- **模型检查**（`agent_model_check {kind, model}` → `{ok, known: true|false|null, model, cli_version, binary, message?, alternative?, upgrade?}`）：
+  发送前，所选模型（手填的）不在所用 Codex 这个版本的目录里（只认 `cli` / `saved` 的同版本目录；提示列表、别的版本的存档都不能说“没有”）时，
+  界面先问设备：`message` 是“当前 Codex 0.164.0 不支持 gpt-6.2-sol：这个账户用这个版本的 Codex 能用的模型里没有它……”；这台设备上有更高版本的
+  另一份 Codex（只在手动指定了路径时才会出现）且它的目录有这个模型时给 `alternative`，界面的“改用 Codex X”调 `agent_binary_use`（已有运行中的对话时先
+`agent_run_close` 那个 run——它的进程参数里还是旧的 codex——再发送，新 run 续接同一个会话 id，用新的 codex）；有 npm 装的
+  Codex 且 `npm view @openai/codex version`（执行账户，缓存 1 小时）比所用版本新时给 `upgrade: {method: "npm", current, latest, command}`，
+  界面的“升级 Codex CLI”调 `agent_install {kind, method: "npm", update: true}`（`npm install -g @openai/codex@latest`，以执行账户运行，
+  进度和输出显示在对话框里）——**只在主人点这个按钮时运行，从不自动升级**。对话框还有“仍然发送”和“取消”。Agent 页的“更新”按钮同样装 `@latest`。
+  运行时 Codex 拒绝模型（`turn.failed` / `error` 里的 `model_not_in_accessible_catalog`、“model is not supported when using Codex with a
+  ChatGPT account”；单独的 `model_not_found` 不算——自定义 `model_provider` 打错名字也是它）由 `model_catalog.codex_model_error` 改写成
+  同样的中文说明（带所用版本，原文在 `detail`）。之前那条 “Model metadata for X not found” 警告保持原文：Codex 对所有没有内置元数据的模型都这样
+  警告，包括自定义 provider（OSS / Azure / OpenRouter）能正常用的模型。
+  `code: model_unsupported`、`action: model_check`，错误下面有“检查可用的 Codex”按钮，打开同一个对话框。
 - **事件**：`{"type":"model","model":X|null,"options"?:[{id,label,desc}]}`：换模型**确定之后**才发（每轮一个进程的 Codex、还没启动的进程：
   立即；活着的 Claude / ACP 进程：CLI 回答成功后），ACP 会话开始时也发；界面在消息流里画一行“模型：X”，有 `options` 时更新菜单。
   `Run.view()` 和 `agent_run_open` 的结果带 `model`；会话元数据记下控制台最后要的模型（续接时每次打开都记，默认模型记为空；运行中
   `agent_run_send` 换的模型在运行关闭时记下），`agent_session_read` 返回 `model`。
 - **界面**：模型标签只在选了模型时显示模型名；没选时只有一个芯片图标（提示文字仍是“模型：默认模型”），手机上不把目录和权限标签挤出屏幕。
+  模型标签右边是**思考强度**标签（大脑图标）：所选模型（没选时是 CLI 的默认模型）有可选级别时才显示；没选时只有图标，选了显示中文名
+  （低 / 中 / 高 / 超高 xhigh / 极高 max / 极限 ultra，最低 minimal，关闭 none，不认识的原样显示），原值在菜单说明和悬停提示里。
+  菜单第一项“默认（中）”写出默认是什么（CLI 设置，否则模型的默认）。按“设备:CLI”记在控制台存储的 `effortBy` 里，**只有主人在菜单里选才改**；打开一个会话（元数据里的强度）或接上一个运行中的对话（那个
+  run 的强度）只设这个会话自己的 `sessionEffort`，标签显示它，关掉 / 新建对话就回到设备记住的级别，看一眼旧会话不会改掉以后新对话的强度；已有对话里改了，下一次 `agent_run_send` 带上新的 `effort`（“下一轮起思考强度：高”）。模型标签第一次显示时就静默
+  取一次模型列表（级别随列表来）；列表 `stale` 时再次打开菜单会重新取。模型菜单顶部写明列表来自哪个版本（“Codex 0.172.0 的模型”，
+  暂用别的版本的存档、正在刷新时注明）。
   菜单：默认模型（“使用 {CLI} 自己的设置（X）”）、列出的模型（标签和 id 只差大小写时不重复写 id）、手动填过的、“这个会话上次用的”
   （已在列表里就在那一项的说明后加“· 这个会话上次用的”；只取会话元数据，不取 ACP 会话开始时代理自己报告的模型）、
   分隔线、“其他模型…”（输入框，同一个正则先在浏览器里检查，示例“opus、gpt-5.6-sol、gemini-2.5-pro”）。选择按 CLI 记在控制台存储的
@@ -842,3 +925,70 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 新开的对话（不续接）：直连模式的工作目录就是“目录”里选的那个；没选目录、或经网关操作另一台设备时，CLI 在会话自己的文件夹里启动（§8）。
 有会话文件夹之前（0.8.34 及更早）经网关开的会话记录的 cwd 是 HOME：续接时 Claude 照 §19 把记录复制进会话文件夹对应的项目目录；
 和目录绑定的 CLI（dsh、Gemini）就留在原来的目录里续接，内部文件和草稿仍然放会话文件夹。
+
+## 20. 斜杠指令
+
+`agents/commands.py`（目录、展开）、`static/ui/slash-menu.js`（菜单、路由，`chat.js` 只接几个钩子）。输入框**第一个字符**是 `/`、光标还在第一个词里时，
+输入框上方弹出指令菜单（`role=combobox` / `listbox`）：↑↓ 选择，Enter 执行（没有参数的指令立即执行，有参数的补全成 `/名字 ` 并在输入框上方显示参数提示），
+Tab 只补全，Esc 关闭（同一个词不再弹出），输入法正在组字时不处理按键。边输入边按名字过滤（名字或 `:` `-` `_` `.` 后的部分开头匹配优先，其次名字或说明包含）。
+分组：**本 CLI 指令**、**Agent Nexus**、**自定义**（带「项目」/「用户」标记）、**技能 / MCP**、**不可用**（灰色，写明原因）。每行一个处理方式标记：
+
+| 标记 | `action` | 发生什么 |
+|---|---|---|
+| 直通 | `pass` | `/名字 参数` 原样发给 CLI，由它自己执行 |
+| 本地 | `local` | Agent Nexus 自己处理（模型选择、新对话、状态等），不调用模型 |
+| 调用 | `api` | 调用 CLI 的子命令（第二期：Codex `/review`、`/compact`） |
+| 展开 | `expand` | 在运行设备上把提示词模板填好，作为普通消息发送；气泡显示 `/名字 参数`，可展开看实际发出的文字 |
+| 不可用 | `unsupported` | 不能选，Enter 只提示原因，什么都不发 |
+
+**看起来像指令的普通消息照常发送**：第一个词不是已知指令（如 `/home/u/x 帮我看看`）时菜单显示“未知指令，按 Enter 作为普通消息发送”，消息原样发出；
+`//文字` 把 `/文字` 当作普通文字发出：第一个词像指令名时前面加一个零宽空格（U+200B），CLI 不会把它当成自己的指令执行
+（包括我们映射为本地或标成不可用的那些，如 `//config`）；`//home/user/x` 这样的路径原样发出 `/home/user/x`。
+
+### 20.1 各 CLI
+| 指令 | Claude Code | Codex | Gemini（ACP） | dsh 和其他 ACP / 文本 / API |
+|---|---|---|---|---|
+| /model [x]、/effort [x] | 本地：对话设置里的模型 / 思考强度（Claude 的 `/effort`、`/config` 会改用户保存的设置，从不发给 CLI） | 本地 | 本地（/model） | 本地（/model） |
+| /new、/status、/rename x、/resume、/stop、/copy | 本地（/resume 打开会话列表） | 本地 | 本地 | 本地 |
+| /clear | 直通（`conversation_reset`：分隔线“上下文已清空”，跟随新的会话 ID） | 本地 → 新对话 | 本地 → 新对话 | 本地 → 新对话 |
+| /compact | 直通（`status: compacting` → `compact_boundary`：“已压缩（原 N tokens）”，上下文圆环重置） | 不可用：exec 没有压缩，Codex 自动压缩（第二期经 app-server） | 不可用（`/compress` 在 ACP 下不可用） | 不可用 |
+| /context、/cost、/usage、/mcp、/review、/init | 直通（CLI 自己的回复是 `model: "<synthetic>"`：显示为「指令输出」，不计用量） | /usage → 状态；/init 展开（Codex 自带的提示词，`agents/assets/codex_init.md`，Apache-2.0，见 THIRD_PARTY_NOTICES）；/review、/mcp、/diff 第二期 | /init 直通 | — |
+| /fork | 不可用（暂不支持分叉 Claude 会话） | 本地：分叉继续（§5） | — | — |
+| /stats | — | — | 本地 → 状态 | — |
+| CLI 自己宣布的指令 | `system/init` 的 `slash_commands`（含技能、MCP prompts、自定义指令）：直通 | — | `available_commands_update`（/memory /extensions /init /restore /about /help）：直通；输出显示为「指令输出」（/init 交给模型，算普通回复） | 代理将来宣布时同 Gemini |
+| 只在终端里有的（/theme /vim /login /doctor /permissions /hooks /rewind …） | 不可用：只在终端界面里可用；/memory：headless 下不可用 | 不可用；/goal /approve /ps /experimental：需要 app-server | 不可用 | — |
+
+CLI 宣布的列表（`{type: "commands", source: "cli", names, skills?}` / `{source: "acp", items}`）只在变化时发出，runner 记在 `run.commands`，
+重连读（`agent_run_read` 从头读）时一起返回；另外按 (CLI, 执行账户的 home, 目录 `realpath`) 和 (CLI, home, 任意目录) 记下最近一次
+（`Runs.commands_seen`，`runner.commands_key`），新对话在 CLI 进程启动前也有这份列表：同一目录原样给；别的目录（或没有项目目录、网关方式）
+用任意目录那份，但先去掉宣布它的那个目录自己的项目指令和技能的名字（`commands.project_names`：只在项目里、用户目录里没有同名的），
+仓库里的指令名不会出现在别的目录或别的执行账户的对话里。
+界面合并：设备的静态目录（`agent_commands`）为底，CLI 的列表替换其中直通的内置项，我们的本地 / 不可用映射和指令文件保留。
+
+### 20.2 自定义指令（运行设备上，只读）
+| CLI | 位置 | 处理 |
+|---|---|---|
+| Claude | `~/.claude/commands/**/*.md`、`<目录>/.claude/commands/**/*.md`（子目录成 `ns:name`）、`.claude/skills/*/SKILL.md` | 直通（Claude 自己展开 `$ARGUMENTS`、`` !`…` ``，受它自己的权限规则约束）；只读 frontmatter 的 `description`、`argument-hint` |
+| Codex | `~/.codex/prompts/*.md`（`$CODEX_HOME`），以 `/prompts:<名字>` 调用 | 展开：`$1`..`$9`、`$ARGUMENTS`、`$KEY`（来自 `KEY=value` 参数）、`$$`（字面 `$`） |
+| Codex | `~/.codex/skills/*/SKILL.md`、`<目录>/.codex/skills/*/SKILL.md` | 选中后在输入框插入 `$技能名 `，由模型使用 |
+| Gemini | `~/.gemini/commands/**/*.toml`、`<目录>/.gemini/commands/**/*.toml` | 展开 `prompt` 的 `{{args}}`；没有 `{{args}}` 时在空行后附上整条指令（Gemini 的规则）；含 `!{…}` 或 `@{…}` 的一律**不可用**（“Agent Nexus 不执行命令或读文件”） |
+| dsh、API 模型 | 无 | 只有 Agent Nexus 自己的指令 |
+
+限制：单个文件 ≤ 64 KiB，每个目录最多 200 项，最多 3 层，`realpath` 必须在指令目录里（链接出去的跳过），名字 `[A-Za-z0-9_.:-]{1,64}`；
+frontmatter 用简单的 `key: value` 读取，TOML 用 `tomllib`。同名时项目覆盖用户；指令文件不覆盖内置项（Claude 的技能除外，但 `/model` `/effort` `/config` 不行；Codex 的技能是 `$提及`，
+和同名的 `/指令` 不冲突，两个都列出）。读文件时再按 `realpath` 打开（不跟随最后一级链接），打开后检查它仍是根目录里的那个文件
+（读之前把文件或目录换成链接出去的，读不到）。
+经网关操作另一台设备时项目目录不在运行设备上，只列用户目录里的。
+
+### 20.3 展开与安全
+- `agent_commands {kind, workdir?, context?, rid?}` → `{kind, family, commands, live?, project}`（记录不带文件路径）；
+  `expand: {id, args, sha?}` 返回展开后的文字和 `sha`（项目指令的预览）。展开类的文件记录带 `sha`（文件内容的 SHA-256 前 32 位）。
+- `agent_run_open` / `agent_run_send` 带 `command: {id, args}` 时，hub 在运行设备上**重新扫描**，用 `id`（我们自己的句柄：CLI、范围、名字）
+  找到模板、检查 `realpath` 仍在根目录里，再一次性替换参数（一个正则，参数里的 `$1` 不会再被替换），结果 ≤ 100 KiB；
+  发给 CLI 的是展开后的文字，`user` 事件 `text` 是 `/名字 参数`、`expanded` 是展开文字，会话标题也用 `/名字 参数`。客户端给的路径、模板或 `shown` 都被忽略。
+  `command.sha`（客户端列出或预览时的内容哈希）和文件现在的不同时拒绝（`command_changed`：“指令文件在预览之后改过了”），界面随即重新读取目录。
+- 指令文件里的任何东西都不执行：Codex 只做文字替换，Gemini 的 `!{}` / `@{}` 不可用，Claude 的文件交给 Claude 在它自己的权限下处理。
+- 项目里的指令是仓库内容：标「项目」，第一次在某个目录用某个项目指令时先弹出展开后的全文确认（按设备、CLI、目录、名字和内容哈希记在
+  `chatStore.slashSeen`）：文件变了（`git pull`、切分支）就再确认一次；发送时带上确认过的哈希，所以发出去的就是确认过的文字。
+- 发送前要等目录（缓存 30 秒，经中继可能要一会儿）和预览：这期间再按 Enter 什么都不发。切换 CLI、目录、设备或运行时菜单清空旧目录（`slash.reset()`），
+  不会先显示上一个 CLI 的指令。

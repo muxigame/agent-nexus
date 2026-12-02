@@ -155,7 +155,7 @@ test("the settings are one chip row inside the composer; a light head line repla
     assert.ok(at > 0, cls);
     assert.ok(chat.slice(at, at + 600).includes(opener), `${cls} opens ${opener}`);
   }
-  assert.match(chat, /mount\(chips, device, agent, modelChip, dir, perm\)/);
+  assert.match(chat, /mount\(chips, device, agent, modelChip, effortChip, dir, perm\)/);
   assert.match(chat, /agentChipMark\(status\)/, "the Agent chip shows the CLI's mark");
   assert.match(chat, /mark\.dataset\.tone = status\.tone/, "with a status dot when the CLI is not ready");
   // head line: session toggle · current title · ⋯ (the ⋯ menu keeps presets / temp dirs / 新对话; the work context
@@ -379,7 +379,7 @@ test("attachments are uploaded through agent_attach_* and sent with the message"
   assert.ok(/sendParams\.attachments = files\.map/.test(chat) && /params\.attachments = files\.map/.test(chat), "both send paths pass the paths");
   assert.ok(chat.includes("S.caps?.attachments"), "the paperclip only where the device's AgentHub takes attachments");
   assert.ok(chat.includes('addEventListener("paste"') && chat.includes('addEventListener("drop"'), "paste and drag & drop");
-  assert.ok(/case "user": return \(\) => userNode\(ev\.text, ev\.attachments\)/.test(chat), "a rebuilt user block keeps its attachments");
+  assert.ok(/case "user": return \(\) => userNode\(ev\.text, ev\.attachments, ev\.expanded\)/.test(chat), "a rebuilt user block keeps its attachments");
   // thumbnails are data: URLs (the cloud console's CSP has no blob: images); never a blob opened as a page
   assert.ok(!/createObjectURL\(item\.file\)/.test(chat));
   // the stage is the conversation's (a saved session's stage is that session's own folder): another session or a

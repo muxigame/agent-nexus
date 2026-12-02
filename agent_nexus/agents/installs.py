@@ -77,6 +77,36 @@ def _writable_by(path: str, run_as: dict | None) -> bool:
         return False
 
 
+_latest_cache: dict[tuple, tuple[float, str | None]] = {}
+_latest_lock = threading.Lock()
+LATEST_TTL_S = 3600.0
+LATEST_RETRY_S = 300.0
+
+
+def npm_latest(package: str, env: dict, popen_args: dict | None = None, *, timeout: float = 20.0) -> str | None:
+    """The version npm's ``latest`` tag of ``package`` names (``npm view <package> version``, as the run-as user,
+    cached an hour; a failure five minutes); None without npm or network."""
+    if not package:
+        return None
+    npm = registry.find_tool("npm", env)
+    if not npm:
+        return None
+    key = (package, npm, (popen_args or {}).get("user"))
+    with _latest_lock:
+        hit = _latest_cache.get(key)
+    if hit and time.monotonic() - hit[0] < (LATEST_TTL_S if hit[1] else LATEST_RETRY_S):
+        return hit[1]
+    try:
+        code, out = registry.run_capture(registry.runnable(npm, ["view", package, "version"]), env, timeout=timeout,
+                                         run_as=popen_args)
+    except Exception:  # noqa: BLE001
+        code, out = None, ""
+    version = registry.parse_version(out) if code == 0 else None
+    with _latest_lock:
+        _latest_cache[key] = (time.monotonic(), version)
+    return version
+
+
 class Installs:
     """Install jobs. ``defs`` is the definitions dict, or a callable returning it (so config edits apply)."""
 
@@ -103,9 +133,10 @@ class Installs:
         defs = self._defs() if callable(self._defs) else self._defs
         return defs if defs is not None else registry.definitions()
 
-    def plan(self, kind: str, env: dict, *, method: str = "auto") -> dict[str, Any]:
+    def plan(self, kind: str, env: dict, *, method: str = "auto", update: bool = False) -> dict[str, Any]:
         """What :meth:`start` would run: ``{kind, method, argv, display, note}``; :class:`InstallError` when nothing
-        can run. Only looks for files; the Node.js version is checked inside the job."""
+        can run. Only looks for files; the Node.js version is checked inside the job. ``update``: npm installs
+        ``<package>@latest`` (the 「升级 Codex CLI」 of §16.7; npm's default tag, said out loud)."""
         d = self.defs().get(kind)
         if d is None:
             raise InstallError(f"不认识的 CLI：{kind}", "unknown_kind")
@@ -114,6 +145,8 @@ class Installs:
         osk = registry.os_key(self.platform)
         main, alt = d.install.get(osk), d.install_alt.get(osk)
         is_npm = bool(main) and main[0] == "npm"
+        if update and is_npm and d.npm_package and main and main[-1] == d.npm_package:
+            main = [*main[:-1], f"{d.npm_package}@latest"]
         os_label = {"windows": "Windows", "darwin": "macOS", "linux": "Linux"}[osk]
         if not main and not alt:
             raise InstallError(f"{d.label} 在 {os_label} 上没有可用的安装方式", "no_installer")
@@ -168,14 +201,15 @@ class Installs:
 
     # -- jobs -----------------------------------------------------------------------------------------------
 
-    def start(self, kind: str, env: dict, popen_args: dict | None = None, *, method: str = "auto") -> str:
+    def start(self, kind: str, env: dict, popen_args: dict | None = None, *, method: str = "auto",
+              update: bool = False) -> str:
         """Start installing ``kind`` (or return the install already running). ``env`` / ``popen_args``: the
         run-as account's (``Account.env()`` / ``Account.popen_args()``; None = this process's user)."""
         with self.lock:
             for job in self.jobs.values():
                 if job["kind"] == kind and job["state"] in ("queued", "running"):
                     return job["job_id"]
-        plan = self.plan(kind, env, method=method)
+        plan = self.plan(kind, env, method=method, update=update)
         d = self.defs()[kind]
         job_id = f"ij_{secrets.token_hex(6)}"
         now = time.time()

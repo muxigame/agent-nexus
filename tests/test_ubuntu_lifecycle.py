@@ -373,6 +373,7 @@ def build_desktop(monkeypatch, tmp_path):
 
         def set_menu(self, menu):
             self.menu = menu
+            self.menus = getattr(self, "menus", 0) + 1
 
     gtk_settings = Widget()
 
@@ -786,3 +787,21 @@ class UbuntuLifecycleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_the_tray_menu_is_rebuilt_only_when_what_it_shows_changes(monkeypatch, tmp_path):
+    """The 3 s service poll must not re-export the tray menu each time: every set_menu() made GNOME Shell's
+    AppIndicator extension build the menu again without freeing the old one (gnome-shell grew to ~21 GB)."""
+    desktop = build_desktop(monkeypatch, tmp_path)
+    app = desktop.app
+    app.do_activate()
+    indicator = desktop.indicators[0]
+    first = indicator.menus
+    services = [{"name": "device", "status": "running", "kind": "mcp", "supported": True}]
+    for _ in range(20):
+        app.refresh_finished([dict(s) for s in services])
+    assert indicator.menus == first + 1
+    app.refresh_finished([{**services[0], "status": "stopped"}])
+    assert indicator.menus == first + 2
+    app.refresh_finished([{**services[0], "status": "stopped"}])
+    assert indicator.menus == first + 2

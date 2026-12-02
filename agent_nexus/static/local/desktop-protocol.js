@@ -1,0 +1,174 @@
+// The 远程桌面 viewer's side of the private RFB extensions (agent_nexus/vnc.py, docs/design.md §22) and
+// the words for a host's refusal. No DOM and no /ui/ imports: node's tests load it as it is.
+//
+//   * 帧率: the viewer asks for a frame rate with the pseudo-encoding ANX_FPS_BASE - fps (none sent, or 0,
+//     is 自动) and opts into idle heartbeats with ANX_KEEPALIVE. Hosts with desktop/3 understand both;
+//     an older one ignores unknown pseudo-encodings, but it caps at 60 anyway, so nothing is sent to it.
+//   * 拒绝: a host that will not share its desktop closes the viewer's socket with 4404 and the reason
+//     "code:<x> <text>" (remote.desktop_close_reason, at most 123 bytes -- too short for Chinese, so the
+//     ASCII code comes first and the guidance is worded here).
+
+/** Must match vnc.ANX_FPS_BASE / ANX_FPS_MAX / ANX_KEEPALIVE (tests/test_desktop_viewer.cjs checks). */
+export const ANX_FPS_BASE = -0x414E5000;
+export const ANX_FPS_MAX = 240;
+export const ANX_KEEPALIVE = ANX_FPS_BASE + 1;
+/** the 帧率 menu (0 = 自动: the host adapts 15-60 to the link) */
+export const FPS_CHOICES = [0, 15, 30, 60, 90, 120, 144];
+/** what a host without desktop/3 can do (its loop is fixed at 60) */
+export const LEGACY_FPS_MAX = 60;
+/** noVNC's MOUSE_MOVE_DELAY (vendor/novnc/core/rfb.js): pointer moves at most every 17 ms */
+export const MOUSE_MOVE_DELAY = 17;
+/** the WebSocket close code of a refused desktop (remote.p2p_desktop) */
+export const CLOSE_REFUSED = 4404;
+/** heartbeats come every 200 ms while still: this long without a byte means the link is gone */
+export const SILENT_MS = 3000;
+
+/** The 帧率 choices this device can take: 90 and above only from a desktop/3 host. */
+export function fpsChoices(device) {
+  return FPS_CHOICES.filter((fps) => fps <= LEGACY_FPS_MAX || device?.desktop_fps);
+}
+
+/** The frame rate that applies with this device: the saved one, held to what the host can do. */
+export function effectiveFps(fps, device) {
+  const wanted = Math.max(0, Math.min(ANX_FPS_MAX, Math.round(Number(fps) || 0)));
+  return device?.desktop_fps ? wanted : Math.min(wanted, LEGACY_FPS_MAX);
+}
+
+/** The pseudo-encodings to add to SetEncodings: none for a host without desktop/3 (or not known yet --
+ *  the page sends them again once the device list says), else the heartbeat opt-in and the frame rate
+ *  (自动 sends none, which a host reads as 自动). */
+export function fpsEncodings(fps, device) {
+  if (!device?.desktop_fps) return [];
+  const rate = effectiveFps(fps, device);
+  return rate > 0 ? [ANX_FPS_BASE - rate, ANX_KEEPALIVE] : [ANX_KEEPALIVE];
+}
+
+/** The host's capture limit (device.desktop_hz, its monitor's refresh rate), or 0 when it does not say. */
+export function hostLimit(device) {
+  const hz = Number(device?.desktop_hz);
+  return Number.isInteger(hz) && hz > 1 ? hz : 0;
+}
+
+/** The 帧率 control's tooltip for the rate that applies (0 = 自动): with 主机上限 N fps when the host's
+ *  monitor refreshes slower than asked (no more pictures than that; the faster rate still cuts latency). */
+export function fpsTitle(shown, device) {
+  const limit = hostLimit(device);
+  const cap = limit ? `主机上限 ${limit} fps（对方显示器刷新率）` : "";
+  if (!shown) {
+    if (!limit) return "自动：按网速在 15–60 fps 之间调整";
+    return limit >= 90 ? `自动：按网速在 15–60 fps 之间调整，网络一直很好时到 ${limit} fps（${cap}）`
+      : `自动：按网速在 15–${Math.min(LEGACY_FPS_MAX, limit)} fps 之间调整（${cap}）`;
+  }
+  if (device && !device.desktop_fps) return "对方客户端版本较旧，最高 60 fps（升级后可选 90–144）";
+  if (limit && shown > limit) return `${cap}：选 ${shown} fps 不会多出画面，主要是降低延迟；码率随帧率提高`;
+  return shown > LEGACY_FPS_MAX ? `${shown} fps：码率随帧率提高` : `最高 ${shown} fps`;
+}
+
+/** How often pointer moves go out: noVNC's 17 ms up to 60 fps; faster above, to match the frames. */
+export function mouseDelay(fps) {
+  return fps > LEGACY_FPS_MAX ? Math.max(4, Math.floor(1000 / fps)) : MOUSE_MOVE_DELAY;
+}
+
+/** The stats chip: "H.264 · 60 fps · 8.2 Mbps". A still screen is 静止, not 0 fps: heartbeats (or an
+ *  old host's silence) are normal there. Only a desktop/3 host that sent nothing at all for SILENT_MS
+ *  reads as 连接中断 -- it would have sent a heartbeat. */
+export function statsText({ codec, fps, bits, silentMs = 0, heartbeats = false }, bitrateLabel) {
+  if (fps > 0) return `${codec} · ${fps} fps · ${bitrateLabel(bits)}`;
+  if (heartbeats && silentMs >= SILENT_MS) return `${codec} · 连接中断？`;
+  return `${codec} · 静止 · ${bitrateLabel(bits)}`;
+}
+
+/** "code:mac_screen_permission 这台设备…" -> { code: "mac_screen_permission", text: "这台设备…" }; a reason
+ *  without a code (an older host) is all text. */
+export function parseCloseReason(reason) {
+  const match = /^code:([A-Za-z0-9_.-]+)(?:\s+([\s\S]*))?$/.exec(String(reason || ""));
+  return match ? { code: match[1], text: (match[2] || "").trim() } : { code: "", text: String(reason || "").trim() };
+}
+
+const MAC_UNSIGNED = "未正式签名的版本每次更新后，macOS 会把它当成新程序：在列表里选中 Agent Nexus 点「−」删掉，再点「+」加回来，然后重新打开 Agent Nexus。";
+const MAC_IN_PERSON = "这一步必须有人在那台 Mac 前点，远程无法代为授权。";
+
+/** What each refusal code means for the person at the viewer. ``grantable``: the owner fixes it at the
+ *  machine (a macOS privacy permission), then 重试 works without anything else changing. */
+export const REFUSALS = {
+  mac_screen_permission: {
+    grantable: true,
+    title: "这台 Mac 还没有允许 Agent Nexus 录制屏幕",
+    hint: "macOS 不给权限时只会给一张深灰色的假画面，所以这里不显示黑屏，而是停下来等授权。",
+    steps: [
+      "在那台 Mac 上打开设置：系统设置 → 隐私与安全性 → 屏幕录制（macOS 15 起叫「屏幕与系统音频录制」）",
+      "打开 Agent Nexus 的开关（列表里没有就点「+」添加）",
+      "按提示退出并重新打开 Agent Nexus，然后点下面的「重试」",
+    ],
+    notes: [MAC_IN_PERSON, MAC_UNSIGNED],
+  },
+  mac_accessibility_permission: {
+    grantable: true,
+    title: "这台 Mac 还没有允许 Agent Nexus 控制键盘和鼠标",
+    hint: "没有「辅助功能」权限时只能看画面，不能操作。",
+    steps: [
+      "在那台 Mac 上打开设置：系统设置 → 隐私与安全性 → 辅助功能",
+      "打开 Agent Nexus 的开关（列表里没有就点「+」添加）",
+      "重新打开 Agent Nexus，然后点下面的「重试」",
+    ],
+    notes: [MAC_IN_PERSON, MAC_UNSIGNED],
+  },
+  no_display: { title: "这台设备没有图形桌面", hint: "无桌面的服务器只能用终端。" },
+  no_desktop: { title: "这台设备现在没有可共享的桌面", hint: "Windows 的交互桌面不可用（服务模式或没有人登录）。" },
+  no_desktop_user: { title: "这台设备现在没有人登录桌面", hint: "登录界面和锁屏前的画面不能共享：在那台设备上登录桌面后重试。" },
+  no_session_helper: { title: "桌面会话里没有运行会话助手", hint: "在那台设备上注销并重新登录一次桌面，然后重试。" },
+  session_helper_timeout: { transient: true, title: "那台设备的会话助手没有响应", hint: "稍后重试；一直这样就在那台设备上重新登录一次桌面。" },
+  missing_dependency: { title: "那台设备缺少远程桌面组件", hint: "在那台设备上更新或重新安装 Agent Nexus。" },
+};
+
+/** What the viewer does with a socket that closed ({ code, reason }; ``attempts`` = reconnects so far):
+ *   { kind: "refused", info }  a host's refusal (a REFUSALS code): its guidance and 重试, no reconnecting
+ *                              by itself -- it would only be refused again;
+ *   { kind: "retry", hint }    reconnect with backoff, as for a dropped connection;
+ *   { kind: "failed", title, hint }  the first try failed: say so, with 重试;
+ *   null                       not a 4404 with a reason: the caller's usual clean-close / reconnect.
+ *  4404 is not only the host's: the local core closes with it too when the tunnel or the gateway fails
+ *  (web.py remote_desktop_socket: "code:p2p_failed 无法直连：…", timeout, gateway_unreachable, no_relay,
+ *  or an older core's plain text) -- passing failures, often right after a network drop, so a reason
+ *  that is no REFUSALS code (or a transient one) keeps the reconnect loop going. */
+export function closeOutcome(close, attempts = 0) {
+  if (close?.code !== CLOSE_REFUSED || !close.reason) return null;
+  const { code, text } = parseCloseReason(close.reason);
+  const known = REFUSALS[code];
+  if (known && !(known.transient && attempts > 0)) return { kind: "refused", info: refusalInfo(close.reason) };
+  const hint = known ? known.title : text;
+  if (attempts > 0) return { kind: "retry", hint };
+  return { kind: "failed", title: "无法连接这台设备的桌面", hint: hint || "对方没有说明原因" };
+}
+
+/** The overlay for a refusal: { code, title, hint, steps, notes, grantable }. An unknown code, or an
+ *  older host's plain text, shows the host's own words. */
+export function refusalInfo(reason) {
+  const { code, text } = parseCloseReason(reason);
+  const known = REFUSALS[code];
+  if (known) return { code, steps: [], notes: [], grantable: false, ...known, detail: text };
+  return { code, title: "这台设备拒绝了远程桌面", hint: text || "对方没有说明原因", steps: [], notes: [], grantable: false, detail: "" };
+}
+
+/** A Mac's missing remote-desktop permissions, from the device list's ``desktop_mac_permissions``
+ *  ({screen, accessibility}: false = refused, null = unknown; vnc_mac.permissions): [] when none is
+ *  known to be missing. ``code`` is the matching REFUSALS entry, ``action`` the /api/desktop/permissions
+ *  action that opens its pane on that Mac. */
+export function macPermissionGaps(device) {
+  const perms = device?.desktop_mac_permissions;
+  if (!perms) return [];
+  const gaps = [];
+  if (perms.screen === false) gaps.push({ kind: "screen", code: "mac_screen_permission", label: "屏幕录制", action: "open_screen" });
+  if (perms.accessibility === false) {
+    gaps.push({ kind: "accessibility", code: "mac_accessibility_permission", label: "辅助功能", action: "open_accessibility" });
+  }
+  return gaps;
+}
+
+/** One line for a tooltip / chip: what the Mac lacks and what that means here. */
+export function macPermissionText(gaps) {
+  if (!gaps.length) return "";
+  const names = gaps.map((g) => g.label).join("、");
+  const effect = gaps.some((g) => g.kind === "screen") ? "远程桌面看不到画面" : "远程桌面只能查看，不能操作";
+  return `这台 Mac 没有允许 Agent Nexus 使用「${names}」：${effect}。在那台 Mac 上打开 系统设置 → 隐私与安全性 → ${names}，打开 Agent Nexus。`;
+}

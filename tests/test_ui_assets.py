@@ -16,7 +16,8 @@ from agent_nexus.web import build_app
 CORE = {"tokens.css": "text/css", "ui.css": "text/css", "icons.js": "text/javascript", "ui.js": "text/javascript",
         "appearance.js": "text/javascript", "style-pure.css": "text/css", "style-mica.css": "text/css",
         "style-adwaita.css": "text/css",
-        "LICENSE-lucide.txt": "text/plain", "LICENSE-simple-icons.txt": "text/plain"}
+        "LICENSE-lucide.txt": "text/plain", "LICENSE-simple-icons.txt": "text/plain",
+        "LICENSE-lobe-icons.txt": "text/plain"}
 
 
 def gateway_client(monkeypatch, tmp_path):
@@ -186,7 +187,7 @@ def test_style_defaults_by_platform_and_explicit_choice_wins(tmp_path):
 
 
 AGENT_CHAT = ("chat.js", "chat-page.js", "prompts.js", "agent-admin.js", "agent-wire.js", "api-admin.js", "kind-icons.js",
-              "markdown.js")
+              "markdown.js", "slash-menu.js", "session-tree.js", "side-resize.js")
 
 
 @pytest.mark.parametrize("which", ["gateway", "local"])

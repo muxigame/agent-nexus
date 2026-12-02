@@ -60,6 +60,8 @@ TERM_PIPELINED = "term/2"
 #: Device features announced only when the process can serve them.
 #: ``desktop/1``: the remote hub also serves the built-in VNC (a device with a desktop).
 #: ``desktop/2``: that VNC paces frames with fences, adapts its bit rate and scales large screens.
+#: ``desktop/3``: it takes the viewer's frame rate and idle heartbeats (``vnc.ANX_FPS_BASE``,
+#: ``vnc.ANX_KEEPALIVE``) and refuses with a ``code`` (``code:<x>`` in the viewer's close reason).
 #: ``files/1``: file transfer: ``fx_*`` reverse RPC (the relay) and the remote hub's ``files`` service.
 FILES = "files/1"
 #: ``files/2`` (device): the share understands the copy-job extensions (resume, overwrite, sha256, walk,
@@ -79,8 +81,8 @@ LINKS = "links/1"
 #: ``agents/1`` (device): answers the ``agent_*`` reverse RPCs (docs/agent-chat.md §13); announced by the
 #: manager unless ``agents.enabled`` is false.
 AGENTS = "agents/1"
-AGENT_OPTIONAL_FEATURES: tuple[str, ...] = (PLUGIN_REPO, TERM, TERM_PIPELINED, "remote-hub/1", "desktop/1", "desktop/2", FILES, RELAY, AGENTS,
-                                                FILES2, FXJOB, RELAY2)
+AGENT_OPTIONAL_FEATURES: tuple[str, ...] = (PLUGIN_REPO, TERM, TERM_PIPELINED, "remote-hub/1", "desktop/1", "desktop/2",
+                                                "desktop/3", FILES, RELAY, AGENTS, FILES2, FXJOB, RELAY2)
 ASK = "ask/1"
 INBOX = "inbox/1"
 WAKE = "wake/1"

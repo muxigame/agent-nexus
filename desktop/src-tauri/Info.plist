@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged by Tauri into the app's own Info.plist (docs/design.md §22.1). The bundle states why it records the
+     screen; macOS's own 屏幕录制 and 辅助功能 prompts carry fixed system text and do not show this string. No
+     NSAppleEventsUsageDescription: nothing sends Apple Events (input goes through CGEventPost, gated by
+     辅助功能, which has no usage-description key). -->
+<plist version="1.0">
+<dict>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Agent Nexus 需要“屏幕录制”权限，才能把这台 Mac 的画面通过远程桌面共享给你自己的其他设备。</string>
+</dict>
+</plist>

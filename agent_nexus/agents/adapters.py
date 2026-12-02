@@ -23,10 +23,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import attachments, registry, sessions
+from . import attachments, model_catalog, registry, sessions
 from .registry import AgentDef
 
 TOOL_OUTPUT_MAX = 8000
+COMMAND_OUTPUT_MAX = 32000  # a slash command's own output (§20)
+#: Gemini CLI's ACP commands before it announces them; those that hand the model a prompt (their output is a reply)
+ACP_GEMINI_COMMANDS = ("memory", "extensions", "init", "restore", "about", "help")
+ACP_MODEL_COMMANDS = {"init"}
 INPUT_MAX = 4000
 DIFF_MAX = 20000
 APPROVAL_TOOL = "mcp__anx__approve"
@@ -57,6 +61,10 @@ class AdapterOptions:
     context_lookup: Callable[[str], dict | None] | None = None
     #: The model the console asked for ("" = the CLI's own default; checked with registry.MODEL_RE), §16.7
     model: str = ""
+    #: The reasoning effort (思考强度) the console asked for ("" = the CLI's / model's default; registry.EFFORT_RE)
+    effort: str = ""
+    #: The version of the binary in use (``codex --version``), for the explanation of a model it does not know
+    cli_version: str = ""
     #: The session's folder (``~/.agent-nexus/chats/<key>``, §8; attachments in its ``.anx/attachments/``, §18):
     #: claude gets ``--add-dir``
     tmpdir: str = ""
@@ -208,7 +216,7 @@ class Adapter:
                                   "prompt": prompt or "", "approval_tool": APPROVAL_TOOL,
                                   # custom CLIs (agents.custom): the 本机 MCP's URL, e.g. --mcp {mcp_url}
                                   "mcp_url": str(self.opts.extra.get("mcp_url") or attach.get("url") or ""),
-                                  "model": self.opts.model or ""}
+                                  "model": self.opts.model or "", "effort": self.opts.effort or ""}
         if self._system_prompt_in_argv():
             values["system_prompt"] = self.opts.system_prompt
         return values
@@ -238,6 +246,14 @@ class Adapter:
             return [{"type": "error", "level": "notice", "text": f"{self.d.label} 的这种运行方式不能选择模型，沿用默认模型"}]
         self.opts.model = model
         return [{"type": "model", "model": model or None}]
+
+    def set_effort(self, effort: str, live: bool = False) -> list[dict]:
+        """Use the reasoning effort ``effort`` ("" = the default) from the next turn on: a per-turn process takes it
+        in its next argv. A ``{type: effort}`` event says the switch is final."""
+        if effort and not self.d.effort_args:
+            return [{"type": "error", "level": "notice", "text": f"{self.d.label} 不能选择思考强度，沿用默认"}]
+        self.opts.effort = effort
+        return [{"type": "effort", "effort": effort or None}]
 
     def feed(self, line: str) -> list[dict]:
         return []
@@ -420,6 +436,15 @@ class ClaudeStream(Adapter):
                                    "request": {"subtype": "set_model", "model": model or "default"}}))
         return []
 
+    def set_effort(self, effort: str, live: bool = False) -> list[dict]:
+        """``--effort`` is read once at start: a live process keeps its level (stream-json has no switch for it that
+        does not write the user's settings), the next start of the CLI (a resumed session) uses the new one."""
+        events = super().set_effort(effort, live)
+        if live and events and events[0].get("type") == "effort":
+            events.append({"type": "error", "level": "notice",
+                           "text": "Claude Code 的思考强度在启动时设定：这次对话的 CLI 重新启动后（例如稍后续接这个会话）才生效"})
+        return events
+
     def retry_without(self, stderr_tail: str) -> bool:
         if self.opts.partial and not self.saw_output and "include-partial-messages" in stderr_tail:
             self.opts.partial = False
@@ -449,13 +474,30 @@ class ClaudeStream(Adapter):
             if obj.get("subtype") == "init" and not events:
                 events.append({"type": "status", "state": "running" if self.turn_active else "idle",
                                "session_id": self.session_id, "model": obj.get("model")})
-            return events
+            if obj.get("subtype") == "init":
+                events += self._commands(obj)
+            return events + self._compact(obj)
+        if kind == "conversation_reset":  # /clear: a new conversation in the same process (§20)
+            new_id = obj.get("new_conversation_id") or obj.get("session_id")
+            if isinstance(new_id, str) and new_id and new_id != self.session_id:
+                self.session_id = new_id
+                events.append({"type": "status", "state": "running" if self.turn_active else "idle",
+                               "session_id": new_id})
+            self._context_used = None
+            return events + [{"type": "divider", "text": "上下文已清空"}]
         if kind == "stream_event":
             return events + self._stream_event(obj.get("event"))
         if kind == "assistant":
+            message = obj.get("message")
+            if isinstance(message, dict) and message.get("model") == "<synthetic>" and not obj.get("parent_tool_use_id"):
+                # the CLI's own reply (a slash command's output, a local notice): no model turn, no usage (§20)
+                text = text_of(message.get("content"))
+                if text:
+                    self._last_text = text
+                return events + ([{"type": "command_output", "text": trunc(text, COMMAND_OUTPUT_MAX)}] if text else [])
             if not obj.get("parent_tool_use_id"):  # a subagent's messages are not this context
-                self._note_context(obj.get("message"))
-            return events + self._assistant(obj.get("message"))
+                self._note_context(message)
+            return events + self._assistant(message)
         if kind == "user":
             return events + self._user(obj.get("message"))
         if kind == "result":
@@ -465,6 +507,34 @@ class ClaudeStream(Adapter):
         if kind == "control_response":
             return events + self._control_response(obj)
         return events
+
+    def _commands(self, obj: dict) -> list[dict]:
+        """The slash commands ``system/init`` names (§20): a ``commands`` event when the list changed (init comes
+        again before every turn)."""
+        names = [str(n).lstrip("/") for n in obj.get("slash_commands") or [] if isinstance(n, str) and n.strip()]
+        if not isinstance(obj.get("slash_commands"), list):
+            return []
+        skills = [str(n) for n in obj.get("skills") or [] if isinstance(n, str)] \
+            if isinstance(obj.get("skills"), list) else None
+        key = (tuple(names[:500]), tuple(skills or ()))
+        if key == getattr(self, "_commands_seen", None):
+            return []
+        self._commands_seen = key
+        event: dict = {"type": "commands", "source": "cli", "names": names[:500]}
+        if skills:
+            event["skills"] = skills[:500]
+        return [event]
+
+    def _compact(self, obj: dict) -> list[dict]:
+        """``/compact`` (or the CLI's own compaction): running, then done with the size it had (§20)."""
+        if obj.get("subtype") == "status" and obj.get("status") == "compacting":
+            return [{"type": "compact", "state": "running"}]
+        if obj.get("subtype") == "compact_boundary":
+            self._context_used = None
+            meta = obj.get("compact_metadata") if isinstance(obj.get("compact_metadata"), dict) else {}
+            return [{"type": "compact", "state": "done", "pre_tokens": sessions._int(meta.get("pre_tokens")) or None,
+                     "trigger": meta.get("trigger") if isinstance(meta.get("trigger"), str) else None}]
+        return []
 
     def _control_response(self, obj: dict) -> list[dict]:
         """A ``set_model`` answer: the switch (now final), or the refusal (the run keeps its model). An
@@ -804,7 +874,8 @@ class CodexExec(Adapter):
         if kind == "turn.failed":
             self._turn_done, self.turn_active, self.stopping = True, False, False
             error = obj.get("error") if isinstance(obj.get("error"), dict) else {}
-            return [{"type": "error", "text": str(error.get("message") or "Codex 这一轮失败了")},
+            text = str(error.get("message") or "Codex 这一轮失败了")
+            return [self._model_error(text) or {"type": "error", "text": text},
                     {"type": "status", "state": "failed", "session_id": self.session_id}]
         if kind == "error":
             return [{**event, "_hold": True} for event in self._warn(str(obj.get("message") or "Codex 报告了一个错误"))]
@@ -934,7 +1005,23 @@ class CodexExec(Adapter):
         if text in seen:
             return []
         seen.add(text)
+        mapped = self._model_error(text)
+        if mapped is not None:
+            return [{**mapped, "level": "warn"}]
         return [{"type": "error", "level": "notice" if _codex_config_notice(text) else "warn", "text": text}]
+
+    def _model_error(self, text: str) -> dict | None:
+        """Codex refusing the model (``400 model_not_in_accessible_catalog``; its "Model metadata for X not found"
+        warning before it stays as Codex wrote it: custom providers get it too) in plain Chinese, with the version in use and ``action: model_check`` (the console
+        offers to look for a newer Codex, §16.7)."""
+        found = model_catalog.codex_model_error(text, self.opts.model or None, self.opts.cli_version or None)
+        if found is None:
+            return None
+        event = {"type": "error", "text": found["text"], "code": found["code"], "model": found["model"],
+                 "action": "model_check", "detail": trunc(text, 600)}
+        if found.get("level"):
+            event["level"] = found["level"]
+        return event
 
     def _legacy(self, msg: dict) -> list[dict]:
         kind = msg.get("type")
@@ -964,7 +1051,8 @@ class CodexExec(Adapter):
             self._turn_done, self.turn_active, self.stopping = True, False, False
             return self._context({}) + [{"type": "status", "state": "done", "session_id": self.session_id}]
         if kind == "error":
-            return [{"type": "error", "text": str(msg.get("message") or "Codex 报告了一个错误")}]
+            text = str(msg.get("message") or "Codex 报告了一个错误")
+            return [self._model_error(text) or {"type": "error", "text": text}]
         return []
 
     def exited(self, code: int | None, stderr_tail: str) -> list[dict]:
@@ -1152,6 +1240,9 @@ class Acp(Adapter):
         self._asked_model: str | None = None
         self._model_prev = ""  # opts.model before a live switch: restored when the agent refuses it
         self._default_model: str | None = None  # the session's model when it started on the CLI's default
+        #: the slash commands the agent announced (``available_commands_update``, §20); Gemini's set until it does
+        self.command_names: set[str] = set(ACP_GEMINI_COMMANDS) if d.kind == "gemini" else set()
+        self._command_turn = ""  # the command this turn's prompt runs ("": an ordinary message)
 
     def argv(self, prompt: str | None = None) -> list[str]:
         return registry.command_argv(self.d, self.opts.binary, permission=self.opts.permission,
@@ -1209,6 +1300,12 @@ class Acp(Adapter):
         goes as an embedded ``resource`` block when the agent accepts them (so the agent's own title and history
         show the user's words, seen with dsh), else in front of the text."""
         blocks: list[dict] = []
+        word = text[1:].split(None, 1)[0] if text.startswith("/") and len(text) > 1 else ""
+        self._command_turn = word if word in self.command_names else ""
+        if self._command_turn:
+            # the agent's own command (§20): sent alone, the system prompt waits for the first real message
+            self._call("session/prompt", {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]})
+            return
         if self._prefix_pending and getattr(self, "embedded_context", False):
             self._prefix_pending = False
             blocks.append({"type": "resource", "resource": {"uri": "anx://system-prompt", "mimeType": "text/markdown",
@@ -1569,13 +1666,19 @@ class Acp(Adapter):
 
     # -- notifications
     def _notification(self, obj: dict) -> list[dict]:
-        if obj.get("method") != "session/update" or self._loading:
+        if obj.get("method") != "session/update":
             return []
         params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
         update = params.get("update") if isinstance(params.get("update"), dict) else {}
         kind = update.get("sessionUpdate")
+        if kind == "available_commands_update":  # also while a session loads: the list is the agent's, not history
+            return self._available_commands(update.get("availableCommands"))
+        if self._loading:
+            return []
         if kind == "agent_message_chunk":
             text = text_of(update.get("content"))
+            if text and self._command_turn and self._command_turn not in ACP_MODEL_COMMANDS:
+                return [{"type": "command_output", "text": text, "delta": True}]  # the agent's command, no model
             return [{"type": "message", "role": "assistant", "text": text, "delta": True}] if text else []
         if kind == "agent_thought_chunk":
             text = text_of(update.get("content"))
@@ -1602,6 +1705,21 @@ class Acp(Adapter):
             self._reported = {"used": used, "limit": size or None}
             return _context_event(used, size or None, None, None)
         return []
+
+    def _available_commands(self, listed: Any) -> list[dict]:
+        """ACP ``available_commands_update``: the agent's slash commands, each list replacing the last (§20)."""
+        items = []
+        for entry in listed if isinstance(listed, list) else []:
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                continue
+            name = entry["name"].lstrip("/").strip()
+            if not name or len(name) > 64 or len(items) >= 200:
+                continue
+            given = entry.get("input") if isinstance(entry.get("input"), dict) else {}
+            items.append({"name": name, "description": trunc(entry.get("description") or "", 300),
+                          "hint": trunc(given.get("hint") or "", 120)})
+        self.command_names = {item["name"] for item in items}
+        return [{"type": "commands", "source": "acp", "items": items}]
 
     def _tool(self, update: dict, new: bool) -> list[dict]:
         tool_id = str(update.get("toolCallId") or "")

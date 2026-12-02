@@ -387,7 +387,8 @@ class SessionRegistry:
         if helper is None:
             why = "没有人登录桌面（锁屏前的登录界面不能共享）" if not active else \
                 f"{active['user']} 的桌面会话里没有运行 agent-nexus 会话助手（重新登录一次桌面即可）"
-            writer.write(rh.frame(rh.ERROR, {"error": f"这台设备不能共享桌面：{why}"}))
+            code = "no_desktop_user" if not active else "no_session_helper"
+            writer.write(rh.frame(rh.ERROR, {"error": f"这台设备不能共享桌面：{why}", "code": code}))
             await writer.drain()
             return
         token = secrets.token_urlsafe(18)
@@ -398,7 +399,8 @@ class SessionRegistry:
             await helper.writer.drain()
             their_reader, their_writer = await asyncio.wait_for(future, timeout=ATTACH_TIMEOUT)
         except (asyncio.TimeoutError, asyncio.CancelledError, ConnectionError):
-            writer.write(rh.frame(rh.ERROR, {"error": "这台设备不能共享桌面：会话助手没有响应"}))
+            writer.write(rh.frame(rh.ERROR, {"error": "这台设备不能共享桌面：会话助手没有响应",
+                                             "code": "session_helper_timeout"}))
             await writer.drain()
             return
         finally:

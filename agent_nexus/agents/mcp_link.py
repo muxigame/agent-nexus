@@ -869,7 +869,7 @@ class MCPLink:
                 d = defs.get(kind)
                 if d is None:
                     continue
-                binary = await asyncio.to_thread(self._locate, d, env)
+                binary = await asyncio.to_thread(self._locate, d, env, account)
                 if not binary:
                     continue
                 await self._learn_version(kind, account, binary, env)
@@ -878,8 +878,12 @@ class MCPLink:
                 out.append(view)
         return out
 
-    def _locate(self, d: Any, env: dict) -> str | None:
+    def _locate(self, d: Any, env: dict, account: Any = None) -> str | None:
+        """The CLI's binary for ``account``: with several installs registry.locate compares their ``--version``,
+        run as the run-as user (never as this process for someone else's files, §2)."""
         try:
+            if self.locate is registry.locate:
+                return registry.locate(d, env, run_as=account.popen_args() if account is not None else None)
             return self.locate(d, env)
         except Exception:  # noqa: BLE001
             return None
@@ -1093,7 +1097,7 @@ class MCPLink:
                     d = defs.get(kind)
                     if d is None:
                         continue
-                    binary = await asyncio.to_thread(self._locate, d, env)
+                    binary = await asyncio.to_thread(self._locate, d, env, account)
                     if not binary:
                         continue
                     await self._learn_version(kind, account, binary, env)
@@ -1134,7 +1138,7 @@ class MCPLink:
         name = self.account_name(account)
         if binary is None:
             d = self.definitions().get(kind)
-            binary = await asyncio.to_thread(self._locate, d, env) if d else None
+            binary = await asyncio.to_thread(self._locate, d, env, account) if d else None
         if not binary:
             return {"state": "unknown", "error": "没有找到这个 CLI"}
         run_as = account.popen_args() if account is not None else None

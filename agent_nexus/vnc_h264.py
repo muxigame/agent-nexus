@@ -1,0 +1,429 @@
+"""H.264 for the built-in VNC (:mod:`agent_nexus.vnc`): the encoder, and the size a picture is sent at.
+
+Split out of ``vnc.py`` so the encoder (candidates, options, rate control) changes on its own; ``vnc``
+re-exports every name here (``vnc.H264Encoder``, ``vnc.h264_available``, ``vnc.encoded_size``), which is
+what the session and the tests use.
+"""
+from __future__ import annotations
+
+import contextlib
+import os
+import sys
+import time
+
+#: below the best quality the picture is sent at no more than about 1920x1200
+MAX_SCALED_PIXELS = 1920 * 1200
+#: the rate-control (VBV) buffer, in seconds of the bit rate (x264 and NVENC; NVENC's FFmpeg default is 2
+#: s). Not the plan's 1.5 frames: measured on roc-desktop (NVENC, 2560x1440 small text, 8 Mbit/s, 60 fps,
+#: the decoded picture against the source) a 1.5-frame buffer gives the frame after a big change 19 dB
+#: PSNR (0.25 s: 26, 0.5 s: 33, 2 s: 34) and, worse, the still picture stops refining at ~25 dB (the
+#: encoder's output drops to ~120-byte frames, which also ends the session's settle frames): text stays
+#: blurry at rest (0.5 s: 35 dB, 2 s: 35.5). x264 the same way (rest ~22 vs ~28 dB). What it buys is a
+#: smaller key frame (NVENC 80 KB vs 310 KB at 0.5 s) -- the same bits, spread over the next frames.
+#: 0.5 s keeps x264's old buffer and NVENC's quality, with NVENC's worst frame bounded (310 vs 335 KB).
+VBV_SECONDS = 0.5
+#: ``ANX_DESKTOP_VBV_FRAMES=1.5`` (etc.): the buffer in frames at the session's frame rate instead -- low
+#: latency for a big change, at the picture quality above (for a link where the delay matters more)
+VBV_FRAMES_ENV = "ANX_DESKTOP_VBV_FRAMES"
+#: x264: the very first frame of a stream (the picture a viewer starts from) gets at least this much
+#: buffer, then the configured one: a one-off at connect. Only the first one -- x264's buffer fill does
+#: not come back mid-stream. Not NVENC: FFmpeg reconfigures NVENC with a forced IDR for any rate-control
+#: change (measured on roc-desktop: a VBV or bit-rate change -> an IDR on the next frame).
+FIRST_VBV_SECONDS = 0.5
+
+#: PCI vendor ids of the GPUs that have their own encoder
+NVIDIA, INTEL, AMD = 0x10DE, 0x8086, 0x1002
+#: the GPU a vendor-specific encoder needs (h264_vaapi: Intel or AMD); the others (Media Foundation,
+#: VideoToolbox, x264) run anywhere
+ENCODER_VENDORS = {
+    "h264_nvenc": (NVIDIA,), "h264_qsv": (INTEL,), "h264_amf": (AMD,), "h264_vaapi": (INTEL, AMD),
+}
+_vendors_cache: tuple[int, ...] | None = None
+
+
+def _windows_vendors(adapters=None) -> tuple[int, ...]:
+    """The hardware adapters' PCI vendors, from DXGI (``EnumAdapters1``, the adapter with the primary
+    display first). DXGI lists every hardware adapter, the render-only ones too (an Optimus/MSHybrid
+    laptop's NVIDIA or AMD dGPU has no display of its own -- ``EnumDisplayDevices`` misses it); the
+    software one (Basic Render Driver) is skipped. ``adapters``: a test's [(vendor, flags), ...]."""
+    if adapters is None:
+        adapters = _dxgi_adapters()
+    return tuple(dict.fromkeys(vendor for vendor, flags in adapters if vendor and not flags & 2))
+
+
+def _dxgi_adapters() -> list[tuple[int, int]]:
+    """(VendorId, Flags) of each DXGI adapter, in DXGI's order (Windows only; the COM helpers are Track
+    D's, :mod:`agent_nexus.vnc_dxgi`). Raises when DXGI is not there."""
+    import ctypes
+
+    from . import vnc_dxgi as dx
+    dxgi = ctypes.WinDLL("dxgi")
+    dxgi.CreateDXGIFactory1.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+    factory = ctypes.c_void_p()
+    dx._check(dxgi.CreateDXGIFactory1(ctypes.byref(dx._guid(dx.IID_IDXGIFactory1)), ctypes.byref(factory)),
+              "CreateDXGIFactory1")
+    found = []
+    try:
+        for index in range(64):
+            adapter = ctypes.c_void_p()
+            hr = dx._call(factory, dx.FACTORY1_ENUM_ADAPTERS1, (dx.U32, ctypes.c_void_p), index,
+                          ctypes.byref(adapter))
+            if hr & 0xFFFFFFFF == dx.DXGI_ERROR_NOT_FOUND:
+                break
+            dx._check(hr, "EnumAdapters1")
+            try:
+                desc = dx._ADAPTER_DESC1()
+                dx._check(dx._call(adapter, dx.ADAPTER1_GET_DESC1, (ctypes.c_void_p,), ctypes.byref(desc)),
+                          "GetDesc1")
+                found.append((desc.VendorId, desc.Flags))
+            finally:
+                dx._release(adapter)
+    finally:
+        dx._release(factory)
+    return found
+
+
+def _linux_vendors(root: str = "/sys/bus/pci/devices") -> tuple[int, ...]:
+    """The PCI display controllers' vendors (class 0x03xxxx), in bus order. Every PCI GPU, whether or not
+    a DRM driver is loaded (``/sys/class/drm`` has no NVIDIA card without nvidia-drm: a headless server
+    with an ASPEED BMC would have looked like it had no NVIDIA). () with no PCI bus (ARM SoCs)."""
+    import glob
+    found = []
+    for device in sorted(glob.glob(os.path.join(root, "*"))):
+        with contextlib.suppress(OSError, ValueError):
+            with open(os.path.join(device, "class")) as handle:
+                if int(handle.read().strip(), 16) >> 16 != 0x03:
+                    continue
+            with open(os.path.join(device, "vendor")) as handle:
+                found.append(int(handle.read().strip(), 16))
+    return tuple(dict.fromkeys(found))
+
+
+def gpu_vendors(platform: str | None = None, refresh: bool = False) -> tuple[int, ...]:
+    """The PCI vendor ids of this machine's GPUs, render-only ones included; () when unknown (macOS, an
+    error, nothing visible): then nothing is skipped. Asked once per process (one DXGI factory / a few
+    sysfs reads)."""
+    global _vendors_cache
+    if _vendors_cache is not None and not refresh and platform is None:
+        return _vendors_cache
+    platform = platform or sys.platform
+    vendors: tuple[int, ...] = ()
+    try:
+        if platform == "win32":
+            vendors = _windows_vendors()
+        elif platform.startswith("linux"):
+            vendors = _linux_vendors()
+    except Exception:  # never in the way of opening an encoder
+        vendors = ()
+    if platform == sys.platform:
+        _vendors_cache = vendors
+    return vendors
+
+
+def order_candidates(names, vendors) -> list[str]:
+    """``names`` without the vendor encoders whose GPU is not here (an NVIDIA-only PC no longer spends
+    0.4-0.6 s probing Quick Sync and AMF on the first connect), otherwise in their usual order (NVENC
+    first: it follows a new bit rate in place; an Optimus laptop keeps it over the Intel that drives the
+    display). Unknown vendors (``()``): unchanged. ``vendors`` must list every GPU (see gpu_vendors)."""
+    names = list(names)
+    if not vendors:
+        return names
+    return [name for name in names
+            if name not in ENCODER_VENDORS or any(v in vendors for v in ENCODER_VENDORS[name])]
+
+
+class H264Encoder:
+    """PyAV (FFmpeg) H.264, the first encoder that opens here; Annex B access units out.
+
+    ``width``/``height`` are the encoded size: the screen is scaled to it in the same pass that
+    converts BGRA to the encoder's pixel format (NVENC can take the BGRA itself, see ``RGB_FORMATS``). The
+    encoder that worked is remembered for the process (with the variant that opened and whether it
+    holds frames), so the next session opens it once, without trying the others first.
+
+    ``fps`` is the session's frame rate: ``context.framerate`` follows it (and the rate-control buffer
+    when it is set in frames, ``VBV_FRAMES_ENV``). ``holds`` says whether the encoder keeps frames back
+    (the probe: a blank frame in, nothing out; the asynchronous hardware ones always; and any encoder
+    that later gives nothing back for a frame); the session needs output from settle frames before it
+    stops sending them to those."""
+
+    CANDIDATES = {
+        "win32": ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264"),
+        "linux": ("h264_nvenc", "h264_vaapi", "h264_qsv", "libx264"),
+        "darwin": ("h264_videotoolbox", "libx264"),
+    }
+    OPTIONS = {
+        # intra-refresh: refresh by columns instead of IDR frames; with the endless GOP it changes little
+        # today (measured: same frame sizes), it is there for a finite GOP later. forced-idr turns an
+        # asked-for I frame into an IDR (a viewer's decoder reset; verified with intra-refresh on).
+        "h264_nvenc": {"preset": "p1", "tune": "ull", "zerolatency": "1", "rc": "cbr", "delay": "0",
+                       "forced-idr": "1", "intra-refresh": "1"},
+        "h264_qsv": {"preset": "veryfast", "async_depth": "1", "look_ahead": "0", "forced_idr": "1"},
+        "h264_amf": {"usage": "ultralowlatency", "quality": "speed", "rc": "cbr", "forced_idr": "1"},
+        "h264_mf": {"scenario": "display_remoting", "rate_control": "cbr", "hw_encoding": "1"},
+        "h264_vaapi": {"rc_mode": "CBR"},
+        # macOS: the hardware encoder only (allow_sw=0: Apple's software one is slow), in real time, for
+        # speed. FFmpeg's h264_metadata bitstream filter cannot set max_num_reorder_frames ("Option not
+        # found"), so the VUI does not promise "no reordering" and a browser may keep a frame or two:
+        # it counts as holding (FORCED_HOLDS), the session's settle frames push the last change out.
+        "h264_videotoolbox": {"realtime": "1", "prio_speed": "1", "allow_sw": "0", "profile": "high"},
+        "libx264": {"preset": "ultrafast", "tune": "zerolatency", "intra-refresh": "1"},
+    }
+    #: the options left out on the second try (an older driver or FFmpeg that refuses them)
+    OPTIONAL = frozenset({"intra-refresh", "prio_speed"})
+    #: these follow a new ``bit_rate`` (and VBV buffer) on the next frame (FFmpeg reconfigures them);
+    #: the others reopen. VideoToolbox: FFmpeg has no run-time reconfiguration for it, so it reopens.
+    DYNAMIC_BITRATE = frozenset({"h264_nvenc", "libx264"})
+    #: encoders whose rate control gets the VBV buffer (``rc_buffer_size``)
+    VBV = frozenset({"h264_nvenc", "libx264"})
+    #: ... and those that start with FIRST_VBV_SECONDS of it (see there)
+    FIRST_ROOM = frozenset({"libx264"})
+    #: encoders that can be fed the screen's BGRA as is (``bgr0``: the alpha byte ignored), first try, with
+    #: NV12 the second: no swscale pass on the CPU when the picture is not scaled. OFF unless
+    #: ``ANX_DESKTOP_RGB_INPUT=1``: measured on roc-desktop (RTX 3080, 1440p, PyAV 19's FFmpeg) the
+    #: BGRA->NV12 pass is only 1.8 ms (1.0 ms CPU), while NVENC with bgr0 input takes 13.7 ms a frame
+    #: instead of 6.8 (four bytes a pixel uploaded, not 1.5): 13.7 vs 8.6 ms in all, and worse scaled.
+    #: Worth it once the frame is already on the GPU (DXGI -> D3D11 frames, Track D's later phase).
+    RGB_FORMATS = {"h264_nvenc": "bgr0"}
+    #: hold frames whatever the probe says: VideoToolbox (see above), and the asynchronous hardware
+    #: encoders, whose output for a frame comes back on the same call or not depending on timing (a blank
+    #: probe frame is fast; a real 1440p frame under load may not be ready yet -- MF measured both ways)
+    FORCED_HOLDS = frozenset({"h264_videotoolbox", "h264_mf", "h264_qsv", "h264_amf"})
+    #: the encoder that worked in this process (tried first, and without a probe)
+    working: str | None = None
+    #: what worked for it: (pixel format, options left out, holds)
+    _working_variant: tuple[str, frozenset, bool] | None = None
+    #: (encoder, pixel format) that failed mid-stream in this process: not tried again (an RGB input that
+    #: opens and probes fine but fails later would otherwise be chosen again by every new encoder)
+    _failed_formats: set = set()
+
+    def __init__(self, width: int, height: int, bitrate: int, fps: int = 60):
+        import av
+        self.av = av
+        self.width, self.height = width - width % 2, height - height % 2
+        self.bitrate = bitrate
+        self.fps = max(1, int(fps or 60))
+        self.context = None
+        self.name = None
+        self.holds = True
+        self._name = None
+        self._source = None  # the reused BGRA frame
+        self.rgb_input = self.RGB_FORMATS if os.environ.get("ANX_DESKTOP_RGB_INPUT", "").strip() == "1" else {}
+        platform = sys.platform if sys.platform in self.CANDIDATES else "linux"
+        errors = []
+        # ANX_DESKTOP_ENCODER=h264_mf (etc.) pins one encoder: troubleshooting, or a driver to avoid.
+        pinned = os.environ.get("ANX_DESKTOP_ENCODER", "").strip()
+        names = [pinned] if pinned else order_candidates(self.CANDIDATES[platform], gpu_vendors())
+        known = type(self).working
+        variant = type(self)._working_variant
+        if known in names:
+            names.remove(known)
+            names.insert(0, known)
+        for name in names:
+            try:
+                if name == known and variant is not None:
+                    pix_fmt, dropped, holds = variant
+                    self.context = self._open(name, pix_fmt, dropped)
+                else:
+                    pix_fmt, dropped, holds = self._first_open(name)
+                    # The probe used up the stream's first IDR frame: start the real stream fresh,
+                    # so the viewer's decoder gets a key frame first.
+                    self.context = self._open(name, pix_fmt, dropped)
+                self.name = name
+                self.holds = holds
+                type(self).working = name
+                type(self)._working_variant = (pix_fmt, dropped, holds)
+                break
+            except Exception as exc:  # no such GPU / driver: try the next one
+                errors.append(f"{name}: {type(exc).__name__}")
+                self.context = None
+                if name == known:
+                    type(self).working = type(self)._working_variant = None
+        if self.context is None:
+            raise RuntimeError("no H.264 encoder: " + ", ".join(errors))
+        self.started = time.monotonic()
+        self.pts = -1
+
+    def _variants(self, name: str):
+        """(pixel format, options left out) to try for ``name``: the best first, then the plain one."""
+        plain = "yuv420p" if name == "libx264" else "nv12"
+        optional = self.OPTIONAL & set(self.OPTIONS.get(name, {}))
+        first = (getattr(self, "rgb_input", {}).get(name, plain), frozenset())
+        second = (plain, frozenset(optional))
+        if (name, first[0]) in self._failed_formats and first[0] != plain:
+            first = (plain, frozenset())
+        return [first] if first == second else [first, second]
+
+    def _first_open(self, name: str) -> tuple[str, frozenset, bool]:
+        """Open and probe ``name``, the best variant first; (pixel format, options left out, holds)."""
+        error = None
+        for pix_fmt, dropped in self._variants(name):
+            try:
+                self.context = self._open(name, pix_fmt, dropped)
+                holds = self._probe() or name in self.FORCED_HOLDS
+                self.close()
+                return pix_fmt, dropped, holds
+            except Exception as exc:
+                error = exc
+                self.close()
+        raise error
+
+    def _vbv(self, first: bool = False) -> int:
+        """The rate-control buffer in bits: ``VBV_SECONDS`` (or ``VBV_FRAMES_ENV`` frames), at least the
+        first frame's allowance for x264's first frame."""
+        frames = 0.0
+        with contextlib.suppress(ValueError):
+            frames = float(os.environ.get(VBV_FRAMES_ENV, "") or 0)
+        bits = self.bitrate / self.fps * frames if frames > 0 else self.bitrate * VBV_SECONDS
+        if first and self._name in self.FIRST_ROOM:
+            bits = max(bits, self.bitrate * FIRST_VBV_SECONDS)
+        return max(1, int(bits))
+
+    def _set_vbv(self, bits: int) -> None:
+        """A new buffer size, only when it changed (NVENC reconfigures, with an IDR, on a change)."""
+        if self.context.rc_buffer_size != bits:
+            self.context.rc_buffer_size = bits
+
+    @classmethod
+    def forget(cls, name: str | None = None, pix_fmt: str | None = None) -> None:
+        """``name`` (any when None) failed: the next encoder probes every candidate again, and
+        ``pix_fmt`` (an RGB input) is not tried for it again in this process."""
+        if name is None or cls.working == name:
+            cls.working = cls._working_variant = None
+        if name and pix_fmt and pix_fmt != ("yuv420p" if name == "libx264" else "nv12"):
+            cls._failed_formats.add((name, pix_fmt))
+
+    def _open(self, name: str, pix_fmt: str | None = None, dropped: frozenset = frozenset()):
+        self._name = name  # the one being opened (self.name is set once one worked)
+        context = self.av.CodecContext.create(name, "w")
+        context.width, context.height = self.width, self.height
+        context.pix_fmt = pix_fmt or ("yuv420p" if name == "libx264" else "nv12")
+        context.time_base = __import__("fractions").Fraction(1, 1000)
+        context.framerate = self.fps
+        context.bit_rate = self.bitrate
+        if name in self.VBV:
+            # x264 takes a new rate at run time only with VBV on from the start (plain ABR ignores it);
+            # NVENC's CBR keeps to it. x264's first frame gets at least FIRST_VBV_SECONDS (encode()).
+            context.max_bit_rate = self.bitrate
+            context.rc_buffer_size = self._vbv(first=True)
+        # no periodic key frames: the stream is reliable, a viewer that needs one asks (a full request)
+        context.gop_size = 100000
+        context.max_b_frames = 0
+        context.options = {key: value for key, value in self.OPTIONS.get(name, {}).items() if key not in dropped}
+        context.open()
+        return context
+
+    def _probe(self) -> bool:
+        """Two blank frames through the fresh encoder (an unusable one raises here, not mid-session);
+        True when one of them gave nothing back: the encoder holds frames (Media Foundation, Quick
+        Sync, AMF as measured), and the session sends settle frames after a change."""
+        frame = self.av.VideoFrame(self.width, self.height, self.context.pix_fmt)
+        for plane in frame.planes:
+            plane.update(bytes(plane.buffer_size))
+        held = False
+        for pts in (0, 16):
+            frame.pts = pts
+            held = not list(self.context.encode(frame)) or held
+        return held
+
+    def _frame(self, raw: bytes, size: tuple[int, int]):
+        """The screen's BGRA bytes as a frame of the encoder's format and size (scaled if need be).
+
+        RGB input (NVENC ``bgr0``) at the encoded size is the reused frame itself, no conversion: the
+        encoder copies it into its own input surface while encoding, before the next frame overwrites it
+        (encodes run one at a time, on the session's encode thread)."""
+        width, height = size
+        rgb = self.context.pix_fmt in ("bgr0", "bgra")
+        layout = self.context.pix_fmt if rgb else "bgra"
+        source = self._source
+        if source is None or (source.width, source.height, source.format.name) != (width, height, layout):
+            source = self._source = self.av.VideoFrame(width, height, layout)
+        plane = source.planes[0]
+        if plane.line_size == width * 4 and plane.buffer_size == len(raw):
+            plane.update(raw)
+        else:  # padded rows: through PIL
+            from PIL import Image
+            image = Image.frombytes("RGB", size, raw, "raw", "BGRX")
+            source = self.av.VideoFrame.from_image(image)
+        if rgb and (width, height) == (self.width, self.height) and source.format.name == layout:
+            return source
+        return source.reformat(width=self.width, height=self.height, format=self.context.pix_fmt,
+                               interpolation="BILINEAR" if (width, height) != (self.width, self.height) else None)
+
+    def encode(self, raw: bytes, size: tuple[int, int], keyframe: bool = False) -> bytes:
+        frame = self._frame(raw, size)
+        first = self.pts < 0
+        # real time stamps: the rate control spends the bits over real time, whatever the frame rate
+        self.pts = max(self.pts + 1, int((time.monotonic() - self.started) * 1000))
+        frame.pts = self.pts
+        if keyframe:
+            frame.pict_type = self.av.video.frame.PictureType.I
+        try:
+            data = b"".join(bytes(packet) for packet in self.context.encode(frame))
+        except Exception:
+            # vnc.py clears ``working`` too; this also drops the remembered variant and its pixel format
+            type(self).forget(self.name, self.context.pix_fmt if self.context is not None else None)
+            raise
+        finally:
+            if keyframe:  # the reused frame: the next one is not a key frame unless asked
+                frame.pict_type = self.av.video.frame.PictureType.NONE
+            if first and self.name in self.FIRST_ROOM and self.context is not None:
+                self._set_vbv(self._vbv())  # the start had its room: the configured buffer from now on
+        if not data and not self.holds:
+            # the probe said "frame in, frame out", but this frame stayed in: holds after all (the
+            # session reads ``holds`` each frame, so its settle frames bring this one out), remembered
+            self.holds = True
+            if type(self).working == self.name and type(self)._working_variant is not None:
+                pix_fmt, dropped, _ = type(self)._working_variant
+                type(self)._working_variant = (pix_fmt, dropped, True)
+        return data
+
+    def set_bitrate(self, bitrate: int) -> bool:
+        """Change the bit rate in place; False when this encoder must be reopened for it. NVENC: FFmpeg
+        forces an IDR with the change (measured; a full picture's worth with the 0.5 s buffer), so the
+        session's 15 % hysteresis matters there."""
+        if self.name not in self.DYNAMIC_BITRATE:
+            return False
+        self.bitrate = bitrate
+        self.context.bit_rate = bitrate
+        if self.name in self.VBV:
+            self.context.max_bit_rate = bitrate
+            self._set_vbv(self._vbv(first=self.pts < 0))
+        return True
+
+    def set_fps(self, fps: int) -> bool:
+        """A new session frame rate in place; False when the encoder must be reopened for it.
+        ``context.framerate`` cannot change on an open codec, but the time stamps are real time, so only
+        the buffer matters: unchanged with the buffer in seconds (the default: no reconfiguration, no
+        NVENC IDR); in frames (``VBV_FRAMES_ENV``) FFmpeg reconfigures x264 and NVENC (NVENC with an IDR)."""
+        fps = max(1, int(fps or 60))
+        if self.name not in self.DYNAMIC_BITRATE:
+            return False
+        self.fps = fps
+        if self.name in self.VBV:
+            self._set_vbv(self._vbv(first=self.pts < 0))
+        return True
+
+    def close(self) -> None:
+        context, self.context = self.context, None
+        close = getattr(context, "close", None)  # PyAV >= 14 frees the encoder with the object
+        if close is not None:
+            with contextlib.suppress(Exception):
+                close()
+
+
+def h264_available() -> tuple[bool, str]:
+    try:
+        import av  # noqa: F401
+    except ImportError:
+        return False, "PyAV not installed"
+    return True, ""
+
+
+def encoded_size(width: int, height: int, quality: int) -> tuple[int, int]:
+    """The size the picture is sent at: the screen's, down to about 1920x1200 below the best quality
+    (a 4K screen is four times the bits, and the viewer scales it down to its window anyway)."""
+    if quality < 9 and width * height > MAX_SCALED_PIXELS:
+        factor = (MAX_SCALED_PIXELS / (width * height)) ** 0.5
+        width, height = round(width * factor), round(height * factor)
+    return max(2, width - width % 2), max(2, height - height % 2)

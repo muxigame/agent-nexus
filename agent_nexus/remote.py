@@ -250,6 +250,21 @@ async def p2p_terminal(local, port: int, ticket: str, query: dict, route: str) -
             await local.close()
 
 
+#: a WebSocket close reason is at most 123 bytes of UTF-8 (RFC 6455 5.5.1)
+CLOSE_REASON_BYTES = 123
+
+
+def desktop_close_reason(error, code=None) -> str:
+    """The close reason for a refused remote desktop: ``code:<x> <error>`` within 123 bytes.
+
+    The ASCII code comes first so it survives the cut (a Chinese character is 3 bytes); the viewer
+    words it itself. The text after it is cut on a character boundary. No code: the text alone."""
+    import re
+    code = re.sub(r"[^A-Za-z0-9_.-]", "", str(code or ""))[:48]
+    text = (f"code:{code} " if code else "") + str(error or "")
+    return text.encode("utf-8")[:CLOSE_REASON_BYTES].decode("utf-8", "ignore").rstrip()
+
+
 async def p2p_desktop(local, port: int, ticket: str) -> None:
     """Bridge noVNC (a local WebSocket carrying raw RFB) to the other device's VNC over the tunnel."""
     from starlette.websockets import WebSocketDisconnect
@@ -260,8 +275,9 @@ async def p2p_desktop(local, port: int, ticket: str) -> None:
     try:
         kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
         if kind != rh.READY:
-            reason = json.loads(payload).get("error", "remote desktop refused") if kind == rh.ERROR else "remote desktop refused"
-            await local.close(code=4404, reason=str(reason)[:120])
+            body = json.loads(payload) if kind == rh.ERROR else {}
+            await local.close(code=4404, reason=desktop_close_reason(body.get("error", "remote desktop refused"),
+                                                                    body.get("code")))
             return
 
         async def down():

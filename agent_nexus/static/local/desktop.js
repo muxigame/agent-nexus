@@ -1,11 +1,14 @@
 // The client's 远程桌面: noVNC over the P2P tunnel to another device's built-in VNC (agent_nexus/vnc.py).
 // The page fills the content area: a slim bar (device, route, live frame rate and bit rate, quality,
-// view, keys, full screen) over the remote screen. A dropped connection reconnects by itself.
+// frame rate, view, keys, full screen) over the remote screen. A dropped connection reconnects by itself;
+// a host that refuses (4404 + "code:<x>", e.g. a Mac without the screen-recording permission) gets its
+// guidance and a 重试 button instead (desktop-protocol.js).
 import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
-import { SteadyH264Decoder } from "/local/desktop-h264.js";
+import { ENCODING_H264, withH264 } from "/local/desktop-rfb.js";
+import { closeOutcome, effectiveFps, fpsChoices, fpsTitle, hostLimit, macPermissionGaps, macPermissionText, statsText } from "/local/desktop-protocol.js";
 
-export const ENCODING_H264 = 50;
+export { ENCODING_H264 };
 /** the quality levels offered (noVNC 0..9; the server maps them to a bit-rate ceiling and a size) */
 export const QUALITIES = [
   [8, "自动", "清晰优先，网速不够时自动降低码率；大屏缩到约 1080p"],
@@ -41,56 +44,6 @@ export function loadNoVNC() {
     novnc.catch(() => { novnc = null; });
   }
   return novnc;
-}
-
-/** noVNC with H.264 offered whenever this client can decode it, our steady decoder, and counters. */
-function withH264(RFB, Parser) {
-  return class extends RFB {
-    constructor(...args) {
-      super(...args);
-      this.anxStats = { updates: 0 };
-      this.anxEvents = {};
-      if ("VideoDecoder" in window) {
-        this.anxDecoder = new SteadyH264Decoder({ Parser, VideoDecoder: window.VideoDecoder, EncodedVideoChunk: window.EncodedVideoChunk }, {
-          keyFrame: () => this.anxRequestKeyFrame(),
-          software: () => this.anxEvents.software?.(),
-          giveUp: () => this.anxEvents.giveUp?.(),
-        });
-        this._decoders[ENCODING_H264] = this.anxDecoder;
-      }
-    }
-
-    /** A full update request: the server answers with a key frame. */
-    anxRequestKeyFrame() {
-      try {
-        if (this._rfbConnectionState === "connected") {
-          RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
-        }
-      } catch { /* closing */ }
-    }
-
-    _framebufferUpdate() {
-      const done = super._framebufferUpdate();
-      if (done) this.anxStats.updates++;
-      return done;
-    }
-
-    _sendEncodings() {
-      const original = RFB.messages.clientEncodings;
-      const offer = this.anxH264;
-      RFB.messages.clientEncodings = (sock, encodings) => {
-        if (offer && !encodings.includes(ENCODING_H264)) encodings.splice(1, 0, ENCODING_H264);
-        if (!offer) encodings = encodings.filter((e) => e !== ENCODING_H264);
-        return original.call(RFB.messages, sock, encodings);
-      };
-      try { super._sendEncodings(); } finally { RFB.messages.clientEncodings = original; }
-    }
-
-    disconnect() {
-      this.anxDecoder?.close();
-      super.disconnect();
-    }
-  };
 }
 
 export function desktopSocketURL(deviceId, loc = location) {
@@ -135,7 +88,7 @@ export async function desktopPage(ctx, { params }) {
   let preparing = fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/prepare`, { method: "POST", quiet: true, keepCache: true })
     .catch((error) => ({ failed: error }));
   const h264Check = canDecodeH264();
-  const prefs = { quality: DEFAULT_QUALITY, fit: true, ...loadPrefs(deviceId) };
+  const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, ...loadPrefs(deviceId) };
   /** 自动 (8) needs a device of this release (desktop/2: flow control, adaptive rate, scaling); an older
    *  one would take 8 as a fixed 14 Mbps at full size, so it gets 均衡 (6), as the old viewer sent. */
   const sentQuality = () => (prefs.quality === DEFAULT_QUALITY && !device?.desktop_auto ? 6 : prefs.quality);
@@ -146,6 +99,8 @@ export async function desktopPage(ctx, { params }) {
     nameNode.textContent = device?.display_name || deviceId;
     drawMark();
     if (rfb) rfb.qualityLevel = sentQuality();
+    drawFps();
+    drawPermissions();
     const why = refusal(list, findDevice(list));
     if (why && !connected && !leaving) fail(new Error(why));
   }, () => { /* the connection says what is wrong */ });
@@ -178,8 +133,26 @@ export async function desktopPage(ctx, { params }) {
   };
   drawMark();
   const status = el("span", { class: "desktop-status" }, pill("connecting", "正在直连"));
-  const routeTag = el("span", { class: "desktop-chip", hidden: true });
+  const routeTag = el("span", { class: "desktop-chip desktop-route", hidden: true });
   const statsTag = el("span", { class: "desktop-chip mono", hidden: true, title: "画面帧率与码率（每秒刷新）" });
+  /** a Mac without 辅助功能 streams but takes no input (vnc_mac): say so in the bar, from the device list */
+  const permTag = el("span", { class: "desktop-chip is-warn", hidden: true });
+  function drawPermissions() {
+    const gaps = macPermissionGaps(device);
+    permTag.hidden = !gaps.length;
+    permTag.textContent = gaps.some((g) => g.kind === "screen") ? "Mac 未授权录屏" : "只能查看";
+    permTag.title = macPermissionText(gaps);
+  }
+  drawPermissions();
+  /** A phone's bar has no room for "画质 · " / "帧率 · ": the options read 自动画质 / 原画 / 120 fps there. */
+  const narrow = window.matchMedia?.("(max-width: 768px)");
+  const qualityLabel = (v, label) => (narrow?.matches ? (v === DEFAULT_QUALITY ? "自动画质" : label) : `画质 · ${label}`);
+  // a rate above the host's monitor (device.desktop_hz) says so: 帧率 · 144 · 主机上限 60
+  const fpsLabel = (v) => {
+    const limit = hostLimit(device);
+    const capped = limit && v > limit ? (narrow?.matches ? `（≤${limit}）` : ` · 主机上限 ${limit}`) : "";
+    return (narrow?.matches ? (v ? `${v} fps` : "自动帧率") : `帧率 · ${v || "自动"}`) + capped;
+  };
   const quality = el("select", { class: "desktop-select", "aria-label": "画质", title: "画质",
     onchange: () => {
       prefs.quality = Number(quality.value);
@@ -187,8 +160,35 @@ export async function desktopPage(ctx, { params }) {
       if (rfb) rfb.qualityLevel = sentQuality();
       quality.title = QUALITIES.find(([v]) => v === prefs.quality)?.[2] || "画质";
     } },
-  QUALITIES.map(([v, label, hint]) => el("option", { value: v, selected: v === prefs.quality, title: hint }, `画质 · ${label}`)));
+  QUALITIES.map(([v, label, hint]) => el("option", { value: v, selected: v === prefs.quality, title: hint }, qualityLabel(v, label))));
   quality.title = QUALITIES.find(([v]) => v === prefs.quality)?.[2] || "画质";
+  /** 帧率: kept per device like 画质; 90+ only for a desktop/3 host (an older one stays at 60 and is
+   *  sent nothing). A change goes out at once (rfb.anxSetFps -> SetEncodings), no reconnect. */
+  const fpsSelect = el("select", { class: "desktop-select", "aria-label": "帧率",
+    onchange: () => {
+      prefs.fps = Number(fpsSelect.value);
+      savePrefs(deviceId, prefs);
+      drawFps();
+    } });
+  function drawFps() {
+    const shown = effectiveFps(prefs.fps, device);
+    const choices = fpsChoices(device);
+    const key = `${choices.join(",")}/${hostLimit(device)}`;
+    if (fpsSelect.dataset.choices !== key) {
+      fpsSelect.dataset.choices = key;
+      mount(fpsSelect, choices.map((v) => el("option", { value: v }, fpsLabel(v))));
+    }
+    fpsSelect.value = String(choices.includes(shown) ? shown : 0);
+    fpsSelect.title = fpsTitle(shown, device);  // with 主机上限 N fps (device.desktop_hz) when it applies
+    rfb?.anxSetFps(prefs.fps, device);
+  }
+  function relabel() {
+    for (const option of quality.options) {
+      option.textContent = qualityLabel(Number(option.value), QUALITIES.find(([v]) => v === Number(option.value))?.[1] || "");
+    }
+    for (const option of fpsSelect.options) option.textContent = fpsLabel(Number(option.value));
+  }
+  narrow?.addEventListener?.("change", relabel);
   const fitButton = el("button", { class: "desktop-btn", type: "button", onclick: () => {
     prefs.fit = !prefs.fit;
     savePrefs(deviceId, prefs);
@@ -218,8 +218,8 @@ export async function desktopPage(ctx, { params }) {
   const bar = el("div", { class: "desktop-bar" },
     el("div", { class: "desktop-bar-left" }, markNode,
       el("div", { class: "desktop-titles" }, nameNode, el("span", { class: "desktop-id mono truncate" }, deviceId)),
-      status, routeTag, statsTag),
-    el("div", { class: "desktop-bar-right" }, quality, fitButton,
+      status, routeTag, statsTag, permTag),
+    el("div", { class: "desktop-bar-right" }, quality, fpsSelect, fitButton,
       el("div", { class: "desktop-keys" }, keysButton, keysMenu),
       el("button", { class: "desktop-btn", type: "button", title: "重新连接", onclick: () => { attempts = 0; connect(); } },
         icon("refresh-cw", { size: 15 }), el("span", { class: "label" }, "重连")),
@@ -235,18 +235,21 @@ export async function desktopPage(ctx, { params }) {
   const screen = el("div", { class: "desktop-screen" });
   const overlayText = el("div", { class: "desktop-overlay-text" });
   const overlayHint = el("div", { class: "desktop-overlay-hint" });
+  const overlaySteps = el("div", { class: "desktop-overlay-steps" });
   const overlayAction = el("div", { class: "desktop-overlay-action" });
   const spinner = el("span", { class: "desktop-spinner" }, icon("loader-circle", { size: 22 }));
-  const overlay = el("div", { class: "desktop-overlay" }, spinner, overlayText, overlayHint, overlayAction);
+  const overlay = el("div", { class: "desktop-overlay" }, spinner, overlayText, overlayHint, overlaySteps, overlayAction);
   const reveal = el("div", { class: "desktop-reveal", "aria-hidden": "true" });
   const shell = el("div", { class: "desktop-shell" }, reveal, bar, el("div", { class: "desktop-stage" }, screen, overlay));
   mount(page, shell);
 
-  function showOverlay(text, { hint = "", busy = true, action = null } = {}) {
+  function showOverlay(text, { hint = "", busy = true, action = null, steps = [], notes = [] } = {}) {
     overlay.hidden = false;
     spinner.hidden = !busy;
     overlayText.textContent = text;
     overlayHint.textContent = hint;
+    mount(overlaySteps, steps.length ? el("ol", {}, steps.map((step) => el("li", {}, step))) : null,
+      notes.map((note) => el("p", {}, note)));
     mount(overlayAction, action);
   }
   function hideOverlay() { overlay.hidden = true; }
@@ -259,6 +262,7 @@ export async function desktopPage(ctx, { params }) {
     if (rfb) { rfb.scaleViewport = prefs.fit; rfb.clipViewport = false; }
   }
   applyFit();
+  drawFps();
   const fullscreenChanged = () => {
     const on = document.fullscreenElement === shell;
     mount(fullButton, icon(on ? "minimize" : "maximize", { size: 15 }));
@@ -281,7 +285,10 @@ export async function desktopPage(ctx, { params }) {
       const fps = Math.round(((h264 ? decoded - sample.decoded : updates - sample.updates)) / seconds);
       const bits = ((bytes - sample.bytes) * 8) / seconds;
       statsTag.hidden = false;
-      statsTag.textContent = `${h264 ? (rfb.anxDecoder?.software ? "H.264 软解" : "H.264") : "JPEG"} · ${fps} fps · ${bitrateLabel(bits)}`;
+      // a still screen is 静止 (heartbeats keep the bit rate above 0); 连接中断？ only when a host that
+      // sends heartbeats (desktop/3) sent nothing at all for a while
+      statsTag.textContent = statsText({ codec: h264 ? (rfb.anxDecoder?.software ? "H.264 软解" : "H.264") : "JPEG", fps, bits,
+        silentMs: now - (rfb.anxLastByte || now), heartbeats: Boolean(device?.desktop_fps) }, bitrateLabel);
     }
     sample = { at: now, bytes, updates, decoded };
   }
@@ -311,6 +318,23 @@ export async function desktopPage(ctx, { params }) {
 
   function setStatus(state, label) { mount(status, pill(state, label)); }
 
+  /** The first try failed (the tunnel, the gateway, the socket): the reason, with 重试. */
+  function cannotConnect(hint, title = "无法连接这台设备的桌面") {
+    setStatus("error", "无法直连");
+    showOverlay(title, { busy: false, hint,
+      action: el("button", { class: "btn btn-primary", type: "button", onclick: () => { attempts = 0; connect(); } }, icon("refresh-cw", { size: 14 }), "重试") });
+  }
+
+  /** A refusal's guidance (desktop-protocol.js refusalInfo), with 重试; no reconnecting by itself. */
+  function refused(info) {
+    attempts = 0;
+    clearTimeout(retryTimer);
+    setStatus(info.grantable ? "needs_login" : "error", info.grantable ? "需要授权" : "无法共享");
+    showOverlay(info.title, { busy: false, hint: info.hint, steps: info.steps, notes: info.notes,
+      action: el("button", { class: "btn btn-primary", type: "button", onclick: () => { attempts = 0; connect(); } },
+        icon("refresh-cw", { size: 14 }), "重试") });
+  }
+
   async function connect() {
     const turn = ++connecting;
     clearTimeout(retryTimer);
@@ -336,9 +360,7 @@ export async function desktopPage(ctx, { params }) {
     } catch (error) {
       if (leaving || turn !== connecting) return;
       if (attempts > 0) { scheduleRetry(error.message); return; }  // reconnecting: keep trying by itself
-      setStatus("error", "无法直连");
-      showOverlay("无法连接这台设备的桌面", { busy: false, hint: error.message,
-        action: el("button", { class: "btn btn-primary", type: "button", onclick: () => { attempts = 0; connect(); } }, icon("refresh-cw", { size: 14 }), "重试") });
+      cannotConnect(error.message);
       return;
     }
     if (leaving || turn !== connecting) return;
@@ -351,6 +373,7 @@ export async function desktopPage(ctx, { params }) {
     session.qualityLevel = sentQuality();
     session.compressionLevel = 2;
     session.focusOnClick = true;
+    session.anxSetFps(prefs.fps, device);
     session.background = "#000";
     session.anxEvents.software = () => toast("这台电脑的硬件解码出错，已改用软件解码", { type: "warn" });
     session.anxEvents.giveUp = () => {
@@ -367,7 +390,11 @@ export async function desktopPage(ctx, { params }) {
       showOverlay("等待第一帧画面…");
       const socket = session._sock?._websocket;
       session.anxBytes = 0;
-      socket?.addEventListener("message", (event) => { session.anxBytes += event.data?.byteLength || 0; });
+      session.anxLastByte = performance.now();
+      socket?.addEventListener("message", (event) => {
+        session.anxBytes += event.data?.byteLength || 0;
+        session.anxLastByte = performance.now();
+      });
       statsTimer = setInterval(() => {
         readStats();
         if (!firstPicture && session.anxStats.updates > 0) {
@@ -383,6 +410,13 @@ export async function desktopPage(ctx, { params }) {
       clearInterval(statsTimer);
       connected = false;
       statsTag.hidden = true;
+      // 4404 + a reason (desktop-protocol.js closeOutcome): a host's refusal ("code:<x> <text>") says why
+      // and waits for 重试 -- reconnecting by itself would only be refused again (a macOS permission is
+      // granted in person at that Mac); the local core's tunnel / gateway failures reconnect as usual.
+      const outcome = closeOutcome(session.anxClose, attempts);
+      if (outcome?.kind === "refused") { refused(outcome.info); return; }
+      if (outcome?.kind === "retry") { scheduleRetry(outcome.hint); return; }
+      if (outcome?.kind === "failed") { cannotConnect(outcome.hint, outcome.title); return; }
       if (event.detail?.clean) {
         setStatus("offline", "已断开");
         showOverlay("远程桌面已断开", { busy: false,
@@ -399,6 +433,7 @@ export async function desktopPage(ctx, { params }) {
     stop();
     document.removeEventListener("click", closeMenu);
     document.removeEventListener("fullscreenchange", fullscreenChanged);
+    narrow?.removeEventListener?.("change", relabel);
     page.classList.remove("wide", "page-desktop");
   });
 }

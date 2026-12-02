@@ -1077,11 +1077,18 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         try:
             lock.require_unlocked()
             port, _route, ticket = await p2p_link(socket.path_params["device_id"], "desktop")
-        except (LockError, remote.RemoteError) as exc:
-            await socket.close(code=4423 if isinstance(exc, LockError) else 4404, reason=exc.message[:120])
+        # The reason is cut by UTF-8 bytes (a close reason is at most 123; Chinese is 3 bytes a character,
+        # and a longer one fails the close -- the viewer would see 1006 and no reason) and carries the
+        # error's code, so the viewer tells these passing local failures from a host's refusal
+        # (desktop-protocol.js closeOutcome).
+        except LockError as exc:
+            await socket.close(code=4423, reason=remote.desktop_close_reason(exc.message))
+            return
+        except remote.RemoteError as exc:
+            await socket.close(code=4404, reason=remote.desktop_close_reason(exc.message, exc.code))
             return
         except RoutingError as exc:
-            await socket.close(code=4404, reason=str(exc)[:120])
+            await socket.close(code=4404, reason=remote.desktop_close_reason(exc, "routing"))
             return
         connector = p2p_state["connector"]
         with connector.hold(socket.path_params["device_id"]) if connector is not None else contextlib.nullcontext():
@@ -1510,6 +1517,33 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 await asyncio.sleep(0.25)
         return JSONResponse({"enabled": await run_in_threadpool(desktop.autostart_enabled)})
 
+    async def desktop_permissions(request: Request) -> JSONResponse:
+        """This Mac's 屏幕录制 / 辅助功能 permissions for the remote desktop (docs/design.md §22.1): GET the
+        state, POST ``{"action": ...}`` to ask macOS (``request`` / ``request_screen`` /
+        ``request_accessibility``, through the desktop app) or open the pane (``open_screen`` /
+        ``open_accessibility``): ``via`` app / core / pane, or none (nothing was missing); 409 when a
+        permission is missing and nothing could ask. Elsewhere ``{"supported": false}``."""
+        if sys.platform != "darwin":
+            return JSONResponse({"supported": False})
+        from . import vnc_mac
+        if request.method == "POST":
+            body = await json_body(request)
+            action = (body or {}).get("action")
+            if action in ("request", "request_screen", "request_accessibility"):
+                kind = {"request": "all"}.get(action, action.removeprefix("request_"))
+                how = await run_in_threadpool(vnc_mac.request, kind)
+            elif action in ("open_screen", "open_accessibility"):
+                how = "pane" if await run_in_threadpool(vnc_mac.open_pane, action.removeprefix("open_")) else ""
+            else:
+                return JSONResponse({"error": "action must be request, request_screen, request_accessibility, "
+                                              "open_screen or open_accessibility"}, status_code=400)
+            if not how:  # ("none": nothing asked for is missing -- granted already, a 200)
+                return JSONResponse({"error": "nothing could ask macOS here", "supported": True,
+                                     **await run_in_threadpool(vnc_mac.permissions)}, status_code=409)
+            return JSONResponse({"supported": True, "via": how, **await run_in_threadpool(vnc_mac.permissions)})
+        return JSONResponse({"supported": True, "desktop_app": desktop.desktop_app() is not None,
+                             **await run_in_threadpool(vnc_mac.permissions)})
+
     async def rescan(request: Request) -> JSONResponse:
         await run_in_threadpool(sup.rescan)
         return JSONResponse({"services": await run_in_threadpool(sup.snapshots)})
@@ -1683,15 +1717,16 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     p2p_state: dict[str, Any] = {"config": None, "sidecar": None, "connector": None, "hub": None, "sessions": None}
     if p2p_exe and getattr(sup.cfg, "terminal", True) and anx_terminal.available():
         from . import vnc
-        desktop_ok, desktop_why = vnc.available()
+        desktop_ok, desktop_why, desktop_code = vnc.available()
         from . import session_helper
         desktop_service = None
         if getattr(sup.cfg, "desktop", True):
             if session_helper.supported() and session_helper.graphical_target():
                 # The core is the root system service: the person's own session shares the screen.
                 desktop_service = p2p_state["sessions"] = session_helper.SessionRegistry(root=sup.cfg.root)
-            elif desktop_ok:
-                desktop_service = vnc.DesktopService(joining.local_hostname())
+            elif desktop_ok or desktop_code in vnc.GRANTABLE:
+                # a missing macOS permission is still offered: the viewer gets the code and the guidance
+                desktop_service = vnc.DesktopService(joining.local_hostname(), root=sup.cfg.root)
         if desktop_service is None:
             log.info("remote desktop not offered here: %s", desktop_why or "turned off")
         remote_hub = RemoteHub(terminals, desktop=desktop_service, files=file_share)
@@ -1702,7 +1737,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if relay_state["local"] == "on":
             hub.extra_features = (*hub.extra_features, RELAY_FEATURE)
         if desktop_service is not None:
-            hub.extra_features = (*hub.extra_features, "desktop/1", "desktop/2")
+            hub.extra_features = (*hub.extra_features, "desktop/1", "desktop/2", "desktop/3")
         p2p_state["hub"] = remote_hub
         apply_relay_role({"relay": relay_state["local"] == "on"})  # until the gateway says otherwise
         hub.handlers.update(remote_hub.handlers())
@@ -2171,6 +2206,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/local-connectors/{name}", connectors_api, methods=["PUT", "DELETE"]),
         Route("/api/local-connectors/{name}/test", connector_test, methods=["POST"]),
         Route("/api/app/autostart", app_autostart, methods=["GET", "PUT"]),
+        Route("/api/desktop/permissions", desktop_permissions, methods=["GET", "POST"]),
         Route("/api/services", list_services),
         Route("/api/rescan", rescan, methods=["POST"]),
         Route("/api/services/{name}", get_service),

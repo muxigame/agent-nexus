@@ -51,11 +51,32 @@ extracted from `lucide-react` v1.47.0, so the web consoles need no CDN at runtim
 `agent_nexus/static/ui/kind-icons.js` contains the SVG paths of four brand icons from Simple Icons
 v16.37.0 (npm `simple-icons`): `claude` (Claude Code), `deepseek` (DeepSeek Harness), `googlegemini`
 (Gemini CLI) and `anthropic` (API models of Anthropic). They only name the CLI or provider a chat
-session belongs to; the marks remain trademarks of their owners. The Codex mark and the generic CLI
-mark are original glyphs built from the Lucide icons above (OpenAI's mark is not used).
+session belongs to; the marks remain trademarks of their owners. The generic CLI mark is an original
+glyph built from the Lucide icons above.
 
 - Project: https://simpleicons.org
 - License: CC0-1.0 (copy: `agent_nexus/static/ui/LICENSE-simple-icons.txt`)
+
+## LobeHub icons (Codex and OpenAI marks)
+
+`agent_nexus/static/ui/kind-icons.js` contains two unaltered SVG paths from `@lobehub/icons-static-svg`
+v1.107.0 (npm): `codex` (the Codex CLI) and `openai` (API models of OpenAI). Codex/OpenAI marks are
+trademarks of OpenAI, used unaltered and only to name the CLI or provider (nominative use).
+
+- Project: https://github.com/lobehub/lobe-icons
+- License: MIT, Copyright (c) 2023 LobeHub (copy: `agent_nexus/static/ui/LICENSE-lobe-icons.txt`)
+
+## OpenAI Codex: the `/init` prompt (Apache-2.0)
+
+`agent_nexus/agents/assets/codex_init.md` is a verbatim copy of
+`codex-rs/tui/assets/prompt_for_init_command.md` from the Codex CLI (identical at commit
+`6adca62116a3cf3ecb36bc1c815df5b848b6e0f6`). Agent Nexus sends it as the message of the `/init` command in a
+Codex chat, as the Codex terminal UI does (docs/agent-chat.md §20). It is not modified.
+
+- Project: https://github.com/openai/codex
+- File: https://github.com/openai/codex/blob/6adca62116a3cf3ecb36bc1c815df5b848b6e0f6/codex-rs/tui/assets/prompt_for_init_command.md
+- License: Apache-2.0 (the same text as this repository's `LICENSE`)
+- Notice (from the project's `NOTICE` file): "OpenAI Codex, Copyright 2025 OpenAI"
 
 ## xterm.js (vendored)
 

@@ -33,13 +33,21 @@ const FILES = {
   "/srv": ["ci", "artifacts", "www"], "/srv/ci": ["pipelines", "cache"], "/home/user": ["src", ".cache"],
 };
 
+const CODEX_MODELS = [
+  { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", desc: "最新", efforts: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }, { id: "max", desc: "最慢" }], default_effort: "medium" },
+  { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", desc: "默认", default: true, efforts: ["low", "medium", "high", "xhigh"].map((id) => ({ id })), default_effort: "medium" },
+  { id: "gpt-6-luna", label: "GPT-6 Luna", desc: "快", efforts: [{ id: "low" }, { id: "medium" }] },
+  { id: "gpt-reserve", label: "GPT Reserve", hidden: true },
+];
+
 function agentsFor(device) {
   return [
     // §16.7: models {flag, protocol, hints}: a model chip when the CLI takes one by flag or over ACP
     { kind: "claude", label: "Claude Code", installed: true, path: `${HOME}/.local/bin/claude`, version: "2.1.3 (Claude Code)", login: "ok", gateway_mcp: true, supports: { resume: true, relocate: true, approvals: true, stream: true },
-      models: { flag: true, protocol: false, hints: [{ id: "sonnet", label: "Sonnet", desc: "日常编码" }, { id: "opus", label: "Opus", desc: "更强，更慢" }, { id: "haiku", label: "Haiku", desc: "最快" }, { id: "opusplan", label: "Opus Plan", desc: "规划用 Opus，执行用 Sonnet" }] } },
-    { kind: "codex", label: "Codex", installed: true, path: device === "dev-win" ? "C:\\Users\\you\\AppData\\Roaming\\npm\\codex.cmd" : "/opt/homebrew/bin/codex", version: "codex-cli 0.172.0", login: "ok", gateway_mcp: false, supports: { resume: true, relocate: true, approvals: false, stream: true },
-      models: { flag: true, protocol: false, hints: [] } },
+      models: { flag: true, protocol: false, hints: [{ id: "sonnet", label: "Sonnet", desc: "日常编码" }, { id: "opus", label: "Opus", desc: "更强，更慢" }, { id: "haiku", label: "Haiku", desc: "最快" }, { id: "opusplan", label: "Opus Plan", desc: "规划用 Opus，执行用 Sonnet" }], effort: true } },
+    { kind: "codex", label: "Codex", installed: true, path: device === "dev-win" ? "C:\\Users\\you\\AppData\\Roaming\\npm\\codex.cmd" : "/Applications/Codex.app/Contents/Resources/codex", version: "codex-cli 0.172.0", login: "ok", gateway_mcp: false, supports: { resume: true, relocate: true, approvals: false, stream: true },
+      models: { flag: true, protocol: false, hints: [], effort: true },
+      binary: { chosen: "newest", source: "app", candidates: [{ path: "/usr/local/bin/codex", source: "npm", version: "0.164.0" }, { path: "/Applications/Codex.app/Contents/Resources/codex", source: "app", version: "0.172.0" }] } },
     { kind: "dsh", label: "DeepSeek Harness", installed: false, path: null, version: null, login: "unknown", install: null, supports: { resume: true, approvals: true, stream: true },
       models: { flag: false, protocol: true, hints: [] } },
     { kind: "gemini", label: "Gemini CLI", installed: true, path: "/opt/homebrew/bin/gemini", version: "0.9.1", login: params.get("gemini") === "ok" ? "ok" : "missing", supports: { resume: true, approvals: true, stream: true },
@@ -67,6 +75,13 @@ const SESSIONS = params.get("state") === "first" ? [] : [
   { kind: "gemini", id: "g-old2", title: "旧笔记目录里的周报（目录已被删除）", cwd: `${HOME}/old-notes`, cwd_missing: true, updated_at: NOW - 86400 * 8, messages: 5 },
   { kind: "claude", id: "c-md17", title: "整理 OAuth 修复的改动清单（Markdown、图片、文件链接演示）", cwd: `${P}/agent-nexus`, updated_at: NOW - 3600 * 3, messages: 4 },
   { kind: "api:deepseek/deepseek-chat", id: "a-0c11", title: "解释一下 SSE 和 WebSocket 的取舍", cwd: `${P}/agent-nexus`, updated_at: NOW - 86400 * 1.6, messages: 4 },
+  // §3 forks: nested under their parent (a fork of a fork too); one moved out (detached), one whose parent is gone
+  { kind: "claude", id: "c-7f3a-f1", forked_from: "c-7f3a", title: "换个思路：改用 PKCE 并去掉 state cookie", cwd: `${P}/agent-nexus`, updated_at: NOW - 600, messages: 6 },
+  { kind: "claude", id: "c-7f3a-f2", forked_from: "c-7f3a-f1", title: "PKCE 方案：只改 Safari 的回调", cwd: `${P}/agent-nexus`, updated_at: NOW - 3600 * 7, messages: 3 },
+  { kind: "claude", id: "c-7f3a-f3", forked_from: "c-7f3a", title: "先补回调的单元测试再修", cwd: `${P}/agent-nexus`, updated_at: NOW - 86400 * 1.1, messages: 9 },
+  { kind: "codex", id: "x-9e01-f1", forked_from: "x-9e01", title: "发布说明改成中英双语", cwd: `${P}/agent-nexus`, updated_at: NOW - 3600 * 3.2, messages: 4 },
+  { kind: "codex", id: "x-9e01-f2", forked_from: "x-9e01", detached: true, title: "顺手把 README 的安装步骤也更新", cwd: `${P}/agent-nexus`, updated_at: NOW - 3600 * 9, messages: 8 },
+  { kind: "codex", id: "x-dead-f1", forked_from: "x-gone", title: "从已删除的会话分叉：重试迁移脚本", cwd: `${P}/agent-nexus`, updated_at: NOW - 86400 * 2.2, messages: 5 },
 ];
 
 const DIFF = `@@ -41,9 +41,12 @@ async def oauth_callback(request):
@@ -316,6 +331,39 @@ export function createFakeApi({ activeRun = true } = {}) {
   const uploads = new Map();
   const attKind = (name) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(name) ? "image" : /\.(md|txt|log|json|csv|py|js|ts)$/i.test(name) ? "text" : "binary";
   const attMime = (name) => ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", pdf: "application/pdf", md: "text/markdown", txt: "text/plain" })[(name.split(".").pop() || "").toLowerCase()] || "application/octet-stream";
+  const cmd = (name, action, description = "", extra = {}) => ({ name, label: `/${name}`, description, hint: "", source: "builtin", scope: null, action, target: null, reason: null, id: null, insert: null, ...extra });
+  const LOCAL = [cmd("model", "local", "切换模型（对话设置里的模型）", { target: "model", hint: "[模型]" }), cmd("new", "local", "开始新对话", { target: "new" }),
+    cmd("status", "local", "当前对话的状态：模型、目录、权限、会话 ID、上下文", { target: "status" }), cmd("rename", "local", "给这个会话起名", { target: "rename", hint: "<名称>" }),
+    cmd("resume", "local", "打开会话列表，续接其他会话", { target: "sessions" }), cmd("stop", "local", "停止这一轮", { target: "stop" }),
+    cmd("copy", "local", "复制上一条回复", { target: "copy" }), cmd("help", "local", "列出可用的指令", { target: "help" })];
+  const TERM = "只在终端界面里可用";
+  function slashCatalog(kind) {
+    if (kind === "claude") return [...LOCAL, cmd("effort", "local", "思考强度（对话设置里的选项，不改 Claude 的用户设置）", { target: "effort", hint: "[强度]" }),
+      cmd("compact", "pass", "压缩对话上下文", { hint: "[说明]" }), cmd("clear", "pass", "清空上下文，在同一个会话里重新开始"), cmd("context", "pass", "上下文用量明细"),
+      cmd("cost", "pass", "本会话的用量和费用"), cmd("review", "pass", "审查代码改动", { hint: "[PR 或说明]" }), cmd("init", "pass", "生成 CLAUDE.md 项目说明"),
+      cmd("fix-issue", "pass", "按 issue 编号修复", { source: "file", scope: "project", where: "项目", hint: "<issue>" }),
+      cmd("pdf", "pass", "Read and fill PDF forms", { source: "skill", scope: "user", where: "用户" }),
+      cmd("config", "unsupported", "", { reason: "会改写 CLI 保存的用户设置，请用对话设置里的选项" }), cmd("rewind", "unsupported", "", { reason: "只在终端界面里可用；可以用会话列表续接或新开对话" }),
+      ...["theme", "vim", "login", "doctor"].map((n) => cmd(n, "unsupported", "", { reason: TERM }))];
+    if (kind === "codex") return [...LOCAL, cmd("fork", "local", "在分叉出的新会话里继续", { target: "fork" }), cmd("clear", "local", "开始新对话（codex exec 没有清空上下文）", { target: "new" }),
+      cmd("init", "expand", "生成 AGENTS.md 贡献者指南（Codex 自带的提示词）", { id: "codex:builtin:init" }),
+      cmd("prompts:fix", "expand", "按描述修 bug，并补测试", { source: "file", scope: "user", where: "用户", hint: "<问题> [FILE=路径]", id: "codex:user:prompts:fix" }),
+      cmd("deploy", "pass", "Ship the current branch", { source: "skill", scope: "project", where: "项目", label: "$deploy", insert: "$deploy " }),
+      cmd("compact", "unsupported", "", { reason: "codex exec 没有压缩指令，Codex 会自动压缩上下文（app-server 方式在第二期）" }),
+      cmd("review", "unsupported", "", { reason: "第二期：将通过 codex exec review 实现" }), cmd("goal", "unsupported", "", { reason: "需要 Codex app-server（交互界面），codex exec 没有" })];
+    if (kind === "gemini") return [...LOCAL.filter((c) => c.name !== "help"), ...[["memory", "管理记忆（GEMINI.md）"], ["extensions", "已安装的扩展"], ["init", "分析项目并生成 GEMINI.md"], ["restore", "恢复检查点"], ["about", "版本信息"], ["help", "Gemini CLI 的帮助"]].map(([n, d]) => cmd(n, "pass", d, { source: "acp" })),
+      cmd("explain", "expand", "解释一段代码", { source: "file", scope: "user", where: "用户", id: "gemini:user:explain", hint: "[参数]" }),
+      cmd("plan", "expand", "先列计划再动手", { source: "file", scope: "project", where: "项目", id: "gemini:project:plan", hint: "[参数]", sha: "5f1c0de2a9b84e7d3c6a0b91f2e4d8c7" }),
+      cmd("diffsum", "unsupported", "", { source: "file", scope: "project", where: "项目", reason: "含 !{…}/@{…}，Agent Nexus 不执行命令或读文件" }),
+      cmd("compress", "unsupported", "", { reason: "ACP 下不可用（Gemini 会自动压缩）" })];
+    return [...LOCAL, cmd("compact", "unsupported", "", { reason: "ACP 模式下不支持斜杠指令，只能在它自己的命令行里用" })];
+  }
+  const SLASH_EXPAND = {
+    "codex:builtin:init": (args) => ({ name: "init", shown: `/init${args ? ` ${args}` : ""}`, text: "Generate a file named AGENTS.md that serves as a contributor guide for this repository.\n…" }),
+    "codex:user:prompts:fix": (args) => ({ name: "prompts:fix", shown: `/prompts:fix${args ? ` ${args}` : ""}`, text: `Fix the bug described here: ${args}\nAdd a regression test first, then the fix.` }),
+    "gemini:project:plan": (args) => ({ name: "plan", shown: `/plan${args ? ` ${args}` : ""}`, sha: "5f1c0de2a9b84e7d3c6a0b91f2e4d8c7", text: `Before changing anything, write a numbered plan for: ${args}\nWait for my go-ahead.` }),
+    "gemini:user:explain": (args) => ({ name: "explain", shown: `/explain${args ? ` ${args}` : ""}`, text: `Explain the following code step by step: ${args}` }),
+  };
   function userEvent(prompt, attachments) {
     const files = (attachments || []).map((path) => { const f = FS[path]; return f ? { path, name: path.split("/").pop(), size: fsSize(f), mime: f.mime } : null; }).filter(Boolean);
     return files.length ? { type: "user", text: prompt || "", attachments: files } : { type: "user", text: prompt || "" };
@@ -374,7 +422,12 @@ export function createFakeApi({ activeRun = true } = {}) {
     agent_session_read: ({ id }) => { if (!HISTORY[id]) return { events: [{ type: "user", text: SESSIONS.find((s) => s.id === id)?.title || "" }, { type: "message", role: "assistant", text: "（演示数据：这个会话只有标题。）" }, { type: "status", state: "done" }] }; return { events: HISTORY[id], address: "claude-agent-nexus@林的 MacBook Pro" }; },
     agent_session_meta: (p) => { const { kind, id, delete_file, ...rest } = p; if (delete_file) { const i = SESSIONS.findIndex((s) => s.id === id); if (i >= 0) SESSIONS.splice(i, 1); } else meta.set(id, { ...(meta.get(id) || {}), ...rest }); return { ok: true }; },
     agent_run_list: () => ({ runs: [...runs.values()].filter((r) => r.state !== "closed").map(({ rid, kind, session_id, workdir, state, started_at, address }) => ({ rid, kind, session_id, workdir, state, started_at, address })) }),
-    agent_run_open: ({ kind, workdir, resume_id, prompt, model, attachments, stage }) => {
+    // §20: the slash commands of a CLI on this device (a sample of agents/commands.py's table and some command files)
+    agent_commands: ({ kind, expand }) => {
+      if (expand) return SLASH_EXPAND[expand.id] ? { kind, ...SLASH_EXPAND[expand.id](expand.args || "") } : { error: "找不到这个指令", code: "unknown_command" };
+      return { kind, family: kind, commands: slashCatalog(kind), project: true };
+    },
+    agent_run_open: ({ kind, workdir, resume_id, prompt, model, effort, attachments, stage, command }) => {
       const bad = attachOk(attachments);
       if (bad) return bad;
       const session = resume_id ? SESSIONS.find((x) => x.id === resume_id) : null;
@@ -388,26 +441,49 @@ export function createFakeApi({ activeRun = true } = {}) {
       const run = newRun(kind, resume_id || `n-${Date.now()}`, workdir, [], "starting");
       if (stage) { runs.delete(run.rid); run.rid = stage; runs.set(stage, run); }   // the stage folder is the run's
       run.model = model || "";
+      run.effort = effort || "";
       push(run, { type: "status", state: "starting" });
       if (model) push(run, { type: "model", model });
-      push(run, userEvent(prompt, attachments));
-      script(run, demoReply(prompt, run.model, attachments));
-      return { rid: run.rid, session_id: run.session_id, address: run.address, model: model || null, ...(moved ? { moved_from: moved } : {}) };
+      const done = command ? SLASH_EXPAND[command.id]?.(command.args || "") : null;   // §20: an expanded command
+      push(run, done ? { type: "user", text: done.shown, expanded: done.text } : userEvent(prompt, attachments));
+      script(run, demoReply(done ? done.text : prompt, run.model, attachments));
+      return { rid: run.rid, session_id: run.session_id, address: run.address, model: model || null, effort: effort || null, ...(moved ? { moved_from: moved } : {}), ...(done ? { expanded: done.text } : {}) };
     },
-    agent_run_send: ({ rid, prompt, model, attachments }) => {
+    agent_run_send: ({ rid, prompt, model, effort, attachments, command }) => {
       const run = runs.get(rid);
       if (!run) return { error: "对话已结束", code: "not_found" };
+      if (command) {   // §20: an expanded command: the user event shows what was typed, the template beside it
+        const done = SLASH_EXPAND[command.id]?.(command.args || "");
+        if (!done) return { error: "找不到这个指令", code: "unknown_command" };
+        push(run, { type: "user", text: done.shown, expanded: done.text });
+        script(run, demoReply(done.text, run.model));
+        return { ok: true, model: run.model || null, expanded: done.text };
+      }
+      if (/^\/(cost|context)\b/.test(prompt || "") && run.kind === "claude") {   // Claude's own (synthetic) reply
+        push(run, userEvent(prompt));
+        script(run, [{ type: "status", state: "running" }, { type: "command_output", text: "Total cost:            $0.4213\nTotal duration (API):  3m 12.4s\nUsage:                 182.4k input, 9.1k output, 1.2m cache read" }, { type: "status", state: "done" }]);
+        return { ok: true, model: run.model || null };
+      }
       const bad = attachOk(attachments);
       if (bad) return bad;
       if (model !== undefined && model !== run.model) { run.model = model; push(run, { type: "model", model: model || null }); }
+      if (effort !== undefined && effort !== run.effort) { run.effort = effort; push(run, { type: "effort", effort: effort || null }); }
       push(run, userEvent(prompt, attachments));
       script(run, demoReply(prompt, run.model, attachments));
       return { ok: true, model: run.model || null };
     },
-    // §16.7: what the model menu offers (Codex asks its app-server: model/list)
+    // §16.7: what the model menu offers (Codex asks its app-server: model/list, efforts per model; Claude: --effort)
     agent_models: ({ kind }) => kind === "codex"
-      ? { kind, models: [{ id: "gpt-6.1-sol", label: "GPT-6.1 Sol", desc: "最新", default: true }, { id: "gpt-6-astra", label: "GPT-6 Astra" }, { id: "gpt-5.6-terra", label: "GPT-5.6 Terra" }], default: "gpt-6.1-sol", source: "cli" }
-      : { kind, models: agentsFor().find((a) => a.kind === kind)?.models?.hints || [], default: kind === "claude" ? "sonnet" : "", source: "hints" },
+      ? { kind, models: CODEX_MODELS, default: "", default_effort: "", source: "saved", stale: false, cli_version: "0.172.0", effort: true, efforts: [],
+          binary: { path: "/Applications/Codex.app/Contents/Resources/codex", version: "0.172.0", source: "app", chosen: "newest" } }
+      : { kind, models: agentsFor().find((a) => a.kind === kind)?.models?.hints || [], default: kind === "claude" ? "sonnet" : "", source: "hints",
+          effort: kind === "claude", efforts: kind === "claude" ? ["low", "medium", "high", "xhigh", "max"].map((id) => ({ id })) : [] },
+    // §16.7: a model the Codex in use does not list (the mockup's: anything with "6.3" in it)
+    agent_model_check: ({ kind, model }) => kind !== "codex" || !/6\.3/.test(model) ? { ok: true, known: kind === "codex" ? true : null, model }
+      : { ok: false, known: false, model, cli_version: "0.172.0", binary: { path: "/Applications/Codex.app/Contents/Resources/codex" },
+          message: `当前 Codex 0.172.0 不支持 ${model}：这个账户用这个版本的 Codex 能用的模型里没有它（新模型往往只对较新版本的 Codex 开放）。npm 上的 Codex CLI 最新是 0.173.0（这台设备用 npm 装的是 0.164.0），可以点「升级 Codex CLI」，升级后再试。`,
+          upgrade: { method: "npm", current: "0.164.0", latest: "0.173.0", command: "npm install -g @openai/codex@latest" } },
+    agent_binary_use: ({ kind, path }) => ({ ok: true, kind, path: path || null }),
     agent_run_read: async ({ rid, cursor = 0, wait: w = 20 }) => {
       const run = runs.get(rid);
       if (!run) return { error: "对话已结束", code: "not_found" };

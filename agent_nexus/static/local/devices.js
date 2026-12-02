@@ -5,6 +5,7 @@ import { osMark } from "/ui/os-icons.js";
 import { openFiles } from "/local/files.js";
 import { topology, topologySignature, localEdges, loadWorld, linkText } from "/ui/topology.js";
 import { relayDialog, relayEditable, relayTag } from "/ui/relay.js";
+import { macPermissionGaps, macPermissionText } from "/local/desktop-protocol.js";
 
 const warmedAt = new Map();
 /** The pointer is on a 终端 / 远程桌面 button: the client fetches the ticket and starts the
@@ -89,6 +90,7 @@ export async function devicesPage(ctx) {
         pictured && scope === "global" ? fetchJSON("/api/topology", { quiet: true }).catch((error) => ({ error })) : null,
       ]);
       data = { ...devices, conns, network };
+      await freshMacPermissions(data.devices);
     } catch (error) {
       if (error.status === 409) {
         mount(holder, el("section", { class: "card" }, el("div", { class: "card-body" }, emptyState({
@@ -172,6 +174,7 @@ export async function devicesPage(ctx) {
           relayTag(me) ? el("span", { style: { marginLeft: "6px" } }, relayTag(me)) : null),
           el("span", { class: "sub mono" }, me.device_id)),
         presencePill(me, conns.gateway?.rtt_ms), pill(locked ? "revoked" : "online", locked ? "已锁定" : "未锁定"),
+        macGrant(me),
         relayEditable(me) ? el("button", { class: "btn btn-ghost btn-sm btn-icon", type: "button", "aria-label": "中转设置", title: locked ? "这台设备已锁定" : "中转设置",
           disabled: locked || null, html: iconHTML("network", { size: 16 }), onclick: () => editRelay(me) }) : null)) : null,
       others.length ? el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center" } },
@@ -191,6 +194,40 @@ export async function devicesPage(ctx) {
       : others.length ? el("div", { class: "list" }, others.map((device) => row(device, locked, remote, links[device.device_id])))
         : el("section", { class: "card" }, el("div", { class: "card-body" }, emptyState({ icon: "monitor", title: "网关里还没有其他设备",
           text: "在网关控制台或“连接云端”页生成邀请码，让其他电脑加入。", compact: true }))));
+  }
+
+  /** The 本机 card's Mac permissions come from the gateway's presence, which the client refreshes with
+   *  its catalog (about every 30 s): while one is missing, ask this Mac itself (GET /api/desktop/permissions)
+   *  so a grant shows on the next refresh (10 s, or at once after a button) instead of up to a minute on. */
+  async function freshMacPermissions(devices = []) {
+    const me = devices.find((d) => d.self);
+    if (!macPermissionGaps(me).length) return;
+    try {
+      const local = await fetchJSON("/api/desktop/permissions", { quiet: true });
+      if (local?.supported) me.desktop_mac_permissions = { screen: local.screen ?? null, accessibility: local.accessibility ?? null };
+    } catch { /* the gateway's word stands */ }
+  }
+
+  /** This Mac lacks 屏幕录制 / 辅助功能 for the remote desktop (vnc_mac.permissions): ask macOS from here
+   *  (POST /api/desktop/permissions, through the desktop app so the entry is "Agent Nexus") or open the
+   *  pane. Only on the 本机 card: macOS takes the grant only from someone at this Mac. */
+  function macGrant(device) {
+    const gaps = macPermissionGaps(device);
+    if (!gaps.length) return null;
+    const ask = async (action, done) => {
+      try {
+        const result = await fetchJSON("/api/desktop/permissions", { method: "POST", body: { action } });
+        toast(done(result));
+      } catch { /* toasted */ }
+      load();
+    };
+    return el("span", { class: "row", style: { gap: "6px" } },
+      el("button", { class: "btn btn-sm btn-primary", type: "button", title: macPermissionText(gaps),
+        onclick: () => ask("request", () => "已请求授权：在弹出的窗口或 系统设置 → 隐私与安全性 里允许 Agent Nexus，然后重新打开它") },
+      icon("shield-check", { size: 14 }), `授予${gaps.map((g) => g.label).join("/")}权限`),
+      // one 打开设置 per missing permission: each is its own pane
+      gaps.map((gap) => el("button", { class: "btn btn-sm btn-ghost", type: "button", title: `打开 系统设置 → 隐私与安全性 → ${gap.label}`,
+        onclick: () => ask(gap.action, () => `已打开「${gap.label}」设置`) }, gaps.length > 1 ? `打开${gap.label}设置` : "打开设置")));
   }
 
   function meshSummary(conns) {
@@ -232,6 +269,14 @@ export async function devicesPage(ctx) {
     load();
   }
 
+  /** Another Mac without 屏幕录制 / 辅助功能: says so before 远程桌面 is opened (the grant is made at that Mac). */
+  function macTag(device) {
+    const gaps = macPermissionGaps(device);
+    if (!gaps.length) return null;
+    return el("span", { class: "tag", style: { marginLeft: "6px" }, title: macPermissionText(gaps) },
+      icon("triangle-alert", { size: 11 }), gaps.some((g) => g.kind === "screen") ? "需要屏幕录制权限" : "只能查看");
+  }
+
   function row(device, locked, remote, conn) {
     const canTerminal = device.online && device.terminal && remote && !locked;
     const canDesktop = device.online && device.desktop && remote && !locked;
@@ -243,6 +288,7 @@ export async function devicesPage(ctx) {
       avatar(device),
       el("div", { class: "stack grow", style: { gap: 0, minWidth: 0 } },
         el("span", { class: "title truncate" }, device.display_name, device.locked ? el("span", { class: "tag", style: { marginLeft: "8px" } }, icon("lock", { size: 11 }), "已锁定") : null,
+          macTag(device),
           relayTag(device) ? el("span", { style: { marginLeft: "6px" } }, relayTag(device)) : null),
         el("span", { class: "sub truncate" }, el("span", { class: "mono" }, device.device_id), device.os ? ` · ${device.os}` : "",
           !device.online && device.last_connected_at ? ` · ${relTime(device.last_seen_at)}在线` : "")),

@@ -723,6 +723,47 @@ def test_meta_applied_to_discovery(home, tmp_path):
     assert hidden[("claude", CLAUDE_2)]["hidden"] is True
 
 
+def test_claude_fork_names_its_parent_and_keeps_its_own_title(home):
+    """``/branch`` / ``--fork-session``: the copied records carry ``forkedFrom``; the fork's title is its own prompt."""
+    fork = "abababab-1111-4222-8333-444455556666"
+    path = home / ".claude/projects/-home-u-proj" / f"{fork}.jsonl"
+    copied = {"forkedFrom": {"sessionId": CLAUDE_1, "messageUuid": "u1"}}
+    lines = [
+        {"type": "user", "sessionId": fork, "cwd": "/home/u/proj", "uuid": "u1", "timestamp": "2026-11-25T08:00:00Z",
+         "message": {"role": "user", "content": "修复登录页面的跳转错误"}, **copied},
+        {"type": "assistant", "sessionId": fork, "uuid": "a1", "timestamp": "2026-11-25T08:00:01Z",
+         "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "好的"}]}, **copied},
+        {"type": "user", "sessionId": fork, "cwd": "/home/u/proj", "uuid": "u2", "timestamp": "2026-11-25T09:00:00Z",
+         "message": {"role": "user", "content": "换个思路：先写测试"}},
+    ]
+    path.write_text("\n".join(json.dumps(line, ensure_ascii=False) for line in lines) + "\n", encoding="utf-8")
+    found = by_id(S.discover(None, home, env={}))
+    assert found[("claude", fork)]["forked_from"] == CLAUDE_1
+    assert found[("claude", fork)]["title"] == "换个思路：先写测试"
+    assert "forked_from" not in found[("claude", CLAUDE_1)]
+    # a fork that has no prompt of its own yet still has a title (the inherited one)
+    path.write_text("\n".join(json.dumps(line, ensure_ascii=False) for line in lines[:2]) + "\n", encoding="utf-8")
+    S.clear_cache()
+    only = by_id(S.discover(None, home, env={}))[("claude", fork)]
+    assert only["title"] == "修复登录页面的跳转错误" and only["forked_from"] == CLAUDE_1
+
+
+def test_meta_forked_from_fills_in_and_detached_is_listed(home, tmp_path):
+    meta = S.SessionMeta(tmp_path / "root")
+    meta.set("claude", CLAUDE_2, forked_from=CLAUDE_1, detached=True)
+    meta.set("claude", CLAUDE_1, forked_from=CLAUDE_1)  # never its own parent
+    assert "forked_from" not in meta.get("claude", CLAUDE_1)
+    found = by_id(S.discover(None, home, env={}, meta=meta))
+    assert found[("claude", CLAUDE_2)]["forked_from"] == CLAUDE_1 and found[("claude", CLAUDE_2)]["detached"] is True
+    assert "forked_from" not in found[("claude", CLAUDE_1)] and "detached" not in found[("claude", CLAUDE_1)]
+    # the CLI's own link wins over the metadata one
+    session = {"kind": "codex", "id": "c", "forked_from": "from-file"}
+    meta.set("codex", "c", forked_from="from-meta")
+    assert meta.apply([session])[0]["forked_from"] == "from-file"
+    meta.set("claude", CLAUDE_2, forked_from=None, detached=False)
+    assert meta.get("claude", CLAUDE_2) == {}
+
+
 # ------------------------------------------------------------------------------------------ meta_op / deletion
 
 def test_meta_op(home, tmp_path):
@@ -733,6 +774,11 @@ def test_meta_op(home, tmp_path):
     result = S.meta_op(None, home, meta, {"kind": "claude", "id": CLAUDE_1, "alias": "新名字", "pinned": True})
     assert result["ok"] and result["alias"] == "新名字" and result["pinned"] is True
     assert "error" not in S.meta_op(None, home, meta, {"kind": "claude", "id": CLAUDE_1, "hidden": True})
+    moved = S.meta_op(None, home, meta, {"kind": "claude", "id": CLAUDE_1, "detached": True})
+    assert moved["ok"] and moved["detached"] is True and meta.get("claude", CLAUDE_1)["detached"] is True
+    back = S.meta_op(None, home, meta, {"kind": "claude", "id": CLAUDE_1, "detached": False})
+    assert back["detached"] is False and "detached" not in meta.get("claude", CLAUDE_1)
+    assert S.meta_op(None, home, meta, {"kind": "claude", "id": CLAUDE_1, "detached": "yes"})["code"] == "bad_request"
 
 
 def test_delete_file_claude(home, tmp_path):

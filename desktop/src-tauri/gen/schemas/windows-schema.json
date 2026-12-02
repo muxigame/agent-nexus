@@ -177,10 +177,22 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the macos_permissions command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-macos-permissions",
+          "markdownDescription": "Enables the macos_permissions command without any pre-configured scope."
+        },
+        {
           "description": "Enables the window_shell command without any pre-configured scope.",
           "type": "string",
           "const": "allow-window-shell",
           "markdownDescription": "Enables the window_shell command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the macos_permissions command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-macos-permissions",
+          "markdownDescription": "Denies the macos_permissions command without any pre-configured scope."
         },
         {
           "description": "Denies the window_shell command without any pre-configured scope.",

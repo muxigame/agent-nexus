@@ -23,6 +23,7 @@
      ?menu=agent|dir|more|perm|device   open that popover once loaded
      ?answer=1      answer the pending approval (shows the resolved state)
      ?gw=off        本机 not joined to a gateway: only 本机 and its folders (a stored gateway context is blocked)
+     ?slash=/co     type that into the composer once loaded (the slash-command menu, §20); ?send=1 also sends it
      ?ctx=1         open a session that works on 工作电脑's folder through the gateway (Codex, no connector: the warning)
      The 目录 menu lists the other devices of the network: 工作电脑 and the long-named GPU server (agents/1: their own
      recent folders), 研发构建机 (no agents/1: workdirs + files/1 browsing), 家里的 NAS (offline). -->
@@ -105,6 +106,15 @@ const later = (ms) => new Promise((r) => setTimeout(r, ms));
   const menu = q.get("menu");
   const sel = { agent: ".chat-chip-agent", dir: ".chat-chip-dir", more: ".chat-more", perm: ".chat-chip-perm", device: ".chat-chip-device" }[menu];
   if (sel) document.querySelector(sel)?.click();
+  const typed = q.get("slash");
+  const input = document.querySelector(".chat-input");
+  if (typed && input) {
+    input.focus();
+    input.value = typed;
+    input.setSelectionRange(typed.length, typed.length);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    if (q.get("send")) { await later(400); input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); }
+  }
 })();
 </script>
 </body>

@@ -122,3 +122,238 @@ test("bit rates read like the bar shows them", async () => {
   assert.equal(bitrateLabel(860_000), "860 kbps");
   assert.equal(bitrateLabel(12_000_000), "12 Mbps");
 });
+
+// -- desktop/3: the 帧率 setting, heartbeats, the pointer rate, 静止, and a host's refusal codes
+// (agent_nexus/static/local/desktop-protocol.js; the host side is vnc.py, docs/design.md §22)
+
+const fs = require("node:fs");
+const PY = path.join(__dirname, "../agent_nexus");
+const label = (bits) => `${Math.round(bits / 1000)} kbps`;
+
+test("the pseudo-encodings are the host's (vnc.ANX_FPS_BASE, ANX_FPS_MAX, ANX_KEEPALIVE)", async () => {
+  const p = await load("local/desktop-protocol.js");
+  const vnc = fs.readFileSync(path.join(PY, "vnc.py"), "utf8");
+  const base = Number.parseInt(vnc.match(/^ANX_FPS_BASE = -0x([0-9A-Fa-f]+)$/m)[1], 16);
+  assert.equal(p.ANX_FPS_BASE, -base);
+  assert.equal(p.ANX_FPS_MAX, Number(vnc.match(/^ANX_FPS_MAX = (\d+)$/m)[1]));
+  assert.match(vnc, /^ANX_KEEPALIVE = ANX_FPS_BASE \+ 1$/m);
+  assert.equal(p.ANX_KEEPALIVE, p.ANX_FPS_BASE + 1);
+  // the host parses ANX_FPS_BASE - n for n in 0..ANX_FPS_MAX: the keep-alive is outside that range
+  assert.ok(p.ANX_KEEPALIVE > p.ANX_FPS_BASE);
+  // noVNC's own pointer limit, which the viewer's subclass replaces
+  const rfb = fs.readFileSync(path.join(STATIC, "vendor/novnc/core/rfb.js"), "utf8");
+  assert.equal(p.MOUSE_MOVE_DELAY, Number(rfb.match(/^const MOUSE_MOVE_DELAY = (\d+);$/m)[1]));
+  assert.match(rfb, /\n {4}_handleMouseMove\(x, y\) \{/, "noVNC renamed _handleMouseMove: update desktop-rfb.js's override");
+  assert.match(rfb, /\n {4}_handleDelayedMouseMove\(\) \{/);
+  assert.match(rfb, /\n {4}_socketClose\(e\) \{/);
+});
+
+test("帧率: 90 and above only from a desktop/3 host; an older host is sent nothing", async () => {
+  const { fpsChoices, effectiveFps, fpsEncodings, ANX_FPS_BASE, ANX_KEEPALIVE } = await load("local/desktop-protocol.js");
+  const fresh = { desktop_fps: true };
+  const old = { desktop_auto: true };
+  assert.deepEqual(fpsChoices(fresh), [0, 15, 30, 60, 90, 120, 144]);
+  assert.deepEqual(fpsChoices(old), [0, 15, 30, 60]);
+  assert.deepEqual(fpsChoices(null), [0, 15, 30, 60]);
+  assert.equal(effectiveFps(144, old), 60);
+  assert.equal(effectiveFps(144, fresh), 144);
+  assert.equal(effectiveFps("x", fresh), 0);
+  assert.equal(effectiveFps(999, fresh), 240);
+  assert.deepEqual(fpsEncodings(120, old), []);
+  assert.deepEqual(fpsEncodings(30, null), [], "not known yet: sent once the device list says");
+  assert.deepEqual(fpsEncodings(0, fresh), [ANX_KEEPALIVE], "自动 sends no rate, only the heartbeat opt-in");
+  assert.deepEqual(fpsEncodings(144, fresh), [ANX_FPS_BASE - 144, ANX_KEEPALIVE]);
+  assert.deepEqual(fpsEncodings(30, fresh), [ANX_FPS_BASE - 30, ANX_KEEPALIVE]);
+});
+
+test("帧率 says 主机上限 N fps when the host's monitor is slower than asked", async () => {
+  const { fpsTitle, hostLimit } = await load("local/desktop-protocol.js");
+  const at60 = { desktop_fps: true, desktop_hz: 60 };
+  const at144 = { desktop_fps: true, desktop_hz: 144 };
+  assert.equal(hostLimit(at60), 60);
+  assert.equal(hostLimit({ desktop_fps: true }), 0, "an older host does not say");
+  assert.equal(hostLimit({ desktop_hz: "60" }), 60);
+  assert.equal(hostLimit({ desktop_hz: 1 }), 0);
+  assert.match(fpsTitle(120, at60), /主机上限 60 fps/);
+  assert.doesNotMatch(fpsTitle(120, at144), /主机上限/);
+  assert.doesNotMatch(fpsTitle(60, at60), /主机上限/);
+  assert.match(fpsTitle(0, at60), /主机上限 60 fps/);
+  assert.match(fpsTitle(0, { desktop_fps: true }), /^自动：按网速在 15–60 fps/);
+  assert.match(fpsTitle(120, { desktop_auto: true }), /较旧/);
+  assert.equal(fpsTitle(30, at60), "最高 30 fps");
+});
+
+test("pointer moves keep up with the frame rate above 60", async () => {
+  const { mouseDelay } = await load("local/desktop-protocol.js");
+  assert.equal(mouseDelay(0), 17);
+  assert.equal(mouseDelay(30), 17);
+  assert.equal(mouseDelay(60), 17);
+  assert.equal(mouseDelay(90), 11);
+  assert.equal(mouseDelay(144), 6);
+  assert.equal(mouseDelay(240), 4);
+});
+
+test("a still screen reads 静止, not 0 fps; 连接中断？ only when heartbeats stopped", async () => {
+  const { statsText, SILENT_MS } = await load("local/desktop-protocol.js");
+  assert.equal(statsText({ codec: "H.264", fps: 58, bits: 8_000_000 }, label), "H.264 · 58 fps · 8000 kbps");
+  assert.equal(statsText({ codec: "H.264", fps: 0, bits: 900, heartbeats: true, silentMs: 200 }, label), "H.264 · 静止 · 1 kbps");
+  assert.equal(statsText({ codec: "JPEG", fps: 0, bits: 0, heartbeats: false, silentMs: 60_000 }, label), "JPEG · 静止 · 0 kbps",
+    "an older host sends nothing while still: that is normal");
+  assert.equal(statsText({ codec: "H.264", fps: 0, bits: 0, heartbeats: true, silentMs: SILENT_MS }, label), "H.264 · 连接中断？");
+});
+
+test("a refusal's close reason becomes Chinese guidance; every host code has words", async () => {
+  const { parseCloseReason, refusalInfo, REFUSALS } = await load("local/desktop-protocol.js");
+  assert.deepEqual(parseCloseReason("code:mac_screen_permission macOS 未授予"), { code: "mac_screen_permission", text: "macOS 未授予" });
+  assert.deepEqual(parseCloseReason("code:no_display"), { code: "no_display", text: "" });
+  assert.deepEqual(parseCloseReason("这台设备不能共享桌面：没有人登录"), { code: "", text: "这台设备不能共享桌面：没有人登录" });
+  assert.deepEqual(parseCloseReason(""), { code: "", text: "" });
+
+  const mac = refusalInfo("code:mac_screen_permission macOS 未授予屏幕录制权限");
+  assert.equal(mac.grantable, true);
+  assert.match(mac.title, /屏幕/);
+  assert.ok(mac.steps.some((s) => s.includes("隐私与安全性") && s.includes("屏幕录制")));
+  assert.ok(mac.notes.some((s) => s.includes("「−」") && s.includes("「+」")), "unsigned builds: remove and add back");
+  const ax = refusalInfo("code:mac_accessibility_permission");
+  assert.equal(ax.grantable, true);
+  assert.ok(ax.steps.some((s) => s.includes("辅助功能")));
+  const old = refusalInfo("这台设备不能共享桌面：会话助手没有响应");
+  assert.equal(old.code, "");
+  assert.equal(old.hint, "这台设备不能共享桌面：会话助手没有响应");
+  assert.equal(refusalInfo("code:something_new 原文").hint, "原文");
+
+  // every code the host sends (vnc.available, DesktopService, session_helper) is worded here, and the
+  // grantable ones are vnc.GRANTABLE
+  const sources = ["vnc.py", "session_helper.py"].map((f) => fs.readFileSync(path.join(PY, f), "utf8")).join("\n");
+  for (const code of Object.keys(REFUSALS)) {
+    if (code.startsWith("mac_")) continue;  // sent by vnc_mac (Track A)
+    assert.ok(sources.includes(`"${code}"`), `${code} is not a host code any more`);
+  }
+  for (const code of ["missing_dependency", "no_display", "no_desktop", "no_desktop_user", "no_session_helper", "session_helper_timeout"]) {
+    assert.ok(REFUSALS[code], code);
+  }
+  const grantable = [...sources.match(/^GRANTABLE = frozenset\(\{([^}]*)\}\)/m)[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]).sort();
+  assert.deepEqual(Object.keys(REFUSALS).filter((c) => REFUSALS[c].grantable).sort(), grantable);
+});
+
+// The page's noVNC subclass (local/desktop-rfb.js) over a stub of noVNC's RFB: what it actually sends.
+class StubRFB {
+  static messages = { sent: [], clientEncodings(sock, encodings) { this.sent.push([...encodings]); } };
+  constructor() { this._decoders = {}; this._rfbConnectionState = "connecting"; this._mouseLastMoveTime = 0;
+    this._mouseMoveTimer = null; this._mouseButtonMask = 0; this.moves = []; this.closed = null; }
+  _sendEncodings() { StubRFB.messages.clientEncodings(this._sock, [1, 7, -223]); }  // CopyRect, Tight, DesktopSize
+  _sendMouse(x, y) { this.moves.push([x, y, Date.now()]); }
+  _handleDelayedMouseMove() { this._mouseMoveTimer = null; this._sendMouse(this._mousePos.x, this._mousePos.y);
+    this._mouseLastMoveTime = Date.now(); }
+  _socketClose(event) { this.closed = event; }
+  disconnect() {}
+}
+
+async function stubSession() {
+  const { withH264, ENCODING_H264 } = await load("local/desktop-rfb.js");
+  StubRFB.messages.sent = [];
+  const RFB = withH264(StubRFB, class {});
+  return { rfb: new RFB(), sent: StubRFB.messages.sent, ENCODING_H264 };
+}
+
+test("the viewer offers H.264 and the 帧率 encodings once, and resends them live only when connected", async () => {
+  const { ANX_FPS_BASE, ANX_KEEPALIVE } = await load("local/desktop-protocol.js");
+  const { rfb, sent, ENCODING_H264 } = await stubSession();
+  const fresh = { desktop_fps: true };
+  rfb.anxH264 = true;
+  rfb.anxSetFps(120, fresh);
+  assert.equal(sent.length, 0, "connecting: noVNC sends SetEncodings itself on connect");
+  rfb._sendEncodings();
+  assert.deepEqual(sent.pop(), [1, ENCODING_H264, 7, -223, ANX_FPS_BASE - 120, ANX_KEEPALIVE]);
+  rfb._rfbConnectionState = "connected";
+  rfb.anxSetFps(120, fresh);
+  assert.equal(sent.length, 0, "the same 帧率: nothing to resend");
+  rfb.anxSetFps(30, fresh);
+  assert.deepEqual(sent.pop(), [1, ENCODING_H264, 7, -223, ANX_FPS_BASE - 30, ANX_KEEPALIVE], "live, no reconnect");
+  rfb.anxSetFps(144, { desktop_auto: true });  // an older host: no pseudo-encodings at all
+  assert.deepEqual(sent.pop(), [1, ENCODING_H264, 7, -223]);
+  rfb.anxH264 = false;
+  rfb._sendEncodings();
+  assert.deepEqual(sent.pop(), [1, 7, -223], "H.264 off (JPEG after a decoder that gave up)");
+  assert.equal(StubRFB.messages.clientEncodings.name, "clientEncodings", "noVNC's function is put back");
+});
+
+test("pointer moves go out at the 帧率's rate, the last one after the wait", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+  const { rfb } = await stubSession();
+  rfb.anxSetFps(144, { desktop_fps: true });
+  assert.equal(rfb.anxMouseDelay, 6);
+  rfb._handleMouseMove(1, 1);  // long since the last one: at once
+  t.mock.timers.tick(3);
+  rfb._handleMouseMove(2, 2);  // 3 ms later: waits until 6 ms after the first
+  rfb._handleMouseMove(3, 3);  // replaces the waiting position
+  assert.deepEqual(rfb.moves, [[1, 1, 1000]]);
+  t.mock.timers.tick(3);
+  assert.deepEqual(rfb.moves, [[1, 1, 1000], [3, 3, 1006]]);
+  rfb.anxSetFps(60, { desktop_fps: true });
+  t.mock.timers.tick(10);
+  rfb._handleMouseMove(4, 4);  // 10 ms < noVNC's 17: waits
+  assert.equal(rfb.moves.length, 2);
+  t.mock.timers.tick(7);
+  assert.deepEqual(rfb.moves.at(-1), [4, 4, 1023]);
+});
+
+test("a host's refusal stops the reconnects; the local core's 4404s and plain text keep them going", async () => {
+  const { closeOutcome, CLOSE_REFUSED } = await load("local/desktop-protocol.js");
+  const { rfb } = await stubSession();
+  rfb._socketClose({ code: CLOSE_REFUSED, reason: "code:mac_screen_permission macOS 未授予屏幕录制权限" });
+  assert.deepEqual(rfb.anxClose, { code: CLOSE_REFUSED, reason: "code:mac_screen_permission macOS 未授予屏幕录制权限" });
+  assert.equal(rfb.closed.code, CLOSE_REFUSED, "noVNC still sees the close");
+
+  const refused = closeOutcome(rfb.anxClose, 2);
+  assert.equal(refused.kind, "refused");
+  assert.equal(refused.info.grantable, true);
+  // the local core's tunnel / gateway failures (web.py remote_desktop_socket), with a code or an older
+  // core's plain text: a reconnect keeps going, the first try says so neutrally -- never 拒绝
+  for (const reason of ["code:p2p_failed 无法直连：没有可用的中转设备", "code:timeout 设备没有及时回应，请稍后再试",
+    "code:gateway_unreachable 无法连接网关", "code:routing the gateway is not connected", "无法直连：没有可用的中转设备"]) {
+    const text = reason.replace(/^code:\S+ /, "");
+    assert.deepEqual(closeOutcome({ code: CLOSE_REFUSED, reason }, 1), { kind: "retry", hint: text }, reason);
+    const first = closeOutcome({ code: CLOSE_REFUSED, reason }, 0);
+    assert.equal(first.kind, "failed");
+    assert.doesNotMatch(first.title, /拒绝/);
+    assert.equal(first.hint, text);
+  }
+  // a host code that passes (the session helper was slow): guidance on the first try, backoff on a reconnect
+  assert.equal(closeOutcome({ code: CLOSE_REFUSED, reason: "code:session_helper_timeout" }, 0).kind, "refused");
+  assert.equal(closeOutcome({ code: CLOSE_REFUSED, reason: "code:session_helper_timeout" }, 1).kind, "retry");
+  // not a 4404 with words: the page's usual clean-close / reconnect
+  assert.equal(closeOutcome({ code: CLOSE_REFUSED, reason: "" }, 0), null);
+  assert.equal(closeOutcome({ code: 1006, reason: "" }, 3), null);
+  assert.equal(closeOutcome(null, 0), null);
+  const page = fs.readFileSync(path.join(STATIC, "local/desktop.js"), "utf8");
+  assert.match(page, /const outcome = closeOutcome\(session\.anxClose, attempts\);/);
+  assert.match(page, /prefs = \{ quality: DEFAULT_QUALITY, fps: 0, fit: true, \.\.\.loadPrefs\(deviceId\) \}/);
+});
+
+test("the close reason the host builds parses back (remote.desktop_close_reason)", async () => {
+  const { parseCloseReason } = await load("local/desktop-protocol.js");
+  const remote = fs.readFileSync(path.join(PY, "remote.py"), "utf8");
+  assert.match(remote, /text = \(f"code:\{code\} " if code else ""\) \+ str\(error or ""\)/);
+  // a reason cut at 123 bytes in the middle of the text still has its code
+  assert.equal(parseCloseReason("code:mac_screen_permission 这台设备不能共享桌面：macOS 未授予屏幕录").code, "mac_screen_permission");
+});
+
+test("a Mac's missing permissions (desktop_mac_permissions) read as tags and the 本机 grant button", async () => {
+  const { macPermissionGaps, macPermissionText, REFUSALS } = await load("local/desktop-protocol.js");
+  assert.deepEqual(macPermissionGaps({}), []);
+  assert.deepEqual(macPermissionGaps({ desktop_mac_permissions: { screen: true, accessibility: null } }), [], "unknown is not missing");
+  const both = macPermissionGaps({ desktop_mac_permissions: { screen: false, accessibility: false } });
+  assert.deepEqual(both.map((g) => g.kind), ["screen", "accessibility"]);
+  for (const gap of both) assert.ok(REFUSALS[gap.code]?.grantable, gap.code);
+  // the actions are the ones POST /api/desktop/permissions takes (web.py)
+  const web = fs.readFileSync(path.join(PY, "web.py"), "utf8");
+  for (const action of ["request", ...both.map((g) => g.action)]) assert.ok(web.includes(`"${action}"`), action);
+  assert.match(macPermissionText(both), /屏幕录制、辅助功能.*看不到画面/);
+  assert.match(macPermissionText(both.slice(1)), /只能查看/);
+  const devices = fs.readFileSync(path.join(STATIC, "local/devices.js"), "utf8");
+  assert.match(devices, /fetchJSON\("\/api\/desktop\/permissions", \{ method: "POST", body: \{ action \} \}\)/);
+  assert.match(devices, /macGrant\(me\)/, "the grant button is on the 本机 card only");
+  assert.match(devices, /fetchJSON\("\/api\/desktop\/permissions", \{ quiet: true \}\)/, "a grant shows without waiting for the catalog");
+  assert.match(devices, /gaps\.map\(\(gap\) => el\("button"/, "one 打开设置 per missing pane");
+});
