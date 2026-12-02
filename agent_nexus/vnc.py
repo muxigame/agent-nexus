@@ -32,6 +32,21 @@ from collections import deque
 # The encoder lives in vnc_h264; these names stay importable (and patchable) here.
 from .vnc_h264 import MAX_SCALED_PIXELS, H264Encoder, encoded_size, h264_available  # noqa: F401
 
+if sys.platform == "win32" and sys.version_info < (3, 13):
+    class _FineTime:
+        """``time`` with a fine ``monotonic()``: before Python 3.13 it is GetTickCount64 on Windows, which moves
+        in 15.6 ms steps. The input re-checks (INPUT_RECHECKS: 4, 12 and 25 ms after an input) compare such
+        times: an input and the last look fell into one step, the re-checks counted as done, and the first
+        move after a pause waited for the end of the hot window (~0.2 s; seen in Windows CI). perf_counter is
+        QueryPerformanceCounter (what 3.13's monotonic uses). Tests patch ``vnc.time.monotonic`` as before."""
+        monotonic = staticmethod(time.perf_counter)
+
+        def __getattr__(self, name):
+            return getattr(_time_module, name)
+
+    _time_module = time
+    time = _FineTime()
+
 log = logging.getLogger(__name__)
 RAW, TIGHT, H264 = 0, 7, 50
 DESKTOP_SIZE = -223
