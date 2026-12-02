@@ -10,8 +10,9 @@
 
 An update the automatic round finds waits while the device is in use -- an agent chat turn, a
 connected remote desktop or terminal, a file transfer or copy job -- until nothing has been busy
-for two minutes, at most 24 hours of wall-clock time, kept across restarts (then a toast, and the
-install five minutes later). Installing by hand is never postponed. See "忙时推迟" below and docs/design.md §9.4.
+for two minutes; after 24 hours of wall-clock time (kept across restarts) the first idle sample is
+enough. It is silent: no notice, and never an install while the device is busy. Installing by hand
+is never postponed. See "忙时推迟" below and docs/design.md §9.4.
 
 The default used to be ``notify`` on a desktop. Devices of one network must run versions that
 understand each other (P2P, file transfer), and a desktop nobody clicks on fell behind for days.
@@ -26,7 +27,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Callable
 
 from . import desktop, linux_update, paths
 
@@ -120,23 +121,21 @@ async def run_once(root: Path) -> dict:
 #
 # Installing restarts the manager: agent chats, remote desktops and terminals, copy jobs all drop.
 # An update found by the automatic round therefore waits until the device has been idle (nothing
-# busy) for IDLE_S, sampling every TICK_S. After MAX_DEFER_S of waiting the owner is told (toast)
-# and it installs at the first idle sample, or WARN_S after the notice at the latest. Installing
-# by hand (立即更新 / 更新到 vX, the tray) never waits.
+# busy) for IDLE_S, sampling every TICK_S. After MAX_DEFER_S of waiting the first idle sample is
+# enough. It stays silent: no toast, and a busy device is never interrupted -- the 设置 page shows
+# the waiting update with 立即更新. Installing by hand (立即更新 / 更新到 vX, the tray) never waits.
 #
 # The start of the wait is wall-clock time kept in DEFERRAL_FILE (with the version it updates
 # from), so a restart of the manager, a logoff or a night of sleep does not start the 24 hours
-# again; the idle window and the warning use the monotonic clock. While waiting, the round keeps
+# again; the idle window uses the monotonic clock. While waiting, the round keeps
 # checking every INTERVAL_S, so a newer release found meanwhile is the one installed.
 
 #: how often the busy sources are sampled (and a pending update reconsidered)
 TICK_S = 60
 #: an update waits for this long without anything busy
 IDLE_S = 120
-#: the longest an update waits for the device to be idle
+#: after this long an update no longer needs IDLE_S: the first idle sample installs it
 MAX_DEFER_S = 24 * 3600
-#: after that, the notice comes this long before installing anyway
-WARN_S = 5 * 60
 #: an agent run whose last turn activity is this recent still counts as a conversation in progress
 AGENT_RECENT_S = 5 * 60
 #: a terminal read within this long has a viewer (the console long-polls every 20-25 s)
@@ -243,23 +242,17 @@ def _sample(busy: Callable[[], object] | None) -> list[str]:
     return ["忙"] if value else []
 
 
-def decide(now: float, *, busy: bool, waited: float, idle_since: float | None,
-           warned_at: float | None) -> str:
-    """What to do with a pending update: ``apply``, ``wait`` or ``warn`` (notify, then wait).
+def decide(now: float, *, busy: bool, waited: float, idle_since: float | None) -> str:
+    """What to do with a pending update: ``apply`` or ``wait``.
 
-    ``waited``: wall-clock seconds since the update was first held back; ``now``, ``idle_since``
-    and ``warned_at`` on the monotonic clock. Idle for :data:`IDLE_S`: install. Waited
-    :data:`MAX_DEFER_S`: install at the first idle sample; still busy, ``warn`` once and install
-    :data:`WARN_S` later regardless."""
-    if not busy and idle_since is not None and now - idle_since >= IDLE_S:
-        return "apply"
-    if waited < MAX_DEFER_S:
+    ``waited``: wall-clock seconds since the update was first held back; ``now`` and ``idle_since``
+    on the monotonic clock. Busy: wait, however long (silent updates never interrupt). Idle for
+    :data:`IDLE_S`: install; once :data:`MAX_DEFER_S` has passed, the first idle sample does."""
+    if busy:
         return "wait"
-    if not busy:
+    if waited >= MAX_DEFER_S:
         return "apply"
-    if warned_at is None:
-        return "warn"
-    return "apply" if now - warned_at >= WARN_S else "wait"
+    return "apply" if idle_since is not None and now - idle_since >= IDLE_S else "wait"
 
 
 def _load_since(root: Path | None) -> float | None:
@@ -314,7 +307,6 @@ class Deferral:
         self.version: str | None = None
         self.via: str | None = None
         self.pending_wall: float | None = None
-        self.warned_at: float | None = None
         #: when the next check is due (monotonic)
         self.next_check: float = clock() + FIRST_CHECK_S
         #: the owner is installing by hand (:func:`by_hand`) / the round is installing
@@ -338,7 +330,6 @@ class Deferral:
             self.pending_wall = _load_since(self.root)
             if self.pending_wall is None:
                 self.pending_wall = self.wall()
-                self.warned_at = None
         if self.version != version:
             if self.version is not None:
                 log.info("auto update: %s found while %s was waiting; installing that one", version, self.version)
@@ -350,7 +341,7 @@ class Deferral:
 
     def release(self) -> None:
         self.version = self.via = None
-        self.pending_wall = self.warned_at = None
+        self.pending_wall = None
 
     def clear(self) -> None:
         self.release()
@@ -363,10 +354,9 @@ class Deferral:
         out = {"deferred": True, "version": self.version, "busy": list(self.reasons),
                "since": self.pending_wall, "deadline": self.pending_wall + MAX_DEFER_S,
                "installing": self.applying}
-        if self.warned_at is not None:
-            out["install_at"] = time.time() + max(0.0, WARN_S - (now - self.warned_at))
-        elif not self.reasons and self.idle_since is not None:
-            out["install_at"] = time.time() + max(0.0, IDLE_S - (now - self.idle_since))
+        if not self.reasons and self.idle_since is not None:
+            left = 0.0 if self.waited() >= MAX_DEFER_S else IDLE_S - (now - self.idle_since)
+            out["install_at"] = time.time() + max(0.0, left)
         return out
 
 
@@ -423,51 +413,13 @@ def _log_outcome(outcome: dict) -> None:
         log.warning("auto update: %s", outcome.get("error") or outcome.get("manual"))
 
 
-async def _notify(notify: Callable[[dict], Awaitable[object]] | None, payload: dict) -> bool:
-    """Show a toast; whether it was shown (``DeviceNotifyToaster.show`` answers ``shown``)."""
-    if notify is None:
-        log.warning("auto update: no notice channel: %s", payload.get("title"))
-        return False
-    try:
-        result = await notify(payload)
-    except Exception as exc:  # a notice is best effort
-        log.warning("auto update: notice not shown (%s): %s", exc, payload.get("title"))
-        return False
-    if isinstance(result, dict) and result.get("shown") is False:
-        log.warning("auto update: notice not shown (%s): %s", result.get("reason") or "the notify backend refused",
-                    payload.get("title"))
-        return False
-    return True
-
-
-def hub_notify(hub) -> Callable[[dict], Awaitable[object]]:
-    """The toast channel of the manager's gateway link: the device plugin's ``notify``, which
-    ``agent.run_agent`` puts on ``hub.local_notify`` while it is connected."""
-    async def notice(payload: dict):
-        show = getattr(hub, "local_notify", None)
-        if show is None:
-            raise RuntimeError("no gateway connection: the device plugin's notify is not reachable")
-        return await show(payload)
-    return notice
-
-
-def warning_notice(version: str | None, reasons: list[str]) -> dict:
-    """The toast at the end of the longest wait (the owner's notify channel, toast.py)."""
-    why = "、".join(reasons) or "设备一直在使用"
-    return {"tag": "anx-auto-update",
-            "title": f"Agent Nexus 将在 {WARN_S // 60} 分钟后更新到 v{version}",
-            "body": f"新版本已经等了 {MAX_DEFER_S // 3600} 小时（{why}）。{WARN_S // 60} 分钟后自动安装并重启，"
-                    "进行中的对话和远程会话会断开。也可以在设置里立即更新。"}
-
-
 async def loop(root: Path, busy: Callable[[], object] | None = None,
-               notify: Callable[[dict], Awaitable[object]] | None = None,
                clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time) -> None:
     """The automatic rounds: sample ``busy`` every :data:`TICK_S`, check :data:`FIRST_CHECK_S` after
     start and every :data:`INTERVAL_S` (also while an update waits), install once :func:`decide`
     says so.
 
-    ``busy`` returns the labels of :func:`busy_reasons` (or a bool); ``notify`` shows a toast."""
+    ``busy`` returns the labels of :func:`busy_reasons` (or a bool). Silent: no notice is shown."""
     state = _deferrals[Path(root)] = Deferral(clock, wall, Path(root))
     while True:
         await asyncio.sleep(TICK_S)
@@ -498,13 +450,7 @@ async def loop(root: Path, busy: Callable[[], object] | None = None,
             if not state.pending or state.manual:
                 continue
             action = decide(clock(), busy=bool(state.reasons), waited=state.waited(),
-                            idle_since=state.idle_since, warned_at=state.warned_at)
-            if action == "warn":
-                state.warned_at = clock()
-                log.warning("auto update: %s waited %d h (%s); installing in %d min", state.version,
-                            MAX_DEFER_S // 3600, ", ".join(state.reasons), WARN_S // 60)
-                await _notify(notify, warning_notice(state.version, state.reasons))
-                continue
+                            idle_since=state.idle_since)
             if action == "wait":
                 if state.reasons:
                     log.info("auto update: %s postponed (%s)", state.version, ", ".join(state.reasons))

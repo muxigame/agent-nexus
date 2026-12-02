@@ -190,8 +190,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                                             terminals=terminals, copies=copy_jobs, share=file_share,
                                             transfers=lambda: file_moves["n"])
 
-        tasks.append(asyncio.create_task(auto_update.loop(sup.cfg.root, busy=update_busy,
-                                                          notify=auto_update.hub_notify(hub))))
+        tasks.append(asyncio.create_task(auto_update.loop(sup.cfg.root, busy=update_busy)))
         if lifecycle is not None:
             tasks.append(asyncio.create_task(lifecycle.beat_loop()))
         mcp_link.start()  # the agent-nexus entries: shortly after start, then every 6 hours

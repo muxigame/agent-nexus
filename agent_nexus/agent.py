@@ -142,9 +142,6 @@ class HubLink:
         #: plugin_repo_job and ``plugin_repo/1`` (design §6.12). A bare ``anx-agent`` has none.
         self.handlers: dict[str, Any] = {}
         self.extra_features: tuple[str, ...] = ()
-        #: Set by :func:`run_agent` while it runs: shows a toast through this device's ``notify``
-        #: (the toaster of the gateway's ``toast`` RPC); the manager's auto update warns with it.
-        self.local_notify: Any = None
         #: Coroutine functions run after every (re)connect, e.g. the manager's lock report.
         self.on_attach: list[Any] = []
         #: Set while attached; lets callers wait out a reconnect (keepalive timeouts
@@ -831,8 +828,6 @@ async def run_agent(root: Path, cloud: dict, *, status: dict | None = None, tran
     async def notify(payload: dict):
         return await gateway._toaster().show(payload)
 
-    hub.local_notify = notify
-
     waker = None
     if callable(getattr(gateway, "wake_config", None)):  # test doubles of LocalGateway may lack it
         waker = WakeRunner(root, gateway.wake_config(), report=report, companion=gateway.companion_event,
@@ -842,8 +837,6 @@ async def run_agent(root: Path, cloud: dict, *, status: dict | None = None, tran
     try:
         await _run_connections(agent_id, url, token, cloud, gateway, status, ready, hub)
     finally:
-        if hub.local_notify is notify:
-            hub.local_notify = None
         if waker is not None:
             await waker.close()
         await gateway.close()

@@ -37,11 +37,11 @@ test("idle: counts down the two idle minutes", async () => {
     "有新版本 v0.8.42，等设备空闲后自动安装");
 });
 
-test("after the longest wait: installs within minutes even while busy", async () => {
+test("after the longest wait: still waits while busy, silently", async () => {
   const { deferralText } = await load();
   const update = { deferral: { deferred: true, version: "0.8.42", busy: ["远程桌面已连接"], since: at(-86500),
-    deadline: at(-100), install_at: at(200) } };
-  assert.equal(deferralText(update, NOW), "有新版本 v0.8.42，已等待 24 小时，将在 4 分钟内自动安装");
+    deadline: at(-100) } };
+  assert.equal(deferralText(update, NOW), "有新版本 v0.8.42，等对话/远程会话结束后自动安装（远程桌面已连接）");
 });
 
 test("the automatic round running the installer: says so", async () => {

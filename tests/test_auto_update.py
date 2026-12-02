@@ -87,7 +87,7 @@ class Clock:
         return self.now
 
 
-def _drive(monkeypatch, tmp_path, *, busy, until, found=None, notify=None, ticks=400, available=None, mode=None):
+def _drive(monkeypatch, tmp_path, *, busy, until, found=None, ticks=400, available=None, mode=None):
     """Run auto_update.loop on a fake clock (monotonic and wall alike); ``busy(t)`` gives the labels,
     ``until(applies)`` stops it. ``found(t)`` / ``available(t)`` / ``mode(t)`` vary the check, the
     recorded update and the switch over time (``t``: seconds since the start).
@@ -121,7 +121,7 @@ def _drive(monkeypatch, tmp_path, *, busy, until, found=None, notify=None, ticks
             raise asyncio.CancelledError
     monkeypatch.setattr(auto_update.asyncio, "sleep", sleep)
     try:
-        asyncio.run(auto_update.loop(tmp_path, busy=lambda: busy(clock.now - 1000.0), notify=notify, clock=clock,
+        asyncio.run(auto_update.loop(tmp_path, busy=lambda: busy(clock.now - 1000.0), clock=clock,
                                      wall=clock))
     except asyncio.CancelledError:
         pass
@@ -152,27 +152,12 @@ def test_a_short_idle_gap_does_not_install(tmp_path, monkeypatch):
     assert applies == [1000.0 + 900 + auto_update.IDLE_S]
 
 
-def test_the_wait_is_capped_with_a_warning_first(tmp_path, monkeypatch):
-    """Busy for good: after 24 h the owner gets a toast, and the install comes 5 minutes later."""
-    notices = []
-
-    async def notify(payload):
-        notices.append((clock_ref["clock"].now, payload))
-    clock_ref = {}
-    original = Clock.__init__
-
-    def init(self):
-        original(self)
-        clock_ref["clock"] = self
-    monkeypatch.setattr(Clock, "__init__", init)
+def test_a_busy_device_is_never_interrupted(tmp_path, monkeypatch):
+    """Busy for good: the update keeps waiting past 24 h, silently -- no notice, no forced install."""
     applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_DESKTOP], until=lambda a: a,
-                                notify=notify, ticks=3000)
-    found = checks[0]
-    assert len(notices) == 1
-    warned, payload = notices[0]
-    assert found + auto_update.MAX_DEFER_S <= warned < found + auto_update.MAX_DEFER_S + auto_update.TICK_S
-    assert "5 分钟后" in payload["title"] and "远程桌面已连接" in payload["body"] and "level" not in payload
-    assert applies == [warned + auto_update.WARN_S]
+                                ticks=3000)
+    assert checks and not applies
+    assert not hasattr(auto_update, "warning_notice") and not hasattr(auto_update, "WARN_S")
 
 
 def test_after_the_cap_an_idle_sample_installs_at_once(tmp_path, monkeypatch):
@@ -236,20 +221,15 @@ def test_the_wait_survives_a_restart(tmp_path, monkeypatch):
     assert not (tmp_path / auto_update.DEFERRAL_FILE).exists()
 
 
-def test_a_restarted_manager_warns_at_once_after_the_cap(tmp_path, monkeypatch):
-    """The wait began a day ago in an earlier run: the first round after the restart warns."""
+def test_a_restarted_manager_installs_at_the_first_idle_sample_after_the_cap(tmp_path, monkeypatch):
+    """The wait began a day ago in an earlier run: busy, it still waits; the first idle sample installs."""
     from agent_nexus import __version__
     (tmp_path / ".anx").mkdir()
     (tmp_path / auto_update.DEFERRAL_FILE).write_text(json.dumps(
         {"from": __version__, "version": "9.9.9", "since": 1000.0 - auto_update.MAX_DEFER_S}), encoding="utf-8")
-    notices = []
-
-    async def notify(payload):
-        notices.append(payload)
-        return {"shown": True}
-    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_AGENT], until=lambda a: a,
-                                notify=notify)
-    assert len(notices) == 1 and applies == [checks[0] + auto_update.WARN_S]
+    applies, checks, _ = _drive(monkeypatch, tmp_path, busy=lambda t: [auto_update.BUSY_AGENT] if t < 600 else [],
+                                until=lambda a: a)
+    assert applies and 1000.0 + 600 <= applies[0] < 1000.0 + 600 + auto_update.TICK_S + 1
 
 
 def test_a_newer_release_found_while_waiting_replaces_the_first(tmp_path, monkeypatch):
@@ -292,39 +272,6 @@ def test_switching_away_from_auto_drops_the_wait(tmp_path, monkeypatch):
     assert not (tmp_path / auto_update.DEFERRAL_FILE).exists()
 
 
-def test_the_notice_goes_through_the_gateway_links_notify():
-    hub = type("Hub", (), {"local_notify": None})()
-    notice = auto_update.hub_notify(hub)
-    try:
-        asyncio.run(notice({"title": "x"}))
-    except RuntimeError as exc:
-        assert "notify" in str(exc)
-    else:
-        raise AssertionError("no channel, no error")
-    shown = []
-
-    async def local_notify(payload):
-        shown.append(payload)
-        return {"shown": True}
-    hub.local_notify = local_notify  # agent.run_agent while connected
-    assert asyncio.run(notice({"title": "x"})) == {"shown": True} and shown == [{"title": "x"}]
-    assert asyncio.run(auto_update._notify(notice, {"title": "x"})) is True
-
-
-def test_a_notice_that_was_not_shown_is_logged(caplog):
-    async def refused(payload):
-        return {"shown": False, "reason": "no device plugin on this machine"}
-
-    async def shown(payload):
-        return {"shown": True}
-    payload = auto_update.warning_notice("9.9.9", [auto_update.BUSY_AGENT])
-    with caplog.at_level("WARNING", logger="agent_nexus.auto_update"):
-        assert asyncio.run(auto_update._notify(refused, payload)) is False
-        assert asyncio.run(auto_update._notify(None, payload)) is False
-    assert "no device plugin" in caplog.text
-    assert asyncio.run(auto_update._notify(shown, payload)) is True
-
-
 def test_the_manual_apply_route_never_waits(tmp_path, monkeypatch):
     """POST /api/app/update/apply runs the installer at once even with an automatic install waiting."""
     from starlette.testclient import TestClient
@@ -358,16 +305,16 @@ def test_the_manual_apply_route_never_waits(tmp_path, monkeypatch):
 
 def test_decide():
     d = auto_update.decide
-    idle, cap, warn = auto_update.IDLE_S, auto_update.MAX_DEFER_S, auto_update.WARN_S
-    assert d(100.0, busy=True, waited=100.0, idle_since=None, warned_at=None) == "wait"
-    assert d(100.0, busy=False, waited=100.0, idle_since=100.0 - idle + 1, warned_at=None) == "wait"
-    assert d(100.0, busy=False, waited=100.0, idle_since=100.0 - idle, warned_at=None) == "apply"
-    assert d(cap, busy=True, waited=cap, idle_since=None, warned_at=None) == "warn"
-    assert d(cap + 60, busy=True, waited=cap + 60, idle_since=None, warned_at=cap) == "wait"
-    assert d(cap + warn, busy=True, waited=cap + warn, idle_since=None, warned_at=cap) == "apply"
-    assert d(cap + 60, busy=False, waited=cap + 60, idle_since=cap + 60, warned_at=cap) == "apply"
+    idle, cap = auto_update.IDLE_S, auto_update.MAX_DEFER_S
+    assert d(100.0, busy=True, waited=100.0, idle_since=None) == "wait"
+    assert d(100.0, busy=False, waited=100.0, idle_since=100.0 - idle + 1) == "wait"
+    assert d(100.0, busy=False, waited=100.0, idle_since=100.0 - idle) == "apply"
+    # past the cap: a busy device still waits (silent, never interrupted); idle installs at once
+    assert d(cap, busy=True, waited=cap, idle_since=None) == "wait"
+    assert d(cap * 3, busy=True, waited=cap * 3, idle_since=None) == "wait"
+    assert d(cap + 60, busy=False, waited=cap + 60, idle_since=cap + 60) == "apply"
     # the cap counts wall time: a short monotonic span after a restart is still past it
-    assert d(5.0, busy=True, waited=cap + 1, idle_since=None, warned_at=None) == "warn"
+    assert d(5.0, busy=False, waited=cap + 1, idle_since=5.0) == "apply"
 
 
 class _Adapter:
