@@ -234,6 +234,12 @@ def presync():
             raise RuntimeError("%s 的依赖安装失败（%s）：\n%s" % (label, result.returncode, tail))
 
 
+def menu_signature(services, system):
+    """What the tray menu shows, as a comparable value: the menu is rebuilt only when this changes."""
+    return (bool(system), tuple((str(s.get("name")), str(s.get("status")), str(s.get("kind")), bool(s.get("supported")))
+                                for s in services or ()))
+
+
 def base_url():
     config = json.loads(config_path().read_text(encoding="utf-8-sig"))
     port = config.get("manager", {}).get("port", 8399)
@@ -1028,6 +1034,7 @@ def create_desktop_application():
             self.interface = None  # org.gnome.desktop.interface, kept alive for its changed signal
             self.header = None
             self.menu_model = None
+            self.menu_signature = None  # what the tray menu last showed (update_menu)
             self.zoom_section = None
             self.actions = {}
             self.fell_back = False
@@ -1614,6 +1621,14 @@ def create_desktop_application():
         def update_menu(self):
             if self.closing or self.indicator is None:
                 return False
+            # Rebuild only when what the menu shows changed. The services are polled every 3 s, and every
+            # set_menu() re-exports the whole DBusMenu: GNOME Shell's AppIndicator extension then builds the
+            # menu again and never frees all of the old one. Rebuilding on every poll grew gnome-shell to
+            # ~21 GB and kept a core busy on a machine that ran for days (seen live).
+            signature = menu_signature(self.services, system_mode())
+            if signature == self.menu_signature:
+                return False
+            self.menu_signature = signature
             menu = Gtk.Menu()
             def item(label, callback):
                 entry = Gtk.MenuItem(label=label)

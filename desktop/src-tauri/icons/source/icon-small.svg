@@ -1,15 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <!-- 小尺寸版（16-32 px 用）：满版底板，中心改实心，节点与连线加粗 -->
-  <rect x="0" y="0" width="256" height="256" rx="48" fill="#2563EB"/>
-  <g stroke="#fff" stroke-width="32" stroke-linecap="round">
-    <line x1="128" y1="140" x2="128" y2="60"/>
+  <!-- 小尺寸版（16-32 px 用）：和大图标同一个造型（中心空心环=网关，三个实心节点=设备），只是满版底板、线和节点加粗，16 px 也看得出空心环 -->
+  <rect x="0" y="0" width="256" height="256" rx="52" fill="#2563EB"/>
+  <g stroke="#fff" stroke-width="26" stroke-linecap="round">
+    <line x1="128" y1="140" x2="128" y2="58"/>
     <line x1="128" y1="140" x2="198" y2="180"/>
     <line x1="128" y1="140" x2="58" y2="180"/>
   </g>
+  <circle cx="128" cy="140" r="37" fill="#2563EB" stroke="#fff" stroke-width="26"/>
   <g fill="#fff">
-    <circle cx="128" cy="140" r="30"/>
-    <circle cx="128" cy="56" r="40"/>
-    <circle cx="202" cy="184" r="40"/>
-    <circle cx="54" cy="184" r="40"/>
+    <circle cx="128" cy="54" r="36"/>
+    <circle cx="202" cy="183" r="36"/>
+    <circle cx="54" cy="183" r="36"/>
   </g>
 </svg>

@@ -1,7 +1,7 @@
 "use strict";
 // 重新生成 Agent Nexus 应用图标（「精修枢纽」）的全部位图。源文件就在本目录：
 //   icon.svg        >= 48 px 用（带 8/256 留白、中心空心环）
-//   icon-small.svg  16-32 px 用（满版底板、中心实心、线和节点加粗，小尺寸不糊）
+//   icon-small.svg  16-32 px 用（同一造型：满版底板、空心环保留，线和节点加粗，小尺寸不糊）
 // 用法（仓库根目录）：node desktop/src-tauri/icons/source/render.cjs
 // 需要 Playwright 的 chromium（require('playwright')）。每个尺寸都按目标像素直接栅格化
 // （deviceScaleFactor 1、透明背景），不做缩放，所以没有二次插值的模糊。
