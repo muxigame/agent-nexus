@@ -248,6 +248,8 @@ class InboxWeb:
             op = "summary"
         elif route == "threads":
             op = "threads"
+            if query.get("folder"):
+                args["folder"] = query["folder"]
         elif route == "conversation":
             op = "conversation"
             args.update(address=query.get("address", ""), limit=query.get("limit") or 200,
@@ -257,6 +259,20 @@ class InboxWeb:
             args["mark_read"] = query.get("mark_read", "1") not in ("0", "false")
         elif route == "send":
             op, args = "send", {**body}
+        elif route == "archive":
+            op = "archive"
+            args.update(thread_id=params["thread_id"], archived=body.get("archived", True) is not False,
+                        **{key: body[key] for key in ("upto",) if key in body})
+        elif route == "delete":
+            op = "delete"
+            args.update(thread_id=params["thread_id"], **{key: body[key] for key in ("upto",) if key in body})
+        elif route == "clear_archive":
+            op = "clear_archive"
+            args.update({key: body[key] for key in ("as_of",) if key in body})
+        elif route == "settings":
+            op = "settings"
+            if request.method == "PUT":
+                args.update({key: body[key] for key in ("auto_archive",) if key in body})
         elif route == "asks":
             op, args["state"] = "asks", query.get("state", "open")
         elif route == "ask":
@@ -293,6 +309,10 @@ class InboxWeb:
             api("/api/inbox/summary", "summary", ["GET"]),
             api("/api/inbox/threads", "threads", ["GET"]),
             api("/api/inbox/threads/{thread_id}", "thread", ["GET"]),
+            api("/api/inbox/threads/{thread_id}/archive", "archive", ["POST"]),
+            api("/api/inbox/threads/{thread_id}/delete", "delete", ["POST"]),
+            api("/api/inbox/archive/clear", "clear_archive", ["POST"]),
+            api("/api/inbox/settings", "settings", ["GET", "PUT"]),
             api("/api/inbox/conversation", "conversation", ["GET"]),
             api("/api/inbox/send", "send", ["POST"]),
             api("/api/inbox/asks", "asks", ["GET"]),

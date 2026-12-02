@@ -78,7 +78,25 @@ export function statsText({ codec, fps, bits, silentMs = 0, heartbeats = false }
   return `${codec} · 静止 · ${bitrateLabel(bits)}`;
 }
 
-/** "code:mac_screen_permission 这台设备…" -> { code: "mac_screen_permission", text: "这台设备…" }; a reason
+/** A desktop/3 host sends a heartbeat every 200 ms even on a still screen: nothing at all for this long
+ *  while the page is visible means the session is wedged (the socket still looks open) -- the page
+ *  reconnects by itself instead of showing one picture that takes no clicks. */
+export const STUCK_MS = 10000;
+
+/** Whether to reconnect a session that went silent ({ silentMs, heartbeats, visible }). */
+export function linkStuck({ silentMs = 0, heartbeats = false, visible = true }) {
+  return Boolean(heartbeats && visible && silentMs >= STUCK_MS);
+}
+
+/** The stats chip's tooltip: the viewer's own side of the picture (desktop-h264.js takeWindow) -- the
+ *  decode queue, the longest gap between two pictures while the screen moved, dropped pictures. */
+export function statsTitle(window) {
+  const base = "画面帧率与码率（每秒刷新）";
+  if (!window) return base;
+  return `${base}\n解码队列 ${window.queue}（最长 ${window.queueMax}）· 最长帧间隔 ${window.gapMax} ms · 丢帧 ${window.dropped}`;
+}
+
+/** "code:mac_screen_permission 这台设备…" ->{ code: "mac_screen_permission", text: "这台设备…" }; a reason
  *  without a code (an older host) is all text. */
 export function parseCloseReason(reason) {
   const match = /^code:([A-Za-z0-9_.-]+)(?:\s+([\s\S]*))?$/.exec(String(reason || ""));

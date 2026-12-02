@@ -6,7 +6,7 @@
 import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
 import { ENCODING_H264, withH264 } from "/local/desktop-rfb.js";
-import { closeOutcome, effectiveFps, fpsChoices, fpsTitle, hostLimit, macPermissionGaps, macPermissionText, statsText } from "/local/desktop-protocol.js";
+import { closeOutcome, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, statsText, statsTitle, STUCK_MS } from "/local/desktop-protocol.js";
 
 export { ENCODING_H264 };
 /** the quality levels offered (noVNC 0..9; the server maps them to a bit-rate ceiling and a size) */
@@ -273,6 +273,7 @@ export async function desktopPage(ctx, { params }) {
 
   // -- live numbers: updates per second and bits per second, from the socket and the decoder
   let sample = null;
+  let windowAt = 0;
   function readStats() {
     if (!rfb || !connected) return;
     const now = performance.now();
@@ -290,7 +291,32 @@ export async function desktopPage(ctx, { params }) {
       statsTag.textContent = statsText({ codec: h264 ? (rfb.anxDecoder?.software ? "H.264 软解" : "H.264") : "JPEG", fps, bits,
         silentMs: now - (rfb.anxLastByte || now), heartbeats: Boolean(device?.desktop_fps) }, bitrateLabel);
     }
+    // the viewer's side (decode queue, longest gap, dropped pictures) in the tooltip, once a second
+    if (rfb.anxDecoder && now - windowAt >= 1000) {
+      windowAt = now;
+      statsTag.title = statsTitle(rfb.anxDecoder.takeWindow());
+    }
     sample = { at: now, bytes, updates, decoded };
+    // a host that sends heartbeats went silent while the socket still looks open: the session is wedged
+    // (the picture would stay as it is and take no clicks) -- drop it and reconnect with the usual
+    // back-off (RECONNECT_DELAYS, then 连接中断 with 重新连接) rather than wait for a close. The host
+    // beats on while its capture fails too (lock screen, UAC), so that is not taken for wedged.
+    if (linkStuck({ silentMs: now - (rfb.anxLastByte || now), heartbeats: Boolean(device?.desktop_fps),
+      visible: document.visibilityState !== "hidden" })) {
+      console.warn("remote desktop: nothing from the host for", Math.round(now - rfb.anxLastByte), "ms; reconnecting");
+      dropStuck();
+    }
+  }
+
+  /** The session went silent (linkStuck): close it without its disconnect handler, then scheduleRetry. */
+  function dropStuck() {
+    clearInterval(statsTimer);
+    const old = rfb;
+    rfb = null;
+    connected = false;
+    statsTag.hidden = true;
+    try { old?.disconnect(); } catch { /* already closed */ }
+    scheduleRetry(`对方 ${Math.round(STUCK_MS / 1000)} 秒没有任何数据（会话卡住），正在重新连接`);
   }
 
   function stop() {

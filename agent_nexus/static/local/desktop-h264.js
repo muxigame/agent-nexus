@@ -19,6 +19,8 @@ export const STALL_MS = 2000;
 export const FAILURE_WINDOW_MS = 30000;
 export const SOFTWARE_AFTER = 2;
 export const GIVE_UP_AFTER = 6;
+/** a gap between two decoded pictures longer than this is a still screen, not a hitch (vnc.MOTION_GAP) */
+export const MOTION_GAP_MS = 1000;
 
 /** What the render queue draws for a picture that never came: one transparent pixel, which leaves
  *  the last picture as it was. */
@@ -68,11 +70,13 @@ class Context {
     }
     this.pending.delete(frame.timestamp);
     this.owner.decoded++;
+    this.owner.picture();
     this.settle(pending, frame);
   }
 
   settle(pending, frame) {
     this.pending.delete(pending.timestamp);
+    if (!frame) this.owner.dropped++;
     if (frame && !pending.keep) { frame.close(); frame = null; }
     pending.frame = frame || blankPicture();
     pending.ready = true;
@@ -126,6 +130,7 @@ class Context {
       queued: this.owner.now() };
     pending.promise = new Promise((resolve) => { pending.resolve = resolve; });
     this.pending.set(timestamp, pending);
+    this.owner.queued();
     try {
       this.decoder.decode(new this.owner.api.EncodedVideoChunk({ timestamp, type: key ? "key" : "delta", data: payload }));
     } catch (error) {
@@ -153,6 +158,35 @@ export class SteadyH264Decoder {
     this.bytes = 0;
     this.keyAsked = -1e9;
     this.gaveUp = false;
+    /** pictures that never came out (dropped or failed: drawn as nothing); the stats window's longest
+     *  decode queue and longest gap between two pictures while the screen moved (takeWindow) */
+    this.dropped = 0;
+    this.queueMax = 0;
+    this.gapMax = 0;
+    this.lastPicture = null;
+  }
+
+  /** Pictures sent to the decoder that have not come out yet, over every context. */
+  queueLength() {
+    let length = 0;
+    for (const context of this.contexts.values()) length += context.pending.size;
+    return length;
+  }
+
+  queued() { this.queueMax = Math.max(this.queueMax, this.queueLength()); }
+
+  picture() {
+    const now = this.now();
+    if (this.lastPicture !== null && now - this.lastPicture < MOTION_GAP_MS) this.gapMax = Math.max(this.gapMax, now - this.lastPicture);
+    this.lastPicture = now;
+  }
+
+  /** The stats overlay's numbers since the last call: { queue, queueMax, gapMax, dropped } (dropped: in all). */
+  takeWindow() {
+    const window = { queue: this.queueLength(), queueMax: this.queueMax, gapMax: Math.round(this.gapMax), dropped: this.dropped };
+    this.queueMax = window.queue;
+    this.gapMax = 0;
+    return window;
   }
 
   needKeyFrame() {

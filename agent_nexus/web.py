@@ -1336,8 +1336,20 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             body = {}
         if name == "thread":
             args.update(thread_id=params["thread_id"], mark_read=query.get("mark_read", "1") not in ("0", "false"))
+        elif name == "threads":
+            if query.get("folder"):
+                args["folder"] = query["folder"]
         elif name == "send":
             args.update(body)
+        elif name == "archive":
+            args.update(thread_id=params["thread_id"], archived=body.get("archived", True) is not False,
+                        **{key: body[key] for key in ("upto",) if key in body})
+        elif name == "delete":
+            args.update(thread_id=params["thread_id"], **{key: body[key] for key in ("upto",) if key in body})
+        elif name == "clear_archive":
+            args.update({key: body[key] for key in ("as_of",) if key in body})
+        elif name == "settings" and request.method == "PUT":
+            args.update({key: body[key] for key in ("auto_archive",) if key in body})
         elif name == "asks":
             args["state"] = query.get("state", "open")
         elif name == "ask":
@@ -2186,6 +2198,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         inbox_route("/api/inbox/summary", "summary", ["GET"]),
         inbox_route("/api/inbox/threads", "threads", ["GET"]),
         inbox_route("/api/inbox/threads/{thread_id}", "thread", ["GET"]),
+        inbox_route("/api/inbox/threads/{thread_id}/archive", "archive", ["POST"]),
+        inbox_route("/api/inbox/threads/{thread_id}/delete", "delete", ["POST"]),
+        inbox_route("/api/inbox/archive/clear", "clear_archive", ["POST"]),
+        inbox_route("/api/inbox/settings", "settings", ["GET", "PUT"]),
         inbox_route("/api/inbox/conversation", "conversation", ["GET"]),
         inbox_route("/api/inbox/send", "send", ["POST"]),
         inbox_route("/api/inbox/asks", "asks", ["GET"]),

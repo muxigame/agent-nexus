@@ -1324,3 +1324,23 @@ def test_a_reopened_capture_takes_the_input_with_it(monkeypatch):
         session.encoding.shutdown(wait=False)
 
     asyncio.run(go())
+
+
+def test_the_session_clock_is_fine_grained_on_windows_before_3_13(monkeypatch):
+    """GetTickCount64 (monotonic on Windows before 3.13) moves in 15.6 ms steps: too coarse for the input
+    re-checks at 4/12/25 ms. vnc then reads perf_counter; elsewhere the plain module is used."""
+    import importlib
+    import sys as _sys
+    import time as _time
+    from agent_nexus import vnc
+    monkeypatch.setattr(_sys, "platform", "win32")
+    monkeypatch.setattr(_sys, "version_info", (3, 12, 9, "final", 0))
+    try:
+        reloaded = importlib.reload(vnc)
+        assert reloaded.time.monotonic is _time.perf_counter
+        assert reloaded.time.sleep is _time.sleep  # the rest is the time module
+    finally:
+        monkeypatch.undo()
+        importlib.reload(vnc)
+    fine = _sys.platform == "win32" and _sys.version_info < (3, 13)
+    assert (vnc.time.monotonic is _time.perf_counter) if fine else (vnc.time is _time)

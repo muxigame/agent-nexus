@@ -357,3 +357,45 @@ test("a Mac's missing permissions (desktop_mac_permissions) read as tags and the
   assert.match(devices, /fetchJSON\("\/api\/desktop\/permissions", \{ quiet: true \}\)/, "a grant shows without waiting for the catalog");
   assert.match(devices, /gaps\.map\(\(gap\) => el\("button"/, "one 打开设置 per missing pane");
 });
+
+test("the decoder's window: queue length, longest gap while moving, dropped pictures", async () => {
+  const { decoder, rect, tick } = await setup();
+  rect(KEY, 1);
+  rect(DELTA);
+  rect(DELTA);
+  const live = FakeDecoder.made.at(-1);
+  assert.equal(decoder.queueLength(), 3);
+  tick(16);
+  live.emit(live.chunks[0].timestamp);
+  tick(120);
+  live.emit(live.chunks[2].timestamp);  // the second never came out: dropped
+  let window = decoder.takeWindow();
+  assert.deepEqual(window, { queue: 0, queueMax: 3, gapMax: 120, dropped: 1 });
+  tick(5000);  // a still screen: no gap counted
+  rect(DELTA);
+  live.emit(live.chunks[3].timestamp);
+  window = decoder.takeWindow();
+  assert.deepEqual(window, { queue: 0, queueMax: 1, gapMax: 0, dropped: 1 });
+});
+
+test("linkStuck: only a desktop/3 host silent for STUCK_MS in a visible tab; the tooltip carries the viewer's numbers", async () => {
+  const { linkStuck, STUCK_MS, SILENT_MS, statsTitle } = await load("local/desktop-protocol.js");
+  assert.ok(STUCK_MS > SILENT_MS, "连接中断？ shows first");
+  assert.equal(linkStuck({ silentMs: STUCK_MS, heartbeats: true }), true);
+  assert.equal(linkStuck({ silentMs: STUCK_MS - 1, heartbeats: true }), false);
+  assert.equal(linkStuck({ silentMs: 60_000, heartbeats: false }), false, "an older host is silent while still");
+  assert.equal(linkStuck({ silentMs: 60_000, heartbeats: true, visible: false }), false, "not in a hidden tab");
+  assert.match(statsTitle({ queue: 1, queueMax: 4, gapMax: 120, dropped: 2 }), /解码队列 1（最长 4）· 最长帧间隔 120 ms · 丢帧 2/);
+  assert.equal(statsTitle(null), "画面帧率与码率（每秒刷新）");
+});
+
+test("a wedged session is dropped through the back-off; the host beats on while its capture fails", () => {
+  const page = fs.readFileSync(path.join(STATIC, "local/desktop.js"), "utf8");
+  const stuck = page.slice(page.indexOf("function dropStuck()"), page.indexOf("function stop()"));
+  assert.match(stuck, /rfb = null;[\s\S]*old\?\.disconnect\(\)[\s\S]*scheduleRetry\(/, "detached first, then RECONNECT_DELAYS");
+  assert.doesNotMatch(page.slice(page.indexOf("linkStuck({"), page.indexOf("function dropStuck()")), /connect\(\)/,
+    "no immediate connect() every STUCK_MS (it never gave up)");
+  const vnc = fs.readFileSync(path.join(__dirname, "../agent_nexus/vnc.py"), "utf8");
+  const recapture = vnc.slice(vnc.indexOf("async def _recapture"), vnc.indexOf("def _cursor_query"));
+  assert.match(recapture, /await self\._heartbeat\(\)/, "lock screen / UAC: still heard, not taken for wedged");
+});

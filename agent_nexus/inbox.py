@@ -3,19 +3,22 @@
 The local console and desktop reach it through ``hub_call mail_local``; the
 gateway's own web inbox and PWA through ``/api/inbox/*``. Both call
 :meth:`InboxService.call`, which acts as ``me`` (the owner). Viewing another
-address's mailbox is read-only: nothing is marked read on its behalf.
+address's mailbox is read-only: nothing is marked read on its behalf, and only
+``me``'s own threads can be archived or deleted (``archive``, ``delete``,
+``clear_archive``; design §8.12 "归档与删除").
 """
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
 from .federation import RoutingError
-from .mailbox import ANSWER_VIA, ME
+from .mailbox import ANSWER_VIA, FOLDERS, ME
 
 if TYPE_CHECKING:
     from .gateway import Gateway
 
-OPS = ("summary", "threads", "thread", "send", "answer", "asks", "ask", "addresses", "set_address", "conversation")
+OPS = ("summary", "threads", "thread", "send", "answer", "asks", "ask", "addresses", "set_address", "conversation",
+       "archive", "delete", "clear_archive", "settings")
 
 
 class InboxService:
@@ -38,9 +41,34 @@ class InboxService:
             return {"unread": mailbox.unread_count(ME), "open_asks": len(mailbox.asks(state="open"))}
         if op == "threads":
             viewer = self._viewer(args)
-            return {"viewer": viewer, "viewer_display": mailbox.display(viewer),
-                    "threads": mailbox.threads(viewer, limit=int(args.get("limit") or 50)),
-                    "open_asks": mailbox.asks(state="open"), "unread": mailbox.unread_count(viewer)}
+            folder = args.get("folder") or "inbox"
+            if folder not in FOLDERS:
+                raise RoutingError(f"folder must be one of {', '.join(FOLDERS)}")
+            try:
+                limit = max(1, min(int(args.get("limit") or 50), 200))
+            except (TypeError, ValueError):
+                limit = 50
+            result = {"viewer": viewer, "viewer_display": mailbox.display(viewer), "folder": folder,
+                      "threads": mailbox.threads(viewer, limit=limit, folder=folder),
+                      "open_asks": mailbox.asks(state="open"), "unread": mailbox.unread_count(viewer)}
+            if viewer == ME:
+                # present only for the owner: the page shows 归档/删除 when the gateway has them
+                result["archive"] = {"count": mailbox.archived_count(), "auto_archive": mailbox.auto_archive(),
+                                     "as_of": mailbox.clock()}   # 清空已归档 sends it back
+            return result
+        if op in ("archive", "delete", "clear_archive") and args.get("viewer") not in (None, "", ME):
+            raise RoutingError("only me's own mail can be archived or deleted (other mailboxes are read-only)")
+        if op == "archive":
+            return mailbox.archive_thread(args.get("thread_id"), archived=args.get("archived", True) is not False,
+                                          upto=args.get("upto"))
+        if op == "delete":
+            return mailbox.delete_thread(args.get("thread_id"), upto=args.get("upto"))
+        if op == "clear_archive":
+            return mailbox.clear_archive(args.get("as_of"))
+        if op == "settings":
+            if "auto_archive" in args:
+                mailbox.set_auto_archive(args.get("auto_archive"))
+            return {"auto_archive": mailbox.auto_archive()}
         if op == "conversation":
             # me <-> one address, mail and asks in time order: the agent chat's timeline (docs/agent-chat.md §10)
             try:

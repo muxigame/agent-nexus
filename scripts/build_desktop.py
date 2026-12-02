@@ -13,20 +13,26 @@ On macOS the public edition is ``cargo tauri build --bundles app,dmg``: the
 ``.app.tar.gz.sig``, published as ``agent-nexus_<version>_<arch>.dmg`` and
 ``agent-nexus_<version>_<arch>.app.tar.gz`` (arch ``aarch64`` or ``x64``; one
 build per architecture, since the runtime carries native Python and packages).
-Without a Developer ID (``APPLE_SIGNING_IDENTITY``) the bundle is signed ad hoc
-(:func:`mac_signing`), never left with only the linker's signature: macOS keeps
-the remote desktop's 屏幕录制 / 辅助功能 grants for a signed bundle with a stable
-identifier (docs/design.md section 22.1).
+Without a Developer ID (``APPLE_SIGNING_IDENTITY``) the bundle is signed with the
+project's self-signed code-signing certificate when ``MACOS_SELFSIGN_P12`` and
+``MACOS_SELFSIGN_PASSWORD`` are set (made once by ``scripts/macos_selfsign.py``),
+else ad hoc (:func:`mac_signing`); never left with only the linker's signature.
+macOS keeps the remote desktop's 屏幕录制 / 辅助功能 grants across updates only
+while the designated requirement stays the same, which a fixed certificate gives
+and an ad hoc signature does not (docs/design.md section 22.1).
 """
 from __future__ import annotations
 
 import argparse
+import base64
+import contextlib
 import datetime as dt
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -67,22 +73,130 @@ def mac_arch(triple=None):
 MAC_BUNDLE_ID = "io.github.muxigame.agentnexus"
 
 
-def mac_signing(env):
-    """``bundle.macOS`` overrides for the signature: none with a Developer ID (Tauri signs and notarizes
-    with ``APPLE_SIGNING_IDENTITY``); otherwise ad hoc (``signingIdentity: "-"``), so Tauri signs the whole
-    bundle -- sealing Info.plist (its usage description), under the bundle identifier -- *before* it packs
-    the disk image and the updater archive (signing the .app afterwards would not reach either). The core's
-    CPython is not in the bundle (it is the runtime archive inside the executable, unpacked at the first
-    start); macOS attributes the core's capture and input to this app, its responsible process. An ad hoc
-    signature is tied to this build's code: an update loses the grants until there is a Developer ID."""
+#: The self-signed code-signing certificate (base64 PKCS#12) and its password, from scripts/macos_selfsign.py.
+SELFSIGN_P12_ENV = "MACOS_SELFSIGN_P12"
+SELFSIGN_PASSWORD_ENV = "MACOS_SELFSIGN_PASSWORD"
+
+
+def mac_signing_mode(env):
+    """How the .app is signed: ``developer-id`` (``APPLE_SIGNING_IDENTITY``; Tauri signs and notarizes),
+    ``self-signed`` (both :data:`SELFSIGN_P12_ENV` and :data:`SELFSIGN_PASSWORD_ENV`) or ``adhoc``.
+    Only one of the self-signed pair is a configuration mistake (ValueError), not a silent ad hoc build:
+    ad hoc would quietly lose the privacy grants on the next update again."""
     if env.get("APPLE_SIGNING_IDENTITY"):
+        return "developer-id"
+    p12 = (env.get(SELFSIGN_P12_ENV) or "").strip()
+    password = env.get(SELFSIGN_PASSWORD_ENV) or ""
+    if p12 and password:
+        return "self-signed"
+    if p12 or password:
+        raise ValueError(f"{SELFSIGN_P12_ENV} and {SELFSIGN_PASSWORD_ENV} must be set together")
+    return "adhoc"
+
+
+def mac_signing(env, identity=None):
+    """``bundle.macOS`` overrides for the signature, so Tauri signs the whole bundle -- sealing Info.plist
+    (its usage description), under the bundle identifier -- *before* it packs the disk image and the
+    updater archive (signing the .app afterwards would not reach either). None with a Developer ID;
+    with the self-signed certificate ``signingIdentity`` is its SHA-1 (``identity``, from
+    :func:`selfsign_keychain`) and ``hardenedRuntime`` is off: nothing is notarized, so the hardened
+    runtime buys nothing, and its library validation wants a Team ID a self-signed certificate does
+    not have. Otherwise ad hoc (``signingIdentity: "-"``).
+
+    The bundle's only Mach-O is the executable: the core's CPython is the runtime archive inside it,
+    unpacked at the first start, and macOS attributes the core's capture and input to this app, its
+    responsible process (tccd names the app bundle as the subject), so the app's signature is the one
+    the grants hang on. A self-signed certificate makes the designated requirement
+    ``identifier "<id>" and certificate leaf = H"<sha1>"``, the same for every build; an ad hoc
+    signature's requirement is this build's code hash, so an update loses the grants."""
+    mode = mac_signing_mode(env)
+    if mode == "developer-id":
         return {}
+    if mode == "self-signed":
+        if not identity:
+            raise ValueError("Self-signed signing needs the imported certificate's SHA-1")
+        return {"signingIdentity": identity, "hardenedRuntime": False}
     return {"signingIdentity": "-"}
 
 
-def check_mac_signature(app, run=subprocess.run):
+_IDENTITY = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"')
+
+
+def selfsign_identity(listing):
+    """The single SHA-1 in ``security find-identity -p codesigning <keychain>`` output (without ``-v``:
+    a self-signed certificate is not trusted, so it is never in the "valid" list, yet codesign signs
+    with it)."""
+    found = {match.group(1).upper() for line in listing.splitlines() if (match := _IDENTITY.match(line))}
+    if len(found) != 1:
+        raise RuntimeError(f"Expected one code-signing identity in {SELFSIGN_P12_ENV}, found {len(found)}")
+    return found.pop()
+
+
+@contextlib.contextmanager
+def selfsign_keychain(env, scratch, run=subprocess.run):
+    """Import the self-signed certificate into a temporary keychain on the search list and yield its
+    SHA-1 for :func:`mac_signing`; afterwards the search list is restored and the keychain and the
+    decoded .p12 are deleted. The keychain password is random and never leaves this process; errors
+    name the ``security`` verb only, never an argument (passwords are arguments)."""
+    try:
+        data = base64.b64decode("".join(env[SELFSIGN_P12_ENV].split()), validate=True)
+    except ValueError as exc:
+        raise ValueError(f"{SELFSIGN_P12_ENV} is not base64") from exc
+    scratch = Path(scratch)
+    scratch.mkdir(parents=True, exist_ok=True)
+    name = f"anx-selfsign-{uuid.uuid4().hex}"
+    keychain = scratch / f"{name}.keychain-db"
+    p12 = scratch / f"{name}.p12"
+    keychain_password = secrets.token_urlsafe(24)
+
+    def security(*args, check=True):
+        result = run(["security", *args], capture_output=True, text=True)
+        if check and result.returncode != 0:
+            raise RuntimeError(f"security {args[0]} failed (exit {result.returncode})")
+        return result
+
+    created = listed = False
+    previous = []
+    try:
+        fd = os.open(p12, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        previous = [line.strip().strip('"') for line in security("list-keychains", "-d", "user").stdout.splitlines()
+                    if line.strip()]
+        security("create-keychain", "-p", keychain_password, str(keychain))
+        created = True
+        security("set-keychain-settings", "-lut", "21600", str(keychain))  # no relock during a long build
+        security("unlock-keychain", "-p", keychain_password, str(keychain))
+        security("import", str(p12), "-k", str(keychain), "-f", "pkcs12", "-P", env[SELFSIGN_PASSWORD_ENV],
+                 "-T", "/usr/bin/codesign")
+        # lets codesign use the key without a GUI prompt
+        security("set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", keychain_password,
+                 str(keychain))
+        security("list-keychains", "-d", "user", "-s", str(keychain), *previous)
+        listed = True
+        yield selfsign_identity(security("find-identity", "-p", "codesigning", str(keychain)).stdout)
+    finally:
+        p12.unlink(missing_ok=True)
+        if listed:
+            security("list-keychains", "-d", "user", "-s", *previous, check=False)
+        if created:
+            security("delete-keychain", str(keychain), check=False)
+
+
+def mac_requirement(app, run=subprocess.run):
+    """The designated requirement (``codesign --display -r-``) without the ``designated =>`` prefix."""
+    result = run(["codesign", "--display", "-r-", str(app)], capture_output=True, text=True)
+    for line in ((result.stdout or "") + "\n" + (result.stderr or "")).splitlines():
+        if line.startswith("designated =>"):
+            return line.split("=>", 1)[1].strip()
+    raise RuntimeError(f"{app} has no designated requirement")
+
+
+def check_mac_signature(app, run=subprocess.run, identity=None):
     """The built ``.app`` verifies (``codesign --verify --deep --strict``) and is signed as
-    :data:`MAC_BUNDLE_ID`; RuntimeError otherwise."""
+    :data:`MAC_BUNDLE_ID`; returns ``adhoc``, ``self-signed`` or ``developer-id``, RuntimeError otherwise.
+    With ``identity`` (the self-signed SHA-1) the designated requirement must be exactly
+    ``identifier "<id>" and certificate leaf = H"<sha1>"``: what keeps the grants across updates."""
     verify = run(["codesign", "--verify", "--deep", "--strict", str(app)], capture_output=True, text=True)
     if verify.returncode != 0:
         raise RuntimeError(f"{app} is not validly signed: {(verify.stderr or '').strip()}")
@@ -90,7 +204,22 @@ def check_mac_signature(app, run=subprocess.run):
     text = (details.stdout or "") + (details.stderr or "")  # codesign prints the details on stderr
     if f"Identifier={MAC_BUNDLE_ID}" not in text.splitlines():
         raise RuntimeError(f"{app} is not signed as {MAC_BUNDLE_ID}")
-    return "adhoc" if "Signature=adhoc" in text.splitlines() else "developer-id"
+    if "Signature=adhoc" in text.splitlines():
+        if identity:
+            raise RuntimeError(f"{app} is signed ad hoc, not with the self-signed certificate")
+        return "adhoc"
+    requirement = mac_requirement(app, run)
+    print("designated requirement:", requirement, flush=True)
+    if identity:
+        expected = f'identifier "{MAC_BUNDLE_ID}" and certificate leaf = H"{identity.lower()}"'
+        if requirement.lower() != expected.lower():
+            raise RuntimeError(f"{app} has designated requirement {requirement!r}, expected {expected!r}")
+        return "self-signed"
+    if "anchor apple generic" in requirement:
+        return "developer-id"
+    if "certificate leaf = H" in requirement:
+        return "self-signed"
+    raise RuntimeError(f"{app} has an unexpected designated requirement {requirement!r}")
 
 
 def mac_names(version, arch):
@@ -229,6 +358,9 @@ def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", targe
     env = dict(os.environ, ANX_RUNTIME_ARCHIVE=str(runtime), MCPM_RUNTIME_ARCHIVE=str(runtime), CARGO_TARGET_DIR=str(target))
     bundle = installer and not private
     signed = False
+    mac_identity = None
+    # Cargo and Tauri never need the self-signed pair (a temporary keychain holds it while Tauri signs).
+    selfsign_env = {name: env.pop(name) for name in (SELFSIGN_P12_ENV, SELFSIGN_PASSWORD_ENV) if name in env}
     if private:
         # The private edition never carries an updater signature.
         env.pop(SIGNING_KEY_ENV, None)
@@ -241,21 +373,30 @@ def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", targe
         if env.get("CARGO_BUILD_TARGET"):
             command += ["--target", env["CARGO_BUILD_TARGET"]]
         overrides = {}
+        keychain = contextlib.nullcontext()
         if MACOS:
             target.mkdir(parents=True, exist_ok=True)
             icons = json.loads((ROOT / TAURI_DIR / "tauri.conf.json").read_text(encoding="utf-8"))["bundle"]["icon"]
             overrides["icon"] = [*icons, str(mac_icon(target))]
-            if mac_signing(env):
-                print("warning: no Apple Developer ID; signing the app ad hoc (privacy grants do not survive updates)", flush=True)
-                # merged into tauri.conf.json's bundle.macOS (minimumSystemVersion stays)
-                overrides["macOS"] = mac_signing(env)
+            mode = mac_signing_mode({**env, **selfsign_env})
+            if mode == "self-signed":
+                print("note: no Apple Developer ID; signing the app with the self-signed certificate", flush=True)
+                keychain = selfsign_keychain(selfsign_env, target / "selfsign")
+            elif mode == "adhoc":
+                print("warning: no Apple Developer ID or self-signed certificate; signing the app ad hoc "
+                      "(privacy grants do not survive updates)", flush=True)
         if not signed:
             print(f"warning: {SIGNING_KEY_ENV} is not set; building the installer without updater artifacts", flush=True)
             overrides["createUpdaterArtifacts"] = False
-        if overrides:
-            command += ["--config", json.dumps({"bundle": overrides})]
-        command += ["--", "--locked", "--target-dir", str(target)]
-        subprocess.run(command, cwd=ROOT / TAURI_DIR, env=env, check=True)
+        with keychain as mac_identity:
+            signing = mac_signing({**env, **selfsign_env}, mac_identity) if MACOS else {}
+            if signing:
+                # merged into tauri.conf.json's bundle.macOS (minimumSystemVersion stays)
+                overrides["macOS"] = signing
+            if overrides:
+                command += ["--config", json.dumps({"bundle": overrides})]
+            command += ["--", "--locked", "--target-dir", str(target)]
+            subprocess.run(command, cwd=ROOT / TAURI_DIR, env=env, check=True)
     else:
         subprocess.run([str(cargo), "build", "--release", "--locked", "--manifest-path",
                         str(ROOT / TAURI_DIR / "Cargo.toml"), "--bin", CARGO_BIN,
@@ -275,7 +416,7 @@ def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", targe
             apps = sorted((binary_dir / "release" / "bundle" / "macos").glob("*.app"))
             if len(apps) != 1:
                 raise RuntimeError(f"Expected exactly one .app in {binary_dir / 'release' / 'bundle' / 'macos'}, found {len(apps)}")
-            print("signature:", check_mac_signature(apps[0]), flush=True)
+            print("signature:", check_mac_signature(apps[0], identity=mac_identity), flush=True)
             for path in collect_macos(binary_dir, out, desktop_version(), mac_arch(triple), signed):
                 print("artifact:", path, flush=True)
         return destination

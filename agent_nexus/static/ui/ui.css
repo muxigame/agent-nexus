@@ -576,6 +576,22 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .thread-item .subject { font-size: var(--fs-sm); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-item .snippet { font-size: var(--fs-xs); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-item.unread .subject { font-weight: var(--fw-semibold); }
+/* 归档与删除 (design §8.12): the folder bar over the inbox, and per-thread actions shown on hover / focus (always on touch) */
+.inbox-wrap { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.inbox-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; min-width: 0; }
+.inbox-bar .segmented .count { margin-left: 6px; color: var(--text-3); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.inbox-bar-right { display: flex; align-items: center; gap: var(--sp-3); margin-left: auto; flex-wrap: wrap; }
+.inbox-bar .switch { font-size: var(--fs-sm); color: var(--text-2); }
+.thread-item { position: relative; }
+.thread-actions { position: absolute; top: 6px; right: 8px; display: flex; gap: 2px; opacity: 0; pointer-events: none; transition: opacity var(--dur); }
+.thread-item:hover .thread-actions, .thread-item:focus-within .thread-actions { opacity: 1; pointer-events: auto; }
+.thread-item:has(.thread-actions):hover .when, .thread-item:has(.thread-actions):focus-within .when { visibility: hidden; }
+.thread-actions .btn-icon.btn-sm { width: 26px; height: 26px; }
+.btn.danger-hover:hover { color: var(--bad); background: var(--bad-bg); }
+@media (hover: none) {
+  .thread-actions { position: static; opacity: 1; pointer-events: auto; align-self: flex-end; margin-top: 2px; }
+  .thread-item:has(.thread-actions):hover .when { visibility: visible; }
+}
 .thread-view { display: flex; flex-direction: column; min-width: 0; }
 .message { padding: var(--sp-4) var(--sp-5); border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: var(--sp-2); }
 .message-head { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-sm); }
