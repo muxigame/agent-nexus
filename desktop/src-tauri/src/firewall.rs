@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn rule_commands_name_the_rule_and_the_program() {
-        let program = r"C:\Users\李 雷\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe";
+        let program = r"C:\Users\user\李 雷\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe";
         let delete = delete_args(program);
         assert_eq!(delete[..4], ["advfirewall", "firewall", "delete", "rule"]);
         assert!(delete.contains(&"name=Agent Nexus P2P".to_string()));
@@ -250,16 +250,16 @@ mod tests {
         // one argument each: Command quotes those with spaces, netsh reads key=value
         assert!(add.iter().all(|a| !a.starts_with('"')));
         assert_eq!(show_args(), ["advfirewall", "firewall", "show", "rule", "name=Agent Nexus P2P", "verbose"]);
-        assert!(mentions("Program:  C:\\USERS\\A\\APPDATA\\LOCAL\\AGENTNEXUS\\TOOLS\\P2P\\MUXI-P2P-AGENT.EXE",
-                         r"C:\Users\a\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe"));
+        assert!(mentions("Program:  C:\\USERS\\USER\\APPDATA\\LOCAL\\AGENTNEXUS\\TOOLS\\P2P\\MUXI-P2P-AGENT.EXE",
+                         r"C:\Users\user\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe"));
         assert!(!mentions("No rules match the specified criteria.", program));
     }
 
     #[test]
     fn powershell_literals_double_every_single_quote() {
-        assert_eq!(ps_literal(r"C:\Users\O'Neil\x"), r"'C:\Users\O''Neil\x'");
+        assert_eq!(ps_literal(r"C:\Users\user\O'Neil\x"), r"'C:\Users\user\O''Neil\x'");
         assert_eq!(ps_literal("a\u{2019}b\u{2018}c\u{201A}d\u{201B}e"), "'a\u{2019}\u{2019}b\u{2018}\u{2018}c\u{201A}\u{201A}d\u{201B}\u{201B}e'");
-        let program = r"C:\Users\李’s\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe";
+        let program = r"C:\Users\user\李’s\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe";
         let block = purge_script(program, true);
         assert!(block.contains(&format!("$p={};", ps_literal(program))));
         assert!(block.contains("$_.Direction -eq 'Inbound' -and $_.Action -eq 'Block'"), "allowing deletes only block rules");

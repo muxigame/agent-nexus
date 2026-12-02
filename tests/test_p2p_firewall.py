@@ -134,8 +134,8 @@ def test_an_explicit_agent_is_started_as_given(tmp_path, monkeypatch):
 
 
 def test_rule_status_script_and_its_answer():
-    script = fw.status_script(r"C:\Users\O'Neil\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe")
-    assert r"$p='C:\Users\O''Neil\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe'" in script
+    script = fw.status_script(r"C:\Users\user\O'Neil\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe")
+    assert r"$p='C:\Users\user\O''Neil\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe'" in script
     assert "$n='Agent Nexus P2P'" in script and "HNetCfg.FwPolicy2" in script
     assert "$_.Direction -eq 1" in script and "OrdinalIgnoreCase" in script and "UTF8" in script
     assert fw.parse_status("") == (False, [])
@@ -144,7 +144,7 @@ def test_rule_status_script_and_its_answer():
 
 
 def test_the_elevated_command_names_this_root():
-    assert fw.verb_args(r"C:\Users\a\AppData\Local\AgentNexus", True) == r'--allow-firewall --root "C:\Users\a\AppData\Local\AgentNexus"'
+    assert fw.verb_args(r"C:\Users\user\AppData\Local\AgentNexus", True) == r'--allow-firewall --root "C:\Users\user\AppData\Local\AgentNexus"'
     assert fw.verb_args("D:/Data/AgentNexus/", False) == '--remove-firewall --root "D:/Data/AgentNexus/"'
     # backslashes before the closing quote are doubled (CommandLineToArgvW): a drive root stays a drive root
     assert fw.verb_args("C:\\", True) == '--allow-firewall --root "C:\\\\"'
@@ -154,8 +154,8 @@ def test_the_elevated_command_names_this_root():
 def test_powershell_literals_double_the_unicode_quotes_too():
     assert fw.ps_literal("O'Neil") == "'O''Neil'"
     assert fw.ps_literal("a\u2019b\u2018c\u201ad\u201be") == "'a\u2019\u2019b\u2018\u2018c\u201a\u201ad\u201b\u201be'"
-    script = fw.status_script("C:\\Users\\李\u2019s\\x.exe")
-    assert "$p='C:\\Users\\李\u2019\u2019s\\x.exe';" in script
+    script = fw.status_script("C:\\Users\\user\\李\u2019s\\x.exe")
+    assert "$p='C:\\Users\\user\\李\u2019\u2019s\\x.exe';" in script
 
 
 def test_an_elevation_still_running_is_pending_not_failed(monkeypatch):
@@ -163,10 +163,10 @@ def test_an_elevation_still_running_is_pending_not_failed(monkeypatch):
     monkeypatch.setattr(fw.sys, "platform", "win32")
     monkeypatch.setattr(desktop, "desktop_app", lambda: "agent-nexus.exe")
     monkeypatch.setattr(fw, "run_elevated", lambda *args: fw.PENDING)
-    answer = fw.request("C:/Users/a/AppData/Local/AgentNexus", True)
+    answer = fw.request("C:/Users/user/AppData/Local/AgentNexus", True)
     assert answer["code"] == "pending" and not answer["ok"] and "259" not in answer["error"]
     monkeypatch.setattr(fw, "run_elevated", lambda *args: 1)
-    assert fw.request("C:/Users/a/AppData/Local/AgentNexus", True)["code"] == "failed"
+    assert fw.request("C:/Users/user/AppData/Local/AgentNexus", True)["code"] == "failed"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the non-Windows answer")
