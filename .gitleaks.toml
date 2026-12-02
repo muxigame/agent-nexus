@@ -18,4 +18,6 @@ regexes = [
   '''^sk-abcdef123456$''',
   # a session folder name in the agent chat's folder tests (tests/test_agents_gateway.py, tests/test_agents_hub.py)
   '''^0123456789ab$''',
+  # the NAME of the macOS self-signing secret (scripts/macos_selfsign.py, 842e9df), not a value
+  '''^MACOS_SELFSIGN_P12$''',
 ]

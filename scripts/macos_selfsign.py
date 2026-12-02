@@ -39,8 +39,8 @@ BUNDLE_ID = "io.github.muxigame.agentnexus"
 COMMON_NAME = "Agent Nexus Self-Signed Code Signing"
 DAYS = 3650
 P12_NAME = "agent-nexus-selfsign.p12"
-P12_SECRET = "MACOS_SELFSIGN_P12"
-PASSWORD_SECRET = "MACOS_SELFSIGN_PASSWORD"
+P12_ENV_NAME = "MACOS_SELFSIGN_P12"
+PASSWORD_ENV_NAME = "MACOS_SELFSIGN_PASSWORD"
 
 #: A leaf code-signing certificate: what codesign needs, nothing more.
 OPENSSL_CONFIG = f"""\
@@ -106,8 +106,8 @@ def make(out, binary="openssl"):
         sha1 = fingerprint(cert, binary)
         data = (work / P12_NAME).read_bytes()
     write_private(out / P12_NAME, data)
-    write_private(out / f"{P12_SECRET}.txt", base64.b64encode(data))
-    write_private(out / f"{PASSWORD_SECRET}.txt", password.encode("ascii"))
+    write_private(out / f"{P12_ENV_NAME}.txt", base64.b64encode(data))
+    write_private(out / f"{PASSWORD_ENV_NAME}.txt", password.encode("ascii"))
     return sha1
 
 
@@ -124,10 +124,10 @@ def main(argv=None):
     out = args.out.expanduser()
     print(f"certificate SHA-1: {sha1}")
     print(f"designated requirement: {requirement(sha1)}")
-    print(f"secret {P12_SECRET}: contents of {out / (P12_SECRET + '.txt')}")
-    print(f"secret {PASSWORD_SECRET}: contents of {out / (PASSWORD_SECRET + '.txt')}")
-    print(f"e.g. gh secret set {P12_SECRET} < {out / (P12_SECRET + '.txt')}")
-    print(f"     gh secret set {PASSWORD_SECRET} < {out / (PASSWORD_SECRET + '.txt')}")
+    print(f"secret {P12_ENV_NAME}: contents of {out / (P12_ENV_NAME + '.txt')}")
+    print(f"secret {PASSWORD_ENV_NAME}: contents of {out / (PASSWORD_ENV_NAME + '.txt')}")
+    print(f"e.g. gh secret set {P12_ENV_NAME} < {out / (P12_ENV_NAME + '.txt')}")
+    print(f"     gh secret set {PASSWORD_ENV_NAME} < {out / (PASSWORD_ENV_NAME + '.txt')}")
     print(f"back up {out / P12_NAME} and the password offline; then delete the two .txt files")
     return 0
 
