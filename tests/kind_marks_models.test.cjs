@@ -155,7 +155,7 @@ test("the chat checks a model the CLI does not list before sending, and sends th
   // viewing a session / attaching to a run sets only that session's level, never the device's remembered one
   assert.equal((chat.match(/setEffort\([^)]*\{ quiet: true, session: true \}\)/g) || []).length, 2);
   assert.doesNotMatch(chat, /setEffort\([^)]*\{ quiet: true \}\)/);
-  assert.match(chat, /runModel: null, runEffort: null, sessionEffort: null/, "reset with the run's model");
+  assert.match(chat, /runModel: null, runEffort: null, runPermission: null, sessionEffort: null/, "reset with the run's model");
   // 改用 another Codex while a run is open: that run is closed so the send resumes the session on the new binary
   assert.match(chat, /call\("agent_run_close", \{ rid \}\)/);
   assert.match(chat, /list\.partial \|\| modelListed\(list, model\)/, "a partial list proves nothing");

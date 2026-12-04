@@ -1257,6 +1257,7 @@ class Acp(Adapter):
         self._tools: dict[str, dict] = {}
         self.can_load = False
         self.can_resume = False  # sessionCapabilities.resume: session/resume (dsh), not session/load
+        self.caps_known = False  # an initialize answered: can_load / can_resume are the agent's own
         #: what the agent offers (§16.7): session/new's ``models`` (Gemini) or the ``model`` config option (dsh)
         self._models: dict | None = None
         self._model_option: dict | None = None
@@ -1384,6 +1385,7 @@ class Acp(Adapter):
                 self.failed = str(error.get("message") or "initialize 失败")
                 return []
             caps = result.get("agentCapabilities") if isinstance(result, dict) else None
+            self.caps_known = True
             self.can_load = bool(isinstance(caps, dict) and caps.get("loadSession"))
             session_caps = caps.get("sessionCapabilities") if isinstance(caps, dict) else None
             self.can_resume = bool(isinstance(session_caps, dict) and session_caps.get("resume") is not None

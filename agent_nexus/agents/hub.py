@@ -1191,6 +1191,8 @@ class AgentHub:
             if nx is not None and nx.get("ready"):
                 api_spec.update(mcp_url=nx["url"])  # the 本机 MCP's tools, the handle filled in
         extra: dict = {"api": api_spec} if api_spec is not None else {}
+        # what follows from the permission mode, derived again when the console switches a run's mode (§5)
+        derived: dict[str, Any] = {}
         if nx is not None and api_spec is None:
             use = nx.get("use")
             if nx.get("local_state") not in ("off", "exposed"):
@@ -1203,11 +1205,14 @@ class AgentHub:
                 # codex exec never asks: the tools this permission mode allows are approved, every other tool of
                 # the connector is left out of the run (enabled_tools), never approved
                 extra["mcp_approve"] = [use]
+                derived["mcp_enabled_tools"] = lambda p: approved_tools(p, mode)
                 tools_ok = approved_tools(permission, mode)
                 if tools_ok is not None:
                     extra["mcp_enabled_tools"] = tools_ok
             if use and kind == "claude" and connector_name(nx):
-                allowed = claude_allowed(nx.get("tool_prefix") or "", permission, mode)
+                prefix = nx.get("tool_prefix") or ""
+                derived["mcp_allow"] = lambda p: claude_allowed(prefix, p, mode) or None
+                allowed = claude_allowed(prefix, permission, mode)
                 if allowed:
                     extra["mcp_allow"] = allowed
             if kind == "codex" and nx.get("state") == "gateway_account" and nx.get("attach") != "flags":
@@ -1233,8 +1238,12 @@ class AgentHub:
                 events.append({"type": "error", "level": "warn",
                                "text": f"{d.label} 没有配置 Agent Nexus MCP 连接器，经网关模式下它调用不了 use_device / "
                                        "文件工具；先在 CLI 里加上网关的 MCP 地址"})
-            elif names and kind == "codex" and permission != "readonly":
-                extra["mcp_approve"] = names
+            elif names and kind == "codex":
+                derived["mcp_approve"] = lambda p: names if p != "readonly" else None
+                if permission != "readonly":
+                    extra["mcp_approve"] = names
+        if derived:
+            extra["permission_extra"] = lambda p: {key: fn(p) for key, fn in derived.items()}
         if d.adapter == "codex-exec" and not sessions.same_dir(workdir, str(tmpdir)):
             # the sandbox (workspace-write) only lets codex write its cwd and the system temp: the session folder,
             # where the prompt tells it to put its drafts, is added for this run (never to config.toml)
@@ -1364,7 +1373,9 @@ class AgentHub:
         if prompt.strip() or files:
             try:
                 sent = {"rid": run.rid, "prompt": prompt}
-                for key in ("model", "effort", "shown"):
+                # the chip's mode too: the message runs in the mode the owner chose, never silently in the live
+                # run's (a remote "full" was refused before this, agents.allow_full_remote)
+                for key in ("model", "effort", "shown", "permission"):
                     if params.get(key) is not None:
                         sent[key] = params[key]
                 await self.runs.send(sent, files=files)
@@ -1374,6 +1385,7 @@ class AgentHub:
                                   "busy", rid=run.rid, attached=True)
                 return _error(str(exc), exc.code, rid=run.rid)
             view["state"] = run.state
+            view["permission"] = run.permission
             view["sent"] = True
         return view
 
@@ -2025,7 +2037,8 @@ def _threaded(fn: Callable[[dict], dict]) -> Callable[[Any], Awaitable[dict]]:
 def remote_handlers(handlers: dict, *, allow_full: bool, files: FileView | None = None) -> dict:
     """The handlers other devices and the cloud console reach (feature ``agents/1``): the same table, except
     that ``permission: full`` is refused unless the device allows it (``agents.allow_full_remote``), and
-    ``agent_info`` says so (``policy.full``) so the console can grey the mode out instead of failing later.
+    ``agent_info`` says so (``policy.full``) so the console can grey the mode out instead of failing later; so is
+    switching a run to ``full`` (``agent_run_send``).
 
     ``files`` is the hub's file view when the device's file share (``files.enabled``) is OFF: then
     ``agent_file_stat`` / ``agent_file_read`` only reach the managed tmp area (the chat's attachments), so
@@ -2037,13 +2050,20 @@ def remote_handlers(handlers: dict, *, allow_full: bool, files: FileView | None 
         out["agent_file_read"] = _threaded(confined["agent_file_read"])
     if allow_full:
         return out
-    base_open, base_info = handlers["agent_run_open"], handlers["agent_info"]
+    base_open, base_info, base_send = handlers["agent_run_open"], handlers["agent_info"], handlers["agent_run_send"]
 
     async def run_open(params: Any = None) -> dict:
         params = params if isinstance(params, dict) else {}
         if str(params.get("permission") or "") == "full":
             return _error(FULL_REFUSED, "permission_disabled")
         return await base_open(params)
+
+    async def run_send(params: Any = None) -> dict:
+        # switching a run to full (§5) is refused like opening one in it
+        params = params if isinstance(params, dict) else {}
+        if str(params.get("permission") or "") == "full":
+            return _error(FULL_REFUSED, "permission_disabled")
+        return await base_send(params)
 
     async def info(params: Any = None) -> dict:
         result = await base_info(params)
@@ -2052,7 +2072,7 @@ def remote_handlers(handlers: dict, *, allow_full: bool, files: FileView | None 
                                            "full_reason": "这台设备不允许远程使用完全信任"}}
         return result
 
-    return {**out, "agent_run_open": run_open, "agent_info": info}
+    return {**out, "agent_run_open": run_open, "agent_run_send": run_send, "agent_info": info}
 
 
 __all__ = [

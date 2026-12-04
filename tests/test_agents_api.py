@@ -926,3 +926,23 @@ def test_gateway_agent_ask_and_mail_send_ops(tmp_path, monkeypatch):
         finally:
             a.__exit__(None, None, None)
             b.__exit__(None, None, None)
+
+
+async def test_permission_switch_applies_to_the_next_turns_tool_calls(hub_box):
+    """§5: an open API run switched from 只读 to 完全信任 offers every tool and runs commands without a card."""
+    kind = await add_provider(hub_box)
+    server, h, proj = hub_box["server"], hub_box["h"], hub_box["proj"]
+    server.script(reply("先看看"))
+    opened = await h["agent_run_open"]({"kind": kind, "workdir": str(proj), "prompt": "x", "permission": "readonly"})
+    assert opened["permission"] == "readonly"
+    _events, cursor = await read_until(h, opened["rid"])
+    assert {t["function"]["name"] for t in server.posts()[-1]["body"]["tools"]} == set(tools.READ_TOOLS)
+    server.script(reply("", tool_calls=[call("run_command", {"command": "echo full > f.txt"}, "r1")]), reply("ok"))
+    sent = await h["agent_run_send"]({"rid": opened["rid"], "prompt": "go", "permission": "full"})
+    assert sent["permission"] == "full"
+    events, _ = await read_until(h, opened["rid"], cursor=cursor)
+    assert not [e for e in events if e["type"] == "approval"]
+    assert any(e["type"] == "error" and e.get("permission") == "full" for e in events)
+    assert {t["function"]["name"] for t in server.posts()[-2]["body"]["tools"]} == set(tools.ALL_TOOLS)
+    if sys.platform != "win32":
+        assert (proj / "f.txt").read_text().strip() == "full"

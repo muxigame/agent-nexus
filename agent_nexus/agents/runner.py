@@ -547,6 +547,19 @@ def _effort(params: dict) -> str | None:
     return value
 
 
+def _permission(d: AgentDef, value: Any, notices: list[str]) -> str:
+    """The permission mode ``value`` (default ``ask``) as ``d`` runs it: ``edits`` / ``readonly`` fall back to ``ask``
+    with a notice when the CLI lacks them; any other mode it lacks is a RunError."""
+    permission = str(value or "ask")
+    if permission in d.permission_flags:
+        return permission
+    if permission in ("edits", "readonly") and "ask" in d.permission_flags:
+        notices.append(f"{d.label} 没有“{_MODE_NAMES.get(permission, permission)}”模式，"
+                       "改为逐项审批：每个需要权限的操作都会先问你")
+        return "ask"
+    raise RunError(f"{d.label} 不支持“{_MODE_NAMES.get(permission, permission)}”权限模式", "bad_permission")
+
+
 def _model(params: dict) -> str | None:
     """The console's ``model`` (None: not given; "" = the CLI's default). RunError when it is malformed."""
     if "model" not in params or params.get("model") is None:
@@ -1139,6 +1152,73 @@ class Runs:
                 os.close(dir_fd)
         return str(path)
 
+    async def _claude_mcp(self, run: Run, notices: list[str]) -> None:
+        """Claude's per-run ``--mcp-config`` for the run's permission mode: anx's approval server in ``ask``, the 本机
+        MCP when the run attaches it by flags; none otherwise (another mode drops the approval server)."""
+        if run.d.adapter != "claude-stream":
+            return
+        opts, permission = run.opts, run.permission
+        opts.mcp_config = ""
+        attach = opts.extra.get("mcp_attach") if isinstance(opts.extra.get("mcp_attach"), dict) else None
+        if permission != "ask" and not attach:
+            return
+        url = None
+        if permission == "ask":
+            try:
+                url = await self.approval_endpoint_url()
+            except OSError as exc:
+                notices.append(f"审批服务没能启动（{exc}），需要权限的操作会被拒绝")
+        try:
+            if url or attach:
+                opts.mcp_config = self._approval_files(run, url, attach)
+        except OSError as exc:
+            notices.append(f"本次对话的 MCP 配置没能写入（{exc}）" if not url else
+                           f"审批服务没能启动（{exc}），需要权限的操作会被拒绝")
+
+    async def _switch_permission(self, run: Run, value: Any) -> None:
+        """Switch an idle run to the permission mode ``value`` from its next turn on (§5): the same modes and
+        fallbacks as :meth:`open`. A per-turn CLI's next argv takes the new flags, an API model checks each tool call
+        against it; a live persistent process (Claude, ACP) is ended, and the next turn starts a fresh one that
+        resumes the session with the new flags (and, for Claude, the approval server only in ``ask``). What the hub
+        derived from the mode (the tools approved without a prompt) is derived again (``extra["permission_extra"]``)."""
+        notices: list[str] = []
+        permission = _permission(run.d, value, notices)
+        if permission == run.permission:
+            for text in notices:
+                self._push(run, {"type": "error", "level": "warn", "text": text})
+            return
+        adapter = run.adapter
+        if adapter.persistent and run.proc is not None and run.session_id and getattr(adapter, "caps_known", False) \
+                and not (getattr(adapter, "can_load", True) or getattr(adapter, "can_resume", True)):
+            # an ACP agent that cannot continue a session: the fresh process would start a new one, the
+            # conversation's context lost -- refused before anything changes
+            raise RunError(f"{run.d.label} 不支持续接会话：切换权限要重新启动它，这段对话的上下文会丢失。"
+                           "新开对话时再选这个权限", "permission_switch_unsupported")
+        run.settling = True  # busy meanwhile: no turn starts on the process being replaced
+        try:
+            run.permission = run.opts.permission = permission
+            derive = run.opts.extra.get("permission_extra")
+            if callable(derive):
+                try:
+                    updates = derive(permission) or {}
+                except Exception:  # noqa: BLE001 - the hub's hint must not break the switch
+                    log.warning("agent run %s: deriving the permission's extras failed", run.rid, exc_info=True)
+                    updates = {}
+                for key, value_ in updates.items():
+                    if value_ is None:
+                        run.opts.extra.pop(key, None)
+                    else:
+                        run.opts.extra[key] = value_
+            await self._claude_mcp(run, notices)
+            if run.adapter.persistent and run.proc is not None and not run.closed:
+                self._kill(run)  # its flags are read once at start: the next turn resumes in a fresh process
+        finally:
+            run.settling = False
+        for text in notices:
+            self._push(run, {"type": "error", "level": "warn", "text": text})
+        self._push(run, {"type": "error", "level": "notice", "permission": permission,
+                         "text": f"权限已切换为「{_MODE_NAMES.get(permission, permission)}」，从这条消息起生效"})
+
     # -- handlers
     def _run(self, params: dict) -> Run:
         run = self.runs.get(str(params.get("rid") or ""))
@@ -1212,14 +1292,7 @@ class Runs:
             if d.adapter != "api":
                 notices.append(f"{d.label} 不能选择思考强度，沿用默认（{effort} 没有生效）")
             effort = ""
-        permission = str(params.get("permission") or "ask")
-        if permission not in d.permission_flags:
-            if permission in ("edits", "readonly") and "ask" in d.permission_flags:
-                notices.append(f"{d.label} 没有“{_MODE_NAMES.get(permission, permission)}”模式，"
-                               "改为逐项审批：每个需要权限的操作都会先问你")
-                permission = "ask"
-            else:
-                raise RunError(f"{d.label} 不支持“{_MODE_NAMES.get(permission, permission)}”权限模式", "bad_permission")
+        permission = _permission(d, params.get("permission"), notices)
         account = self.account()
         workdir = self._workdir(params.get("workdir"), account, checked=workdir_ok)
         run_env = self._env(account, env, path_first)
@@ -1269,20 +1342,7 @@ class Runs:
                   title=str(params.get("title") or "")[:200], tmpdir=str(tmpdir), own_tmpdir=own,
                   home=str(getattr(account, "home", None) or (run_env.get("USERPROFILE") if WINDOWS else None)
                            or run_env.get("HOME") or Path.home()))
-        attach = opts.extra.get("mcp_attach") if isinstance(opts.extra.get("mcp_attach"), dict) else None
-        if d.adapter == "claude-stream" and (permission == "ask" or attach):
-            url = None
-            if permission == "ask":
-                try:
-                    url = await self.approval_endpoint_url()
-                except OSError as exc:
-                    notices.append(f"审批服务没能启动（{exc}），需要权限的操作会被拒绝")
-            try:
-                if url or attach:
-                    opts.mcp_config = self._approval_files(run, url, attach)
-            except OSError as exc:
-                notices.append(f"本次对话的 MCP 配置没能写入（{exc}）" if not url else
-                               f"审批服务没能启动（{exc}），需要权限的操作会被拒绝")
+        await self._claude_mcp(run, notices)
         if getattr(run.adapter, "in_process", False):
             run.adapter.attach(self, run)
         self.runs[rid] = run
@@ -1367,15 +1427,22 @@ class Runs:
             raise RunError("消息太长了", "too_long")
         model = _model(params)
         effort = _effort(params)
+        permission = params.get("permission")
         if run.busy:
             raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
+        files = await self._load_files(run, files)
+        if run.busy or run.closed:  # a turn began while the images were read
+            raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
+        if permission is not None and str(permission) != run.permission:
+            # after what can still fail (the images, the busy checks): a refused message never switches the run.
+            # Before the model / effort: a persistent process it replaces takes them from its argv
+            await self._switch_permission(run, permission)
+            if run.busy or run.closed:
+                raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
         if model is not None and model != (run.opts.model or "") and run.d.adapter != "api":
             self.set_model(run, model)
         if effort is not None and effort != (run.opts.effort or "") and run.d.adapter != "api":
             self._push_all(run, run.adapter.set_effort(effort, live=run.proc is not None))
-        files = await self._load_files(run, files)
-        if run.busy or run.closed:  # a turn began while the images were read
-            raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
         if not again:  # "分叉继续" re-sends the message already shown
             run.last_shown = _shown(params)
             self._push(run, self._user_event(prompt, files, run.last_shown))
@@ -1388,7 +1455,7 @@ class Runs:
         else:
             self._start_turn(run, run.last_prompt, files)
         return {"ok": True, "session_id": run.session_id, "state": run.state, "model": run.opts.model or None,
-                "effort": run.opts.effort or None}
+                "effort": run.opts.effort or None, "permission": run.permission}
 
     def set_model(self, run: Run, model: str) -> None:
         """Switch ``run`` to ``model`` ("" = the CLI's default) from its next turn on (§16.7)."""

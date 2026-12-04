@@ -1164,3 +1164,173 @@ async def test_claude_commands_are_kept_for_a_reader_starting_over(runs, work):
     assert again["commands"] == {"source": "cli", "names": ["compact", "review", "fix-issue"]}
     later = await runs.read({"rid": opened["rid"], "cursor": reader.cursor})
     assert "commands" not in later
+
+
+# ---------------------------------------------------------------------------------------------- permission switch (§5)
+
+async def test_claude_permission_switch_restarts_the_cli_resuming_the_session(runs, work, tmp_path):
+    """The owner switched the chip to 完全信任 with a Claude run open: the next message must not ask any more."""
+    log, env = argv_log(tmp_path)
+    opened = await runs.open({"kind": "claude", "workdir": work, "prompt": "hello", "permission": "ask"},
+                             binary=CLAUDE, env=env, run_as=None, system_prompt="你是助手")
+    assert opened["permission"] == "ask"
+    rid = opened["rid"]
+    reader = Reader(runs, rid)
+    await reader.until(ended(1))
+    run = runs.runs[rid]
+    session = run.session_id
+    first = lines(log)[0]
+    assert "--permission-prompt-tool" in first and "--mcp-config" in first
+
+    sent = await runs.send({"rid": rid, "prompt": "again", "permission": "full", "model": "opus"})
+    assert sent["permission"] == "full" and sent["model"] == "opus"
+    await reader.until(ended(2))
+    assert reader.text().endswith("echo: again")
+    notice = [e for e in reader.events if e["type"] == "error" and e.get("permission")]
+    assert notice and notice[-1]["text"] == "权限已切换为「完全信任」，从这条消息起生效"
+    assert notice[-1]["seq"] < next(e["seq"] for e in reversed(reader.events) if e["type"] == "user")
+    assert any(e["type"] == "model" and e["model"] == "opus" for e in reader.events), "announced at once: a new argv"
+    assert len(lines(log)) == 2, "a fresh process for the new flags"
+    second = lines(log)[1]
+    assert second[second.index("--resume") + 1] == session, "the same session, resumed"
+    assert "--dangerously-skip-permissions" in second
+    assert "--permission-prompt-tool" not in second and "--mcp-config" not in second
+    assert second[second.index("--model") + 1] == "opus"
+    assert second[second.index("--append-system-prompt") + 1] == "你是助手"
+    assert f"--add-dir={run.tmpdir}" in second
+    assert run.permission == run.opts.permission == "full" and not run.opts.mcp_config
+    assert (await runs.list())["runs"][0]["permission"] == "full"
+
+    # and back: the approval server comes back with "ask"
+    sent = await runs.send({"rid": rid, "prompt": "third", "permission": "ask"})
+    assert sent["permission"] == "ask"
+    await reader.until(ended(3))
+    third = lines(log)[2]
+    assert third[third.index("--permission-prompt-tool") + 1] == "mcp__anx__approve"
+    config = json.loads(Path(third[third.index("--mcp-config") + 1]).read_text())
+    assert config["mcpServers"]["anx"]["env"]["ANX_APPROVE_TOKEN"] == run.token
+    assert "--dangerously-skip-permissions" not in third and third[third.index("--resume") + 1] == session
+    # the same mode again: nothing restarts
+    await runs.send({"rid": rid, "prompt": "fourth", "permission": "ask"})
+    await reader.until(ended(4))
+    assert len(lines(log)) == 3
+
+
+async def test_codex_permission_switch_takes_the_next_turns_argv(runs, work, tmp_path):
+    log, env = argv_log(tmp_path)
+    opened = await runs.open({"kind": "codex", "workdir": work, "prompt": "hi", "permission": "ask"},
+                             binary=CODEX, env=env, run_as=None)
+    reader = Reader(runs, opened["rid"])
+    await reader.until(ended(1))
+    sent = await runs.send({"rid": opened["rid"], "prompt": "more", "permission": "full"})
+    assert sent["permission"] == "full"
+    await reader.until(ended(2))
+    first, second = (entry["argv"] for entry in lines(log))
+    assert 'approval_policy="never"' in first and "--dangerously-bypass-approvals-and-sandbox" not in first
+    assert "--dangerously-bypass-approvals-and-sandbox" in second and "--sandbox" not in second
+    assert "resume" in second
+    # a mode Codex lacks is refused; the run keeps its mode
+    with pytest.raises(RunError) as refused:
+        await runs.send({"rid": opened["rid"], "prompt": "x", "permission": "bogus"})
+    assert refused.value.code == "bad_permission" and runs.runs[opened["rid"]].permission == "full"
+
+
+async def test_permission_switch_of_an_acp_agent_and_its_fallbacks(runs, work, tmp_path):
+    log, env = argv_log(tmp_path)
+    opened = await runs.open({"kind": "gemini", "workdir": work, "prompt": "hi"}, binary=ACP, env=env, run_as=None)
+    reader = Reader(runs, opened["rid"])
+    await reader.until(ended(1))
+    sent = await runs.send({"rid": opened["rid"], "prompt": "again", "permission": "full"})
+    assert sent["permission"] == "full"
+    await reader.until(ended(2))
+    assert reader.text().endswith("acp: again")
+    assert len(lines(log)) == 2 and "--yolo" not in lines(log)[0] and "--yolo" in lines(log)[1]
+    # gemini has no 只读: like open, it falls back to 需要审批 with a notice
+    sent = await runs.send({"rid": opened["rid"], "prompt": "ro", "permission": "readonly"})
+    assert sent["permission"] == "ask"
+    await reader.until(ended(3))
+    assert any("没有“只读”模式" in e.get("text", "") for e in reader.events if e["type"] == "error")
+    assert "--yolo" not in lines(log)[2]
+    # dsh only has one mode: full is refused, readonly falls back to the mode it already has (no restart)
+    dsh = await runs.open({"kind": "dsh", "workdir": work, "prompt": "hi"}, binary=ACP, env=env, run_as=None)
+    dsh_reader = Reader(runs, dsh["rid"])
+    await dsh_reader.until(ended(1))
+    before = len(lines(log))
+    with pytest.raises(RunError) as refused:
+        await runs.send({"rid": dsh["rid"], "prompt": "x", "permission": "full"})
+    assert refused.value.code == "bad_permission"
+    sent = await runs.send({"rid": dsh["rid"], "prompt": "y", "permission": "readonly"})
+    assert sent["permission"] == "ask"
+    await dsh_reader.until(ended(2))
+    assert len(lines(log)) == before, "the same process"
+
+
+async def test_permission_switch_of_an_acp_agent_that_cannot_resume_is_refused(runs, work, tmp_path):
+    # restarting it would start a new session and lose the conversation: refused, the run unchanged (§5)
+    log, env = argv_log(tmp_path)
+    env["FAKE_ACP"] = "noload"
+    opened = await runs.open({"kind": "gemini", "workdir": work, "prompt": "hi"}, binary=ACP, env=env, run_as=None)
+    reader = Reader(runs, opened["rid"])
+    await reader.until(ended(1))
+    run = runs.runs[opened["rid"]]
+    proc = run.proc
+    with pytest.raises(RunError) as refused:
+        await runs.send({"rid": opened["rid"], "prompt": "x", "permission": "full"})
+    assert refused.value.code == "permission_switch_unsupported"
+    assert run.permission == "ask" and run.proc is proc and len(lines(log)) == 1
+    await runs.send({"rid": opened["rid"], "prompt": "again"})
+    await reader.until(ended(2))
+    assert reader.text().endswith("acp: again")
+
+
+async def test_a_message_refused_before_its_turn_never_switches_the_mode(runs, work, tmp_path, monkeypatch):
+    log, env = argv_log(tmp_path)
+    opened = await runs.open({"kind": "claude", "workdir": work, "prompt": "hello"}, binary=CLAUDE, env=env,
+                             run_as=None)
+    reader = Reader(runs, opened["rid"])
+    await reader.until(ended(1))
+    run = runs.runs[opened["rid"]]
+    proc = run.proc
+
+    async def broken(run_, files):
+        raise RunError("图片读不出来", "bad_attachment")
+
+    monkeypatch.setattr(runs, "_load_files", broken)
+    with pytest.raises(RunError):
+        await runs.send({"rid": opened["rid"], "prompt": "x", "permission": "full"})
+    assert run.permission == "ask" and run.proc is proc
+    assert not any(e.get("permission") for e in reader.events if e["type"] == "error")
+
+
+async def test_permission_switch_is_refused_while_a_turn_runs(runs, work):
+    opened = await runs.open({"kind": "dsh", "workdir": work, "prompt": "slow"}, binary=ACP, run_as=None)
+    reader = Reader(runs, opened["rid"])
+    await reader.until(lambda events: "working" in reader.text())
+    with pytest.raises(RunError) as busy:
+        await runs.send({"rid": opened["rid"], "prompt": "x", "permission": "ask"})
+    assert busy.value.code == "busy"
+
+
+async def test_permission_switch_rederives_the_hubs_extras(runs, work, tmp_path):
+    log, env = argv_log(tmp_path)
+    asked: list[str] = []
+
+    def derive(permission):
+        asked.append(permission)
+        return {"mcp_allow": None if permission == "full" else [f"mcp__x__{permission}"]}
+
+    opened = await runs.open({"kind": "claude", "workdir": work, "prompt": "hello", "permission": "edits"},
+                             binary=CLAUDE, env=env, run_as=None,
+                             extra={"mcp_allow": ["mcp__x__edits"], "permission_extra": derive})
+    reader = Reader(runs, opened["rid"])
+    await reader.until(ended(1))
+    assert lines(log)[0][lines(log)[0].index("--allowedTools") + 1] == "mcp__x__edits"
+    await runs.send({"rid": opened["rid"], "prompt": "ro", "permission": "readonly"})
+    await reader.until(ended(2))
+    second = lines(log)[1]
+    assert second[second.index("--allowedTools") + 1] == "mcp__x__readonly"
+    assert second[second.index("--permission-mode") + 1] == "plan"
+    await runs.send({"rid": opened["rid"], "prompt": "full", "permission": "full"})
+    await reader.until(ended(3))
+    assert "--allowedTools" not in lines(log)[2] and "mcp_allow" not in runs.runs[opened["rid"]].opts.extra
+    assert asked == ["readonly", "full"]

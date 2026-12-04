@@ -445,3 +445,61 @@ test("phones: the folder chip comes right after an icon-only device chip", () =>
   const css = read("ui/ui.css");
   assert.ok(/@container chat \(max-width: 440px\) \{[\s\S]*\.chat-chip-dir \{ order: -1; \}[\s\S]*\.chat-chip-device \.chat-chip-value \{ display: none; \}/.test(css));
 });
+
+test("an open run's permission mode: the chip shows the run's own, a change goes with the next message (§5)", () => {
+  const chat = read("ui/chat.js");
+  // attaching to a run (listing / another window / a session reopened): the chip is set to the run's real mode
+  const attach = chat.slice(chat.indexOf("function attachRun("), chat.indexOf("async function poll("));
+  assert.match(attach, /runPermission: PERMISSION_LABEL\[run\.permission\] \? run\.permission : null/);
+  assert.match(attach, /if \(S\.runPermission\) S\.permission = S\.runPermission;/);
+  // sending into a run: the permission only when the chip differs from the run's mode; the run's answer is kept
+  const send = chat.slice(chat.indexOf('const sendParams = { rid: S.rid, prompt: text };'), chat.indexOf('call("agent_run_open", params)'));
+  assert.match(send, /if \(S\.runPermission && S\.permission !== S\.runPermission\) sendParams\.permission = askedPermission = S\.permission;/);
+  // full is sent only when confirmed in this window, never a chip adopted from another run
+  assert.match(send, /if \(S\.runPermission && S\.permission === "full" && S\.ownPermission !== "full"\) \{ S\.permission = S\.runPermission;/);
+  assert.match(send, /if \(sent\?\.permission\) S\.runPermission = sent\.permission;/);
+  assert.match(send, /if \(S\.permission !== S\.runPermission\) \{ S\.permission = S\.runPermission; renderBar\(\); \}/);
+  // a new run: its mode is what agent_run_open answered
+  assert.match(chat, /S\.runPermission = PERMISSION_LABEL\[result\.permission\] \? result\.permission : S\.permission;/);
+  // refused (agents.allow_full_remote) or unsupported: back to the run's mode
+  assert.match(chat, /askedPermission && S\.runPermission && \["permission_disabled", "bad_permission", "permission_switch_unsupported"\]\.includes\(error\.code\)\) \{ S\.permission = S\.runPermission;/);
+  // every reset forgets the run's mode with its model and effort
+  assert.equal((chat.match(/runModel: null, runEffort: null, runPermission: null/g) || []).length, 4);
+  // what is remembered is the owner's own choice, never a mode adopted from a run, and never "full"
+  assert.match(chat, /permission: S\.ownPermission === "full" \? "ask" : S\.ownPermission/);
+  // the owner's choice: the menu, the confirmation, the device's stored value
+  assert.match(chat, /else \{ S\.permission = S\.ownPermission = key; persist\(\);/);
+  assert.match(chat, /S\.permission = S\.ownPermission = "full"; renderBar\(\);/);
+  assert.match(chat, /S\.permission = S\.ownPermission = PERMISSION_LABEL\[prefs\.permission\] && prefs\.permission !== "full"/);
+  // leaving a run puts the chip back to it: a new chat / another session / the run closed never inherits the run's full
+  assert.match(chat, /function leaveRunPermission\(\) \{ S\.runPermission = null; S\.permission = S\.ownPermission; \}/);
+  for (const fn of ["function newChat(", "async function openSession("]) {
+    const body = chat.slice(chat.indexOf(fn), chat.indexOf("\n  }\n", chat.indexOf(fn)));
+    assert.ok(body.includes("leaveRunPermission();"), fn);
+  }
+  assert.ok((chat.match(/leaveRunPermission\(\);/g) || []).length >= 5);
+  // a new run opened with a chip at full that was not confirmed here sends the owner's own mode
+  assert.ok(chat.includes('permission: S.permission === "full" && S.ownPermission !== "full" ? S.ownPermission : S.permission'));
+  // another window's switch: the chip follows unless it holds a change not sent yet
+  assert.match(chat, /const follow = S\.permission === S\.runPermission;\s*S\.runPermission = ev\.permission;\s*if \(follow && S\.permission !== ev\.permission\) \{ S\.permission = ev\.permission; renderBar\(\); renderComposer\(\); \}/);
+  // the menu says when a switch applies while a run is open; the switch's notice line is never deduplicated
+  assert.match(chat, /\.concat\(S\.rid \? \["sep", \{ heading: permSwitchHint\(info\) \}\] : \[\]\)/);
+  assert.ok(chat.includes("切换后从下一条消息起生效") && chat.includes("会重新启动并续接这个会话") && chat.includes("不支持续接会话的代理不能切换"));
+  assert.match(chat, /if \(ev\.level === "notice" && ev\.permission\) \{/);
+});
+
+test("a run adopted in full: leaving it never carries full to the next run without confirmFull (§5)", () => {
+  const chat = read("ui/chat.js");
+  const start = chat.indexOf("function leaveRunPermission(");
+  const leave = chat.slice(start, chat.indexOf("\n", start));
+  const fn = new Function("S", `${leave}; return leaveRunPermission;`);
+  // attached to another window's run in full: the chip shows it, the owner's own choice stays ask
+  const S = { permission: "full", runPermission: "full", ownPermission: "ask" };
+  fn(S)();
+  assert.equal(S.permission, "ask");
+  assert.equal(S.runPermission, null);
+  // confirmed here: full stays the owner's choice for this window
+  const T = { permission: "full", runPermission: "full", ownPermission: "full" };
+  fn(T)();
+  assert.equal(T.permission, "full");
+});
