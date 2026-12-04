@@ -182,7 +182,9 @@ async def test_idle_recipient_is_woken_with_the_template_then_acked_and_reported
 
 async def test_active_recipient_is_not_woken_and_a_burst_makes_one_job(tmp_path, monkeypatch):
     fake = FakeCli(tmp_path / "fake")
-    async with gateway(tmp_path, monkeypatch, {"wake": {"debounce_s": 0.4}}) as (app, port, agents):
+    # The five sends below must land inside one debounce window; 0.4 s was too short on a slow CI runner
+    # (only 3 of 5 made it before the job started).
+    async with gateway(tmp_path, monkeypatch, {"wake": {"debounce_s": 2.0}}) as (app, port, agents):
         await start_device(tmp_path, port, agents, fake)
         async with mcp_client(port) as a, mcp_client(port) as b:
             ha = await use(a, "alpha")
@@ -197,7 +199,7 @@ async def test_active_recipient_is_not_woken_and_a_burst_makes_one_job(tmp_path,
             actions = [(await send(a, ha, "beta", f"mail {n}"))["deliveries"][0]["action"] for n in range(5)]
             assert actions == ["wake_queued"] * 5
             assert len(jobs(app)) == 1 and len(jobs(app)[0]["message_ids"]) == 5
-            assert await until(lambda: len(fake.calls("claude")) == 1, timeout=3)
+            assert await until(lambda: len(fake.calls("claude")) == 1, timeout=6)
             assert "5 封新邮件" in fake.calls("claude")[0]["argv"][-1]
             await asyncio.sleep(0.5)
             assert len(fake.calls("claude")) == 1 and len(jobs(app)) == 1

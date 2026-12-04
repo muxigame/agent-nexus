@@ -557,6 +557,11 @@ export function mountChat(container, api, opts = {}) {
     deviceError: "", loading: true, gen: 0, alive: true, usage: null,
     // the model per CLI kind (aliases are the same everywhere, so not per device); modelLists: per "device:kind"; runModel: what the open run uses
     modelByKind: {}, modelLists: {}, runModel: null,
+    // runPermission: the open run's own permission mode (the chip may show another one: sent with the next message);
+    // ownPermission: the owner's own choice in this window -- what persist() remembers and what the chip goes back to
+    // when a run is left. A mode only adopted from a run (another window's, a reload's) never becomes it: "full"
+    // reaches a new run only through confirmFull here
+    runPermission: null, ownPermission: "ask",
     // 思考强度 per "device:kind" ("" = the CLI's default), changed only when the owner picks one; sessionEffort: the
     // open session's / run's own level (shown while it is open, never written to effortBy); runEffort: what the run uses
     effortBy: {}, sessionEffort: null, runEffort: null,
@@ -667,6 +672,7 @@ export function mountChat(container, api, opts = {}) {
     if (next === S.permission) return;
     const before = permLabel(S.permission, info);
     S.permission = next;
+    if (!S.rid) S.ownPermission = next;
     if (!quiet) toast(`${kindShort(S.kind, info)} 没有“${before}”模式，已改为“${permLabel(next, info)}”`, { type: "info", timeout: 3200 });
   }
   const deviceName = (id = S.device) => {
@@ -1140,13 +1146,13 @@ export function mountChat(container, api, opts = {}) {
     S.device = id;
     store.write({ device: id });
     Object.assign(S, { agents: [], policy: null, caps: null, dirs: null, presets: [], runs: [], sessions: [], sessionsState: "loading", deviceError: "", loading: true,
-      session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, sessionEffort: null, relocateTo: null });
+      session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null });
     clearAtts();
     for (const entry of installs.values()) entry.watch?.stop();
     installs.clear();
     S.kind = prefs.kind || null;
     S.workdir = prefs.workdir || "";
-    S.permission = PERMISSION_LABEL[prefs.permission] && prefs.permission !== "full" ? prefs.permission : "ask";
+    S.permission = S.ownPermission = PERMISSION_LABEL[prefs.permission] && prefs.permission !== "full" ? prefs.permission : "ask";
     S.preset = prefs.preset || "default";
     adoptContext(prefs.context);
     clearStream();
@@ -1221,7 +1227,7 @@ export function mountChat(container, api, opts = {}) {
   function persist() {
     const session = S.session ? { kind: S.session.kind, id: S.session.id } : S.sessionId && S.kind ? { kind: S.kind, id: S.sessionId } : null;
     // "full" is never remembered: it needs its explicit confirmation every time
-    const prefs = { kind: S.kind, workdir: S.workdir, permission: S.permission === "full" ? "ask" : S.permission, preset: S.preset, context: S.context, session, rid: S.rid || null };
+    const prefs = { kind: S.kind, workdir: S.workdir, permission: S.ownPermission === "full" ? "ask" : S.ownPermission, preset: S.preset, context: S.context, session, rid: S.rid || null };
     const st = store.read();
     const byDevice = { ...(st.byDevice && typeof st.byDevice === "object" ? st.byDevice : {}), [S.device ?? "local"]: prefs };
     store.write({ device: S.device, ...prefs, byDevice });
@@ -1733,9 +1739,16 @@ export function mountChat(container, api, opts = {}) {
         checked: S.permission === key, danger: key === "full",
         disabled: !supported || blocked,
         hint: !supported ? `${name} 不支持` : blocked ? (S.policy?.full_reason || "这台设备不允许") : "",
-        onClick: () => { if (key === "full" && S.permission !== "full") confirmFull(); else { S.permission = key; persist(); renderBar(); renderComposer(); } },
+        onClick: () => { if (key === "full" && S.permission !== "full") confirmFull(); else { S.permission = S.ownPermission = key; persist(); renderBar(); renderComposer(); } },
       };
-    }), { label: "权限" });
+    }).concat(S.rid ? ["sep", { heading: permSwitchHint(info) }] : []), { label: "权限" });
+  }
+  // an open run switches its mode with the next message (§5); a CLI that keeps one process restarts, resuming the
+  // session -- an ACP agent only when it can continue one (else the device refuses the switch: a new chat takes it)
+  function permSwitchHint(info = agentInfo()) {
+    if (info?.adapter === "acp") return `切换后从下一条消息起生效（${kindShort(S.kind, info)} 会重新启动并续接这个会话；不支持续接会话的代理不能切换，新开对话时生效）`;
+    const restarts = info?.adapter === "claude-stream" || (!info?.adapter && S.kind === "claude");
+    return restarts ? `切换后从下一条消息起生效（${kindShort(S.kind, info)} 会重新启动并续接这个会话）` : "切换后从下一条消息起生效";
   }
 
   function confirmFull() {
@@ -1750,7 +1763,7 @@ export function mountChat(container, api, opts = {}) {
         { label: "取消" },
         { label: "完全信任", variant: "danger solid", onClick: () => {
           if (!check.checked) { toast("先勾选“我了解风险”", { type: "warn" }); return false; }
-          S.permission = "full"; renderBar(); renderComposer();
+          S.permission = S.ownPermission = "full"; renderBar(); renderComposer();
           return true;
         } },
       ],
@@ -2974,6 +2987,16 @@ export function mountChat(container, api, opts = {}) {
       }
       case "error": {
         const text = String(ev.text || "").trim() || "出错了";
+        if (ev.level === "notice" && ev.permission) {   // the run's permission mode switched (§5): one line per switch
+          if (!history && PERMISSION_LABEL[ev.permission]) {
+            // switched here or in another window: the chip follows unless it holds a change not sent yet
+            const follow = S.permission === S.runPermission;
+            S.runPermission = ev.permission;
+            if (follow && S.permission !== ev.permission) { S.permission = ev.permission; renderBar(); renderComposer(); }
+          }
+          put(null, noticeNode(text), ev);
+          break;
+        }
         if (ev.level === "notice") {   // the CLI's own config hints (§16.6): grey, one line, said once
           if (notices.has(text)) return;
           notices.add(text);
@@ -3046,7 +3069,7 @@ export function mountChat(container, api, opts = {}) {
             // the send opens a new run on the new binary that resumes this session (same session id)
             const rid = S.rid;
             try { await call("agent_run_close", { rid }); } catch { /* the next open attaches to it otherwise */ }
-            if (S.rid === rid) Object.assign(S, { rid: null, cursor: 0, runState: "idle", runModel: null, runEffort: null });
+            if (S.rid === rid) { Object.assign(S, { rid: null, cursor: 0, runState: "idle", runModel: null, runEffort: null, runPermission: null }); leaveRunPermission(); }
             refreshRuns();
             renderBar(); renderComposer();
             toast(`已改用 Codex ${result.alternative.version}（${shortPath(result.alternative.path)}），这个会话${after ? "下次发送时" : "现在"}用它续接`, { type: "ok", timeout: 3600 });
@@ -3546,11 +3569,16 @@ export function mountChat(container, api, opts = {}) {
 
   // ============================================================ sessions and runs
 
+  // a run left (new chat, another session, the run closed): the chip goes back to the owner's own choice -- a mode
+  // adopted from that run, "full" above all, is never the next run's without its confirmation here
+  function leaveRunPermission() { S.runPermission = null; S.permission = S.ownPermission; }
+
   function newChat() {
     S.gen += 1;
     stopConversation();
     if (S.rid || S.session) clearAtts();   // uploaded for that conversation; a fresh chat stages its own
-    Object.assign(S, { session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, sessionEffort: null, relocateTo: null });
+    Object.assign(S, { session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null });
+    leaveRunPermission();
     persist();
     clearStream();
     toggleSide(false);
@@ -3563,7 +3591,8 @@ export function mountChat(container, api, opts = {}) {
     const gen = S.gen;
     stopConversation();
     if (S.rid || S.session?.id !== s.id) clearAtts();
-    Object.assign(S, { session: s, rid: null, cursor: 0, runState: "idle", sessionId: s.id, address: s.address || null, kind: s.kind || S.kind, lastModel: "", runModel: null, runEffort: null, sessionEffort: null, relocateTo: null });
+    Object.assign(S, { session: s, rid: null, cursor: 0, runState: "idle", sessionId: s.id, address: s.address || null, kind: s.kind || S.kind, lastModel: "", runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null });
+    leaveRunPermission();
     // the session's context comes back with it: a gateway session works on its device's folder again (its cwd is
     // only the run device's base then), a direct one on its folder -- a dead folder never becomes the next chat's
     adoptContext(s.context);
@@ -3627,7 +3656,10 @@ export function mountChat(container, api, opts = {}) {
       Object.assign(S, { session: S.sessions.find((x) => x.id === run.session_id) || null });
     }
     Object.assign(S, { rid: run.rid, cursor: 0, runState: run.state || "running", kind: run.kind || S.kind, address: run.address || S.address,
-      runModel: run.model !== undefined ? run.model || "" : null, runEffort: run.effort !== undefined ? run.effort || "" : null });
+      runModel: run.model !== undefined ? run.model || "" : null, runEffort: run.effort !== undefined ? run.effort || "" : null,
+      runPermission: PERMISSION_LABEL[run.permission] ? run.permission : null });
+    // the chip never lies: it shows the mode the open run really uses (persist() remembers the owner's own choice)
+    if (S.runPermission) S.permission = S.runPermission;
     // the open run's 思考强度 is the one the chip shows (a change applies from its next turn)
     if (run.effort !== undefined && S.kind) setEffort(S.kind, run.effort || "", { quiet: true, session: true });
     if (run.context) adoptContext({ ...run.context, name: run.context.name || run.context_device });
@@ -3661,7 +3693,9 @@ export function mountChat(container, api, opts = {}) {
         if (!alive() || gen !== S.gen) return;
         if (["not_found", "unknown_run", "closed"].includes(error.code)) {
           S.rid = null;
+          leaveRunPermission();
           setRunState("idle");
+          renderBar();
           put(null, el("div", { class: "chat-turn-end" }, el("span", {}, "对话进程已关闭；再发消息会续接这个会话")), { type: "status" });
           renderComposer();
           return;
@@ -3677,7 +3711,7 @@ export function mountChat(container, api, opts = {}) {
       if (Number.isFinite(result.cursor)) S.cursor = result.cursor; else S.cursor += (result.events || []).length;
       if (result.dropped) put(null, el("div", { class: "chat-turn-end" }, el("span", {}, `有 ${result.dropped} 条较早的事件没有保留`)), { type: "status" });
       if (result.state) setRunState(result.state);
-      if (result.state === "closed") { S.rid = null; renderComposer(); return; }
+      if (result.state === "closed") { S.rid = null; leaveRunPermission(); renderBar(); renderComposer(); return; }
       if (!(result.events || []).length && !result.state) await sleep(300);
     }
   }
@@ -3721,6 +3755,7 @@ export function mountChat(container, api, opts = {}) {
     renderWelcome();
     scrollToEnd(true);
     setRunState("starting");
+    let askedPermission = null;
     try {
       const model = modelChoosable(agentInfo(), S.kind) ? currentModel() : "";
       const effort = modelChoosable(agentInfo(), S.kind) ? currentEffort() : "";
@@ -3731,14 +3766,25 @@ export function mountChat(container, api, opts = {}) {
         if (model !== (S.runModel || "") && modelChoosable(agentInfo(), S.kind)) sendParams.model = model;
         // the 思考强度 like the model: only a change is sent ("" = back to the default); an older device ignores it
         if (S.runEffort !== null && effort !== (S.runEffort || "")) sendParams.effort = effort;
-        showExpanded(await call("agent_run_send", sendParams));
+        // the permission like the model: a mode changed on the chip switches the run from this message on (§5)
+        // "full" only when confirmed in this window (confirmFull), never a chip left over from another run
+        if (S.runPermission && S.permission === "full" && S.ownPermission !== "full") { S.permission = S.runPermission; renderBar(); }
+        if (S.runPermission && S.permission !== S.runPermission) sendParams.permission = askedPermission = S.permission;
+        const sent = await call("agent_run_send", sendParams);
+        showExpanded(sent);
         if (sendParams.model !== undefined) S.runModel = model;
         if (sendParams.effort !== undefined) S.runEffort = effort;
+        if (sendParams.permission !== undefined) {
+          // the mode the run really uses now (a mode the CLI lacks falls back); an older device ignores the switch
+          if (sent?.permission) S.runPermission = sent.permission;
+          else toast("这台设备的版本不能在对话中切换权限：新开对话时生效", { type: "info", timeout: 3600 });
+          if (S.permission !== S.runPermission) { S.permission = S.runPermission; renderBar(); }
+        }
       } else {
         const params = {
           // gateway mode: the folder is the other device's; the CLI starts in the session's own folder when resuming
           // (Claude keys its sessions by folder), else in the run device's home (the hub's default)
-          kind: S.kind, workdir: relocate || (gatewayCtx() ? S.session?.cwd || "" : S.workdir), prompt: text, permission: S.permission, preset: S.preset,
+          kind: S.kind, workdir: relocate || (gatewayCtx() ? S.session?.cwd || "" : S.workdir), prompt: text, permission: S.permission === "full" && S.ownPermission !== "full" ? S.ownPermission : S.permission, preset: S.preset,
           resume_id: (S.session ? canResume(S.session.kind) : canResume(S.kind)) ? (S.session?.id || S.sessionId || undefined) : undefined,
           title: S.session ? sessionTitle(S.session) : text.replace(/\s+/g, " ").slice(0, 80),
           context: gatewayCtx() ? { mode: "gateway", device: S.context.device, workdir: S.context.workdir } : { mode: "direct" },
@@ -3760,6 +3806,8 @@ export function mountChat(container, api, opts = {}) {
         S.cursor = 0;
         S.runModel = result.model || model || "";
         S.runEffort = result.effort !== undefined ? result.effort || "" : effort;
+        S.runPermission = PERMISSION_LABEL[result.permission] ? result.permission : S.permission;
+        if (S.runPermission !== S.permission) { S.permission = S.runPermission; renderBar(); }   // a mode the CLI lacks fell back
         if (relocate && S.session) {
           // the session lives in the new folder now (the device lists it there too): no longer "目录已不存在"
           Object.assign(S.session, { cwd: relocate, cwd_missing: false });
@@ -3780,6 +3828,8 @@ export function mountChat(container, api, opts = {}) {
       if (pendingUser.includes(text)) pendingUser.splice(pendingUser.indexOf(text), 1);
       if (items.length && !liveAtts().length) { att.items = items; renderAtts(); renderComposer(); }
       if (error.code === "command_changed") slashCache.clear();   // §20: listed again, and previewed again
+      // a mode the device refuses (agents.allow_full_remote) or the CLI lacks: the chip goes back to the run's own
+      if (askedPermission && S.runPermission && ["permission_disabled", "bad_permission", "permission_switch_unsupported"].includes(error.code)) { S.permission = S.runPermission; renderBar(); renderComposer(); }
       if (error.data?.attached && error.data.rid && !S.rid) {
         attachRun({ rid: error.data.rid, kind: S.kind, workdir: S.workdir, state: "running", session_id: S.session?.id });
       }

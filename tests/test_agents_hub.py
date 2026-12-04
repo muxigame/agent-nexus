@@ -473,6 +473,13 @@ async def test_opening_a_session_that_already_runs_attaches_to_that_run(hub, box
     assert len(hub.runs.runs) == 1
     events = await read_until(handlers, first["rid"], turns_ended(2))
     assert any(e["type"] == "user" and e["text"] == "from another tab" for e in events)
+    # the chip's mode goes with the message (§5): never silently the live run's
+    assert again["permission"] == "ask"
+    stricter = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "resume_id": session_id,
+                                                 "prompt": "read only", "permission": "readonly"})
+    assert stricter["attached"] and stricter.get("sent") and stricter["permission"] == "readonly"
+    assert hub.runs.runs[first["rid"]].permission == "readonly"
+    await read_until(handlers, first["rid"], turns_ended(3))
     await handlers["agent_run_close"]({"rid": first["rid"]})
 
 
@@ -1780,3 +1787,46 @@ async def test_a_project_command_changed_after_its_preview_is_refused(hub, box):
     changed = await handlers["agent_commands"]({"kind": "gemini", "workdir": str(proj),
                                                 "expand": {"id": entry["id"], "args": "x", "sha": entry["sha"]}})
     assert changed["code"] == "command_changed"
+
+
+async def test_remote_callers_cannot_switch_a_run_to_full_unless_allowed(hub, box):
+    remote = hub_mod.remote_handlers(hub.handlers(), allow_full=False)
+    refused = await remote["agent_run_send"]({"rid": "any", "prompt": "x", "permission": "full"})
+    assert refused["code"] == "permission_disabled" and refused["error"] == hub_mod.FULL_REFUSED
+    # any other mode goes through to the run (here: none)
+    assert (await remote["agent_run_send"]({"rid": "any", "prompt": "x", "permission": "ask"}))["code"] == "not_found"
+
+
+async def test_claude_permission_switch_rederives_the_connectors_allowed_tools(box):
+    """§5: switching an open Claude run's mode re-derives --allowedTools and the approval server for the next turn."""
+    hub, link = linked_hub(box, FakeLocal(auto=False))
+    link.probe.put(link.account_name(None), "claude", {"state": "absent", "connectors": [], "source": "probe"})
+    handlers = hub.handlers()
+    log = box["tmp"] / "argv-claude-switch.jsonl"
+    os.environ["FAKE_ARGV_LOG"] = str(log)
+    try:
+        opened = await handlers["agent_run_open"]({"kind": "claude", "workdir": str(box["home"] / "proj"),
+                                                   "prompt": "hi", "permission": "full"})
+        assert "error" not in opened, opened
+        await read_until(handlers, opened["rid"], turns_ended(1))
+        first = json.loads(log.read_text().splitlines()[-1])
+        assert "--allowedTools" not in first and "--dangerously-skip-permissions" in first
+        sent = await handlers["agent_run_send"]({"rid": opened["rid"], "prompt": "again", "permission": "readonly"})
+        assert sent["permission"] == "readonly"
+        await read_until(handlers, opened["rid"], turns_ended(2))
+        second = json.loads(log.read_text().splitlines()[-1])
+        allowed = second[second.index("--allowedTools") + 1].split(",")
+        assert "mcp__agent-nexus__device_list" in allowed and "mcp__agent-nexus__mail_send" not in allowed
+        assert "--dangerously-skip-permissions" not in second and "--resume" in second
+        sent = await handlers["agent_run_send"]({"rid": opened["rid"], "prompt": "third", "permission": "ask"})
+        await read_until(handlers, opened["rid"], turns_ended(3))
+        third = json.loads(log.read_text().splitlines()[-1])
+        config = json.loads(open(third[third.index("--mcp-config") + 1], encoding="utf-8").read())["mcpServers"]
+        assert "anx" in config and "agent-nexus" in config
+        assert "mcp__agent-nexus__ask_user" in third[third.index("--allowedTools") + 1].split(",")
+        listed = (await handlers["agent_run_list"]({}))["runs"]
+        assert next(r for r in listed if r["rid"] == opened["rid"])["permission"] == "ask"
+        await handlers["agent_run_close"]({"rid": opened["rid"]})
+    finally:
+        os.environ.pop("FAKE_ARGV_LOG", None)
+        hub.close()
