@@ -1087,6 +1087,7 @@ def create_desktop_application():
                 self.view = WebKit2.WebView.new_with_context(self.web_context)
             self.view.connect("load-changed", self.page_loaded)
             self.view.connect("decide-policy", self.decide_policy)
+            self.view.connect("create", self.create_view)
             self.view.connect("load-failed", self.console_load_failed)
             self.view.get_back_forward_list().connect("changed", self.history_changed)
             self.view.set_zoom_level(self.zoom)
@@ -1368,6 +1369,20 @@ def create_desktop_application():
                 except Exception as exc:
                     LOG.warning("Could not open a link: %s", type(exc).__name__)
             return True
+
+        def create_view(self, _view, action):
+            """window.open (the 远程桌面's 在新窗口打开 a monitor): this launcher has one window, so the page opens in the
+            default browser (the console's address works there too); no second view is made."""
+            try:
+                uri = action.get_request().get_uri()
+            except Exception:
+                return None
+            if uri and uri.startswith(("http://", "https://")):
+                try:
+                    Gio.AppInfo.launch_default_for_uri(uri, None)
+                except Exception as exc:
+                    LOG.warning("Could not open a window: %s", type(exc).__name__)
+            return None
 
         def console_load_failed(self, view, _event, uri, _error):
             """The console did not load because the core is gone (it died, or restarts for an update): WebKit's

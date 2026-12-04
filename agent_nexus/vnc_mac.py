@@ -284,6 +284,8 @@ class Quartz:
         ):
             function = getattr(cg, name)
             function.argtypes, function.restype = args, result
+        cg.CGGetActiveDisplayList.argtypes = [u32, ctypes.POINTER(u32), ctypes.POINTER(u32)]
+        cg.CGGetActiveDisplayList.restype = ctypes.c_int32
         for name, args, result in (("CFDataGetBytePtr", [p], p), ("CFDataGetLength", [p], ctypes.c_long),
                                    ("CFRelease", [p], None)):
             function = getattr(cf, name)
@@ -292,6 +294,15 @@ class Quartz:
 
     def main_display(self) -> int:
         return self.cg.CGMainDisplayID()
+
+    def displays(self) -> list[int]:
+        """The active displays (``CGGetActiveDisplayList``), in the order macOS lists them: the remote
+        desktop's screen index is a position in this list."""
+        ids = (ctypes.c_uint32 * 32)()
+        count = ctypes.c_uint32(0)
+        if self.cg.CGGetActiveDisplayList(32, ids, ctypes.byref(count)) != 0:
+            return [self.main_display()]
+        return [int(ids[i]) for i in range(count.value)] or [self.main_display()]
 
     def bounds(self, display: int) -> tuple[float, float, float, float]:
         """The display in the global coordinate space (points; what CGEvent positions use)."""
@@ -354,6 +365,23 @@ def unpad(raw, width: int, height: int, stride: int) -> bytes:
     return b"".join(view[y * stride:y * stride + row] for y in range(height))
 
 
+def list_displays(quartz=None) -> list[dict]:
+    """The screens message's entries (vnc.list_screens) for this Mac: the active displays in
+    ``CGGetActiveDisplayList`` order; ``left``/``top`` in points (the global space input goes in),
+    ``width``/``height`` in pixels, ``scale`` = pixels per point, ``primary`` = the main display."""
+    quartz = quartz if quartz is not None else Quartz()
+    main = quartz.main_display()
+    out = []
+    for i, display in enumerate(quartz.displays()):
+        x, y, width, height = quartz.bounds(display)
+        pixel_w, pixel_h, _ = quartz.mode(display)
+        pixel_w, pixel_h = pixel_w or int(width), pixel_h or int(height)
+        out.append({"index": i, "name": f"显示器 {i + 1}", "width": int(pixel_w), "height": int(pixel_h),
+                    "left": int(x), "top": int(y), "primary": display == main,
+                    "scale": round(pixel_w / width, 3) if width else 1.0})
+    return out
+
+
 class MacScreen:
     """The main display, captured with ``CGDisplayCreateImage`` (vnc.Screen's interface; phase 1 of the
     plan -- ScreenCaptureKit, which also knows when nothing changed, is the next step).
@@ -365,9 +393,13 @@ class MacScreen:
     pixel format is not one the session takes (:class:`Unsupported`), and only meanwhile when the display
     gave no image (asleep, reconfiguring) -- CGDisplayCreateImage is tried again every :data:`RETRY_S`."""
 
-    def __init__(self, quartz=None):
+    def __init__(self, quartz=None, index: int | None = None):
         self.quartz = quartz if quartz is not None else Quartz()
-        self.display = self.quartz.main_display()
+        self.main = self.display = self.quartz.main_display()
+        if index is not None:  # a screen the viewer chose: a position in the active display list
+            displays = self.quartz.displays()
+            if 0 <= index < len(displays):
+                self.display = displays[index]
         self.fallback = None
         self.closed = False
         #: when CGDisplayCreateImage is tried again (0: never, the fallback is for good)
@@ -396,7 +428,9 @@ class MacScreen:
             log.warning("remote desktop: the display gave no image (%s); mss meanwhile", exc)
             self.retry_at = time.monotonic() + RETRY_S
         if self.fallback is None:
-            self.fallback = Screen()
+            # mss's monitor of this display (its rectangle in points); the main one as before
+            self.fallback = Screen() if self.display == self.main else \
+                Screen(rect=(self.left, self.top, int(self.points[0]), int(self.points[1])))
         _, size, *_ = self.fallback.grab_raw()
         return size
 
@@ -628,12 +662,14 @@ class Events:
         self._post(event, flags)
 
 
-def _open_screen() -> MacScreen | None:
-    """A MacScreen open now (any: they all capture the main display), or None."""
+def _open_screen(display: int | None = None) -> MacScreen | None:
+    """A MacScreen open now -- of ``display`` when one is (sessions may capture different displays) --
+    or None."""
     try:
-        return next(iter(list(_screens)), None)
+        screens = list(_screens)
     except RuntimeError:  # another session's capture thread opened or closed one meanwhile
         return None
+    return next((s for s in screens if display is None or getattr(s, "display", None) == display), None)
 
 
 class MacInput:
@@ -674,7 +710,7 @@ class MacInput:
         if getattr(screen, "closed", False):
             # the session reopened its capture (vnc.Session._recapture replaces its screen, not this
             # input's): follow the MacScreen open now -- the same main display, maybe a new scale
-            screen = self.screen = _open_screen() or screen
+            screen = self.screen = _open_screen(getattr(screen, "display", None)) or screen
         scale = getattr(screen, "point_scale", 1.0) or 1.0
         return screen.left + x / scale, screen.top + y / scale
 

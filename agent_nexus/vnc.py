@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
 import logging
 import os
 import struct
@@ -143,6 +144,21 @@ DEFAULT_QUALITY = 6
 ANX_FPS_BASE = -0x414E5000
 ANX_FPS_MAX = 240
 ANX_KEEPALIVE = ANX_FPS_BASE + 1
+#: The Agent Nexus RFB extension (docs/design.md §22.6): a viewer that lists ANX_EXT in SetEncodings may
+#: exchange EXT_TYPE messages with the host, both ways -- u8 type 251, 3 bytes padding, u32 big-endian
+#: length, that many bytes of UTF-8 JSON (at most EXT_MAX; more is a protocol error, as is a 251 from a
+#: viewer that did not list ANX_EXT). Right after it sees ANX_EXT the host sends ``hello`` (features,
+#: ``clip_dir``, ``host_os``), then ``screens``; the viewer sends ``screen`` (switch monitor) and ``clip``
+#: (host clipboard), the host answers ``clip-ok`` / ``clip-error`` and sends ``clip`` when something is
+#: copied on the host. ANX_EXT is -1095976960 (0xBEACB800); ANX_EXT_ALT, 0xBEAD0000 as a signed 32-bit int
+#: (what the contract's hex said), is taken the same way. Both lie far from ANX_FPS_BASE's range.
+ANX_EXT = -1095976960
+ANX_EXT_ALT = -0x41530000
+EXT_TYPE = 251
+EXT_MAX = 24 * 1024 * 1024
+EXT_VERSION = 1
+#: how often the monitor layout is looked at for a change (a monitor plugged in, a new arrangement)
+SCREENS_POLL = 2.0
 #: H.264 bitrate (bits/s) per noVNC quality level 0..9
 H264_BITRATE = {0: 1_500_000, 1: 2_000_000, 2: 3_000_000, 3: 4_000_000, 4: 5_000_000, 5: 6_000_000,
                 6: 8_000_000, 7: 10_000_000, 8: 14_000_000, 9: 20_000_000}
@@ -221,11 +237,21 @@ class Screen:
     #: input goes in in captured pixels (and there is no wait_change(): mss knows of a change only by looking)
     point_scale = 1.0
 
-    def __init__(self):
+    def __init__(self, index: int | None = None, rect=None):
+        """``index``: the monitor the viewer chose (a position in :func:`list_screens`: mss's ``monitors[1:]``);
+        ``rect`` (left, top, width, height): the monitor showing it (another backend's choice, which this one
+        stands in for). Neither, or none that matches: ``monitors[1]``, as always."""
         import mss
         self.mss = mss.mss()
         monitors = self.mss.monitors
         self.monitor = monitors[1] if len(monitors) > 1 else monitors[0]
+        if index is not None and 0 <= index < len(monitors) - 1:
+            self.monitor = monitors[index + 1]
+        elif rect is not None:
+            shown = [m for m in monitors[1:] if (m["left"], m["top"], m["width"], m["height"]) == tuple(rect)] \
+                or [m for m in monitors[1:] if (m["left"], m["top"]) == tuple(rect[:2])]
+            if shown:
+                self.monitor = shown[0]
         self.left, self.top = self.monitor["left"], self.monitor["top"]
         self.width, self.height = self.monitor["width"], self.monitor["height"]
         self.refresh_hz = _refresh_hz()
@@ -306,14 +332,94 @@ def capture_hz(platform: str | None = None) -> int:
     return DEFAULT_REFRESH_HZ
 
 
-def open_screen(platform: str | None = None):
+def _monitor_scale(left: int, top: int) -> float:
+    """Windows: the monitor's DPI scale at that point (GetDpiForMonitor / 96); 1.0 elsewhere or unknown."""
+    if sys.platform != "win32":
+        return 1.0
+    try:
+        import ctypes
+        from ctypes import wintypes
+        dpi = _dpi_api()
+        if dpi is None:
+            return 1.0
+        monitor_from_point, get_dpi = dpi
+        monitor = monitor_from_point(wintypes.POINT(left, top), 2)  # MONITOR_DEFAULTTONEAREST
+        x, y = wintypes.UINT(), wintypes.UINT()
+        if get_dpi(monitor, 0, ctypes.byref(x), ctypes.byref(y)) != 0:  # MDT_EFFECTIVE_DPI
+            return 1.0
+        return round(x.value / 96, 3) or 1.0
+    except Exception:
+        return 1.0
+
+
+_DPI_API: list = []
+
+
+def _dpi_api():
+    """(MonitorFromPoint, GetDpiForMonitor) with their prototypes set once (an HMONITOR is pointer-sized:
+    ctypes' default int would refuse a handle above 2**31); None without shcore (before Windows 8.1)."""
+    if not _DPI_API:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32, shcore = ctypes.WinDLL("user32"), ctypes.WinDLL("shcore")
+            user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+            user32.MonitorFromPoint.restype = wintypes.HMONITOR
+            shcore.GetDpiForMonitor.argtypes = [wintypes.HMONITOR, ctypes.c_int,
+                                                ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)]
+            shcore.GetDpiForMonitor.restype = ctypes.c_long  # HRESULT
+            _DPI_API.append((user32.MonitorFromPoint, shcore.GetDpiForMonitor))
+        except Exception:
+            _DPI_API.append(None)
+    return _DPI_API[0]
+
+
+def describe_monitors(monitors: list[dict], scale=None) -> list[dict]:
+    """mss monitors (``monitors[1:]``) as the screens message's entries: 0-based ``index`` in that order,
+    ``name`` 显示器 N, ``primary`` the one at 0,0 (else the first)."""
+    out = []
+    origin = next((i for i, m in enumerate(monitors) if (m["left"], m["top"]) == (0, 0)), 0)
+    for i, m in enumerate(monitors):
+        out.append({"index": i, "name": f"显示器 {i + 1}", "width": int(m["width"]), "height": int(m["height"]),
+                    "left": int(m["left"]), "top": int(m["top"]), "primary": i == origin,
+                    "scale": scale(m["left"], m["top"]) if scale else 1.0})
+    return out
+
+
+def list_screens(platform: str | None = None) -> list[dict]:
+    """This machine's monitors, in the OS's order, as the screens message lists them (ANX_EXT): macOS
+    the active display list (``vnc_mac.list_displays``), elsewhere mss's ``monitors[1:]`` (EnumDisplayMonitors
+    on Windows, XRandR on X11). A position in this list is the ``screen`` index a viewer chooses; every
+    backend opens the same monitor for it (DXGI: the output showing that rectangle). Empty when unknown."""
+    platform = platform or sys.platform
+    if platform == "darwin":
+        mac = _backend("vnc_mac")
+        if mac is not None and hasattr(mac, "list_displays"):
+            try:
+                return mac.list_displays()
+            except Exception as exc:
+                log.debug("remote desktop: no display list (%s)", exc)
+    try:
+        import mss
+        with mss.mss() as grabber:
+            monitors = list(grabber.monitors[1:])
+    except Exception as exc:
+        log.debug("remote desktop: no monitor list (%s)", exc)
+        return []
+    return describe_monitors(monitors, _monitor_scale if platform == "win32" else None)
+
+
+def open_screen(platform: str | None = None, index: int | None = None):
     """The capture backend for this platform (see :class:`Screen` for the interface).
 
     macOS: ``vnc_mac.MacScreen`` when that module is shipped (the permission check, points vs
     pixels). Windows: ``vnc_dxgi.DxgiScreen`` (Desktop Duplication) when shipped and turned on --
     ``ANX_DESKTOP_CAPTURE=dxgi``, or the module's own ``DEFAULT`` -- with the GDI :class:`Screen` as
     the fallback when it does not open. ``ANX_DESKTOP_CAPTURE=gdi`` pins the ``mss`` capture
-    everywhere. Runs on the session's capture thread (mss keeps per-thread handles)."""
+    everywhere. Runs on the session's capture thread (mss keeps per-thread handles).
+
+    ``index``: the monitor the viewer chose (a position in :func:`list_screens`); None: the main one,
+    as before (and every backend is then built without arguments)."""
     platform = platform or sys.platform
     choice = os.environ.get("ANX_DESKTOP_CAPTURE", "").strip().lower()
     candidate = None
@@ -327,10 +433,18 @@ def open_screen(platform: str | None = None):
         module = _backend(name)
         if module is not None and hasattr(module, cls) and (wanted or getattr(module, "DEFAULT", False)):
             try:
+                if index is None:
+                    return getattr(module, cls)()
+                if name == "vnc_mac":
+                    return getattr(module, cls)(index=index)
+                screens = list_screens(platform)
+                if 0 <= index < len(screens):
+                    chosen = screens[index]
+                    return getattr(module, cls)(rect=(chosen["left"], chosen["top"], chosen["width"], chosen["height"]))
                 return getattr(module, cls)()
             except Exception as exc:  # no duplication here (RDP, a secure desktop), no permission...
                 log.warning("remote desktop: %s.%s unavailable (%s); using the mss capture", name, cls, exc)
-    return Screen()
+    return Screen() if index is None else Screen(index=index)
 
 
 def _changed_hint(picture) -> tuple:
@@ -868,8 +982,15 @@ def _takes_fps(factory) -> bool:
     return any(p.name == "fps" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
 
 
+def host_os(platform: str | None = None) -> str:
+    """The hello's ``host_os``: windows, darwin or linux (the viewer's paste chord: Cmd+V on darwin)."""
+    platform = platform or sys.platform
+    return "windows" if platform == "win32" else "darwin" if platform == "darwin" else "linux"
+
+
 class Session:
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, name: str):
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, name: str,
+                 screen: int | None = None):
         self.reader, self.writer, self.name = reader, writer, name
         # mss keeps per-thread handles: every capture call runs on this one thread (the capture thread:
         # it also sleeps to each capture's deadline and compares the picture, off the event loop).
@@ -947,10 +1068,20 @@ class Session:
         #: a capture / encode did not come back (WORK_TIMEOUT): the session ends without waiting for it
         self.stuck = False
         self.stats = SessionStats()
+        #: the monitor the viewer chose (the hello's ``screen``, ``{"t":"screen"}``; a position in
+        #: list_screens), None: the main one; a switch asked for, applied before the next capture (_pace)
+        self.screen_index = screen
+        self.switch_to: int | None = None
+        #: the extension (ANX_EXT): negotiated; its tasks (hello, watches, clipboard writes); the clipboard
+        #: (desktop_clipboard.ClipBridge, also for a legacy ClientCutText); the screens message last sent
+        self.ext = False
+        self.ext_tasks: set[asyncio.Task] = set()
+        self.clip = None
+        self.screens_sent = None
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
-        self.screen = await loop.run_in_executor(self.capture, open_screen)
+        self.screen = await loop.run_in_executor(self.capture, self._open_screen)
         self.input = make_input(self.screen)
         self.fb = encoded_size(self.screen.width, self.screen.height, self.quality)
         # the size laid out: a backend that changes its own width/height (DXGI <-> GDI, a mode change) or
@@ -979,13 +1110,16 @@ class Session:
                 if reader in done:
                     reader.result()  # the viewer left (IncompleteReadError etc.)
             finally:
-                for task in (sender, reader, *helpers):
+                ext_tasks = list(self.ext_tasks)
+                for task in (sender, reader, *helpers, *ext_tasks):
                     task.cancel()
-                for task in (sender, reader, *helpers):
+                for task in (sender, reader, *helpers, *ext_tasks):
                     with contextlib.suppress(BaseException):
                         await task
         finally:
             timers.__exit__(None, None, None)
+            if self.clip is not None:  # the paste folder goes with the session
+                self.clip.close()
             if self.stats.total_frames:
                 log.info("remote desktop session ended (%s): %s; last %s", ended, self.stats.summary(),
                          self.stats.line(self.flow, self._bitrate()))
@@ -1006,6 +1140,10 @@ class Session:
                 else:
                     await closing
             self.capture.shutdown(wait=False)
+
+    def _open_screen(self):
+        """The capture of the monitor the viewer chose (on the capture thread)."""
+        return open_screen() if self.screen_index is None else open_screen(index=self.screen_index)
 
     @staticmethod
     def _sender_done(task: asyncio.Task) -> None:
@@ -1083,6 +1221,10 @@ class Session:
                     self.pending.set()
                 self.flow.enabled = FENCE in values
                 self.keepalive = ANX_KEEPALIVE in values
+                if not self.ext and (ANX_EXT in values or ANX_EXT_ALT in values):
+                    self.ext = True
+                    self._clipboard()
+                    self._spawn(self._ext_start())
                 if CONTINUOUS_UPDATES in values and "continuous" not in self.announced:
                     self.announced.add("continuous")
                     self.writer.write(b"\x96")  # EndOfContinuousUpdates: "this server can push"
@@ -1114,9 +1256,192 @@ class Session:
                 length = struct.unpack(">I", head[3:7])[0]
                 if length > 1 << 20:
                     raise ValueError("clipboard too large")
-                await r.readexactly(length)
+                text = await r.readexactly(length)
+                if not self.ext:  # a plain RFB viewer: Latin-1 text for the host clipboard (with the
+                    # extension the viewer's clip messages carry the clipboard, and this is ignored)
+                    self._spawn(self._clipboard().set_text(text.decode("latin-1")))
+            elif kind == EXT_TYPE:
+                head = await r.readexactly(7)
+                length = struct.unpack(">I", head[3:7])[0]
+                if not self.ext:
+                    raise ValueError("an extension message from a viewer that did not offer ANX_EXT")
+                if length > EXT_MAX:
+                    raise ValueError("extension message too large")
+                self._ext_message(await r.readexactly(length))
             else:
                 raise ValueError(f"unknown RFB message {kind}")
+
+    # ------------------------------------------------------------ the extension (ANX_EXT)
+
+    def _spawn(self, coroutine) -> asyncio.Task:
+        """A task of the session's extension: cancelled when the session ends; its failure is logged
+        (a link that went away is not: the reader ends the session)."""
+        task = asyncio.get_running_loop().create_task(coroutine)
+        self.ext_tasks.add(task)
+
+        def done(t: asyncio.Task) -> None:
+            self.ext_tasks.discard(t)
+            if not t.cancelled() and t.exception() is not None \
+                    and not isinstance(t.exception(), (ConnectionError, asyncio.IncompleteReadError)):
+                log.warning("remote desktop: extension task failed (%s)", t.exception())
+        task.add_done_callback(done)
+        return task
+
+    def _clipboard(self):
+        if self.clip is None:
+            from .desktop_clipboard import ClipBridge
+            self.clip = ClipBridge()
+        return self.clip
+
+    async def _ext_send(self, message: dict) -> bool:
+        """One extension message to the viewer (one write: never inside a framebuffer update)."""
+        data = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(data) > EXT_MAX:
+            log.info("remote desktop: %s message of %d bytes not sent (over %d)", message.get("t"), len(data), EXT_MAX)
+            return False
+        self.writer.write(struct.pack(">B3xI", EXT_TYPE, len(data)) + data)
+        await self._drain()
+        return True
+
+    def _ext_message(self, body: bytes) -> None:
+        """A viewer's extension message (read on the RFB reader: everything slow goes to a task)."""
+        try:
+            message = json.loads(body.decode("utf-8"))
+        except ValueError:
+            log.info("remote desktop: an extension message that is not JSON (ignored)")
+            return
+        if not isinstance(message, dict):
+            return
+        kind = message.get("t")
+        if kind == "screen":
+            index = message.get("index")
+            if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < 64:
+                self._request_screen(index)
+        elif kind == "clip":
+            self._spawn(self._clip_apply(message))
+
+    def _request_screen(self, index: int) -> None:
+        """Switch the capture to monitor ``index`` before the next capture (:meth:`_pace`)."""
+        self.switch_to = index
+        self.relayout = True  # the frame loops come round to _pace even on a still screen
+        self.pending.set()
+        self.poke.set()
+
+    async def _ext_start(self) -> None:
+        """Right after the viewer offered ANX_EXT: hello, the screens, then the watches."""
+        clip = self._clipboard()
+        try:
+            await clip.start()
+        except Exception as exc:
+            log.warning("remote desktop: no clipboard (%s)", exc)
+        hello = {"t": "hello", "v": EXT_VERSION, "features": ["screens", *clip.features], "host_os": host_os()}
+        if clip.dir_ok:
+            hello["clip_dir"] = str(clip.clip_dir.path)
+        await self._ext_send(hello)
+        await self._send_screens()
+        self._spawn(self._screens_watch())
+        if clip.backend is not None:
+            self._spawn(self._clip_watch())
+
+    def _current_screen(self, screens: list[dict]) -> int:
+        """The index of the monitor captured now: the one at the capture's origin, else the one asked
+        for, else the primary."""
+        screen = self.screen
+        if screen is not None:
+            at = (getattr(screen, "left", None), getattr(screen, "top", None))
+            for item in screens:
+                if (item["left"], item["top"]) == at:
+                    return item["index"]
+        if self.screen_index is not None and 0 <= self.screen_index < len(screens):
+            return self.screen_index
+        return next((item["index"] for item in screens if item.get("primary")), 0)
+
+    async def _send_screens(self, screens: list[dict] | None = None) -> None:
+        if screens is None:
+            screens = await asyncio.to_thread(list_screens)
+        current = self._current_screen(screens)
+        self.screens_sent = (screens, current)
+        await self._ext_send({"t": "screens", "screens": screens, "current": current})
+
+    async def _screens_watch(self) -> None:
+        """A monitor plugged in or out, a new arrangement: the screens message again. The monitor
+        captured gone: back to the primary."""
+        while True:
+            await asyncio.sleep(SCREENS_POLL)
+            screens = await asyncio.to_thread(list_screens)
+            if not screens or self.switch_to is not None:
+                continue
+            # the monitor captured is known by its origin, not its position in the list: one unplugged
+            # before it shifts the indices, one unplugged in its place leaves the index in range
+            at = (getattr(self.screen, "left", None), getattr(self.screen, "top", None))
+            if None not in at and getattr(self.screen, "width", 0):  # (a capture not open yet has no rectangle)
+                match = next((s["index"] for s in screens if (s["left"], s["top"]) == at), None)
+                if match is None:
+                    self._request_screen(next((s["index"] for s in screens if s.get("primary")), 0))
+                    continue
+                if self.screen_index is not None:
+                    self.screen_index = match  # a recapture (by index) reopens this same monitor
+            elif self.screen_index is not None and self.screen_index >= len(screens):
+                self._request_screen(next((s["index"] for s in screens if s.get("primary")), 0))
+                continue
+            if (screens, self._current_screen(screens)) != self.screens_sent:
+                await self._send_screens(screens)
+
+    async def _switch_screen(self) -> None:
+        """Capture monitor ``switch_to`` from now on (in :meth:`_pace`, between two captures): a new
+        capture of it opened (the old one closed only when it opened), input mapped onto it, the
+        framebuffer laid out again (DesktopSize when its size differs) and a new screens message."""
+        index, self.switch_to = self.switch_to, None
+        screens = await asyncio.to_thread(list_screens)
+        if screens and not 0 <= index < len(screens):
+            await self._send_screens(screens)  # no such monitor (any more): the viewer sees what is current
+            return
+        if screens and self._current_screen(screens) == index:
+            self.screen_index = index  # captured already
+            await self._send_screens(screens)
+            return
+        if self.ahead is not None:
+            self.ahead.cancel()
+            self.ahead = None
+        loop = asyncio.get_running_loop()
+
+        def swap():
+            old = self.screen
+            new = open_screen(index=index)
+            with contextlib.suppress(Exception):
+                old.close()
+            return new
+        try:
+            self.screen = await self._bounded(loop.run_in_executor(self.capture, swap), "screen switch")
+        except _Stuck:
+            raise
+        except Exception as exc:
+            log.warning("remote desktop: monitor %d does not open (%s); staying on this one", index, exc)
+            await self._send_screens(screens or None)
+            return
+        self.screen_index = index
+        if self.input is not None and hasattr(self.input, "screen"):
+            self.input.screen = self.screen  # input maps onto the new monitor (its origin, its scale)
+        log.info("remote desktop: now capturing monitor %d (%dx%d at %d,%d)", index, self.screen.width,
+                 self.screen.height, self.screen.left, self.screen.top)
+        self.full = True
+        self.previous = None
+        self.last_raw = None
+        self.cursor_key = None
+        self.changed_at = time.monotonic()
+        await self._layout()  # DesktopSize first (a new size), then the screens message
+        await self._send_screens(screens or None)
+
+    async def _clip_watch(self) -> None:
+        """A copy made on the host (not this session's own paste): to the viewer."""
+        while True:
+            await asyncio.sleep(self.clip.interval)
+            message = await self.clip.poll()
+            if message is not None:
+                await self._ext_send(message)
+
+    async def _clip_apply(self, message: dict) -> None:
+        await self._ext_send(await self._clipboard().apply(message))
 
     def _queue_input(self, kind: str, *args) -> None:
         """An input event for the input thread (:meth:`_inject`), in order. A pointer move behind another
@@ -1337,6 +1662,8 @@ class Session:
         wait = self._interval() - (time.monotonic() - self.last_capture)
         if wait > 0:
             await asyncio.sleep(wait)
+        if self.switch_to is not None:
+            await self._switch_screen()
         if self.relayout or (self.screen.width, self.screen.height) != self._screen_size:
             await self._layout()
 
@@ -1740,7 +2067,7 @@ class Session:
         with contextlib.suppress(Exception):
             await loop.run_in_executor(self.capture, self.screen.close)
         with contextlib.suppress(Exception):
-            self.screen = await loop.run_in_executor(self.capture, open_screen)
+            self.screen = await loop.run_in_executor(self.capture, self._open_screen)
         if self.input is not None and hasattr(self.input, "screen"):
             self.input.screen = self.screen  # input maps onto the new capture (its origin, Retina scale)
         self.full = True
@@ -1821,4 +2148,17 @@ class DesktopService:
             return
         writer.write(rh.frame(rh.READY, {"service": "desktop"}))
         await writer.drain()
-        await Session(reader, writer, self.name).run()
+        screen = screen_index(request)
+        await (Session(reader, writer, self.name) if screen is None else
+               Session(reader, writer, self.name, screen=screen)).run()
+
+
+def screen_index(request: dict | None) -> int | None:
+    """The monitor a viewer asked for in the stream's hello (``screen``: the console's ``?screen=``)."""
+    value = (request or {}).get("screen")
+    if isinstance(value, str):
+        value = value.strip()
+        value = int(value) if value.isascii() and value.isdigit() and len(value) <= 3 else None
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 64:
+        return value
+    return None

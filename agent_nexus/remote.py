@@ -265,13 +265,17 @@ def desktop_close_reason(error, code=None) -> str:
     return text.encode("utf-8")[:CLOSE_REASON_BYTES].decode("utf-8", "ignore").rstrip()
 
 
-async def p2p_desktop(local, port: int, ticket: str) -> None:
-    """Bridge noVNC (a local WebSocket carrying raw RFB) to the other device's VNC over the tunnel."""
+async def p2p_desktop(local, port: int, ticket: str, screen: int | None = None) -> None:
+    """Bridge noVNC (a local WebSocket carrying raw RFB) to the other device's VNC over the tunnel.
+
+    ``screen``: the monitor the viewer asked for (the WebSocket's ``?screen=``), carried in the stream's
+    hello to the host (``vnc.screen_index``; a host before it ignores it)."""
     from starlette.websockets import WebSocketDisconnect
 
     from . import remote_hub as rh
 
-    reader, writer = await rh.as_path(port).open("desktop", ticket)
+    extra = {"screen": screen} if screen is not None else {}
+    reader, writer = await rh.as_path(port).open("desktop", ticket, **extra)
     try:
         kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
         if kind != rh.READY:

@@ -21,3 +21,67 @@
   .segmented.source-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow: visible; }
   .segmented.source-tabs > button { min-width: 0; padding: 0 8px; }
 }
+
+/* 远程桌面 (local/desktop.js; the base rules are in /ui/ui.css): one slim row -- device, a tab per monitor,
+   a few words of status, the 控制中心 button -- and 控制中心, a panel with every other control. */
+.desktop-bar { flex-wrap: nowrap; min-height: 40px; padding: 4px 8px; gap: 8px; }
+.desktop-bar-left { flex: 1 1 auto; gap: 8px; }
+.desktop-bar-right { flex: none; gap: 6px; }
+.desktop-name { max-width: 220px; }
+.desktop-status { display: inline-flex; max-width: 13em; }
+.desktop-status .pill { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.desk-cc-button { width: 32px; padding: 0; justify-content: center; }
+.desk-cc-button[aria-expanded="true"] { background: #2a2e36; border-color: #464b55; }
+.desk-tabs { display: flex; align-items: center; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.desk-tabs[hidden] { display: none; }
+.desk-tabs.is-dragging { overflow: visible; }
+.desk-tab { position: relative; display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 11px; border-radius: 7px;
+  border: 1px solid transparent; background: transparent; color: var(--desk-dim); font: inherit; font-size: 12.5px; cursor: pointer;
+  white-space: nowrap; touch-action: none; user-select: none; }
+.desk-tab:hover { color: var(--desk-text); background: #20232a; }
+.desk-tab.active { color: var(--desk-text); background: #262a31; border-color: #3a3e46; }
+.desk-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.desk-tab.dragging { z-index: 6; cursor: grabbing; background: #2a2e36; box-shadow: 0 6px 18px rgb(0 0 0 / .45); }
+.desk-tab.tearing { outline: 2px dashed var(--accent); outline-offset: 2px; }
+.desk-tab-dot { width: 5px; height: 5px; border-radius: 50%; background: #7ee2a8; }
+.desk-tab-menu { position: absolute; right: auto; min-width: 150px; z-index: 8; }
+.desk-tab-menu .desktop-menu-item { display: flex; align-items: center; gap: 6px; }
+.desktop-btn.active { border-color: var(--accent); }
+/* 控制中心 */
+.desk-cc { position: absolute; top: 44px; right: 8px; z-index: 7; width: min(340px, calc(100% - 16px)); max-height: calc(100% - 56px);
+  overflow-y: auto; padding: 6px 12px 12px; border-radius: 12px; background: #1b1e23; border: 1px solid var(--desk-line);
+  box-shadow: 0 14px 40px rgb(0 0 0 / .5); color: var(--desk-text); font-size: 12.5px; }
+.desk-cc[hidden], .desk-cc-group[hidden] { display: none; }
+.desk-cc-group { padding: 8px 0; border-bottom: 1px solid var(--desk-line); display: flex; flex-direction: column; gap: 6px; }
+.desk-cc-group:last-child { border-bottom: 0; }
+.desk-cc-group h3 { margin: 0; font-size: 11px; font-weight: 600; color: var(--desk-dim); letter-spacing: .02em; }
+.desk-cc-row { display: flex; align-items: center; gap: 8px; }
+.desk-cc-row .desktop-select { flex: 1; min-width: 0; }
+.desk-cc-wrap, .desk-cc-keys { display: flex; flex-wrap: wrap; gap: 6px; }
+.desk-cc-label { flex: none; width: 34px; color: var(--desk-dim); }
+.desk-cc-switch { cursor: pointer; }
+.desk-cc-switch input { width: 16px; height: 16px; accent-color: var(--accent); }
+.desk-cc-hint { color: var(--desk-dim); font-size: 11.5px; line-height: 1.5; text-wrap: pretty; }
+.desk-cc-details { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
+.desk-cc-detail { display: flex; gap: 8px; min-width: 0; }
+.desk-cc-detail > span:first-child { flex: none; width: 34px; color: var(--desk-dim); font-family: var(--font-sans, inherit); }
+.desk-cc-actions { justify-content: space-between; margin-top: 4px; }
+/* what the host copied (files to download, or a write the browser refused) */
+.desk-clip-chip { position: absolute; top: 10px; right: 10px; z-index: 2; display: flex; align-items: center; gap: 6px; max-width: min(420px, calc(100% - 20px));
+  height: 30px; padding: 0 4px 0 12px; border-radius: 15px; background: rgb(27 30 35 / .94); border: 1px solid var(--desk-line);
+  color: var(--desk-text); font-size: 12.5px; box-shadow: 0 6px 20px rgb(0 0 0 / .4); }
+.desk-clip-chip[hidden] { display: none; }
+.desk-clip-act { border: 0; background: transparent; color: var(--accent-text, #8ab4ff); font: inherit; font-weight: 600; cursor: pointer; padding: 0 6px; }
+.desk-clip-x { display: inline-flex; border: 0; background: transparent; color: var(--desk-dim); cursor: pointer; padding: 4px; border-radius: 50%; }
+.desk-clip-x:hover { background: #2a2e36; color: var(--desk-text); }
+/* a monitor in a window of its own (#/desktop/<id>?screen=n&solo=1): only the remote screen */
+:root[data-desk-solo] .sidebar, :root[data-desk-solo] .topbar, :root[data-desk-solo] .tabbar, :root[data-desk-solo] .winbar { display: none !important; }
+:root[data-desk-solo] body { padding-top: 0; }
+:root[data-desk-solo] .app { padding-left: 0; min-height: 0; }
+.desktop-shell.is-solo { height: 100dvh; min-height: 0; }
+@media (max-width: 768px) {
+  .desktop-bar { flex-wrap: nowrap; }
+  .desktop-status { display: inline-flex; max-width: 7.5em; }
+  .desktop-name { max-width: 110px; }
+  .desk-tab { padding: 0 8px; }
+}

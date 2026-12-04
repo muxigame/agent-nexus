@@ -1097,7 +1097,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return
         connector = p2p_state["connector"]
         with connector.hold(socket.path_params["device_id"]) if connector is not None else contextlib.nullcontext():
-            await remote.p2p_desktop(socket, port, ticket)
+            screen = socket.query_params.get("screen", "").strip()  # a monitor of the host (vnc.screen_index)
+            index = int(screen) if screen.isascii() and screen.isdigit() and len(screen) <= 2 else None
+            await remote.p2p_desktop(socket, port, ticket, index if index is not None and index < 64 else None)
 
     # -- file transfer with another device: P2P first, else the gateway relays ---------------
     from . import file_transfer

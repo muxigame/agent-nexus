@@ -142,12 +142,16 @@ test("switching the run device does not carry the previous device's workdir over
 });
 
 
-test("the settings are one chip row inside the composer; a light head line replaces the toolbar band", () => {
+test("the settings are one chip row under the composer; a light head line replaces the toolbar band", () => {
   const chat = read("ui/chat.js");
   assert.ok(!chat.includes('"chat-bar"') && !chat.includes("chat-bar-picks") && !chat.includes("function pick("), "the old toolbar is gone");
   assert.match(chat, /const chips = el\("div", \{ class: "chat-chips", role: "toolbar", "aria-label": "对话设置" \}\)/);
-  // the chips sit in the composer's foot, left of usage / stop / send
-  assert.match(chat, /el\("div", \{ class: "chat-composer-foot" \}, chips, el\("div", \{ class: "chat-composer-actions" \}, attachBtn, usageNode, stopBtn, sendBtn\)\)/);
+  // §21: the box holds only the text and its one button; transient state above it, the settings below it
+  assert.match(chat, /const composer = el\("div", \{ class: "chat-composer" \},\s*input,\s*fileInput,\s*el\("div", \{ class: "chat-composer-actions" \}, sendBtn\)\)/);
+  assert.match(chat, /const composerTop = el\("div", \{ class: "chat-composer-top" \}, working, composerNote, queueRow, attRow\)/);
+  assert.match(chat, /const composerFoot = el\("div", \{ class: "chat-composer-foot" \}, attachBtn, chips, chipsEnd, usageNode\)/);
+  assert.match(chat, /el\("div", \{ class: "chat-composer-wrap" \}, composerTop, composer, composerFoot\)/);
+  assert.ok(!chat.includes("stopBtn") && !chat.includes("chat-stop"), "no separate stop button");
   // each chip: a button with the full text as its name, reusing the existing menus
   assert.match(chat, /class: `chat-chip \$\{cls\}`, type: "button", "aria-haspopup": "true", "aria-expanded": "false", title: name, "aria-label": name/);
   for (const [cls, opener] of [["chat-chip-device", "deviceMenu("], ["chat-chip-agent", "agentMenu("], ["chat-chip-dir", "dirMenu("], ["chat-chip-perm", "permissionMenu("]]) {
@@ -155,7 +159,7 @@ test("the settings are one chip row inside the composer; a light head line repla
     assert.ok(at > 0, cls);
     assert.ok(chat.slice(at, at + 600).includes(opener), `${cls} opens ${opener}`);
   }
-  assert.match(chat, /mount\(chips, device, agent, modelChip, effortChip, dir, perm\)/);
+  assert.match(chat, /mount\(chips, device, agent, dir, perm\);\s*mount\(chipsEnd, modelChip, effortChip\)/);
   assert.match(chat, /agentChipMark\(status\)/, "the Agent chip shows the CLI's mark");
   assert.match(chat, /mark\.dataset\.tone = status\.tone/, "with a status dot when the CLI is not ready");
   // head line: session toggle · current title · ⋯ (the ⋯ menu keeps presets / temp dirs / 新对话; the work context
