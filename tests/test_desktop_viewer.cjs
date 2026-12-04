@@ -258,23 +258,27 @@ async function stubSession() {
 
 test("the viewer offers H.264 and the 帧率 encodings once, and resends them live only when connected", async () => {
   const { ANX_FPS_BASE, ANX_KEEPALIVE } = await load("local/desktop-protocol.js");
+  const { ANX_EXT } = await load("local/desktop-ext.js");
   const { rfb, sent, ENCODING_H264 } = await stubSession();
   const fresh = { desktop_fps: true };
   rfb.anxH264 = true;
   rfb.anxSetFps(120, fresh);
   assert.equal(sent.length, 0, "connecting: noVNC sends SetEncodings itself on connect");
   rfb._sendEncodings();
-  assert.deepEqual(sent.pop(), [1, ENCODING_H264, 7, -223, ANX_FPS_BASE - 120, ANX_KEEPALIVE]);
+  assert.deepEqual(sent.pop(), [1, ENCODING_H264, 7, -223, ANX_FPS_BASE - 120, ANX_KEEPALIVE, ANX_EXT]);
   rfb._rfbConnectionState = "connected";
   rfb.anxSetFps(120, fresh);
   assert.equal(sent.length, 0, "the same 帧率: nothing to resend");
   rfb.anxSetFps(30, fresh);
-  assert.deepEqual(sent.pop(), [1, ENCODING_H264, 7, -223, ANX_FPS_BASE - 30, ANX_KEEPALIVE], "live, no reconnect");
+  assert.deepEqual(sent.pop(), [1, ENCODING_H264, 7, -223, ANX_FPS_BASE - 30, ANX_KEEPALIVE, ANX_EXT], "live, no reconnect");
   rfb.anxSetFps(144, { desktop_auto: true });  // an older host: no pseudo-encodings at all
-  assert.deepEqual(sent.pop(), [1, ENCODING_H264, 7, -223]);
+  assert.deepEqual(sent.pop(), [1, ENCODING_H264, 7, -223, ANX_EXT]);
   rfb.anxH264 = false;
   rfb._sendEncodings();
-  assert.deepEqual(sent.pop(), [1, 7, -223], "H.264 off (JPEG after a decoder that gave up)");
+  assert.deepEqual(sent.pop(), [1, 7, -223, ANX_EXT], "H.264 off (JPEG after a decoder that gave up)");
+  rfb.anxExt = false;
+  rfb._sendEncodings();
+  assert.deepEqual(sent.pop(), [1, 7, -223], "the extension not offered: no ANX_EXT");
   assert.equal(StubRFB.messages.clientEncodings.name, "clientEncodings", "noVNC's function is put back");
 });
 
@@ -328,7 +332,7 @@ test("a host's refusal stops the reconnects; the local core's 4404s and plain te
   assert.equal(closeOutcome(null, 0), null);
   const page = fs.readFileSync(path.join(STATIC, "local/desktop.js"), "utf8");
   assert.match(page, /const outcome = closeOutcome\(session\.anxClose, attempts\);/);
-  assert.match(page, /prefs = \{ quality: DEFAULT_QUALITY, fps: 0, fit: true, \.\.\.loadPrefs\(deviceId\) \}/);
+  assert.match(page, /prefs = \{ quality: DEFAULT_QUALITY, fps: 0, fit: true, clip: true, \.\.\.loadPrefs\(deviceId\) \}/);
 });
 
 test("the close reason the host builds parses back (remote.desktop_close_reason)", async () => {

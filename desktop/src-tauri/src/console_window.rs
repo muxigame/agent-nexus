@@ -1,7 +1,7 @@
 //! The console is disposable UI. Closing it must never stop the manager.
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, RunEvent, Theme, Url,
     WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
-use tauri::webview::PageLoadEvent;
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::window::Color;
 
 pub const LABEL: &str = "main";
@@ -157,6 +157,59 @@ pub fn may_show(url: &Url, console: Option<&Url>) -> bool {
     is_startup_url(url) || url.as_str() == "about:blank" || console.is_some_and(|console| same_origin(url, console))
 }
 
+/// What a `window.open` from the console window does (the 远程桌面's 在新窗口打开: one monitor of the host in a
+/// window of its own, docs/design.md §22.6). WebKit (macOS) opens nothing for a page without a handler and
+/// WebView2 a bare popup outside the app's control, so the console window decides here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Popup {
+    /// a page of the current console: a window of its own (a native title bar, no window-bar bridge)
+    Window,
+    /// a web link: the default browser
+    Browser,
+    /// anything else: nothing
+    Ignore,
+}
+
+pub fn popup_kind(url: &Url, console: Option<&Url>) -> Popup {
+    if console.is_some_and(|console| same_origin(url, console)) { return Popup::Window; }
+    if matches!(url.scheme(), "http" | "https") { Popup::Browser } else { Popup::Ignore }
+}
+
+static POPUPS: AtomicU64 = AtomicU64::new(1);
+
+/// The navigation a popup's `window.close()` becomes (POPUP_CLOSE_SCRIPT): never loaded, it closes the window.
+const POPUP_CLOSE_URL: &str = "about:blank#anx-close-window";
+const POPUP_CLOSE_SCRIPT: &str = "window.close = function () { location.href = 'about:blank#anx-close-window'; };";
+
+/// The console page `url` in a window of its own, `size` as the page asked (window.open's features). It follows
+/// only that console; its pages have no window bar here (no bridge), so the window keeps the native title bar.
+fn open_popup(app: AppHandle, url: Url, size: Option<LogicalSize<f64>>, profile: Option<PathBuf>) {
+    let label = format!("popup-{}", POPUPS.fetch_add(1, Ordering::SeqCst));
+    let size = size.filter(|s| s.width >= 320.0 && s.height >= 240.0).unwrap_or(LogicalSize::new(1100.0, 700.0));
+    let console = url.clone();
+    let (closer, own) = (app.clone(), label.clone());
+    let mut builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url))
+        .title("Agent Nexus · 远程桌面")
+        .inner_size(size.width.min(4000.0), size.height.min(3000.0))
+        .min_inner_size(400.0, 300.0)
+        // the WebView ignores window.close() in a window it did not open: the page's close goes to POPUP_CLOSE_URL,
+        // which closes the window here (off the navigation callback: destroying the WebView in it can deadlock)
+        .initialization_script(POPUP_CLOSE_SCRIPT)
+        .on_navigation(move |next| {
+            if next.as_str() == POPUP_CLOSE_URL {
+                let (app, label) = (closer.clone(), own.clone());
+                let _ = closer.run_on_main_thread(move || {
+                    if let Some(window) = app.get_webview_window(&label) { let _ = window.destroy(); }
+                });
+                return false;
+            }
+            next.as_str() == "about:blank" || same_origin(next, &console)
+        })
+        .on_document_title_changed(|window, title| { let _ = window.set_title(&title); });
+    if let Some(profile) = profile { builder = builder.data_directory(profile); }
+    if let Err(error) = builder.build() { eprintln!("无法打开新窗口：{error}"); }
+}
+
 impl ConsoleWindowState {
     /// The application's window: drawn without a native title bar, with the page's own bar.
     #[allow(dead_code)]
@@ -290,6 +343,24 @@ fn create_window(app: AppHandle, generation: u64) {
                 let _ = window.eval(format!("window.updateStartup && window.updateStartup({payload});"));
             }
         });
+    {
+        // window.open (the 远程桌面's 在新窗口打开): built on a thread of its own -- WebView2 creation inside a
+        // WebView callback can deadlock on Windows -- and the page's own popup refused.
+        let handle = app.clone();
+        let popup_profile = profile.clone();
+        let external = chrome.as_ref().map(|chrome| chrome.external);
+        builder = builder.on_new_window(move |url, features| {
+            match popup_kind(&url, console_target(&handle).as_ref()) {
+                Popup::Window => {
+                    let (app, profile, size) = (handle.clone(), popup_profile.clone(), features.size());
+                    thread::spawn(move || open_popup(app, url, size, profile));
+                }
+                Popup::Browser => if let Some(external) = external { external(&url); },
+                Popup::Ignore => {}
+            }
+            NewWindowResponse::Deny
+        });
+    }
     if let Some(profile) = profile { builder = builder.data_directory(profile); }
     if let Some(chrome) = chrome {
         // Only the startup page and the console (they draw the bar); a link elsewhere opens in the browser.
@@ -512,6 +583,17 @@ mod tests {
     }
 
     #[test]
+    fn window_open_gives_the_console_a_window_and_a_link_the_browser() {
+        let console: Url = "http://localhost:8765/".parse().unwrap();
+        let page: Url = "http://localhost:8765/#/desktop/pc?screen=1&solo=1".parse().unwrap();
+        assert_eq!(popup_kind(&page, Some(&console)), Popup::Window);
+        assert_eq!(popup_kind(&"http://localhost:9999/".parse().unwrap(), Some(&console)), Popup::Browser);
+        assert_eq!(popup_kind(&"https://example.com/".parse().unwrap(), Some(&console)), Popup::Browser);
+        assert_eq!(popup_kind(&page, None), Popup::Browser, "no console known yet");
+        assert_eq!(popup_kind(&"file:///tmp/x".parse().unwrap(), Some(&console)), Popup::Ignore);
+    }
+
+    #[test]
     fn repeated_open_builds_one_window_and_keeps_latest_target() {
         let mut state = Lifecycle::default();
         assert_eq!(state.request_open(Target::Startup), OpenAction::Create(1));
@@ -559,6 +641,13 @@ mod tests {
         assert!(light_at.is_some_and(|at| at < dark), "light --bg of index.html");
         assert!(dark_at.is_some_and(|at| at > dark), "dark --bg of index.html");
         assert_eq!(startup_background(Theme::Light).3, 255, "opaque: WebView2 ignores other alphas");
+    }
+
+    #[test]
+    fn a_popups_close_is_the_navigation_that_closes_it() {
+        assert!(POPUP_CLOSE_SCRIPT.contains(&format!("'{POPUP_CLOSE_URL}'")));
+        assert!(Url::parse(POPUP_CLOSE_URL).is_ok());
+        assert_eq!(popup_kind(&Url::parse(POPUP_CLOSE_URL).unwrap(), None), Popup::Ignore);
     }
 
     #[test]
