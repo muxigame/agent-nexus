@@ -192,5 +192,5 @@ test("the chat renders tool rows and the approval card through tool-format.js", 
   assert.ok(/function toolNode\(ev\) \{\s*const shown = toolDisplay\(ev\)/.test(chat));
   assert.ok(chat.includes("function approvalName(ev)"));
   assert.ok(chat.includes("/api/inbox/asks?state=open&group=from"));
-  assert.ok(chat.includes("Agent 正在等你回答") && chat.includes("回答后会以邮件发给 Agent"));
+  assert.ok(chat.includes("Agent 正在等你回答") && chat.includes("回答后会以邮件发给 Agent，并接着这个对话开始新的一轮"));
 });

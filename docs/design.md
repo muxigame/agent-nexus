@@ -1002,8 +1002,13 @@ class MailNoticeMiddleware(Middleware):
 
 ```
 if R.kind == human                                                  → action = inbox（进收件箱 + 在线设备 toast，§8.12）
-elif R.wake_policy == never or msg.wake == never                    → action = noticed_on_next_call
-elif R.presence == active and msg.wake != always                   → noticed_on_next_call
+elif msg.wake == never                                              → action = noticed_on_next_call
+elif msg.from == me 且 R 是 Agent 对话的 run（见下“Agent 对话”）  → chat job（R 正阻塞在 ask_user / mail_wait 里时 noticed_on_next_call）
+elif R.wake_policy == never                                         → action = noticed_on_next_call
+elif R.presence == active and msg.wake != always:
+    msg 是 me 的回答（kind=answer）且 R 没有阻塞在调用里、
+    且未超 max_wakes_per_hour                                       → 新建 job，next_at = R 变为 idle 的时刻（last_seen_at + idle_after_s）
+    否则                                                             → noticed_on_next_call
 elif R 没有路由（claude/codex 缺 resume_id 也缺 workdir；gpt 缺 companion_route）→ noticed_on_next_call
 elif R 已有活跃 job → 把 message_id 追加进该 job 的 message_ids（合并）
 else → 新建 job：设备在线时为 queued，否则为 waiting_device；next_at = now + debounce_s（默认 5 秒，用来合并连发的邮件）
@@ -1032,6 +1037,32 @@ for job in due(state=queued, next_at<=now):
 - **运行期间到达的新邮件**：收到 `wake_report` 之后，如果该地址还有在 `started_at` 之后到达的未读邮件，再新建一个 job（debounce 10 秒）。
 - **网关重启**：`dispatched` 和 `running` 状态的 job，如果超过 `run_timeout_s`，先调用 `session_probe` 核对状态，再决定置为 `done` 还是回到 `queued`；`probing` 回到 `queued`。重复唤醒的最坏后果只是多一次 resume。
 - **离线排队**：`waiting_device` 状态的 job 在设备重连（`on_device_online`）后立即转为 `queued`。
+- **回答（`ask_user` 的 kind=answer 邮件）一定送达**：`ask_user` 超时返回后，中间件的 `touch` 让提问者在 `idle_after_s`
+  内仍算 active，而它多半随即结束了这一轮，“下一次调用”不会来。所以回答不因“最近调用过”被压下：只有提问者此刻**阻塞在
+  调用里**（阻塞的 `ask_user` / `mail_wait`，`Mailbox.blocked`）才不唤醒——那个调用直接拿到回答；否则建 job，到它 idle 时
+  派发。派发时（`_dispatch`）带回答的 job 若提问者又 active 了（还在干活，会在提醒里看到回答），推迟到它再 idle；它读了回答
+  就跳过（`the answer was read`）——只看 job 自己的邮件：提问者 active 时别人发来、按规则只提醒不唤醒的邮件不借这个 job 唤醒它；
+  回答之后合并进这个 job、仍未读的邮件，只在它此刻 idle 且未超 `max_wakes_per_hour` 时照常唤醒。`session_probe` 说会话正在用（终端里开着的交互会话）时，带回答的 job 不终结为
+  `skipped_active`，而是隔 30 秒～10 分钟（job 年龄的一半）再探测，直到 `expire_s`；其他邮件仍按原规则 `skipped_active`。
+  回答邮件只在提问者真正拿到时才标为已读：阻塞调用返回它、被唤醒的会话 mail_read、Agent 对话把它作为提示词取走
+  （`agent_mail_take`），或设备轮询 `hub_call ask_get` 拿到 `answered`（API 模型的 run，§8.12 6a；`Mailbox.answer_taken`，
+  于是对话的 chat job 取不到东西，不会再开重复的一轮）。
+  作答的结果带 `reaches`，界面据此措辞、不乱许诺：`waiting`（提问者正阻塞着等，或是轮询的设备）、`chat`（对话里开新一轮）、
+  `wake`（建了唤醒 job）、`offline`（设备上线后）、`next_call`（不会被唤醒，下次调用工具时才看到）。
+- **Agent 对话的 run（docs/agent-chat.md §10）**：控制台的 run 由 `agent_handle` 绑定为 `wake_policy=never`（永远不另起一个
+  无头进程去 `--resume` 同一会话），但 **me 发给它的邮件**（回答、回复）要接着那个对话进行：路由建一个 `adapter=chat` 的
+  job，`agent_id` 是运行该对话的设备（句柄 meta 的 `requested_by`，即向网关要 `agent_handle` 的那台），派发时对它调用反向 RPC
+  `agent_mail_notice {job_id, address, address_display, handles}`（设备声明 `agent_mail/1`；没有的旧客户端为 `unsupported`）。
+  设备立即应答（`turn` / `queued` / `reopen`，或 `code: no_run` → job `skipped`，邮件留在邮箱），随后在**同一个 run** 里开新的
+  一轮：run 空闲时马上；正忙时等这一轮结束（主人点了停止则等下一轮结束；结束后先给控制台自己的发送队列 2 秒）；run 已关闭时
+  按会话记录重新打开该会话（上次的权限模式，`full` 以外；未知为 `ask`）。开轮之前设备 `hub_call agent_mail_take {job_ids}`：
+  网关返回这些 job 里**仍未读**的 me 的邮件拼成的提示词（回答带上原问题），同时把它们标为已读、job 置为 `done`；都已读过
+  （忙的那一轮里从提醒看到了）则返回 `prompt: null`，不开轮。只有发出 job 的那台设备取得到。chat job 只由 `agent_mail_take`、
+  `wake_report` 或超时结束：对话 run 自己的工具调用**不**确认它（`ack` 跳过 `chat`），因为设备只在内存里排着它；`ack_timeout_s`
+  内没被取走就重新 `agent_mail_notice`（不计入 `attempts`，直到 `expire_s`）——这一轮还在跑则设备仍排着（同一 job 只排一次），
+  run 空闲（主人点过停止）则马上开轮，对话已关闭或管理进程重启过则重新打开会话。其他 agent 发给对话 run 的邮件
+  不开新轮，仍由对话页的时间线和下一次调用的提醒呈现；所以给 agent 看的 `mail_who` 里对话 run 的 `wakeable` 为 false
+  （`WakeRouter.wakeable(row)`；只有 `owner=True` 时——`ask_user` 超时措辞用的 `answer_wakes`——才算上对话这条路）。重开会话失败时设备 `wake_report {state: failed}`。
 
 **唤醒提示词**（网关生成，所有适配器共用；句柄在此时续期，必要时生成新句柄）：
 
@@ -1167,9 +1198,14 @@ for job in due(state=queued, next_at<=now):
 **`ask_user`**：
 1. 网关新建一行 `asks`，同时给 `me` 发一封 `kind=question` 的邮件（正文为 question 和 context），与提问者的地址同线程。
 2. 问题卡片：**推荐项排第一**并标“推荐”，其后按原顺序列出其他选项，最后是自由填写的“其他”。没有 options 时只有自由填写框。
-3. 作答（收件箱、PWA、toast、`anx ask answer <id>` 任一处）后：`asks.state=answered`；网关以 `me` 的身份给提问者回一封 `kind=answer` 的邮件（`reply_to` 为 question 邮件，正文为“已选择：…”或自由文本，`_meta` 带结构化答案），按 §8.7 唤醒提问者；`blocking=true` 且调用仍在等待时直接在返回值里交回答案（此时仍然发邮件，但不唤醒，因为提问者正处于 active）。
+3. 作答（收件箱、PWA、toast、`anx ask answer <id>` 任一处）后：`asks.state=answered`；网关以 `me` 的身份给提问者回一封 `kind=answer` 的邮件（`reply_to` 为 question 邮件，正文为“已选择：…”或自由文本，`_meta` 带结构化答案），按 §8.7 唤醒提问者（“回答一定送达”：刚超时、还算 active 的提问者到 idle 时唤醒；Agent 对话的 run 在对话里接着开一轮）；`blocking=true` 且调用仍在等待时直接在返回值里交回答案（此时仍然发邮件并标为已读，不唤醒，因为提问者正阻塞在调用里）。
+   在收件箱里**回复提问所在的线程**就是作答：线程里恰有该 agent 的一个 open 提问（或回复的就是提问邮件本身）、回复没有另加收件人时，
+   正文等于某个选项即选它，否则在允许自由回答时作为文字回答（`inbox.py reply_ask`）；结果带 `answered_ask`。只接受选项的提问收到
+   别的文字时照常作为邮件发出、提问保持 open。线程视图带 `reply_ask`（对线程最后一封的回复会回答哪个提问，同一规则
+   `reply_target`；有两个 open 提问时为 null），回复框据此提示“回复即回答”（只接受选项时列出选项），不再按“线程里有 open 提问”提示；
+   作答后的提示按结果的 `reaches` 措辞（§8.7）。
 4. 同一问题只接受第一个答案，之后的作答返回“已由 <via> 回答”。`inbox.ask_expire_days` 后未答的 ask 记为 `expired`，并通知提问者。
-5. **默认阻塞与超时结果**：`blocking` 默认 `true`（上限仍是 50 秒或客户端的 `wait_max`）。等不到回答时返回 `state=open`、`owner_present` 和一句 `message`：主人 N 秒没有回答（`owner_present=false` 时说“probably away”，`true` 时说对话窗口开着、可能在忙，不要发邮件；主人开着控制台但在看别的会话时 `owner_present=true` 加 `owner_view:"other_session"`，说他在控制台、看得到你在等，不要发邮件）；问题留在收件箱，回答会作为 `kind=answer` 邮件送到、也会出现在未读提醒里；先做不依赖它的事、不要重复提问；没有别的事可做时结束这一轮并在回复里说明在等什么（回答邮件会唤醒它），或者用 `mail_wait` 等；主人不在而又有必须让他回来后看到的事，只给 `me` 发**一封**邮件。
+5. **默认阻塞与超时结果**：`blocking` 默认 `true`（上限仍是 50 秒或客户端的 `wait_max`）。等不到回答时返回 `state=open`、`owner_present` 和一句 `message`：主人 N 秒没有回答（`owner_present=false` 时说“probably away”，`true` 时说对话窗口开着、可能在忙，不要发邮件；主人开着控制台但在看别的会话时 `owner_present=true` 加 `owner_view:"other_session"`，说他在控制台、看得到你在等，不要发邮件）；问题留在收件箱，回答会作为 `kind=answer` 邮件送到、也会出现在未读提醒里；先做不依赖它的事、不要重复提问；没有别的事可做时结束这一轮并在回复里说明在等什么（回答邮件会唤醒它；Agent 对话的 run 说回答会作为对话的下一轮送到），或者用 `mail_wait` 等——提问者**唤醒不了**（没有唤醒路由、`wake_policy=never`、唤醒关闭）时改说：不要结束这一轮，用 `mail_wait` 等（`mail_tools.answer_wakes`）；主人不在而又有必须让他回来后看到的事，只给 `me` 发**一封**邮件。
 6. **主人在不在（`owner_present`）**：只用现成的信号——agent 对话窗口打开时每 4–12 秒轮询一次这个地址的 `conversation`（docs/agent-chat.md §10），网关在内存里记下每个地址最后一次被轮询的时间（`Mailbox.owner_watching`）。45 秒内轮询过为 `true`；以前轮询过、之后停了（窗口关掉或隐藏超过 10 分钟）为 `false`；本进程从没见过（终端里的会话、网关刚重启）为 `null`，表示不知道。另外记一个“控制台最后一次轮询”的时间（`Mailbox.owner_at_console`）：任何地址的 `conversation`，以及会话列表「待回答」标签每 15 秒一次的 `asks?group=from`。提问者自己的地址不是 `true`、但控制台 45 秒内轮询过时，主人在看别的会话：结果按上一条的 `other_session` 处理，而不是“probably away”。这是推测而不是事实：隐藏的窗口在前 10 分钟仍会轮询，所以措辞一律是“probably”。
 6a. **Agent 还在不在等**：`blocking` 只说明提问时的方式，不说明现在还在等。网关在内存里记每个 ask 的等待截止时间（`Mailbox.ask_wait`）：阻塞的 `ask_user` 在 `wait_for_answer` 期间（结束或超时即清掉）；设备轮询 `hub_call ask_get`（API 模型的循环每 3 秒、`request_user_input`）时每次顺延 15 秒（`ASK_POLL_WAIT_S`）。`ask_view` 据此给出 `waiting`（只在 open 时可能为 true），对话页的提问卡片用它决定显示「Agent 正在等你回答」还是「回答后会以邮件发给 Agent」（docs/agent-chat.md §10）。
 6b. **待回答计数**：`GET /api/inbox/asks?state=open&group=from`（inbox 操作 `asks` 带 `group:"from"`）→ `{"counts":[{"from_address","from","open"}]}`，按 `from_addr` 分组数全部 open 的 ask（`Mailbox.ask_counts`；普通的 `asks` 列表最多 50 条，会漏掉老会话）。不认识 `group` 的旧网关照旧返回 `{asks}`。
@@ -2034,11 +2070,11 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 
 **查看端（`static/local/desktop.js`；noVNC 子类在 `static/local/desktop-rfb.js`，纯逻辑在 `static/local/desktop-protocol.js`，两者都不依赖 DOM 和 `/ui/`，node 测试直接加载——子类套在一个假的 RFB 上，检查真正发出的 SetEncodings 和指针节流）：**
 
-- **帧率**：工具栏在“画质”旁多一个“帧率 · 自动/15/30/60/90/120/144”，和画质一样按设备存在 localStorage `anx.desktop.<id>` 的 `fps`（0 = 自动，默认）。90 以上只对 `desktop_fps`（`desktop/3`）的主机提供；旧主机最多 60，而且什么都不发（它的循环本来就是 60）。设备列表还没回来时也什么都不发，回来后再发一次。发送的是 SetEncodings 末尾追加的 `ANX_FPS_BASE - fps`（自动不发）和 `ANX_KEEPALIVE`；改设置时调用 `rfb._sendEncodings()` 立即生效，不重连（和画质一样）。
+- **帧率**：控制中心（§22.7）的“画面”一组在“画质”下面有“帧率”（自动/15/30/60/90/120/144），和画质一样按设备存在 localStorage `anx.desktop.<id>` 的 `fps`（0 = 自动，默认）。90 以上只对 `desktop_fps`（`desktop/3`）的主机提供；旧主机最多 60，而且什么都不发（它的循环本来就是 60）。设备列表还没回来时也什么都不发，回来后再发一次。发送的是 SetEncodings 末尾追加的 `ANX_FPS_BASE - fps`（自动不发）和 `ANX_KEEPALIVE`；改设置时调用 `rfb._sendEncodings()` 立即生效，不重连（和画质一样）。
 - **指针频率**：noVNC 的 `MOUSE_MOVE_DELAY = 17` 是模块常量，子类重写 `_handleMouseMove`（与 vendor 的 rfb.js 同逻辑，只把 17 换成 `anxMouseDelay`）：≤60 fps 为 17 ms，以上为 `max(4, floor(1000/fps))`。升级 noVNC 时 `tests/test_desktop_viewer.cjs` 会检查这几个内部名还在。
 - **静止**：帧率为 0 时统计显示“静止 · 码率”而不是“0 fps”（心跳让码率不为 0；旧主机静止时什么都不发，也是静止）。只有发心跳的主机（`desktop/3`）连续 3 秒一个字节都没有时才显示“连接中断？”。
 - **拒绝指引**：子类重写 `_socketClose` 记下关闭码和 reason，`closeOutcome(close, attempts)` 决定怎么办。4404 不只是主机的拒绝：本机核心自己的隧道 / 网关失败（`web.py remote_desktop_socket`：`p2p_failed` 无法直连、`timeout`、`gateway_unreachable`、`no_relay`、`routing`）也用 4404，而且恰好发生在断网后的重连里。所以只有 `REFUSALS` 里的码才算拒绝：不再自动重连（重连只会再被拒），按 `code:` 显示中文标题、说明、步骤和“重试”按钮：`mac_screen_permission`、`mac_accessibility_permission`（系统设置 → 隐私与安全性 → 屏幕录制 / 辅助功能，必须本人在那台 Mac 前操作；未签名版本更新后要用“−”删掉再“+”加回）以及 `no_display`、`no_desktop`、`no_desktop_user`、`no_session_helper`、`session_helper_timeout`、`missing_dependency`。其中 `session_helper_timeout` 是一时的：首次连接显示指引，重连中则继续退避重连。其他码和纯文本 reason（旧核心、旧主机）：重连中照常退避重连（5 次，提示里是原文）；首次连接显示中性的“无法连接这台设备的桌面”+ 原文 +“重试”，不说“拒绝”。状态胶囊：可授权的为“需要授权”，其余拒绝为“无法共享”，连接失败为“无法直连”。本机核心这几处的 reason 也改用 `remote.desktop_close_reason(exc.message, exc.code)`：带上码，并按 UTF-8 字节截到 123 以内——以前按字符截 120 个，中文的“无法直连：…”可到 360 字节，关闭帧被拒，查看端只看到 1006 没有原因。
-- **Mac 权限（设备列表的 `desktop_mac_permissions`，Track A）**：设备页里其他 Mac 缺权限时，名字旁有“需要屏幕录制权限”/“只能查看”标签（悬停是步骤）；本机是 Mac 且缺权限时，本机卡片有“授予…权限”（`POST /api/desktop/permissions {"action": "request"}`，经桌面 App 让 macOS 弹窗）和每个缺的权限各一个“打开…设置”（`open_screen` / `open_accessibility`；只缺一个时就叫“打开设置”）——只放在本机卡片上，因为授权只能在那台 Mac 前做。本机卡片的权限来自网关的在线信息，客户端随目录约 30 秒才报一次；所以缺权限时设备页每次刷新（10 秒，点按钮后立即）另取 `GET /api/desktop/permissions` 的本机实况，授权后很快消失。查看端的工具栏在缺“辅助功能”时显示“只能查看”。手机宽度（≤768px）下隐藏路线标签（统计标签保留），选项去掉“画质 · ”/“帧率 · ”前缀（自动画质 / 原画 / 120 fps / 自动帧率），按钮收紧：390px 宽时设备名完整、右侧一行放下。
+- **Mac 权限（设备列表的 `desktop_mac_permissions`，Track A）**：设备页里其他 Mac 缺权限时，名字旁有“需要屏幕录制权限”/“只能查看”标签（悬停是步骤）；本机是 Mac 且缺权限时，本机卡片有“授予…权限”（`POST /api/desktop/permissions {"action": "request"}`，经桌面 App 让 macOS 弹窗）和每个缺的权限各一个“打开…设置”（`open_screen` / `open_accessibility`；只缺一个时就叫“打开设置”）——只放在本机卡片上，因为授权只能在那台 Mac 前做。本机卡片的权限来自网关的在线信息，客户端随目录约 30 秒才报一次；所以缺权限时设备页每次刷新（10 秒，点按钮后立即）另取 `GET /api/desktop/permissions` 的本机实况，授权后很快消失。查看端的栏在缺“辅助功能”时显示“只能查看”（缺屏幕录制时“未授权录屏”）。
 - **主机上限**：主机在设备块里报 `desktop_hz`（`vnc.capture_hz()`：Windows `GetDeviceCaps` 的刷新率、macOS 主显示器模式的刷新率、其余 60；不开采集，随目录每 30 秒刷新），设备列表规范成 `desktop_hz`（1 < hz ≤ 1000 的整数，否则 None）。帧率选项高于它时写成“帧率 · 144 · 主机上限 60”（窄屏“144 fps（≤60）”），悬停说明（`fpsTitle`）写“主机上限 N fps（对方显示器刷新率）”：选高了不会多出画面，只降低延迟；自动在 ≥ 90 Hz 的主机上说明网络一直很好时能到 N。旧主机不报，就不显示。
 - 尚未做：直接画到可见画布（B5）；GDI 的实际采集帧率（低于刷新率时）还不在“主机上限”里。
 
@@ -2144,3 +2180,35 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **查看端统计**：帧率码率标签的提示里加上解码队列（现在 / 这一秒最长）、这一秒里两张图之间最长的间隔（超过 1 秒算静止）、累计丢帧（解码器没吐出、出错、换关键帧时作废的图）——`SteadyH264Decoder.takeWindow()`，每秒取一次。
 - 测试：`tests/test_desktop_stall.py`——每次注入 30 ms、或第一次注入卡 2 秒，拖动时画面仍约 30 fps、最长间隔 < 300 ms，卡住时的移动被合并；队列合并规则（按下的位置不被后面的移动改掉、不跨按键、满了丢移动并计数、松开挤掉最旧的移动）；队列满了也不丢松开（按住的键自动重复填满队列，松开仍进队列；注入卡 1 秒期间按住 100 次自动重复，恢复后最后注入的是松开）；会话结束时还按着的键和按钮被松开；采集一直失败时查看端照样收到心跳 Fence；采集线程卡住时会话在 `WORK_TIMEOUT` 后结束，不等采集回来；链路不收数据时 `_send` 在 `STALL_TIMEOUT` 后报错；统计行的数字和窗口重置；会话定时和结束时写统计。`tests/test_desktop_viewer.cjs`——解码队列、动的时候最长间隔、丢帧；`linkStuck` 只对有心跳的主机、页面可见时、10 秒后为真；desktop.js 静默时走 `dropStuck` → `scheduleRetry`（源码检查，不是立刻 `connect()`），`_recapture` 里有心跳。
 - 尚未做：在两台 Windows 主机上看新的统计行（这次它们都离线）；如果 capture max 证实 GDI 尖峰，考虑把 DXGI 设为默认（§22.3）；如果 loop lag 证实核心进程的停顿，考虑把远程桌面放进单独的进程（全员服务模式已经在会话助手里）。
+
+### 22.6 扩展通道：多屏幕与剪贴板（文本、图片、文件）
+
+主人要求：远控支持多屏幕（一个屏幕一个标签页），各端之间能复制粘贴文本、图片和文件（比如本机复制一张图，粘贴到远控里的聊天框）。主机一侧在 `vnc.py`（协商、帧、切换屏幕）和新模块 `agent_nexus/desktop_clipboard.py`（各系统的剪贴板、粘贴文件夹），查看端在 `static/local/desktop*.js`。
+
+- **协商**：查看端在 SetEncodings 里带伪编码 `vnc.ANX_EXT` = -1095976960，主机才会发扩展消息；`ANX_EXT_ALT`（0xBEAD0000 的有符号值 -1095958528）同样认。旧主机只做成员判断，收到也无害；旧查看端不带它，主机就一条扩展消息都不发。
+- **帧**（两个方向一样）：RFB 消息类型 `EXT_TYPE` = 251：1 字节类型、3 字节填充、4 字节大端长度，后面是这么多字节的 UTF-8 JSON。长度上限 `EXT_MAX` = 24 MiB，超过算协议错误（会话结束）；查看端没带 `ANX_EXT` 就发 251 也是协议错误。每条消息一次 `write`，不会夹在帧更新中间。不是 JSON 的扩展消息、不认识的 `t` 都忽略。
+- **hello**：看到 `ANX_EXT` 后马上发 `{"t":"hello","v":1,"features":[...],"clip_dir":"...","host_os":"windows|darwin|linux"}`。`features` 总有 `screens`，有剪贴板时加 `clip-text`、`clip-image`、`clip-files`（Linux 既没有 wl-copy/wl-paste 也没有 xclip 时都不带）；`clip-files` 只在粘贴文件夹建好时带，`clip_dir` 也只在那时有。
+- **屏幕**：hello 之后发 `{"t":"screens","screens":[{"index","name":"显示器 N","width","height","left","top","primary","scale"}],"current":n}`，之后每 `SCREENS_POLL` = 2 秒看一次显示器布局，变了（插拔、重新排列、当前屏幕变了）就再发一次；正在采集的屏幕按原点（`left`/`top`）认，不按序号：原点上没有屏幕了（拔掉了）就切回主屏幕；还在、只是序号变了（前面的屏幕拔掉了）就把会话记的序号改成新的，之后按序号重开采集仍是同一块。`vnc.list_screens()`：macOS 是 `CGGetActiveDisplayList` 的顺序（`vnc_mac.list_displays`；`left`/`top` 是点，也就是输入用的全局坐标，`width`/`height` 是像素，`scale` = 像素/点），其余是 mss 的 `monitors[1:]`（Windows EnumDisplayMonitors、X11 XRandR；`primary` 是在 0,0 的那块，Windows 的 `scale` 来自 `GetDpiForMonitor`，函数原型只设一次，句柄按指针宽度传）。序号在三个采集后端里指同一块屏幕：mss 用 `monitors[index+1]`，DXGI 选矩形和它一样的输出（`vnc_dxgi.pick_output(outputs, rect)`；那块屏幕不能复制就用 GDI 采它，`DxgiScreen(rect=...)` 的 `output_rect` 一开始就是它），macOS 采那块显示器（`MacScreen(index=...)`，它的 mss 替补也对准那块；`MacInput` 在采集重开后找同一块显示器的 `MacScreen`）。
+- **选屏幕**：控制台的 WebSocket `/api/remote/devices/{id}/desktop/ws?screen=<n>` 把 `screen` 放进到主机的流的 hello（`remote.p2p_desktop` → `HubPath.open("desktop", ticket, screen=n)`；直连、中继都带，经中继时在端到端加密的 hello2 里；服务模式下会话助手原样转交），`DesktopService.serve` 用 `vnc.screen_index()` 取出（只认 ASCII 数字 0..63，否则当没给；控制台的路由同样检查，上标数字之类不会让连接出错）。会话开始就采那块；没给就和以前一样采主屏幕（后端照旧无参构造）。查看端任何时候都可以发 `{"t":"screen","index":n}`：会话在下一次采集前（`_pace`）换采集——先在采集线程上打开新屏幕，开成了才关旧的（开不了就留在原屏幕，照样回一条 screens），输入后端改用新屏幕（左/上为负、DPI、Retina 都按新屏幕的原点和 `point_scale` 映射），尺寸不同就先发 DesktopSize，再发 `current=n` 的 screens，然后是新屏幕的关键帧。
+- **剪贴板，查看端 → 主机**：`{"t":"clip","id":n,"kind":"text","text":...}`、`{"t":"clip","id":n,"kind":"image","mime":"image/png|image/jpeg","data":"<base64>"}`（解码后最多 16 MiB，JPEG 转成 PNG 再放）、`{"t":"clip","id":n,"kind":"files","paths":[...]}`（查看端先用现有的远程文件上传把文件传进 `clip_dir`）。主机回 `{"t":"clip-ok","id":n}` 或 `{"t":"clip-error","id":n,"error":"<简短中文原因>"}`；几条一起发时按 `id` 对应，不保证顺序。文件路径必须在这次会话的 `clip_dir` 里面、已经存在、路上没有符号链接或联接点，否则拒绝。之后由查看端发粘贴快捷键（macOS 主机 Cmd+V，其余 Ctrl+V）。
+- **剪贴板，主机 → 查看端**：主机上复制了东西（而且不是这次会话自己刚放的）就发 `{"t":"clip","kind":"text","text":...}`、`{"t":"clip","kind":"image","mime":"image/png","data":...}`（超过 16 MiB 发 `{"kind":"image","omitted":true,"bytes":N}`；文本超过 8 MiB 同样发 `{"kind":"text","omitted":true,"bytes":N}`）或 `{"t":"clip","kind":"files","files":[{"path","name","size","dir"}]}`（查看端用现有的远程文件下载取）。同时有多种格式时：文件列表优先，其次文本，最后图片（Office 复制文字时也带图片格式）。
+- **防回声**：剪贴板线程写完后立刻记下变化计数（Windows `GetClipboardSequenceNumber`、macOS `changeCount`；Linux 没有计数，用剪贴板类型和内容的指纹），轮询看到的就是这个计数就跳过；还记着写进去的内容的指纹，读到一样的也跳过（xclip 在后台接管选区，会晚一拍出现）。会话开始时已有的剪贴板内容不发。
+- **线程**：剪贴板的一切（打开后端、读写、每 `POLL_S` = 0.5 秒看一次计数；Linux 每秒一次）都在会话自己的剪贴板线程（`anx-vnc-clip`）上，读 RFB 消息的循环只把消息交给任务，慢的剪贴板 API 不会挡画面和 Fence 回应。
+- **各系统**：Windows 用 ctypes：`CF_UNICODETEXT`（`\n` 换成 `\r\n`），图片放注册格式 `PNG` 加 `CF_DIB`（读时 `PNG` 优先，截掉 `IEND` 之后的填充；否则 `CF_DIB` 优先于 `CF_DIBV5` 转 PNG，32 位位图的 alpha 全是 0 时当不透明），文件放 `CF_HDROP`（`DROPFILES`：20 字节头、`fWide`=1、UTF-16 路径各以 NUL 结尾、最后再一个 NUL）加 `Preferred DropEffect` = 复制；写剪贴板时临时建一个 message-only 窗口当所有者，`CloseClipboard` 后马上销毁（剪贴板线程不处理消息，留着它会让之后清空剪贴板的程序等 `WM_DESTROYCLIPBOARD`）；读用不带窗口的 `OpenClipboard`。`OpenClipboard` 被别的程序占着时重试 20 次、每次 25 ms；读失败（复制的程序还占着）时这次变化不算看过，下次轮询再读，最多 5 次。服务模式下桌面会话在会话助手进程里（用户的桌面会话），剪贴板 API 可用。macOS 用 pyobjc 的 `NSPasteboard`（PNG 加 TIFF、文件写 `NSURL`）；没有 pyobjc 时 pbcopy/pbpaste 和 osascript（«class PNGf»、POSIX file），只能读回文本。Linux：有 `DISPLAY` 和 xclip 时用 xclip（Wayland 下经 XWayland：GNOME 这类没有 data-control 协议的合成器上 wl-paste 每次都要焦点，轮询会让主机上的窗口闪），否则 wl-copy/wl-paste；文件在 GNOME 下写 `x-special/gnome-copied-files`，其余写 `text/uri-list`（xclip 一次只能提供一种类型：GNOME 下读 `text/uri-list` 的程序拿不到文件，已知限制）。
+- **粘贴文件夹** `ClipDir`：`<系统临时目录>/agent-nexus-clip[-<uid>]/<pid>-<随机>`（Windows 是 `%LOCALAPPDATA%\Temp\agent-nexus-clip`；落在所有用户都能建文件夹的 `<Windows 目录>\Temp`（以 LocalSystem 运行、没有用户配置）时不建，不提供 `clip-files`），每个会话一个，会话结束删掉；新会话建自己的之前先删掉旧会话留下的（进程已经不在了，或者是本进程已经不用的；判断和删除都在锁里，本进程别的会话的文件夹建之前就登记，不会被当成旧的删掉）。基础目录是符号链接、或者属于别的用户就不建（这时不提供 `clip-files`）。删除时链接只删链接本身，不跟随。Linux 服务模式下核心（root）上传的文件夹里可能有删不掉的子目录，下次再清。
+- **旧查看端**：没带 `ANX_EXT` 的查看端发的 ClientCutText（RFB 规定 Latin-1）照样放进主机剪贴板（以前读了就丢）；带了 `ANX_EXT` 的查看端的 ClientCutText 忽略，剪贴板走 clip 消息。
+- 测试：`tests/test_desktop_ext.py`——端到端会话（hello、screens、粘贴后回 clip-ok 且不回声、clip_dir 外的路径被拒、主机复制送到查看端、切到左上为负的第二块屏幕：DesktopSize、`current=1`、输入落在那块屏幕上、会话结束删掉 clip_dir）；没带 `ANX_EXT` 发 251、超过上限都是协议错误；`ANX_EXT_ALT`；旧 ClientCutText；`DROPFILES`、DIB 的构造和解析；路径检查（`..`、链接、别的会话的文件夹）；有计数和只有指纹两种后端的防回声；读失败的复制下次再读；alpha 全 0 的 DIB 当不透明、PNG 截掉填充；太长的文字 `omitted`；屏幕监视按原点认采集的屏幕；`screen_index`、hello 带 `screen`；`pick_output` 按矩形选；`open_screen` 把屏幕交给每个后端；`MacScreen(index=...)` 与 `list_displays`。
+
+### 22.7 查看端：精简的栏、控制中心、屏幕标签页与剪贴板
+
+主人要求：原来一整排控件单独做成“控制中心”，点开再操作；连接状态不要那么长，几个字就够；一个屏幕一个标签页，标签页可以拖成新窗口；本机复制的文本、图片、文件能粘贴到远程（`static/local/desktop.js`，纯函数在 `desktop-ext.js`，noVNC 子类在 `desktop-rfb.js`）。
+
+- **栏**只有一行：系统图标、设备名（悬停是设备 ID）、屏幕标签页（主机有两块以上显示器时）、Mac 缺权限的标签、状态、控制中心按钮。状态是一个圆点加几个字（`shortStatus`，最多约 12 个字）：“连接中…”“重连中…”“直连 · 60fps”“中转 · 静止”“连接中断”“需要授权”等；线路、编码与码率、解码队列和当前屏幕在悬停提示和控制中心里。状态不是 live region（帧率每秒都变）：连接状态变了才由一个只给读屏的节点念一次。
+- **控制中心**（滑块图标，`role="dialog"`）：画面（画质、帧率、视图：适应窗口 / 原始大小、全屏）、屏幕（每块屏幕一个“在新窗口打开”）、发送按键（Ctrl+Alt+Del、Win、Alt+Tab、Win+D、PrtSc）、剪贴板（“剪贴板同步”开关，默认开，按设备存在 `anx.desktop.<id>` 的 `clip`；下面一行说明对方支持什么）、连接（状态、线路、画面、解码、屏幕，以及“重新连接”“退出”）。打开时焦点进面板，Esc 或点面板外关闭，Esc 关闭后焦点回到按钮。原来的功能（Mac 权限指引、拒绝码的说明和“重试”、断线重连）都不变。
+- **屏幕标签页**：hello 的 `features` 有 `screens` 且 `screens` 消息里多于一块时，每块一个“屏幕 N”（按系统顺序，主显示器带绿点，当前的高亮，悬停是名称、分辨率和缩放）。只有一条连接：点标签页在同一条连接上发 `{"t":"screen","index":n}`（不再打一次洞，比每个标签页一条连接省得多），标签页先高亮，主机的 `screens` 到了以它为准（8 秒没到就恢复）。选的屏幕按设备存在 `screen`，重连时用 `?screen=n` 直接打开那块；主机从别的屏幕开始（转发不了查询参数的旧核心）时查看端补发一次 `screen` 消息。左右方向键切换，Shift+F10 / 菜单键或右键打开“在新窗口打开”。
+- **拖成新窗口**：按住标签页拖出栏（离栏的边超过 24px，标签页显示虚线框）松开，或者用“在新窗口打开”：`window.open` 同一个页面的 `#/desktop/<id>?screen=n&solo=1`，窗口按那块屏幕的宽高比（不超过本机屏幕的 80% 宽、85% 高，再加栏高）。`solo=1` 的页面只有远程画面（隐藏侧栏、顶栏、标签栏，没有标签页，“退出”变成“关闭”窗口（关不掉时——比如手动打开的浏览器标签——显示“已断开 · 可以关闭这个窗口了”和“重新连接”），标题是“设备名 · 屏幕 N”），自己一条连接。拖出的正是当前屏幕时，原窗口换到另一块（优先主显示器）。桌面 App：`console_window.rs` 的 `on_new_window` 对当前控制台来源的页面（`popup_kind` = `Window`）在单独的线程上新建一个带原生标题栏的窗口（标签 `popup-N`，大小取 `window.open` 给的，只跟随控制台来源，没有窗口栏桥接；WebView 不理会这种窗口里的 `window.close()`，所以初始化脚本把它改成导航到 `about:blank#anx-close-window`，`on_navigation` 拦下这个地址并在主线程上销毁窗口），拒绝 WebView 自己的弹窗；其他网页链接交给默认浏览器。Ubuntu 启动器只有一个窗口：WebView 的 `create` 信号把这个地址交给默认浏览器（菜单项因此叫“在浏览器中打开”）。普通浏览器里被拦截时提示允许弹出窗口。
+- **粘贴（本机 → 远程）**：剪贴板同步开着、对方支持时，远程画面上的 Ctrl/Cmd+V（`isPasteKey`）在捕获阶段被拦下（不给 noVNC，也不阻止默认动作），等浏览器的 `paste` 事件读 `clipboardData`（`classifyPaste`）：有非图片文件或多个文件 → 逐个 `POST /api/remote/devices/{id}/files/upload?dir=<clip_dir>&name=<名字>&size=<字节>`（请求头 `X-ANX: 1`、`Content-Type: application/octet-stream`，回答里的 `path` 就是主机上的路径，否则 `clip_dir` + 名字）后发 `{"t":"clip","kind":"files","paths":[...]}`；有文本 → `kind:"text"`（从文档复制时文本优先）；只有一张 PNG/JPEG 且不超过 16 MiB → `kind:"image"`（base64），超过就当文件。等 `clip-ok`（20 秒，`PendingClips`）后再按主机发粘贴键：Mac 主机 Cmd+V，其他 Ctrl+V。`clip-error` 或超时提示“粘贴失败：…”，不按键；连接断了等待中的粘贴都算失败。300 ms 内没有 `paste` 事件（Safari 之类）就只发按键。刚从主机同步来的文本再粘贴回去不发 clip，只按键；本窗口往主机粘贴过之后（文字、图片、文件）这个记录换成刚粘贴成功的文字或清空，不会拿旧文字少发一次 clip。
+- **复制（远程 → 本机）**：主机的 `clip` 到了：文本 `navigator.clipboard.writeText`，图片 `navigator.clipboard.write(ClipboardItem)`；页面没有焦点时等下一次获得焦点再写；浏览器拒绝时画面右上角出现“远程复制了文字/图片 · 复制到本机”（点一下是用户手势，剪贴板就肯了）。文件：“远程复制了 N 个文件 · 下载”，点下载对每个文件走 `GET /api/remote/devices/{id}/files/download?path=<路径>`（流式，不限大小，间隔 400 ms 逐个触发）；文件夹提示去“文件”里下载。文字或图片太大（`omitted`）提示“远程复制的文字/图片太大（N MB），没有同步”。
+- **协议这一侧**：`desktop-rfb.js` 在 SetEncodings 末尾加 `ANX_EXT`（`anxExt = false` 不加），覆盖 `_normalMsg`：不在帧更新中间、第一个字节是 251 时由 `readExt` 读整条（不完整就等，一个字节都不取；超过 24 MiB 是协议错误），交给 `anxEvents.ext`；`anxSendExt` 用 `encodeExt` 写进 noVNC 的发送队列，只在已连接且带了 `ANX_EXT` 时发。`ExtState.receive` 把 hello、screens、clip-ok / clip-error、clip 变成页面的动作。
+- 测试：`tests/test_desktop_ext.cjs`（用 noVNC 自己的 Websock 做帧的往返、半条消息、超长；子类取走 251 而把别的留给 noVNC、帧更新中间的 251 是画面数据；`ExtState`、标签页、拖出判定、状态长度、粘贴分类与路径、按键、新窗口地址和尺寸、`PendingClips` 超时；常量与 `vnc.py` 一致）；`tests/test_desktop_viewer.cjs`（SetEncodings 带 `ANX_EXT`）；`console_window.rs` 的 `window_open_gives_the_console_a_window_and_a_link_the_browser`。
+- **没在真机上试过**：这里没有 Windows / macOS 的桌面 App 和第二块显示器；WKWebView / Safari 对不可编辑元素上的 `paste` 事件、WebView2 的 `navigator.clipboard.write` 图片需要实测。

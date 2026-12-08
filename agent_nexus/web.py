@@ -1097,7 +1097,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return
         connector = p2p_state["connector"]
         with connector.hold(socket.path_params["device_id"]) if connector is not None else contextlib.nullcontext():
-            await remote.p2p_desktop(socket, port, ticket)
+            screen = socket.query_params.get("screen", "").strip()  # a monitor of the host (vnc.screen_index)
+            index = int(screen) if screen.isascii() and screen.isdigit() and len(screen) <= 2 else None
+            await remote.p2p_desktop(socket, port, ticket, index if index is not None and index < 64 else None)
 
     # -- file transfer with another device: P2P first, else the gateway relays ---------------
     from . import file_transfer
@@ -1708,6 +1710,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                                          gateway=agents_gateway, device=agents_device, mcp_link=mcp_link)
         agents_state["hub"] = agents
         agents_state["handlers"] = agents.handlers()
+        # The owner's mail to a chat run's address becomes a turn of that run (docs/agent-chat.md §10): only the
+        # gateway calls it, whether or not other devices may drive the chat here (agents.remote).
+        hub.handlers.update(agents.mail_handlers())
+        hub.extra_features = (*hub.extra_features, agents_hub_mod.MAIL_FEATURE)
         # Other devices and the cloud console only when allowed: an agent runs commands like a terminal does,
         # so ``agents.remote`` follows ``terminal.enabled`` unless set (registry.load_manager_config).
         if getattr(sup.cfg, "agents_remote", True):

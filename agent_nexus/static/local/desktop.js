@@ -1,12 +1,23 @@
 // The client's 远程桌面: noVNC over the P2P tunnel to another device's built-in VNC (agent_nexus/vnc.py).
-// The page fills the content area: a slim bar (device, route, live frame rate and bit rate, quality,
-// frame rate, view, keys, full screen) over the remote screen. A dropped connection reconnects by itself;
+// The page fills the content area: a slim bar (device, one tab per monitor of the host, a few words of
+// status, the 控制中心 button) over the remote screen. 控制中心 holds every control (画质, 帧率, view, keys,
+// 剪贴板同步, the connection's details, 重连, full screen, 退出). A dropped connection reconnects by itself;
 // a host that refuses (4404 + "code:<x>", e.g. a Mac without the screen-recording permission) gets its
 // guidance and a 重试 button instead (desktop-protocol.js).
+//
+// The Agent Nexus extension (desktop-ext.js, docs/design.md §22.6) brings the host's monitors and its
+// clipboard: a tab per monitor (switching sends {"t":"screen"} on the same connection -- no second punch;
+// a reconnect asks for that monitor with ?screen=), a tab dragged out of the bar (or its menu's 在新窗口打开)
+// opens that monitor alone in a window of its own (#/desktop/<id>?screen=n&solo=1), and Ctrl/Cmd+V on the
+// remote screen first puts this machine's clipboard (text, an image, files uploaded into the host's
+// clip_dir) on the host's, then sends the paste chord; a copy on the host lands in this clipboard, or as a
+// 下载 chip for files.
 import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
 import { ENCODING_H264, withH264 } from "/local/desktop-rfb.js";
 import { closeOutcome, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, statsText, statsTitle, STUCK_MS } from "/local/desktop-protocol.js";
+import { ExtState, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, classifyPaste, clipPath, draggedOut, filesChipText,
+  isPasteKey, pasteChord, screenTabs, shortStatus, soloFeatures, soloURL } from "/local/desktop-ext.js";
 
 export { ENCODING_H264 };
 /** the quality levels offered (noVNC 0..9; the server maps them to a bit-rate ceiling and a size) */
@@ -46,9 +57,11 @@ export function loadNoVNC() {
   return novnc;
 }
 
-export function desktopSocketURL(deviceId, loc = location) {
+/** The desktop socket; ``screen``: the host's monitor to show (web.py forwards ?screen= to the host). */
+export function desktopSocketURL(deviceId, loc = location, screen = null) {
   const scheme = loc.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${loc.host}/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/ws`;
+  const query = Number.isInteger(screen) && screen >= 0 ? `?screen=${screen}` : "";
+  return `${scheme}://${loc.host}/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/ws${query}`;
 }
 
 /** "2.4 Mbps" / "860 kbps" */
@@ -74,21 +87,29 @@ function refusal(list, device) {
   return "";
 }
 
+/** The Ubuntu launcher's window opens no second window: 在新窗口打开 goes to the browser there. */
+const inGtk = () => window.__ANX_DESKTOP__?.shell === "gtk";
+
 /** The page draws at once and connects as soon as the tunnel is prepared: the device list (a
  *  gateway round trip) is checked meanwhile instead of first. */
-export async function desktopPage(ctx, { params }) {
+export async function desktopPage(ctx, { params, query }) {
   const deviceId = params.device;
   const { page, shell: appShell } = ctx;
+  const solo = query?.get?.("solo") === "1";
+  const askedScreen = /^\d{1,2}$/.test(query?.get?.("screen") || "") ? Number(query.get("screen")) : null;
   appShell.setTitle("远程桌面", [{ label: "设备", href: "#/devices" }]);
   page.classList.add("wide", "page-desktop");
+  // a monitor in a window of its own: only the remote screen, none of the console around it
+  if (solo) document.documentElement.dataset.deskSolo = "1";
 
   const findDevice = (list) => (list?.devices || []).find((d) => d.device_id === deviceId) || null;
   let device = findDevice(cachedJSON("/api/devices"));
+  const filesBase = `/api/remote/devices/${encodeURIComponent(deviceId)}/files`;
   // the tunnel (and the socket's ticket) is prepared while the page loads, not after it
   let preparing = fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/prepare`, { method: "POST", quiet: true, keepCache: true })
     .catch((error) => ({ failed: error }));
   const h264Check = canDecodeH264();
-  const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, ...loadPrefs(deviceId) };
+  const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, clip: true, ...loadPrefs(deviceId) };
   /** 自动 (8) needs a device of this release (desktop/2: flow control, adaptive rate, scaling); an older
    *  one would take 8 as a fixed 14 Mbps at full size, so it gets 均衡 (6), as the old viewer sent. */
   const sentQuality = () => (prefs.quality === DEFAULT_QUALITY && !device?.desktop_auto ? 6 : prefs.quality);
@@ -96,7 +117,7 @@ export async function desktopPage(ctx, { params }) {
   let leaving = false;
   fetchJSON("/api/devices", { quiet: true }).then((list) => {
     device = findDevice(list) || device;
-    nameNode.textContent = device?.display_name || deviceId;
+    drawName();
     drawMark();
     if (rfb) rfb.qualityLevel = sentQuality();
     drawFps();
@@ -110,7 +131,7 @@ export async function desktopPage(ctx, { params }) {
     failed = true;
     stop();
     mount(page, el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, "远程桌面"))),
-      errorState(error, () => { page.classList.remove("page-desktop"); desktopPage(ctx, { params }); }));
+      errorState(error, () => { page.classList.remove("page-desktop"); desktopPage(ctx, { params, query }); }));
     page.classList.remove("page-desktop");
   }
 
@@ -123,44 +144,62 @@ export async function desktopPage(ctx, { params }) {
   let connecting = 0;
   let retryTimer = null;
   let statsTimer = null;
+  /** the extension on the current connection (desktop-ext.js): hello, the monitors */
+  let ext = new ExtState(null);
+  /** the monitor to show: the one asked for (?screen=), else the last one on this device; null = the host's main one */
+  let screenIndex = askedScreen ?? (solo || !Number.isInteger(prefs.screen) ? null : prefs.screen);
+  /** a tab clicked, until the host's screens message says it switched */
+  let pendingScreen = null;
+  const pending = new PendingClips();
+  /** the route ({ relayed, route }) and the live numbers, for the status and 控制中心's details */
+  let link = null;
+  let liveFps = null;
+  let statsLine = "";
+  let decodeLine = "";
+  let statusState = "connecting";
+  let statusLabel = "连接中…";
 
-  // -- the bar
-  const nameNode = el("span", { class: "desktop-name truncate" }, device?.display_name || deviceId);
+  // -- the bar: device, monitor tabs, status, 控制中心
+  const nameNode = el("span", { class: "desktop-name truncate" });
+  const drawName = () => {
+    const name = device?.display_name || deviceId;
+    nameNode.textContent = name;
+    nameNode.title = `${name}（${deviceId}）`;
+    if (solo) document.title = `${name} · 屏幕 ${(screenIndex ?? 0) + 1}`;
+  };
+  drawName();
   const markNode = el("span", { class: "desktop-mark" }, icon("monitor", { size: 15 }));
   const drawMark = () => {
     const mark = device ? osMark(device.os_family) : null;
     if (mark) { markNode.innerHTML = mark.svg; markNode.title = mark.label; }
   };
   drawMark();
-  const status = el("span", { class: "desktop-status" }, pill("connecting", "正在直连"));
-  const routeTag = el("span", { class: "desktop-chip desktop-route", hidden: true });
-  const statsTag = el("span", { class: "desktop-chip mono", hidden: true, title: "画面帧率与码率（每秒刷新）" });
+  const status = el("span", { class: "desktop-status" });
+  /** the state for a screen reader, said once per change (the bar's pill repaints every second with the fps) */
+  const statusLive = el("span", { class: "sr-only", "aria-live": "polite" });
   /** a Mac without 辅助功能 streams but takes no input (vnc_mac): say so in the bar, from the device list */
   const permTag = el("span", { class: "desktop-chip is-warn", hidden: true });
   function drawPermissions() {
     const gaps = macPermissionGaps(device);
     permTag.hidden = !gaps.length;
-    permTag.textContent = gaps.some((g) => g.kind === "screen") ? "Mac 未授权录屏" : "只能查看";
+    permTag.textContent = gaps.some((g) => g.kind === "screen") ? "未授权录屏" : "只能查看";
     permTag.title = macPermissionText(gaps);
   }
   drawPermissions();
-  /** A phone's bar has no room for "画质 · " / "帧率 · ": the options read 自动画质 / 原画 / 120 fps there. */
-  const narrow = window.matchMedia?.("(max-width: 768px)");
-  const qualityLabel = (v, label) => (narrow?.matches ? (v === DEFAULT_QUALITY ? "自动画质" : label) : `画质 · ${label}`);
-  // a rate above the host's monitor (device.desktop_hz) says so: 帧率 · 144 · 主机上限 60
+
+  // 画质 / 帧率: their rows in 控制中心 carry the words, so the options are short
   const fpsLabel = (v) => {
     const limit = hostLimit(device);
-    const capped = limit && v > limit ? (narrow?.matches ? `（≤${limit}）` : ` · 主机上限 ${limit}`) : "";
-    return (narrow?.matches ? (v ? `${v} fps` : "自动帧率") : `帧率 · ${v || "自动"}`) + capped;
+    return (v ? `${v} fps` : "自动") + (limit && v > limit ? `（主机上限 ${limit}）` : "");
   };
-  const quality = el("select", { class: "desktop-select", "aria-label": "画质", title: "画质",
+  const quality = el("select", { class: "desktop-select", "aria-label": "画质",
     onchange: () => {
       prefs.quality = Number(quality.value);
       savePrefs(deviceId, prefs);
       if (rfb) rfb.qualityLevel = sentQuality();
       quality.title = QUALITIES.find(([v]) => v === prefs.quality)?.[2] || "画质";
     } },
-  QUALITIES.map(([v, label, hint]) => el("option", { value: v, selected: v === prefs.quality, title: hint }, qualityLabel(v, label))));
+  QUALITIES.map(([v, label, hint]) => el("option", { value: v, selected: v === prefs.quality, title: hint }, label)));
   quality.title = QUALITIES.find(([v]) => v === prefs.quality)?.[2] || "画质";
   /** 帧率: kept per device like 画质; 90+ only for a desktop/3 host (an older one stays at 60 and is
    *  sent nothing). A change goes out at once (rfb.anxSetFps -> SetEncodings), no reconnect. */
@@ -182,54 +221,203 @@ export async function desktopPage(ctx, { params }) {
     fpsSelect.title = fpsTitle(shown, device);  // with 主机上限 N fps (device.desktop_hz) when it applies
     rfb?.anxSetFps(prefs.fps, device);
   }
-  function relabel() {
-    for (const option of quality.options) {
-      option.textContent = qualityLabel(Number(option.value), QUALITIES.find(([v]) => v === Number(option.value))?.[1] || "");
-    }
-    for (const option of fpsSelect.options) option.textContent = fpsLabel(Number(option.value));
-  }
-  narrow?.addEventListener?.("change", relabel);
   const fitButton = el("button", { class: "desktop-btn", type: "button", onclick: () => {
     prefs.fit = !prefs.fit;
     savePrefs(deviceId, prefs);
     applyFit();
   } });
-  const fullButton = el("button", { class: "desktop-btn", type: "button", "aria-label": "全屏",
-    onclick: () => (document.fullscreenElement ? document.exitFullscreen() : shell.requestFullscreen?.()) });
-  const keysMenu = el("div", { class: "desktop-menu", hidden: true },
-    keyItem("Ctrl + Alt + Del", () => rfb?.sendCtrlAltDel()),
-    keyItem("Win（开始菜单）", () => tap(0xFFEB, "MetaLeft")),
-    keyItem("Alt + Tab", () => combo([[0xFFE9, "AltLeft"], [0xFF09, "Tab"]])),
-    keyItem("Win + D（显示桌面）", () => combo([[0xFFEB, "MetaLeft"], [0x0064, "KeyD"]])),
-    keyItem("PrintScreen", () => tap(0xFF61, "PrintScreen")));
-  const keysButton = el("button", { class: "desktop-btn", type: "button", title: "发送组合键", "aria-haspopup": "menu",
-    onclick: (event) => { event.stopPropagation(); keysMenu.hidden = !keysMenu.hidden; } }, icon("keyboard", { size: 15 }), el("span", { class: "label" }, "按键"));
-  document.addEventListener("click", closeMenu);
-  function closeMenu() { keysMenu.hidden = true; }
-  function keyItem(label, run) {
-    return el("button", { class: "desktop-menu-item", type: "button", onclick: () => { run(); closeMenu(); rfb?.focus(); } }, label);
+  const fullButton = el("button", { class: "desktop-btn", type: "button",
+    onclick: () => { closePanel(); return document.fullscreenElement ? document.exitFullscreen() : shell.requestFullscreen?.(); } });
+  const keys = el("div", { class: "desk-cc-keys" },
+    keyItem("Ctrl+Alt+Del", "Ctrl + Alt + Del", () => rfb?.sendCtrlAltDel()),
+    keyItem("Win", "Win（开始菜单）", () => tap(0xFFEB, "MetaLeft")),
+    keyItem("Alt+Tab", "Alt + Tab", () => combo([[0xFFE9, "AltLeft"], [0xFF09, "Tab"]])),
+    keyItem("Win+D", "Win + D（显示桌面）", () => combo([[0xFFEB, "MetaLeft"], [0x0064, "KeyD"]])),
+    keyItem("PrtSc", "PrintScreen", () => tap(0xFF61, "PrintScreen")));
+  function keyItem(label, title, run) {
+    return el("button", { class: "desktop-btn", type: "button", title, onclick: () => { run(); closePanel(); rfb?.focus(); } }, label);
   }
   function tap(keysym, code) { rfb?.sendKey(keysym, code, true); rfb?.sendKey(keysym, code, false); }
-  function combo(keys) {
-    for (const [keysym, code] of keys) rfb?.sendKey(keysym, code, true);
-    for (const [keysym, code] of [...keys].reverse()) rfb?.sendKey(keysym, code, false);
+  function combo(chord) {
+    for (const [keysym, code] of chord) rfb?.sendKey(keysym, code, true);
+    for (const [keysym, code] of [...chord].reverse()) rfb?.sendKey(keysym, code, false);
+  }
+
+  const clipSwitch = el("input", { type: "checkbox", role: "switch", checked: prefs.clip !== false,
+    onchange: () => { prefs.clip = clipSwitch.checked; savePrefs(deviceId, prefs); drawClip(); } });
+  const clipHint = el("div", { class: "desk-cc-hint" });
+  function drawClip() {
+    const features = ["clip-text", "clip-image", "clip-files"].filter((f) => ext.has(f));
+    clipHint.textContent = !ext.hello ? (connected ? "对方版本较旧，不支持剪贴板同步" : "连接后可用")
+      : !features.length ? "对方没有可用的剪贴板（Linux 需要 wl-clipboard 或 xclip）"
+        : !clipSwitch.checked ? "已关闭：Ctrl+V 只发送按键"
+          : `在远程画面里粘贴会先同步本机的${["文字", "图片", "文件"].filter((_, i) => ext.has(["clip-text", "clip-image", "clip-files"][i])).join("、")}；远程复制的内容同步到本机`;
+  }
+
+  const screensGroup = el("section", { class: "desk-cc-group" });
+  const details = el("div", { class: "desk-cc-details mono" });
+  const reconnectButton = el("button", { class: "desktop-btn", type: "button", onclick: () => { closePanel(); attempts = 0; connect(); } },
+    icon("refresh-cw", { size: 14 }), "重新连接");
+  const exitButton = el("button", { class: "desktop-btn danger", type: "button", "data-action": "exit",
+    title: solo ? "断开并关闭这个窗口" : "断开远程桌面并返回设备列表",
+    onclick: () => {
+      stop();
+      if (document.fullscreenElement) document.exitFullscreen();
+      if (solo) {
+        window.close();
+        // a window the page did not open stays (a browser tab opened by hand): say so, offer to come back
+        setTimeout(() => {
+          if (window.closed) return;
+          setStatus("offline", "已断开");
+          showOverlay("已断开", { busy: false, hint: "可以关闭这个窗口了",
+            action: el("button", { class: "btn btn-primary", type: "button", onclick: () => { leaving = false; attempts = 0; connect(); } },
+              icon("refresh-cw", { size: 14 }), "重新连接") });
+        }, 500);
+        return;
+      }
+      location.hash = "#/devices";
+    } }, icon("log-out", { size: 14 }), solo ? "关闭" : "退出");
+
+  const group = (title, ...rows) => el("section", { class: "desk-cc-group" }, el("h3", {}, title), ...rows);
+  const row = (label, control) => el("label", { class: "desk-cc-row" }, el("span", { class: "desk-cc-label" }, label), control);
+  const panel = el("div", { class: "desk-cc", id: `desk-cc-${deviceId}`, role: "dialog", "aria-label": "控制中心", hidden: true,
+    onkeydown: (event) => { if (event.key === "Escape") { event.stopPropagation(); closePanel(true); } } },
+  group("画面", row("画质", quality), row("帧率", fpsSelect), el("div", { class: "desk-cc-row" }, el("span", { class: "desk-cc-label" }, "视图"), fitButton, fullButton)),
+  screensGroup,
+  group("发送按键", keys),
+  group("剪贴板", el("label", { class: "desk-cc-row desk-cc-switch" }, clipSwitch, el("span", {}, "剪贴板同步")), clipHint),
+  group("连接", details, el("div", { class: "desk-cc-row desk-cc-actions" }, reconnectButton, exitButton)));
+  const ccButton = el("button", { class: "desktop-btn desk-cc-button", type: "button", title: "控制中心", "aria-label": "控制中心",
+    "aria-haspopup": "dialog", "aria-expanded": "false", "aria-controls": panel.id,
+    onclick: (event) => { event.stopPropagation(); if (panel.hidden) openPanel(); else closePanel(true); } }, icon("sliders-horizontal", { size: 16 }));
+  function openPanel() {
+    drawDetails();
+    drawClip();
+    drawScreenItems();
+    panel.hidden = false;
+    ccButton.setAttribute("aria-expanded", "true");
+    panel.querySelector("select, button, input")?.focus();
+  }
+  function closePanel(refocus = false) {
+    if (panel.hidden) return;
+    panel.hidden = true;
+    ccButton.setAttribute("aria-expanded", "false");
+    if (refocus) ccButton.focus();
+  }
+  const outside = (event) => {
+    if (!panel.hidden && !panel.contains(event.target) && !ccButton.contains(event.target)) closePanel();
+    if (!tabMenu.hidden && !tabMenu.contains(event.target)) tabMenu.hidden = true;
+  };
+  document.addEventListener("pointerdown", outside, true);
+  const escape = (event) => {
+    if (event.key !== "Escape") return;
+    if (!tabMenu.hidden) { tabMenu.hidden = true; return; }
+    if (!panel.hidden) closePanel(true);
+  };
+  document.addEventListener("keydown", escape);
+
+  // -- the monitor tabs (one connection: the active tab owns it; switching sends {"t":"screen"})
+  const tabs = el("div", { class: "desk-tabs", role: "tablist", "aria-label": "屏幕" });
+  const tabMenu = el("div", { class: "desktop-menu desk-tab-menu", role: "menu", hidden: true });
+  let drag = null;
+  function drawTabs() {
+    const list = solo ? [] : screenTabs(ext.screens, ext.current, pendingScreen);
+    tabs.hidden = !list.length;
+    mount(tabs, list.map((tab) => el("button", { class: `desk-tab${tab.active ? " active" : ""}`, type: "button", role: "tab",
+      "aria-selected": String(tab.active), tabindex: tab.active ? "0" : "-1", title: `${tab.title}\n拖出标签栏可在新窗口打开`,
+      dataset: { index: tab.index },
+      onclick: () => { if (drag?.moved) return; selectScreen(tab.index); },
+      onkeydown: (event) => tabKey(event, tab.index, list),
+      oncontextmenu: (event) => { event.preventDefault(); showTabMenu(tab.index, event.clientX, event.clientY); },
+      onpointerdown: (event) => startDrag(event, tab.index) },
+    tab.label, tab.primary ? el("span", { class: "desk-tab-dot", title: "主显示器" }) : null)));
+    drawName();
+  }
+  function tabKey(event, index, list) {
+    const at = list.findIndex((t) => t.index === index);
+    const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+    if (step) {
+      event.preventDefault();
+      const next = list[(at + step + list.length) % list.length];
+      selectScreen(next.index);
+      tabs.querySelector(`[data-index="${next.index}"]`)?.focus();
+    } else if ((event.key === "F10" && event.shiftKey) || event.key === "ContextMenu") {
+      event.preventDefault();
+      const box = event.currentTarget.getBoundingClientRect();
+      showTabMenu(index, box.left, box.bottom);
+    }
+  }
+  function startDrag(event, index) {
+    if (event.button !== 0) return;
+    const tab = event.currentTarget;
+    drag = { index, x: event.clientX, y: event.clientY, moved: false, out: false };
+    tab.setPointerCapture?.(event.pointerId);
+    const move = (e) => {
+      if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 6) drag.moved = true;
+      drag.out = drag.moved && draggedOut(bar.getBoundingClientRect(), e.clientX, e.clientY);
+      tab.classList.toggle("dragging", drag.moved);
+      tabs.classList.toggle("is-dragging", drag.moved);  // the tab leaves the strip's scroll box
+      tab.classList.toggle("tearing", drag.out);
+      if (drag.moved) tab.style.transform = `translate(${e.clientX - drag.x}px, ${e.clientY - drag.y}px)`;
+    };
+    const up = () => {
+      tab.removeEventListener("pointermove", move);
+      tab.removeEventListener("pointerup", up);
+      tab.removeEventListener("pointercancel", up);
+      tab.classList.remove("dragging", "tearing");
+      tabs.classList.remove("is-dragging");
+      tab.style.transform = "";
+      const done = drag;
+      if (done.out) openSolo(done.index);
+      setTimeout(() => { if (drag === done) drag = null; }, 0);  // the click that follows a drag is not a switch
+    };
+    tab.addEventListener("pointermove", move);
+    tab.addEventListener("pointerup", up);
+    tab.addEventListener("pointercancel", up);
+  }
+  const soloLabel = () => (inGtk() ? "在浏览器中打开" : "在新窗口打开");
+  function showTabMenu(index, x, y) {
+    mount(tabMenu, el("button", { class: "desktop-menu-item", type: "button", role: "menuitem",
+      onclick: () => { tabMenu.hidden = true; openSolo(index); } }, icon("external-link", { size: 14 }), ` ${soloLabel()}`));
+    const box = shell.getBoundingClientRect();
+    tabMenu.style.left = `${Math.max(4, x - box.left)}px`;
+    tabMenu.style.top = `${Math.max(4, y - box.top)}px`;
+    tabMenu.hidden = false;
+    tabMenu.querySelector("button")?.focus();
+  }
+  function drawScreenItems() {
+    const list = solo ? [] : screenTabs(ext.screens, ext.current, pendingScreen);
+    screensGroup.hidden = !list.length;
+    if (!list.length) return;
+    mount(screensGroup, el("h3", {}, "屏幕"), el("div", { class: "desk-cc-row desk-cc-wrap" }, list.map((tab) =>
+      el("button", { class: `desktop-btn${tab.active ? " active" : ""}`, type: "button", title: `${soloLabel()}：${tab.title}`,
+        onclick: () => { closePanel(); openSolo(tab.index); } }, icon("external-link", { size: 13 }), tab.label))));
+  }
+  function selectScreen(index) {
+    if (index === (pendingScreen ?? ext.current)) return;
+    screenIndex = index;
+    if (!solo) { prefs.screen = index; savePrefs(deviceId, prefs); }
+    if (rfb?.anxSendExt({ t: "screen", index })) {
+      pendingScreen = index;
+      setTimeout(() => { if (pendingScreen === index) { pendingScreen = null; drawTabs(); } }, 8000);
+    }
+    drawTabs();
+    rfb?.focus();
+  }
+  /** One monitor alone in a new window (Tauri: console_window.rs opens it; the Ubuntu launcher: the browser). */
+  function openSolo(index) {
+    const screenInfo = ext.screens.find((s) => s.index === index);
+    const opened = window.open(soloURL(location.href, deviceId, index), `anx-desktop-${deviceId}-${index}`,
+      soloFeatures(screenInfo, { width: window.screen?.availWidth, height: window.screen?.availHeight }));
+    if (!opened && !window.__ANX_DESKTOP__) toast("浏览器拦截了新窗口：请允许这个页面打开弹出窗口", { type: "warn" });
+    // the monitor this window showed went to its own window: this one moves on to another
+    const others = ext.screens.filter((s) => s.index !== index);
+    if (index === ext.current && others.length) selectScreen((others.find((s) => s.primary) || others[0]).index);
   }
 
   const bar = el("div", { class: "desktop-bar" },
-    el("div", { class: "desktop-bar-left" }, markNode,
-      el("div", { class: "desktop-titles" }, nameNode, el("span", { class: "desktop-id mono truncate" }, deviceId)),
-      status, routeTag, statsTag, permTag),
-    el("div", { class: "desktop-bar-right" }, quality, fpsSelect, fitButton,
-      el("div", { class: "desktop-keys" }, keysButton, keysMenu),
-      el("button", { class: "desktop-btn", type: "button", title: "重新连接", onclick: () => { attempts = 0; connect(); } },
-        icon("refresh-cw", { size: 15 }), el("span", { class: "label" }, "重连")),
-      fullButton,
-      el("button", { class: "desktop-btn danger", type: "button", title: "断开远程桌面并返回设备列表", "data-action": "exit",
-        onclick: () => {
-          stop();
-          if (document.fullscreenElement) document.exitFullscreen();
-          location.hash = "#/devices";
-        } }, icon("log-out", { size: 15 }), el("span", { class: "label" }, "退出"))));
+    el("div", { class: "desktop-bar-left" }, markNode, nameNode, tabs),
+    el("div", { class: "desktop-bar-right" }, permTag, status, statusLive, ccButton));
 
   // -- the screen, with an overlay for every state that is not a live picture
   const screen = el("div", { class: "desktop-screen" });
@@ -239,8 +427,11 @@ export async function desktopPage(ctx, { params }) {
   const overlayAction = el("div", { class: "desktop-overlay-action" });
   const spinner = el("span", { class: "desktop-spinner" }, icon("loader-circle", { size: 22 }));
   const overlay = el("div", { class: "desktop-overlay" }, spinner, overlayText, overlayHint, overlaySteps, overlayAction);
+  /** what the host copied, when it cannot go to this clipboard by itself (files, a refused write) */
+  const clipChip = el("div", { class: "desk-clip-chip", hidden: true, role: "status" });
   const reveal = el("div", { class: "desktop-reveal", "aria-hidden": "true" });
-  const shell = el("div", { class: "desktop-shell" }, reveal, bar, el("div", { class: "desktop-stage" }, screen, overlay));
+  const shell = el("div", { class: `desktop-shell${solo ? " is-solo" : ""}` }, reveal, bar, panel, tabMenu,
+    el("div", { class: "desktop-stage" }, screen, overlay, clipChip));
   mount(page, shell);
 
   function showOverlay(text, { hint = "", busy = true, action = null, steps = [], notes = [] } = {}) {
@@ -257,19 +448,51 @@ export async function desktopPage(ctx, { params }) {
 
   function applyFit() {
     fitButton.title = prefs.fit ? "当前：适应窗口（点击改为原始大小）" : "当前：原始大小（点击改为适应窗口）";
-    mount(fitButton, icon(prefs.fit ? "minimize" : "maximize", { size: 15 }), el("span", { class: "label" }, prefs.fit ? "适应" : "1:1"));
+    mount(fitButton, icon(prefs.fit ? "minimize" : "maximize", { size: 14 }), prefs.fit ? "适应窗口" : "原始大小");
     screen.classList.toggle("native", !prefs.fit);
     if (rfb) { rfb.scaleViewport = prefs.fit; rfb.clipViewport = false; }
   }
   applyFit();
   drawFps();
+  drawTabs();
   const fullscreenChanged = () => {
     const on = document.fullscreenElement === shell;
-    mount(fullButton, icon(on ? "minimize" : "maximize", { size: 15 }));
+    mount(fullButton, icon(on ? "minimize-2" : "maximize", { size: 14 }), on ? "退出全屏" : "全屏");
     fullButton.title = on ? "退出全屏（Esc）" : "全屏";
   };
   document.addEventListener("fullscreenchange", fullscreenChanged);
   fullscreenChanged();
+
+  // -- the status: a few words in the bar, the details in its tooltip and in 控制中心
+  function setStatus(state, label) {
+    if (state !== statusState || label !== statusLabel) statusLive.textContent = state === "online" ? "已连接" : label || "";
+    statusState = state;
+    statusLabel = label;
+    if (state !== "online") liveFps = null;
+    drawStatus();
+  }
+  function routeText() {
+    if (!link) return "";
+    return link.relayed ? `中转 · ${link.route}（端到端加密）` : `直连 · ${link.route}（不经过网关）`;
+  }
+  function drawStatus() {
+    const short = statusState === "online" ? shortStatus({ state: "online", relayed: link ? link.relayed : null, fps: liveFps })
+      : shortStatus({ state: statusState === "connecting" && attempts ? "reconnecting" : statusState, label: statusLabel });
+    mount(status, pill(statusState, short));
+    status.title = [routeText(), statsLine, decodeLine, ext.current !== null && ext.screens.length > 1 ? `屏幕 ${ext.current + 1}` : ""]
+      .filter(Boolean).join("\n") || statusLabel;
+    if (!panel.hidden) drawDetails();
+  }
+  function drawDetails() {
+    const current = ext.screens.find((s) => s.index === ext.current);
+    mount(details, [
+      ["状态", statusState === "online" ? "已连接" : statusLabel],
+      ["线路", routeText() || "—"],
+      ["画面", statsLine || "—"],
+      ["解码", decodeLine || "—"],
+      current ? ["屏幕", `${current.name} · ${current.width}×${current.height}`] : null,
+    ].filter(Boolean).map(([k, v]) => el("div", { class: "desk-cc-detail" }, el("span", {}, k), el("span", { class: "truncate", title: v }, v))));
+  }
 
   // -- live numbers: updates per second and bits per second, from the socket and the decoder
   let sample = null;
@@ -285,18 +508,19 @@ export async function desktopPage(ctx, { params }) {
       const seconds = (now - sample.at) / 1000;
       const fps = Math.round(((h264 ? decoded - sample.decoded : updates - sample.updates)) / seconds);
       const bits = ((bytes - sample.bytes) * 8) / seconds;
-      statsTag.hidden = false;
       // a still screen is 静止 (heartbeats keep the bit rate above 0); 连接中断？ only when a host that
       // sends heartbeats (desktop/3) sent nothing at all for a while
-      statsTag.textContent = statsText({ codec: h264 ? (rfb.anxDecoder?.software ? "H.264 软解" : "H.264") : "JPEG", fps, bits,
+      statsLine = statsText({ codec: h264 ? (rfb.anxDecoder?.software ? "H.264 软解" : "H.264") : "JPEG", fps, bits,
         silentMs: now - (rfb.anxLastByte || now), heartbeats: Boolean(device?.desktop_fps) }, bitrateLabel);
+      liveFps = fps;
     }
-    // the viewer's side (decode queue, longest gap, dropped pictures) in the tooltip, once a second
+    // the viewer's side (decode queue, longest gap, dropped pictures), once a second
     if (rfb.anxDecoder && now - windowAt >= 1000) {
       windowAt = now;
-      statsTag.title = statsTitle(rfb.anxDecoder.takeWindow());
+      decodeLine = statsTitle(rfb.anxDecoder.takeWindow()).split("\n")[1] || "";
     }
     sample = { at: now, bytes, updates, decoded };
+    drawStatus();
     // a host that sends heartbeats went silent while the socket still looks open: the session is wedged
     // (the picture would stay as it is and take no clicks) -- drop it and reconnect with the usual
     // back-off (RECONNECT_DELAYS, then 连接中断 with 重新连接) rather than wait for a close. The host
@@ -314,7 +538,7 @@ export async function desktopPage(ctx, { params }) {
     const old = rfb;
     rfb = null;
     connected = false;
-    statsTag.hidden = true;
+    pending.fail("连接已断开");
     try { old?.disconnect(); } catch { /* already closed */ }
     scheduleRetry(`对方 ${Math.round(STUCK_MS / 1000)} 秒没有任何数据（会话卡住），正在重新连接`);
   }
@@ -323,6 +547,7 @@ export async function desktopPage(ctx, { params }) {
     leaving = true;
     clearTimeout(retryTimer);
     clearInterval(statsTimer);
+    pending.fail("连接已断开");
     try { rfb?.disconnect(); } catch { /* closed */ }
     rfb = null;
   }
@@ -336,13 +561,11 @@ export async function desktopPage(ctx, { params }) {
       return;
     }
     const delay = RECONNECT_DELAYS[attempts++];
-    setStatus("connecting", "重连中");
+    setStatus("connecting", "重连中…");
     showOverlay(`连接中断，${Math.round(delay / 1000)} 秒后重连（第 ${attempts} 次）…`, { hint: reason || "" });
     clearTimeout(retryTimer);
     retryTimer = setTimeout(connect, delay);
   }
-
-  function setStatus(state, label) { mount(status, pill(state, label)); }
 
   /** The first try failed (the tunnel, the gateway, the socket): the reason, with 重试. */
   function cannotConnect(hint, title = "无法连接这台设备的桌面") {
@@ -361,16 +584,176 @@ export async function desktopPage(ctx, { params }) {
         icon("refresh-cw", { size: 14 }), "重试") });
   }
 
+  // -- the extension's messages (desktop-ext.js ExtState)
+  function onExt(session, message) {
+    if (session !== rfb) return;
+    for (const action of ext.receive(message)) {
+      if (action.send) session.anxSendExt(action.send);
+      else if (action.do === "hello") drawClip();
+      else if (action.do === "screens") {
+        pendingScreen = null;
+        if (ext.current !== null) screenIndex = ext.current;
+        drawTabs();
+        if (!panel.hidden) drawScreenItems();
+        drawStatus();
+      } else if (action.do === "clip-done") pending.settle(action.id, action.ok, action.error);
+      else if (action.do === "host-clip" && prefs.clip !== false) hostCopied(action.clip);
+    }
+  }
+
+  // -- paste: this clipboard to the host's, then the paste chord (Ctrl+V; Cmd+V on a Mac host)
+  const clipOn = () => Boolean(rfb && connected && prefs.clip !== false
+    && (ext.has("clip-text") || ext.has("clip-image") || ext.has("clip-files")));
+  /** the text the host copied last: pasting it back needs no clip message */
+  let lastHostText = null;
+  let heldKey = null;
+  let pasteTimer = null;
+  /** the modifier of the Ctrl/Cmd+V just held back: noVNC already sent it down to the host */
+  let heldModifier = null;
+  function sendChord() {
+    const mac = ext.hello?.hostOs === "darwin";
+    // Cmd on a Mac viewer is the host's Win key (Win+Ctrl+V is another shortcut there), Ctrl on a Mac host is
+    // not its paste key: let go of the one that does not belong first
+    if (heldModifier === "meta" && !mac) rfb?.sendKey(0xFFEB, "MetaLeft", false);
+    if (heldModifier === "ctrl" && mac) rfb?.sendKey(0xFFE3, "ControlLeft", false);
+    heldModifier = null;
+    combo(pasteChord(ext.hello?.hostOs));
+  }
+  function keyDown(event) {
+    if (!clipOn() || !isPasteKey(event)) return;
+    // noVNC would send the V and keep the browser from pasting: hold it back, wait for the paste event
+    event.stopPropagation();
+    heldKey = event.code;
+    heldModifier = event.metaKey ? "meta" : "ctrl";
+    clearTimeout(pasteTimer);
+    pasteTimer = setTimeout(() => { pasteTimer = null; sendChord(); }, PASTE_EVENT_MS);  // no paste event (Safari): keys only
+  }
+  function keyUp(event) {
+    if (heldKey && event.code === heldKey) { event.stopPropagation(); heldKey = null; }
+  }
+  function onPaste(event) {
+    if (!clipOn()) return;
+    event.preventDefault();
+    clearTimeout(pasteTimer);
+    pasteTimer = null;
+    const data = event.clipboardData;
+    const files = [...(data?.files || [])];
+    const what = classifyPaste({ text: data?.getData("text/plain") || "", files }, (f) => ext.has(f));
+    if (!what || (what.kind === "text" && what.text === lastHostText)) { sendChord(); return; }
+    pasteToHost(what).catch((error) => toast(`粘贴失败：${error.message || error}`, { type: "bad" }));
+  }
+  async function uploadToClipDir(file, clipDir) {
+    const name = file.name || "粘贴的文件";
+    const query = new URLSearchParams({ dir: clipDir, name, size: String(file.size) });
+    const response = await fetch(`${filesBase}/upload?${query}`, { method: "POST", body: file,
+      headers: { "X-ANX": "1", "Content-Type": "application/octet-stream" } });
+    let answer = {};
+    try { answer = await response.json(); } catch { /* not JSON */ }
+    if (!response.ok) throw new Error(answer.error || `上传 ${name} 失败（HTTP ${response.status}）`);
+    return clipPath(clipDir, name, answer, ext.hello?.hostOs);
+  }
+  async function pasteToHost(what) {
+    const session = rfb;
+    const id = pending.id();
+    let message;
+    if (what.kind === "text") message = { t: "clip", id, kind: "text", text: what.text };
+    else if (what.kind === "image") {
+      const bytes = new Uint8Array(await what.file.arrayBuffer());
+      message = { t: "clip", id, kind: "image", mime: what.file.type, data: bytesToBase64(bytes) };
+    } else {
+      showChip(`正在上传 ${what.files.length} 个文件…`);
+      const paths = [];
+      try {
+        for (const file of what.files) paths.push(await uploadToClipDir(file, ext.hello.clipDir));
+      } finally { hideChip(); }
+      message = { t: "clip", id, kind: "files", paths };
+    }
+    if (session !== rfb) return;
+    // the host clipboard changes now (its echo is not reported back): only a text it took counts as known
+    lastHostText = null;
+    const answer = pending.wait(id);
+    if (!session.anxSendExt(message)) pending.settle(id, false, "连接已断开");
+    const result = await answer;
+    if (session !== rfb) return;
+    if (result.ok) {
+      if (what.kind === "text") lastHostText = what.text;
+      sendChord();
+      return;
+    }
+    toast(`粘贴失败：${result.error}`, { type: "bad" });
+  }
+  screen.addEventListener("keydown", keyDown, true);
+  screen.addEventListener("keyup", keyUp, true);
+  screen.addEventListener("paste", onPaste);
+
+  // -- copy on the host: to this clipboard (when the page has focus, else on the next focus), files as a chip
+  let chipTimer = null;
+  function showChip(text, { action = null, label = "", timeout = 0 } = {}) {
+    clearTimeout(chipTimer);
+    mount(clipChip, el("span", { class: "truncate" }, text),
+      action ? el("button", { class: "desk-clip-act", type: "button", onclick: () => { action(); } }, label) : null,
+      el("button", { class: "desk-clip-x", type: "button", "aria-label": "关闭", onclick: hideChip }, icon("x", { size: 13 })));
+    clipChip.hidden = false;
+    if (timeout) chipTimer = setTimeout(hideChip, timeout);
+  }
+  function hideChip() { clearTimeout(chipTimer); clipChip.hidden = true; }
+  let localWrite = null;
+  function writeLocal(run, what) {
+    const attempt = () => run().then(() => { localWrite = null; }, () => {
+      localWrite = null;
+      // refused (no focus, no permission): a click is a user gesture, which the clipboard takes
+      showChip(`远程复制了${what}`, { label: "复制到本机", timeout: 30000,
+        action: () => run().then(() => { hideChip(); toast(`已复制${what}`); }, (e) => toast(`无法写入剪贴板：${e.message || e}`, { type: "bad" })) });
+    });
+    if (document.hasFocus()) attempt();
+    else localWrite = attempt;
+  }
+  const focused = () => { if (localWrite) localWrite(); };
+  window.addEventListener("focus", focused);
+  function hostCopied(clip) {
+    if (clip.kind === "text") {
+      lastHostText = clip.text;
+      writeLocal(() => navigator.clipboard.writeText(clip.text), "文字");
+    } else if (clip.kind === "image") {
+      lastHostText = null;
+      const blob = new Blob([base64ToBytes(clip.data)], { type: clip.mime });
+      writeLocal(() => navigator.clipboard.write([new ClipboardItem({ [clip.mime]: blob })]), "图片");
+    } else if (clip.kind === "text-omitted") {
+      lastHostText = null;
+      showChip(`远程复制的文字太大（${Math.max(1, Math.round(clip.bytes / 1048576))} MB），没有同步`, { timeout: 10000 });
+    } else if (clip.kind === "image-omitted") {
+      lastHostText = null;
+      showChip(`远程复制的图片太大（${Math.round(clip.bytes / 1048576)} MB），没有同步`, { timeout: 10000 });
+    } else if (clip.kind === "files") {
+      lastHostText = null;
+      showChip(filesChipText(clip.files).replace(/ · 下载$/, ""), { label: "下载", timeout: 60000, action: () => downloadFiles(clip.files) });
+    }
+  }
+  /** Each file through the download route (streamed, any size); a folder cannot go this way. */
+  function downloadFiles(files) {
+    hideChip();
+    const plain = files.filter((f) => !f.dir);
+    if (plain.length < files.length) toast("文件夹请在「文件」里下载", { type: "info" });
+    plain.forEach((file, i) => setTimeout(() => {
+      const a = el("a", { href: `${filesBase}/download?path=${encodeURIComponent(file.path)}`, download: file.name, hidden: true });
+      document.body.append(a);
+      a.click();
+      a.remove();
+    }, i * 400));  // one at a time: a browser takes a burst of downloads for a popup
+  }
+
   async function connect() {
     const turn = ++connecting;
     clearTimeout(retryTimer);
     clearInterval(statsTimer);
     if (rfb) { const old = rfb; rfb = null; try { old.disconnect(); } catch { /* already closed */ } }
+    pending.fail("连接已断开");
     connected = false;
     sample = null;
-    statsTag.hidden = true;
+    statsLine = "";
+    decodeLine = "";
     mount(screen);
-    setStatus("connecting", "正在直连");
+    setStatus("connecting", attempts ? "重连中…" : "连接中…");
     showOverlay(attempts ? `正在重连（第 ${attempts} 次）…` : "正在建立直连…", { hint: attempts ? "" : "首次连接要打洞，可能需要几秒" });
     let RFB;
     try {
@@ -378,10 +761,8 @@ export async function desktopPage(ctx, { params }) {
         : await fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/prepare`, { method: "POST", quiet: true, keepCache: true });
       preparing = null;  // a reconnect prepares again
       if (prepared.failed) throw prepared.failed;
-      routeTag.hidden = false;
-      routeTag.textContent = prepared.relayed ? `中转 · ${prepared.route}` : `直连 · ${prepared.route}`;
-      routeTag.title = prepared.relayed ? "经中继设备转发（端到端加密）；画质会按网速自动调整" : "打洞直连：数据不经过网关";
-      routeTag.classList.toggle("is-p2p", !prepared.relayed);
+      link = { relayed: Boolean(prepared.relayed), route: prepared.route || "" };
+      drawStatus();
       [RFB, h264] = await Promise.all([loadNoVNC(), h264Check.then((ok) => ok && !jpegOnly)]);
     } catch (error) {
       if (leaving || turn !== connecting) return;
@@ -391,8 +772,10 @@ export async function desktopPage(ctx, { params }) {
     }
     if (leaving || turn !== connecting) return;
     showOverlay("正在打开画面…");
-    const session = new RFB(screen, desktopSocketURL(deviceId), { wsProtocols: ["binary"] });
+    const session = new RFB(screen, desktopSocketURL(deviceId, location, screenIndex), { wsProtocols: ["binary"] });
     rfb = session;
+    ext = new ExtState(screenIndex);
+    pendingScreen = null;
     session.anxH264 = h264;
     session.scaleViewport = prefs.fit;
     session.resizeSession = false;
@@ -401,6 +784,7 @@ export async function desktopPage(ctx, { params }) {
     session.focusOnClick = true;
     session.anxSetFps(prefs.fps, device);
     session.background = "#000";
+    session.anxEvents.ext = (message) => onExt(session, message);
     session.anxEvents.software = () => toast("这台电脑的硬件解码出错，已改用软件解码", { type: "warn" });
     session.anxEvents.giveUp = () => {
       if (session !== rfb) return;
@@ -435,7 +819,7 @@ export async function desktopPage(ctx, { params }) {
       if (session !== rfb || leaving) return;
       clearInterval(statsTimer);
       connected = false;
-      statsTag.hidden = true;
+      pending.fail("连接已断开");
       // 4404 + a reason (desktop-protocol.js closeOutcome): a host's refusal ("code:<x> <text>") says why
       // and waits for 重试 -- reconnecting by itself would only be refused again (a macOS permission is
       // granted in person at that Mac); the local core's tunnel / gateway failures reconnect as usual.
@@ -457,9 +841,11 @@ export async function desktopPage(ctx, { params }) {
 
   ctx.onLeave(() => {
     stop();
-    document.removeEventListener("click", closeMenu);
+    document.removeEventListener("pointerdown", outside, true);
+    document.removeEventListener("keydown", escape);
     document.removeEventListener("fullscreenchange", fullscreenChanged);
-    narrow?.removeEventListener?.("change", relabel);
+    window.removeEventListener("focus", focused);
+    delete document.documentElement.dataset.deskSolo;
     page.classList.remove("wide", "page-desktop");
   });
 }

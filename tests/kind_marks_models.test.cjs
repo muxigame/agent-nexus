@@ -147,7 +147,7 @@ test("the model list: a failed answer never empties a good one; hidden models on
 
 test("the chat checks a model the CLI does not list before sending, and sends the 思考强度 like the model", () => {
   const chat = fs.readFileSync(path.join(UI, "chat.js"), "utf8");
-  assert.match(chat, /if \(!\(await modelCheckBeforeSend\(\)\)\) return;/);
+  assert.match(chat, /if \(!\(await modelCheckBeforeSend\(\)\)\) \{ if \(queued\) requeue\(queued\); return; \}/);
   assert.match(chat, /call\("agent_model_check", \{ kind, model \}\)/);
   assert.match(chat, /effort: effort \|\| undefined,/, "agent_run_open carries the effort");
   assert.match(chat, /sendParams\.effort = effort/, "agent_run_send carries a changed effort");

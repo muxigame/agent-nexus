@@ -1,6 +1,7 @@
 // Agent chat (docs/agent-chat.md §3, §4, §10, §11, §16): session sidebar grouped by CLI, a light head line
-// (会话列表 · title · ⋯), unified event stream, composer with a chip row (运行设备 / Agent / 模型 / 思考强度 / 目录 / 权限) and the
-// context-usage ring.
+// (会话列表 · title · ⋯), unified event stream and the composer (§21): above the box the working line, notes, the send
+// queue and attachments; in the box only the text and one button (发送 / 停止 / 加入队列); below it the chips
+// (+ · 运行设备 / Agent / 目录 / 权限 · 模型 / 思考强度) and the context-usage ring.
 //
 //   import { mountChat } from "/ui/chat.js";
 //   const chat = mountChat(container, api, {onLogin(kind, device, command, info) {…}, onEditPrompts(device) {…},
@@ -36,6 +37,7 @@ import { sessionSections, sessionKey, forkMenuItems } from "./session-tree.js";
 import { mountSideResize } from "./side-resize.js";
 import { toolDisplay, formatToolInput, formatToolOutput, baseName, toolImages, viewPrefs } from "./tool-format.js";
 import { fileMessageNode, imagePlaceholder, showImageModal } from "./file-message.js";
+import * as SQ from "./send-queue.js";
 
 const PERMISSIONS = [
   ["ask", "需要审批", "改文件、运行命令前先问你"],
@@ -605,14 +607,17 @@ export function mountChat(container, api, opts = {}) {
   const stream = el("div", { class: "chat-stream", role: "log", "aria-label": "对话内容", "aria-live": "off" });
   const working = el("div", { class: "chat-working", hidden: true }, el("span", { class: "chat-dots", "aria-hidden": "true" }, el("i"), el("i"), el("i")), el("span", {}));
   const welcome = el("div", { class: "chat-welcome-wrap" });
-  const scroller = el("div", { class: "chat-scroll" }, welcome, stream, working);
+  const scroller = el("div", { class: "chat-scroll" }, welcome, stream);
   const jumpLabel = el("span", {}, "最新消息");
   const jump = el("button", { class: "btn btn-sm chat-jump", type: "button", hidden: true, onclick: () => scrollToEnd(true) }, xicon("arrow-down", { size: 14 }), jumpLabel);
   const live = el("div", { class: "sr-only", "aria-live": "polite" });
 
   const input = el("textarea", { class: "chat-input", rows: 1, "aria-label": "消息", placeholder: "" });
-  const sendBtn = el("button", { class: "btn btn-primary btn-icon chat-send", type: "button", "aria-label": "发送", title: "发送（Enter）", onclick: () => send() }, xicon("arrow-up", { size: 18 }));
-  const stopBtn = el("button", { class: "btn chat-stop", type: "button", hidden: true, "aria-label": "停止", title: "停止这一轮", onclick: () => stop() }, icon("square", { size: 13 }), el("span", { class: "chat-stop-text" }, "停止"));
+  // the box's one button (§21): 发送 / 停止 (a turn runs, nothing written) / 加入队列 (a turn runs, something written)
+  const sendIcon = xicon("arrow-up", { size: 18, cls: "chat-send-up" });
+  const stopIcon = icon("square", { size: 13, cls: "chat-send-stop" });
+  const sendBtn = el("button", { class: "btn btn-primary btn-icon chat-send", type: "button", "aria-label": "发送", title: "发送（Enter）", "data-mode": "send",
+    onclick: () => (sendBtn.dataset.mode === "stop" ? stop() : send()) }, sendIcon, stopIcon, el("span", { class: "chat-send-badge", "aria-hidden": "true" }));
   const composerNote = el("div", { class: "chat-note", hidden: true });
   // a button: phones show no title tooltip, so a tap shows the figures
   let usageClosedAt = 0;
@@ -631,18 +636,25 @@ export function mountChat(container, api, opts = {}) {
       el("p", { class: "chat-usage-pop-text" }, view.title),
     ], { align: "end", label: "上下文占用", cls: "chat-usage-pop", above: true, onClose: () => { usageClosedAt = Date.now(); } });
   } });
-  // attachments (§18): a paperclip, paste and drag & drop; the chips above the input show the uploads
+  // attachments (§18): a "+", paste and drag & drop; the chips above the box show the uploads
   const fileInput = el("input", { type: "file", multiple: true, hidden: true, tabindex: "-1", "aria-hidden": "true" });
   const attachBtn = el("button", { class: "btn btn-ghost btn-icon chat-attach", type: "button", hidden: true, "aria-label": "添加附件",
-    title: "添加附件（也可以粘贴截图或把文件拖进来）", onclick: () => fileInput.click() }, xicon("paperclip", { size: 17 }));
+    title: "添加附件（也可以粘贴截图或把文件拖进来）", onclick: () => fileInput.click() }, icon("plus", { size: 17 }));
   const attRow = el("div", { class: "chat-atts", role: "list", "aria-label": "附件", hidden: true });
+  // the queue (§21): what was written while a turn ran, one compact row each
+  const queueRow = el("div", { class: "chat-queue", role: "list", "aria-label": "待发送", hidden: true });
+  // Like Claude / Codex: the box holds only the text and its one button. Transient state sits above it (the
+  // working line, notes, the queue, attachments), the settings below it (left: + · 设备 · Agent · 目录 · 权限;
+  // right: 模型 · 思考强度 · 上下文).
   const composer = el("div", { class: "chat-composer" },
-    composerNote,
-    attRow,
     input,
     fileInput,
-    el("div", { class: "chat-composer-foot" }, chips, el("div", { class: "chat-composer-actions" }, attachBtn, usageNode, stopBtn, sendBtn)));
-  const main = el("section", { class: "chat-main", "aria-label": "对话" }, head, ctxLine, el("div", { class: "chat-body" }, scroller, jump), el("div", { class: "chat-composer-wrap" }, composer), live);
+    el("div", { class: "chat-composer-actions" }, sendBtn));
+  const chipsEnd = el("div", { class: "chat-chips-end", role: "toolbar", "aria-label": "模型设置" });
+  const composerTop = el("div", { class: "chat-composer-top" }, working, composerNote, queueRow, attRow);
+  const composerFoot = el("div", { class: "chat-composer-foot" }, attachBtn, chips, chipsEnd, usageNode);
+  const main = el("section", { class: "chat-main", "aria-label": "对话" }, head, ctxLine, el("div", { class: "chat-body" }, scroller, jump),
+    el("div", { class: "chat-composer-wrap" }, composerTop, composer, composerFoot), live);
   const root = el("div", { class: "chat" }, side, scrim, main);
   if (opts.height) root.style.setProperty("--chat-h", typeof opts.height === "number" ? `${opts.height}px` : opts.height);
   // Wide layouts open the session list by default. Only a collapse made with this version (`sideClosed`) keeps
@@ -770,7 +782,7 @@ export function mountChat(container, api, opts = {}) {
     if (key !== slashFor) { if (slashFor) slash.reset(); slashFor = key; }
   }
   /** The composer's text as it is sent ({text, command?}), or null when a command was handled (or refused) here. */
-  async function slashRoute(text) {
+  async function slashRoute(text, { typed = true } = {}) {
     if (!text.startsWith("/")) return { text };
     await slash.refresh();   // this CLI's, folder's and run's list (cached above): never another chat's
     slash.close();           // (the refresh repaints the menu for the text being sent)
@@ -778,7 +790,7 @@ export function mountChat(container, api, opts = {}) {
     if (route.type === "message" || route.type === "pass") return { text: route.text };
     if (route.type === "unsupported") { toast(`/${route.entry?.name || ""} 不可用：${route.reason}`, { type: "info", timeout: 3600 }); return null; }
     if (route.type === "local") {
-      input.value = ""; autoGrow(); saveDraft();
+      if (typed) { input.value = ""; autoGrow(); saveDraft(); }   // a queued one: the box keeps what is written now
       await slashLocal(route);
       return null;
     }
@@ -805,7 +817,7 @@ export function mountChat(container, api, opts = {}) {
   }
   /** The console's own commands (本地): no model turn. */
   async function slashLocal({ target, args, entry }) {
-    const chipOf = (cls) => chips.querySelector(cls);
+    const chipOf = (cls) => composerFoot.querySelector(cls);
     switch (target) {
       case "model":
         if (args && MODEL_RE.test(args) && modelChoosable(agentInfo(), S.kind)) { setModel(S.kind, args); toast(`模型：${args}`, { timeout: 1800 }); }
@@ -959,6 +971,7 @@ export function mountChat(container, api, opts = {}) {
   function renderAtts() {
     const items = liveAtts();
     attRow.hidden = !items.length;
+    syncTop();
     mount(attRow, items.map((item) => {
       const pct = item.size ? Math.round((item.have / item.size) * 100) : 100;
       const status = item.state === "up" ? `${pct}%` : item.state === "err" ? item.error || "上传失败" : bytes(item.size);
@@ -1564,7 +1577,9 @@ export function mountChat(container, api, opts = {}) {
       modelsAsked.add(modelKey(S.kind));   // the levels come with the model list: ask for it once, quietly
       loadModels(S.kind).then(() => renderBar()).catch(() => {});
     }
-    mount(chips, device, agent, modelChip, effortChip, dir, perm);
+    mount(chips, device, agent, dir, perm);
+    mount(chipsEnd, modelChip, effortChip);
+    chipsEnd.hidden = !modelChip && !effortChip;
     requestAnimationFrame(() => chipsEdge());
     renderTitle();
     renderCtxLine();
@@ -2234,14 +2249,21 @@ export function mountChat(container, api, opts = {}) {
     input.disabled = !!blocked && !S.rid;
     // the key hint only where there is a keyboard (phones have no Shift); the title keeps it everywhere
     const keys = window.matchMedia?.("(pointer: fine)").matches ? "（Enter 发送，Shift+Enter 换行）" : "";
-    input.placeholder = running ? `${name} 正在工作，可以先写下一条…` : `给 ${name} 发消息${keys}`;
-    input.title = "Enter 发送 · Shift+Enter 换行";
-    stopBtn.hidden = !running;
+    input.placeholder = running ? `${name} 正在工作，写下的消息会加入队列…` : `给 ${name} 发消息${keys}`;
+    input.title = running ? "Enter 加入队列 · Shift+Enter 换行" : "Enter 发送 · Shift+Enter 换行";
     const atts = liveAtts();
     attachBtn.hidden = !canAttach();
     attachBtn.disabled = !!blocked && !S.rid;
-    sendBtn.disabled = (!!blocked && !S.rid) || running || (!input.value.trim() && !atts.length) || atts.some((item) => item.state !== "ok");
-    sendBtn.title = atts.some((item) => item.state === "up") ? "附件还在上传" : running ? "等这一轮结束后发送" : "发送（Enter）";
+    // one button (§21): 停止 while a turn runs and nothing is written, 加入队列 once something is, else 发送
+    const written = !!input.value.trim() || atts.length > 0;
+    const mode = running ? (written ? "queue" : "stop") : "send";
+    const label = { send: "发送", stop: "停止", queue: "加入队列" }[mode];
+    sendBtn.dataset.mode = mode;
+    sendBtn.classList.toggle("btn-primary", mode !== "stop");
+    sendBtn.setAttribute("aria-label", label);
+    sendBtn.disabled = mode === "stop" ? stopping : (!!blocked && !S.rid) || !written || atts.some((item) => item.state !== "ok");
+    sendBtn.title = mode === "stop" ? "停止这一轮" : atts.some((item) => item.state === "up") ? "附件还在上传"
+      : mode === "queue" ? "加入队列（Enter）：这一轮结束后发送" : "发送（Enter）";
     composer.classList.toggle("blocked", !!blocked && !S.rid);
     renderTitle();
     // One small line above the input, only for state that matters now (the permission shows in its chip).
@@ -2260,7 +2282,10 @@ export function mountChat(container, api, opts = {}) {
             icon("triangle-alert", { size: 13 }), `${name} 无法使用 Agent Nexus MCP：${nexusMcpNote(agentInfo()).down}`) : null);
     }
     composerNote.hidden = !composerNote.childElementCount;
+    syncTop();
   }
+  /** The row above the box takes no room while it has nothing to show. */
+  function syncTop() { composerTop.classList.toggle("empty", !Array.from(composerTop.children).some((node) => !node.hidden)); }
 
   // ============================================================ the event stream
 
@@ -2753,7 +2778,7 @@ export function mountChat(container, api, opts = {}) {
   function remake(entry) {
     const ev = entry.ev;
     switch (ev.type) {
-      case "user": return () => userNode(ev.text, ev.attachments, ev.expanded);
+      case "user": return () => userNode(ev.text, ev.attachments, ev.expanded, ev.origin);
       case "command_output": return () => commandOutputNode(ev.text);
       case "message": return ev.role === "user" ? () => userNode(ev.text) : () => assistantNode(ev.text);
       case "thinking": return () => thinkingNode(ev.text, false);
@@ -2856,7 +2881,7 @@ export function mountChat(container, api, opts = {}) {
       case "user": {
         const index = pendingUser.indexOf(String(ev.text || "").trim());
         if (index >= 0) { pendingUser.splice(index, 1); return; }
-        put(null, () => userNode(ev.text, ev.attachments, ev.expanded), ev);
+        put(null, () => userNode(ev.text, ev.attachments, ev.expanded, ev.origin), ev);
         break;
       }
       // slash commands (§20): the CLI's own list, its output, /clear and /compact
@@ -3015,7 +3040,10 @@ export function mountChat(container, api, opts = {}) {
       }
       default: break;
     }
-    if (ev.type === "approval" || ev.type === "ask") { countWaiting(); setWorking(["starting", "running"].includes(S.runState)); }
+    if (ev.type === "approval" || ev.type === "ask") {
+      countWaiting(); setWorking(["starting", "running"].includes(S.runState));
+      if (!history && !waitingCount && !isBusy()) setTimeout(pumpQueue, 0);   // the last answer: a held message goes
+    }
     if (!welcome.hidden || stream.hidden) renderWelcome();
     queueScroll();
   }
@@ -3212,12 +3240,14 @@ export function mountChat(container, api, opts = {}) {
     wantScan();
   }
 
-  function userNode(text, files = null, expanded = "") {
+  function userNode(text, files = null, expanded = "", origin = "") {
     const list = Array.isArray(files) && files.length ? el("div", { class: "chat-msg-atts" }, files.map((f) => attChip(f, S.device))) : null;
     // an expanded command (§20): what was typed, and the template text that was sent
     const more = expanded ? lazyDetails(el("details", { class: "chat-cmd-expanded" }, el("summary", {}, xicon("file-text", { size: 13 }), "已展开")),
       () => el("pre", { class: "chat-cmd-expanded-body" }, String(expanded))) : null;
-    return el("div", { class: "chat-user" }, el("div", { class: "chat-bubble" }, String(text || "").trim() ? messageBody(text) : null, list, more));
+    // the owner's answer / mail that the device sent as this turn (§10): not typed here, so it says where it came from
+    const from = origin === "mail" ? el("div", { class: "chat-user-origin" }, icon("mail", { size: 12 }), "你的回答 / 邮件，已作为新的一轮发给 Agent") : null;
+    return el("div", { class: `chat-user ${origin === "mail" ? "from-mail" : ""}` }, el("div", { class: "chat-bubble" }, from, String(text || "").trim() ? messageBody(text) : null, list, more));
   }
   /** Output of a command that did not come from the model (§20): a block of its own, no model badge, no usage. */
   function commandOutputNode(text) {
@@ -3474,7 +3504,10 @@ export function mountChat(container, api, opts = {}) {
         if (result?.error) throw new Error(result.error);
         ingest({ ...ask, state: "answered", answer });
         refreshAsks();
-        toast(result?.already ? "已经有人回答过了" : "已回答，Agent 会继续", { type: result?.already ? "warn" : "ok", timeout: 2000 });
+        // only promise what happens (mailbox.ask_answer `reaches`): a client without agent_mail/1 gets no turn
+        const said = result?.reaches === "next_call" ? "已回答；Agent 下次调用工具时才看到（这台设备的客户端版本较旧）"
+          : result?.reaches === "offline" ? "已回答，Agent 的设备上线后会收到" : "已回答，Agent 会继续";
+        toast(result?.already ? "已经有人回答过了" : said, { type: result?.already ? "warn" : "ok", timeout: result?.reaches === "next_call" ? 5000 : 2000 });
       } catch (error) {
         submit.disabled = false;
         toast(error.message || "回答没有送达", { type: "bad" });
@@ -3488,10 +3521,11 @@ export function mountChat(container, api, opts = {}) {
     return card;
   }
   // `waiting`: the gateway knows the asker is waiting right now (a blocking ask_user still in its wait, or a device
-  // polling for the answer); `blocking` only says how it was asked, and after the wait the answer arrives as mail
+  // polling for the answer); `blocking` only says how it was asked, and after the wait the answer arrives as mail,
+  // which the run's device starts as a new turn of this chat (docs/agent-chat.md §10)
   function askWaitLine(ask) {
     return el("div", { class: "chat-ask-wait", role: "status" }, ask.waiting ? el("span", { class: "chat-live", "aria-hidden": "true" }) : null,
-      ask.waiting ? "Agent 正在等你回答" : "回答后会以邮件发给 Agent");
+      ask.waiting ? "Agent 正在等你回答" : "回答后会以邮件发给 Agent，并接着这个对话开始新的一轮");
   }
   function mailNode(ev) {
     // a file the Agent sent (send_file, kind "file"): the preview / card instead of a mail body; the caption is its body
@@ -3550,6 +3584,8 @@ export function mountChat(container, api, opts = {}) {
       live.textContent = state === "failed" ? "这一轮失败了" : "这一轮已结束";
       refreshSessions();
       refreshRuns();
+      const q = queue();
+      if (q) { SQ.turnEnded(q, state); setTimeout(pumpQueue, 0); }
     } else if (prev !== state) renderSessions();  // the row's live dot follows the run
     if (prev !== state) renderComposer();
   }
@@ -3559,7 +3595,7 @@ export function mountChat(container, api, opts = {}) {
     working.classList.toggle("waiting", waiting);
     const text = !on ? "" : waiting ? "等你回应后继续" : `${kindShort(S.kind, agentInfo())} ${S.runState === "starting" ? "正在启动…" : "正在工作…"}`;
     if (working.lastChild.textContent !== text) working.lastChild.textContent = text;
-    if (on && stream.nextSibling !== working) stream.after(working);
+    syncTop();
   }
 
   async function refreshRuns() {
@@ -3577,10 +3613,11 @@ export function mountChat(container, api, opts = {}) {
     S.gen += 1;
     stopConversation();
     if (S.rid || S.session) clearAtts();   // uploaded for that conversation; a fresh chat stages its own
-    Object.assign(S, { session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null });
+    Object.assign(S, { session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null, convKey: `n:${++convSeq}` });
     leaveRunPermission();
     persist();
     clearStream();
+    renderQueue();
     toggleSide(false);
     renderSessions(); renderWelcome(); renderComposer();
     input.focus();
@@ -3591,7 +3628,7 @@ export function mountChat(container, api, opts = {}) {
     const gen = S.gen;
     stopConversation();
     if (S.rid || S.session?.id !== s.id) clearAtts();
-    Object.assign(S, { session: s, rid: null, cursor: 0, runState: "idle", sessionId: s.id, address: s.address || null, kind: s.kind || S.kind, lastModel: "", runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null });
+    Object.assign(S, { session: s, rid: null, cursor: 0, runState: "idle", sessionId: s.id, address: s.address || null, kind: s.kind || S.kind, lastModel: "", runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null, convKey: `s:${s.id}` });
     leaveRunPermission();
     // the session's context comes back with it: a gateway session works on its device's folder again (its cwd is
     // only the run device's base then), a direct one on its folder -- a dead folder never becomes the next chat's
@@ -3642,7 +3679,7 @@ export function mountChat(container, api, opts = {}) {
         : `这个会话的工作目录 ${shortPath(s.cwd)} 在 ${deviceName()} 上已经不存在。${kindShort(s.kind, agentInfo(s.kind))} 的会话和它的目录绑定，换目录没法续接；可以看记录，或者在其他目录新开对话。`)));
     else if (!canResume(s.kind)) stream.append(el("div", { class: "chat-history-mark" }, el("span", {}, `${kindLabel(s.kind)} 不支持续接已有会话：以上记录只能查看，发消息会开一个新对话`)));
     if (run) attachRun(run, { keep: true });
-    else { renderComposer(); renderWelcome(); }
+    else { renderComposer(); renderWelcome(); showQueue(); }
     if (S.address) startConversation();
     scrollToEnd(true);
   }
@@ -3653,7 +3690,7 @@ export function mountChat(container, api, opts = {}) {
       stopConversation();
       clearStream();
       if (S.rid !== run.rid) clearAtts();
-      Object.assign(S, { session: S.sessions.find((x) => x.id === run.session_id) || null });
+      Object.assign(S, { session: S.sessions.find((x) => x.id === run.session_id) || null, sessionId: run.session_id || null, convKey: `r:${run.rid}` });
     }
     Object.assign(S, { rid: run.rid, cursor: 0, runState: run.state || "running", kind: run.kind || S.kind, address: run.address || S.address,
       runModel: run.model !== undefined ? run.model || "" : null, runEffort: run.effort !== undefined ? run.effort || "" : null,
@@ -3675,6 +3712,7 @@ export function mountChat(container, api, opts = {}) {
     toggleSide(false);
     renderSessions(); renderBar(); renderComposer(); renderWelcome();
     setWorking(["starting", "running"].includes(S.runState));
+    showQueue();
     persist();
     if (S.address) startConversation();
     poll(run.rid, S.gen);
@@ -3697,6 +3735,7 @@ export function mountChat(container, api, opts = {}) {
           setRunState("idle");
           renderBar();
           put(null, el("div", { class: "chat-turn-end" }, el("span", {}, "对话进程已关闭；再发消息会续接这个会话")), { type: "status" });
+          queueClosed();
           renderComposer();
           return;
         }
@@ -3711,44 +3750,68 @@ export function mountChat(container, api, opts = {}) {
       if (Number.isFinite(result.cursor)) S.cursor = result.cursor; else S.cursor += (result.events || []).length;
       if (result.dropped) put(null, el("div", { class: "chat-turn-end" }, el("span", {}, `有 ${result.dropped} 条较早的事件没有保留`)), { type: "status" });
       if (result.state) setRunState(result.state);
-      if (result.state === "closed") { S.rid = null; leaveRunPermission(); renderBar(); renderComposer(); return; }
+      if (result.state === "closed") { S.rid = null; leaveRunPermission(); queueClosed(); renderBar(); renderComposer(); return; }
       if (!(result.events || []).length && !result.state) await sleep(300);
     }
   }
 
   let slashBusy = false;
+  /** a queued message was put back while a slash command was awaited: the queue goes on once that is done */
+  let pumpAfterSlash = false;
+  /** Enter / the box's button: sends what is written, or queues it while a turn runs (§21). */
   async function send() {
-    let text = input.value.trim();
+    const text = input.value.trim();
     const items = liveAtts();
     if (!text && !items.length) return;
+    try {
+      if (["starting", "running"].includes(S.runState)) {
+        // the console's own commands (本地: /stop, /model…) and unavailable ones run now; only a model turn waits
+        const route = text.startsWith("/") ? routeCommand(text, slash.catalog()) : null;
+        if (!route || !["local", "unsupported"].includes(route.type)) { enqueueInput(text, items); return; }
+        if (slashBusy) return;
+        slashBusy = true;
+        let routed;
+        try { routed = await slashRoute(text, { typed: true }); } finally { slashBusy = false; }
+        if (routed) enqueueInput(input.value.trim(), liveAtts());   // the refreshed catalog made it a message
+        return;
+      }
+      return await submit(text, items, { typed: true });
+    } finally {
+      if (pumpAfterSlash && !slashBusy) { pumpAfterSlash = false; setTimeout(pumpQueue, 0); }
+    }
+  }
+
+  /** Sends one message: `typed` (from the box: cleared now, put back if it fails) or a queued one (`queued`). */
+  async function submit(text, items, { typed = false, queued = null } = {}) {
     // a slash command (§20): handled here (本地 / 不可用), or sent as typed, or with its template to expand; a
     // second Enter while its catalog or preview is awaited sends nothing
-    if (slashBusy) return;
+    if (slashBusy) { if (queued) { requeue(queued, ""); pumpAfterSlash = true; } return; }
     let routed = { text };
     if (text.startsWith("/")) {
       slashBusy = true;
-      try { routed = await slashRoute(text); } finally { slashBusy = false; }
+      try { routed = await slashRoute(text, { typed }); } finally { slashBusy = false; }
     }
-    if (!routed) return;
+    if (!routed) { if (queued) setTimeout(pumpQueue, 0); return; }   // handled here: no turn, the next one may go
     text = routed.text;
     const command = routed.command || null;
-    if (["starting", "running"].includes(S.runState)) { toast("等这一轮结束再发，或者先点“停止”", { type: "info", timeout: 2200 }); return; }
+    // the command's route was awaited: a turn may have started meanwhile (another window): it waits in the queue
+    if (["starting", "running"].includes(S.runState)) { if (queued) requeue(queued, ""); else enqueueInput(input.value.trim(), liveAtts()); return; }
     const blocked = blockedReason();
-    if (blocked && !S.rid) { toast(blocked.text, { type: "warn" }); return; }
+    if (blocked && !S.rid) { toast(blocked.text, { type: "warn" }); if (queued) requeue(queued); return; }
     if (items.some((item) => item.state === "up")) { toast("附件还在上传，传完再发", { type: "info", timeout: 2200 }); return; }
     if (items.some((item) => item.state === "err")) { toast("有附件没传上去：先移除它，或者重新添加", { type: "warn" }); return; }
-    if (!(await modelCheckBeforeSend())) return;
+    if (!(await modelCheckBeforeSend())) { if (queued) requeue(queued); return; }
     const files = items.map((item) => ({ path: item.path, name: item.stored || item.name, size: item.size, mime: item.mime }));
     const staged = items.some((item) => item.where?.stage) ? att.stage : null;
     const relocate = !S.rid && S.session?.cwd_missing && S.relocateTo ? S.relocateTo : null;
-    input.value = "";
-    autoGrow();
-    saveDraft();
-    att.items = [];   // sent with this message (kept on the device in the run's folder); back below if it fails
-    renderAtts();
+    if (typed) {
+      clearInput();
+      att.items = [];   // sent with this message (kept on the device in the run's folder); back below if it fails
+      renderAtts();
+    }
     pendingUser.push(text);
     const sentKey = command ? `u${seqKey++}` : null;
-    put(sentKey, userNode(text, files), { type: "user", text, attachments: files });
+    const sentEntry = put(sentKey, userNode(text, files), { type: "user", text, attachments: files });
     const showExpanded = (result) => {   // the template's text under the bubble ("/name args" is what was typed)
       if (sentKey && result?.expanded) put(sentKey, () => userNode(text, files, result.expanded), { type: "user", text, attachments: files, expanded: result.expanded });
     };
@@ -3824,9 +3887,23 @@ export function mountChat(container, api, opts = {}) {
         poll(S.rid, S.gen);
       }
     } catch (error) {
+      if (queued && error.code === "busy") {
+        // The run's device started a turn first (the owner's answer arriving by mail, §10): this one waits for
+        // that turn's end (its status event pumps the queue). The run IS busy: never "idle" here, or the queue
+        // would send again at once and get "busy" again, round after round. Only when the poll already saw that
+        // turn end is it sent again, once, a moment later.
+        if (pendingUser.includes(text)) pendingUser.splice(pendingUser.indexOf(text), 1);
+        if (S.runState === "starting") setRunState("running");
+        if (sentEntry?.node?.isConnected) sentEntry.node.remove();
+        else if (sentEntry) sentEntry.build = () => el("div", { hidden: true });
+        requeue(queued, "");
+        if (!isBusy()) setTimeout(pumpQueue, 1000);
+        return;
+      }
       setRunState("idle");
       if (pendingUser.includes(text)) pendingUser.splice(pendingUser.indexOf(text), 1);
-      if (items.length && !liveAtts().length) { att.items = items; renderAtts(); renderComposer(); }
+      if (queued) requeue(queued);
+      else if (items.length && !liveAtts().length) { att.items = items; renderAtts(); renderComposer(); }
       if (error.code === "command_changed") slashCache.clear();   // §20: listed again, and previewed again
       // a mode the device refuses (agents.allow_full_remote) or the CLI lacks: the chip goes back to the run's own
       if (askedPermission && S.runPermission && ["permission_disabled", "bad_permission", "permission_switch_unsupported"].includes(error.code)) { S.permission = S.runPermission; renderBar(); renderComposer(); }
@@ -3835,16 +3912,119 @@ export function mountChat(container, api, opts = {}) {
       }
       put(null, el("div", { class: "chat-error", role: "alert" }, icon("circle-alert", { size: 16 }),
         el("div", {}, el("div", { class: "strong" }, "没有发出去"), el("div", {}, error.message))), { type: "error" });
-      if (!input.value) { input.value = text; autoGrow(); }
+      if (!queued && !input.value) { input.value = text; autoGrow(); }
     }
   }
+  function clearInput() { input.value = ""; autoGrow(); saveDraft(); }
 
+  let stopping = false;
   async function stop() {
-    if (!S.rid) return;
-    stopBtn.disabled = true;
+    if (!S.rid || stopping) return;
+    stopping = true;
+    renderComposer();
     try { await call("agent_run_stop", { rid: S.rid }); }
     catch (error) { toast(error.message, { type: "bad", title: "没能停止" }); }
-    finally { stopBtn.disabled = false; }
+    finally { stopping = false; renderComposer(); }
+  }
+
+  // ------------------------------------------------ §21: the send queue (in memory, per conversation)
+  // One queue per conversation, reachable by each of its names (the run, the session, a new chat's own key): a
+  // new chat's queue stays the same once its run and session have ids. Not kept across a reload.
+  const queues = new Map();
+  let convSeq = 0;
+  S.convKey = `n:${convSeq}`;
+  const queueKeys = () => [S.rid && `r:${S.rid}`, S.sessionId && `s:${S.sessionId}`, S.session?.id && `s:${S.session.id}`, S.convKey].filter(Boolean);
+  function queue({ make = false } = {}) {
+    const keys = queueKeys();
+    let q = null;
+    for (const key of keys) if (queues.has(key)) { q = queues.get(key); break; }
+    if (!q && make) q = SQ.makeQueue();
+    if (q) for (const key of keys) queues.set(key, q);
+    return q;
+  }
+  const isBusy = () => ["starting", "running"].includes(S.runState);
+  function enqueueInput(text, items) {
+    if (items.some((item) => item.state === "up")) { toast("附件还在上传，传完再加入队列", { type: "info", timeout: 2200 }); return; }
+    if (items.some((item) => item.state === "err")) { toast("有附件没传上去：先移除它，或者重新添加", { type: "warn" }); return; }
+    SQ.enqueue(queue({ make: true }), { text, atts: items });
+    clearInput();
+    att.items = [];   // uploaded into the run's folder already: they go with the queued message
+    renderAtts();
+    renderQueue();
+    renderComposer();
+    live.textContent = "已加入队列";
+  }
+  /** A queued message that did not go out: back to the front, the queue paused (`why` "" = only back, not paused). */
+  function requeue(item, why = "failed") {
+    const q = queue({ make: true });
+    if (why) SQ.putBack(q, item, why); else q.items.unshift(item);
+    renderQueue();
+  }
+  /** Sends the next queued message when the run is idle and nothing waits for the owner. */
+  function pumpQueue() {
+    const q = queue();
+    if (!q) return;
+    if (slashBusy) { pumpAfterSlash = true; return; }
+    const item = SQ.next(q, { busy: isBusy(), waiting: waitingCount });
+    renderQueue();
+    if (item) submit(item.text, item.atts, { queued: item });
+  }
+  function queueNow(item) {
+    const q = queue();
+    if (!q || !SQ.sendNow(q, item.key)) return;
+    renderQueue();
+    if (isBusy()) stop(); else pumpQueue();
+  }
+  function queueEdit(item) {
+    const q = queue();
+    if (!q || !SQ.take(q, item.key)) return;
+    // back into the box: its text after what is there, its attachments with the box's own
+    input.value = [input.value.trim(), item.text].filter(Boolean).join("\n");
+    if (item.atts.length) { att.items = [...liveAtts(), ...item.atts]; renderAtts(); }
+    autoGrow(); saveDraft();
+    renderQueue();
+    input.focus();
+  }
+  function queueDrop(item) {
+    const q = queue();
+    if (!q || !SQ.take(q, item.key)) return;
+    for (const a of item.atts) dropAtt(a);
+    renderQueue();
+  }
+  function queueResume() {
+    const q = queue();
+    if (!q) return;
+    SQ.resume(q);
+    pumpQueue();
+  }
+  function renderQueue() {
+    const q = queue();
+    const items = q ? q.items : [];
+    queueRow.hidden = !items.length;
+    const why = q?.paused ? (q.why === "failed" ? "上一轮失败" : q.why === "stopped" ? "已停止" : q.why === "away" ? "离开期间这一轮已结束" : q.why === "closed" ? "对话进程已关闭" : "") : "";
+    mount(queueRow, q?.paused && items.length ? el("div", { class: "chat-queue-paused" }, icon("info", { size: 13 }),
+      el("span", { class: "truncate" }, why ? `队列已暂停 · ${why}` : "队列已暂停"),
+      el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => queueResume() }, icon("play", { size: 12 }), "继续")) : null,
+    items.map((item, i) => {
+      const text = SQ.preview(item) || (item.atts.length ? `${item.atts.length} 个附件` : "（空）");
+      return el("div", { class: `chat-queue-item ${q.nowKey === item.key ? "now" : ""}`, role: "listitem" },
+        el("span", { class: "chat-queue-n", "aria-hidden": "true" }, String(i + 1)),
+        el("span", { class: "chat-queue-text truncate", title: item.text || text }, text),
+        item.atts.length && item.text ? el("span", { class: "chat-queue-atts", title: `${item.atts.length} 个附件` }, xicon("paperclip", { size: 12 }), String(item.atts.length)) : null,
+        el("button", { class: "btn btn-ghost btn-sm chat-queue-now", type: "button", disabled: q.nowKey === item.key, title: isBusy() ? "停止这一轮并马上发送这一条" : "马上发送这一条",
+          onclick: () => queueNow(item) }, icon("send", { size: 12 }), el("span", {}, q.nowKey === item.key ? "即将发送" : "立即发送")),
+        el("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", "aria-label": `编辑：${text}`, title: "编辑（放回输入框）", onclick: () => queueEdit(item) }, icon("pencil", { size: 13 })),
+        el("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", "aria-label": `删除：${text}`, title: "删除", onclick: () => queueDrop(item) }, icon("trash", { size: 13 })));
+    }));
+    syncTop();
+  }
+  /** The run's process is gone: what waits for it is held until the owner says 继续 (the next send resumes). */
+  function queueClosed() { const q = queue(); if (q) { SQ.pause(q, "closed"); renderQueue(); } }
+  /** Another conversation is shown: its queue, paused when its run ended out of sight (how it ended is unknown). */
+  function showQueue() {
+    const q = queue();
+    if (q && q.items.length && !isBusy() && !q.paused) SQ.pause(q, "away");
+    renderQueue();
   }
 
   // --- ask_user / mail for this run's address (§10)

@@ -2826,9 +2826,10 @@ class SessionMeta:
                         entry["forked_from"] = value[:200]
                     else:
                         entry.pop("forked_from", None)
-                elif name in ("rid", "address", "model", "effort") and (value is None or isinstance(value, str)):
+                elif name in ("rid", "address", "model", "effort", "permission") and (value is None or isinstance(value, str)):
                     # rid: the console run using it; address: its mailbox address (§10), shown again on reopen;
-                    # model / effort: the model and reasoning effort the console last asked for (§16.7)
+                    # model / effort: the model and reasoning effort the console last asked for (§16.7);
+                    # permission: the mode it last ran in (a session reopened for the owner's mail, §10)
                     if value:
                         entry[name] = value[:200]
                     else:

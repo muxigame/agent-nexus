@@ -142,12 +142,16 @@ test("switching the run device does not carry the previous device's workdir over
 });
 
 
-test("the settings are one chip row inside the composer; a light head line replaces the toolbar band", () => {
+test("the settings are one chip row under the composer; a light head line replaces the toolbar band", () => {
   const chat = read("ui/chat.js");
   assert.ok(!chat.includes('"chat-bar"') && !chat.includes("chat-bar-picks") && !chat.includes("function pick("), "the old toolbar is gone");
   assert.match(chat, /const chips = el\("div", \{ class: "chat-chips", role: "toolbar", "aria-label": "对话设置" \}\)/);
-  // the chips sit in the composer's foot, left of usage / stop / send
-  assert.match(chat, /el\("div", \{ class: "chat-composer-foot" \}, chips, el\("div", \{ class: "chat-composer-actions" \}, attachBtn, usageNode, stopBtn, sendBtn\)\)/);
+  // §21: the box holds only the text and its one button; transient state above it, the settings below it
+  assert.match(chat, /const composer = el\("div", \{ class: "chat-composer" \},\s*input,\s*fileInput,\s*el\("div", \{ class: "chat-composer-actions" \}, sendBtn\)\)/);
+  assert.match(chat, /const composerTop = el\("div", \{ class: "chat-composer-top" \}, working, composerNote, queueRow, attRow\)/);
+  assert.match(chat, /const composerFoot = el\("div", \{ class: "chat-composer-foot" \}, attachBtn, chips, chipsEnd, usageNode\)/);
+  assert.match(chat, /el\("div", \{ class: "chat-composer-wrap" \}, composerTop, composer, composerFoot\)/);
+  assert.ok(!chat.includes("stopBtn") && !chat.includes("chat-stop"), "no separate stop button");
   // each chip: a button with the full text as its name, reusing the existing menus
   assert.match(chat, /class: `chat-chip \$\{cls\}`, type: "button", "aria-haspopup": "true", "aria-expanded": "false", title: name, "aria-label": name/);
   for (const [cls, opener] of [["chat-chip-device", "deviceMenu("], ["chat-chip-agent", "agentMenu("], ["chat-chip-dir", "dirMenu("], ["chat-chip-perm", "permissionMenu("]]) {
@@ -155,7 +159,7 @@ test("the settings are one chip row inside the composer; a light head line repla
     assert.ok(at > 0, cls);
     assert.ok(chat.slice(at, at + 600).includes(opener), `${cls} opens ${opener}`);
   }
-  assert.match(chat, /mount\(chips, device, agent, modelChip, effortChip, dir, perm\)/);
+  assert.match(chat, /mount\(chips, device, agent, dir, perm\);\s*mount\(chipsEnd, modelChip, effortChip\)/);
   assert.match(chat, /agentChipMark\(status\)/, "the Agent chip shows the CLI's mark");
   assert.match(chat, /mark\.dataset\.tone = status\.tone/, "with a status dot when the CLI is not ready");
   // head line: session toggle · current title · ⋯ (the ⋯ menu keeps presets / temp dirs / 新对话; the work context
@@ -379,7 +383,19 @@ test("attachments are uploaded through agent_attach_* and sent with the message"
   assert.ok(/sendParams\.attachments = files\.map/.test(chat) && /params\.attachments = files\.map/.test(chat), "both send paths pass the paths");
   assert.ok(chat.includes("S.caps?.attachments"), "the paperclip only where the device's AgentHub takes attachments");
   assert.ok(chat.includes('addEventListener("paste"') && chat.includes('addEventListener("drop"'), "paste and drag & drop");
-  assert.ok(/case "user": return \(\) => userNode\(ev\.text, ev\.attachments, ev\.expanded\)/.test(chat), "a rebuilt user block keeps its attachments");
+  assert.ok(/case "user": return \(\) => userNode\(ev\.text, ev\.attachments, ev\.expanded, ev\.origin\)/.test(chat), "a rebuilt user block keeps its attachments");
+  // the owner's answer the run's device sent as a turn (docs/agent-chat.md §10): marked as such, live and rebuilt
+  assert.ok(chat.includes('origin === "mail"') && chat.includes("已作为新的一轮发给 Agent"));
+  // a queued message that met that turn (busy) goes back to the front quietly, no "没有发出去"
+  // the card's toast promises a turn only where one comes (mailbox.ask_answer `reaches`)
+  assert.ok(chat.includes('result?.reaches === "next_call"') && chat.includes('result?.reaches === "offline"'));
+  const busy = chat.match(/\} catch \(error\) \{\s*if \(queued && error\.code === "busy"\) \{([\s\S]*?)\n      \}\n      setRunState\("idle"\);/);
+  assert.ok(busy, "the busy case is handled before the catch marks the run idle");
+  assert.ok(/requeue\(queued, ""\);/.test(busy[1]) && /return;\s*$/.test(busy[1]));
+  // review: setting "idle" there pumped the queue at once, which met "busy" again -- a resend loop for the whole
+  // mail turn. The run is busy; the queue goes on at that turn's end (or once, later, if the poll saw it end)
+  assert.ok(!busy[1].includes('setRunState("idle")') && busy[1].includes('setRunState("running")'));
+  assert.ok(/if \(!isBusy\(\)\) setTimeout\(pumpQueue, 1000\)/.test(busy[1]) && !/setTimeout\(pumpQueue, 0\)/.test(busy[1]));
   // thumbnails are data: URLs (the cloud console's CSP has no blob: images); never a blob opened as a page
   assert.ok(!/createObjectURL\(item\.file\)/.test(chat));
   // the stage is the conversation's (a saved session's stage is that session's own folder): another session or a

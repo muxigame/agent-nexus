@@ -14,7 +14,8 @@ below is per thread).
 Behaviour (the interface is :class:`agent_nexus.vnc.Screen`'s):
 
 - the output is the primary monitor's (desktop coordinates at 0,0 -- where input
-  coordinates start; the GDI fallback captures the same monitor), on a real adapter: software adapters (Microsoft Basic Render) are skipped and, when a virtual
+  coordinates start; the GDI fallback captures the same monitor), or the one showing the rectangle of the
+  monitor the viewer chose (``rect``: vnc.list_screens, docs/design.md §22.6), on a real adapter: software adapters (Microsoft Basic Render) are skipped and, when a virtual
   display adapter (UU / GameViewer, IDDs) mirrors the primary, a known GPU vendor wins;
 - ``wait_change(timeout)``: AcquireNextFrame; a frame that only moved the pointer does not count (the
   pointer is never in the picture) -- nor at a (re)open, where the first picture must come from a frame
@@ -271,14 +272,21 @@ def _query(ptr, iid: str):
     return out.value
 
 
-def pick_output(outputs: list[dict]) -> dict | None:
+def pick_output(outputs: list[dict], rect=None) -> dict | None:
     """The output to duplicate: the primary monitor's (attached, desktop rectangle at 0,0 -- where the input
     coordinates start), on a hardware adapter; a known GPU vendor
     over a virtual display adapter mirroring it (UU / GameViewer, indirect displays). Without a primary
     among them, the first attached output of a hardware adapter. Each output: ``rect`` (l, t, r, b),
-    ``attached``, ``vendor``, ``flags`` (the adapter's)."""
+    ``attached``, ``vendor``, ``flags`` (the adapter's).
+
+    ``rect`` (left, top, width, height: the monitor the viewer chose, vnc.list_screens): the output
+    showing exactly that rectangle, or None (that monitor is not duplicable: GDI captures it)."""
     usable = [o for o in outputs if o.get("attached") and not o.get("flags", 0) & DXGI_ADAPTER_FLAG_SOFTWARE
               and o.get("vendor") != MICROSOFT_VENDOR]
+    if rect is not None:
+        left, top, width, height = rect
+        usable = [o for o in usable if tuple(o["rect"]) == (left, top, left + width, top + height)]
+        return min(usable, key=lambda o: o.get("vendor") not in GPU_VENDORS) if usable else None
     primary = [o for o in usable if tuple(o["rect"][:2]) == (0, 0)] or usable
     if not primary:
         return None
@@ -310,7 +318,9 @@ class Duplication:
     (tight BGRA rows). ``left``/``top``/``width``/``height``, ``refresh_hz``, ``rotation``,
     ``vendor_id``, ``adapter``, ``output_name``. Windows only (tests drive it through fake vtables)."""
 
-    def __init__(self):
+    def __init__(self, rect=None):
+        #: the monitor to duplicate (left, top, width, height), None: the primary (pick_output)
+        self.rect = rect
         self.factory = self.device = self.context = self.output = self.dup = self.staging = None
         self.resource = None
         self.left = self.top = self.width = self.height = self.refresh_hz = self.rotation = 0
@@ -353,7 +363,7 @@ class Duplication:
                                     "flags": desc.Flags, "adapter": desc.Description, "name": odesc.DeviceName,
                                     "rect": (r.left, r.top, r.right, r.bottom),
                                     "attached": bool(odesc.AttachedToDesktop), "rotation": odesc.Rotation})
-            chosen = pick_output(outputs)
+            chosen = pick_output(outputs, self.rect)
             if chosen is None:
                 raise DxgiError(DXGI_ERROR_NOT_FOUND, "no duplicable output (no attached primary on a GPU)")
             self.output = _query(chosen["ptr"], IID_IDXGIOutput1)
@@ -583,8 +593,9 @@ class DxgiScreen:
 
     point_scale = 1.0
 
-    def __init__(self, duplication=None, gdi=None, power=None, wake: bool = True):
-        self._duplication = duplication or Duplication
+    def __init__(self, duplication=None, gdi=None, power=None, wake: bool = True, rect=None):
+        # rect: the monitor the viewer chose (vnc.list_screens; None: the primary) -- duplicated, or GDI on it
+        self._duplication = duplication or (Duplication if rect is None else (lambda: Duplication(rect=rect)))
         self._gdi_factory = gdi or _gdi_screen
         self.power = power if power is not None else Power()
         self.dup = None           # the duplication in use (None: on GDI)
@@ -600,7 +611,8 @@ class DxgiScreen:
         self.gdi_retry_at = 0.0   # GDI failing too: when a new GDI capture is tried
         self.gdi_failing = False
         self.power_at = 0.0
-        self.output_rect = None   # (left, top, width, height) of the duplicated output: the GDI capture's monitor
+        self.output_rect = tuple(rect) if rect is not None else None  # (left, top, width, height) of the
+        # duplicated output: the GDI capture's monitor
         self.closed = False
         self.frame, self.size = b"", (0, 0)
         self.left = self.top = self.width = self.height = 0

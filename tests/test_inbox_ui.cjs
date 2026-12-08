@@ -225,3 +225,18 @@ test("the design-system inbox builds the same viewer groups", async () => {
   assert.deepEqual(plain(module.viewerGroups(VIEWER_ADDRESSES, "me")), EXPECTED_GROUPS);
   assert.equal(module.viewerLabel({ address: "x@d", name: "x" }), "x（只读）");
 });
+
+test("a reply in a thread with an open question is presented as its answer (design §8.12, inbox.py reply_ask)", () => {
+  const ui = fs.readFileSync(path.join(STATIC, "ui/inbox.js"), "utf8");
+  for (const file of ["ui/inbox.js", "inbox.js"]) {
+    const src = fs.readFileSync(path.join(STATIC, file), "utf8");
+    // the hint follows the server's rule (view.reply_ask: the asker's one open question), not "any open ask"
+    assert.ok(src.includes("replyHint(view,") && src.includes("view?.reply_ask") && !src.includes("唤醒它继续"), file);
+    assert.ok(src.includes("sent?.answered_ask ? answeredText(sent) : \"已回复\""), `${file}: the toast says it was answered`);
+    // and promises a wake only where one happens (mailbox.ask_answer `reaches`)
+    const fn = src.slice(src.indexOf("function answeredText("), src.indexOf("function replyHint("));
+    assert.ok(fn.includes('"next_call"') && fn.includes('"offline"'), file);
+    assert.ok(!src.includes("已回答，提问的会话会被唤醒"), file);
+  }
+  assert.ok(!ui.includes('"已回答，Agent 会继续" : "已回复"'));
+});

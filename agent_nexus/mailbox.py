@@ -570,6 +570,14 @@ class Mailbox:
                 else:
                     self._inflight.pop(handle, None)
 
+    def blocked(self, address: str) -> bool:
+        """Whether ``address`` is blocked in a call right now (mail_wait, a blocking ask_user): mail reaches it
+        there, so it needs no wake. Unlike :meth:`presence` "active", recent tool calls alone do not count."""
+        if not self._inflight:
+            return False
+        with self.store._lock:
+            return self._waiting_on(self._db(), address)
+
     def _waiting_on(self, db, address: str, *, exclude: tuple = ()) -> bool:
         """Whether a non-displaced handle of ``address`` has a blocking call in flight."""
         if not self._inflight:
@@ -1275,7 +1283,7 @@ class Mailbox:
             if row["kind"] == "human":
                 action = "inbox"  # the owner's inbox and toasts (§8.12)
             elif self.router is not None and "wake_policy" in row:
-                action = self.router.route(message_id, row, wake=wake, hop=hop)
+                action = self.router.route(message_id, row, wake=wake, hop=hop, sender=from_addr, kind=kind)
             else:
                 action = "noticed_on_next_call"
             deliveries.append({"to": address, "to_display": self.display(address), "presence": presence,
@@ -1721,6 +1729,7 @@ class Mailbox:
                                    "AND to_addr = ? AND state = 'unread'", (now, current["message_id"], ME))
         if not changed:  # someone else answered in between
             return self.ask_answer(ask_id, choice=choice, text=text, choices=choices, via=via)
+        waiting = _is_device_ask(current["from_address"]) or self.blocked(current["from_address"])
         sent = self.send(ME, current["from_address"], body, subject=f"回答：{_clip(current['question'], 60)}",
                          reply_to=current["message_id"], kind="answer",
                          meta={"ask_id": ask_id, "answer": answer})
@@ -1730,7 +1739,28 @@ class Mailbox:
         self.event("ask_answered", current["from_address"], None, ask_id=ask_id, via=via)
         return {"ask_id": ask_id, "state": "answered", "answer": answer, "message_id": sent["message_id"],
                 "thread_id": sent["thread_id"], "asker": current["from_address"],
-                "auto_archived": bool(sent.get("auto_archived"))}
+                "auto_archived": bool(sent.get("auto_archived")),
+                "reaches": "waiting" if waiting else self._reaches(current["from_address"], sent)}
+
+    def _reaches(self, asker: str, sent: dict) -> str:
+        """How the answer gets to an asker that is not waiting for it (the UI's wording, §8.12): ``chat`` (a new
+        turn of its Agent Chat run), ``wake`` (a wake job), ``offline`` (when its device is back), ``next_call``
+        (not woken: it sees the answer on its next tool call, if it makes one)."""
+        action = next((item.get("action") for item in sent.get("deliveries") or [] if item.get("to") == asker), None)
+        if action == "wake_waiting_device":
+            return "offline"
+        if action != "wake_queued":
+            return "next_call"
+        return "chat" if self.router is not None and self.router.chat_runner(asker) is not None else "wake"
+
+    def answer_taken(self, ask_id: str) -> None:
+        """The asker of ``ask_id`` got the answer from the ask itself (a polling device): its answer mail is read."""
+        with self.store._lock:
+            row = self._db().execute(
+                "SELECT a.from_addr, m.id FROM asks a JOIN messages m ON m.reply_to = a.message_id "
+                "WHERE a.id = ? AND m.kind = 'answer' AND m.from_addr = ? ORDER BY m.id LIMIT 1", (ask_id, ME)).fetchone()
+        if row is not None:
+            self.mark_read(row["id"], row["from_addr"])
 
     def mark_read(self, message_id: str, address: str) -> None:
         with self.store._lock:

@@ -187,7 +187,7 @@ def test_style_defaults_by_platform_and_explicit_choice_wins(tmp_path):
 
 
 AGENT_CHAT = ("chat.js", "chat-page.js", "prompts.js", "agent-admin.js", "agent-wire.js", "api-admin.js", "kind-icons.js",
-              "markdown.js", "slash-menu.js", "session-tree.js", "side-resize.js")
+              "markdown.js", "slash-menu.js", "send-queue.js", "session-tree.js", "side-resize.js")
 
 
 @pytest.mark.parametrize("which", ["gateway", "local"])

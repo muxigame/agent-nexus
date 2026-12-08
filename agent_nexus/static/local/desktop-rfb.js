@@ -1,9 +1,11 @@
 // The 远程桌面 viewer's noVNC subclass: H.264 through our steady decoder (desktop-h264.js), the 帧率 and
-// heartbeat pseudo-encodings sent live, a pointer rate that keeps up with 90-144 fps, and the socket's
-// close event kept for the page (a host's refusal is 4404 + "code:<x> ..."). No DOM and no /ui/ imports:
+// heartbeat pseudo-encodings sent live, a pointer rate that keeps up with 90-144 fps, the socket's
+// close event kept for the page (a host's refusal is 4404 + "code:<x> ..."), and the Agent Nexus extension
+// (ANX_EXT in SetEncodings, type-251 JSON messages both ways: desktop-ext.js). No DOM and no /ui/ imports:
 // node's tests subclass a stub RFB with it (tests/test_desktop_viewer.cjs).
 import { SteadyH264Decoder } from "./desktop-h264.js";
 import { MOUSE_MOVE_DELAY, effectiveFps, fpsEncodings, mouseDelay } from "./desktop-protocol.js";
+import { ANX_EXT, EXT_TYPE, encodeExt, readExt } from "./desktop-ext.js";
 
 export const ENCODING_H264 = 50;
 
@@ -20,6 +22,8 @@ export function withH264(RFB, Parser) {
       this.anxMouseDelay = MOUSE_MOVE_DELAY;
       /** the socket's close event ({ code, reason }): a refusal is 4404 + "code:<x> ..." */
       this.anxClose = null;
+      /** offer ANX_EXT (the extension); its messages go to anxEvents.ext(message) */
+      this.anxExt = true;
       if ("VideoDecoder" in window) {
         this.anxDecoder = new SteadyH264Decoder({ Parser, VideoDecoder: window.VideoDecoder, EncodedVideoChunk: window.EncodedVideoChunk }, {
           keyFrame: () => this.anxRequestKeyFrame(),
@@ -53,6 +57,7 @@ export function withH264(RFB, Parser) {
         if (offer && !encodings.includes(ENCODING_H264)) encodings.splice(1, 0, ENCODING_H264);
         if (!offer) encodings = encodings.filter((e) => e !== ENCODING_H264);
         encodings = [...encodings, ...extra.filter((e) => !encodings.includes(e))];
+        if (this.anxExt && !encodings.includes(ANX_EXT)) encodings.push(ANX_EXT);
         return original.call(RFB.messages, sock, encodings);
       };
       try { super._sendEncodings(); } finally { RFB.messages.clientEncodings = original; }
@@ -81,6 +86,29 @@ export function withH264(RFB, Parser) {
       } else {
         this._mouseMoveTimer = setTimeout(() => this._handleDelayedMouseMove(), delay - since);
       }
+    }
+
+    /** A server message: the extension's type 251 here (desktop-ext.js readExt), the rest noVNC's.
+     *  Mirrors vendor/novnc/core/rfb.js _normalMsg's start -- check it on a noVNC update. */
+    _normalMsg() {
+      if (this._FBU.rects > 0 || this._sock.rQpeek8() !== EXT_TYPE || !this.anxExt) return super._normalMsg();
+      const read = readExt(this._sock);
+      if (read.wait) return false;
+      if (read.error) { this._fail(read.error); return true; }
+      if (read.message) {
+        try { this.anxEvents.ext?.(read.message); } catch (error) { console.warn("remote desktop: extension message", error); }
+      }
+      return true;
+    }
+
+    /** One extension message to the host: false when it cannot go (not connected, no ANX_EXT offered, too large). */
+    anxSendExt(message) {
+      if (!this.anxExt || this._rfbConnectionState !== "connected") return false;
+      let bytes;
+      try { bytes = encodeExt(message); } catch { return false; }
+      this._sock.sQpushBytes(bytes);
+      this._sock.flush();
+      return true;
     }
 
     _socketClose(event) {
