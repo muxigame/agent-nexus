@@ -427,6 +427,8 @@ class AgentHub:
         #: rid -> what waits for that run's turn to end: the owner's mail ({"job": id} | {"prompt": text}, §10) and
         #: project jobs ({"project": job id, project_id, member_id}, docs/projects.md §6.2); one kind per turn
         self._mail: dict[str, list[dict]] = {}
+        #: Runs whose waiting mail is being started now (:meth:`_mail_drain`): one drain per run at a time.
+        self._draining: set[str] = set()
         #: (kind, session id) of project members being reopened for a delivery (one reopen at a time)
         self._reopening: set[tuple[str, str]] = set()
         #: the job a reopen was started for, and jobs told while it runs (they follow it, §6.2)
@@ -876,7 +878,23 @@ class AgentHub:
     async def _mail_drain(self, run) -> None:
         """Start the run's waiting mail as one turn: the jobs' mail is taken from the gateway (read from now on,
         the agent has it in this prompt); mail read meanwhile (the notice of a call during the busy turn) is
-        not sent again."""
+        not sent again.
+
+        One drain per run at a time: a notice told again while a drain waits on ``project_take`` would otherwise
+        take the same messages into a second lease, find the run busy with the first and fail it (the gateway
+        then holds them back). What arrives meanwhile stays queued for the drain after it, or the turn's end."""
+        if run.rid in self._draining:
+            return
+        self._draining.add(run.rid)
+        try:
+            await self._mail_drain_once(run)
+        finally:
+            self._draining.discard(run.rid)
+        queue = self._mail.get(run.rid)
+        if queue and not run.busy and not run.closed:
+            self._mail_soon(run, 0)
+
+    async def _mail_drain_once(self, run) -> None:
         queue = self._mail.get(run.rid)
         if run.closed or not queue or run.busy:
             return
@@ -884,8 +902,6 @@ class AgentHub:
             # one kind per turn (docs/projects.md §6.2): a project job is a turn of its own, with its own origin and
             # permission; what follows it waits for that turn to end
             await self._project_turn(run, queue.pop(0))
-            if queue and not run.busy and not run.closed:
-                self._mail_soon(run, 0)
             return
         mail = [item for item in queue if not item.get("project")]
         queue[:] = [item for item in queue if item.get("project")]
@@ -898,9 +914,7 @@ class AgentHub:
             elif isinstance(taken.get("prompt"), str) and taken["prompt"]:
                 prompts.append(taken["prompt"])
         if not prompts:
-            if queue and not run.closed:
-                self._mail_soon(run, 0)  # the project jobs behind it
-            return
+            return   # the project jobs behind it: the drain after this one
         prompt = "\n\n".join(prompts)
         if run.closed:
             log.warning("agents: run %s closed before the owner's mail could start a turn", run.rid)

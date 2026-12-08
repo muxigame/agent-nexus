@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
 import os
 import sys
@@ -78,7 +79,10 @@ class ProjectGateway(FakeGateway):
             self.calls.append((op, dict(args)))
             if op == "project_take":
                 answer = self.takes.get(args["job_id"], {"prompt": None})
-                return answer(args) if callable(answer) else copy.deepcopy(answer)
+                if not callable(answer):
+                    return copy.deepcopy(answer)
+                answer = answer(args)
+                return await answer if inspect.isawaitable(answer) else answer
             if op == "project_bind":
                 return dict(self.bind_answer)
             return {"ok": True}
@@ -414,6 +418,37 @@ async def test_one_kind_per_turn_project_first_then_mail(phub, box):
     users = [e for e in events if e["type"] == "user"]
     assert [u.get("origin") for u in users] == [None, "project", "mail"]
     assert "主人的邮件" not in users[1]["text"] and "项目消息" not in users[2]["text"]
+    await phub.handlers()["agent_run_close"]({"rid": rid})
+
+
+async def test_a_notice_told_again_during_the_take_does_not_take_the_job_twice(phub, box):
+    """The gateway tells a job again (its retell) while the device still waits on ``project_take`` for it: one
+    drain per run, so the job is taken once and its turn runs -- not a second take whose lease steals the
+    messages and then fails as busy (the gateway would hold them back for its backoff)."""
+    gateway: ProjectGateway = phub.gateway
+    opened, _ = await open_run(phub, box)
+    rid = opened["rid"]
+    await phub.project_handlers()["agent_project_join"]({"kind": "codex", "rid": rid, "project": snapshot()})
+    released = asyncio.Event()
+
+    async def slow_take(_args):
+        await released.wait()
+        return take("慢慢取", 10)
+
+    gateway.takes[job(10)] = slow_take
+    notice = phub.project_handlers()["agent_project_notice"]
+    params = {"type": "deliver", "job_id": job(10), "project_id": PID, "member_id": MID, "kind": "codex", "rid": rid}
+    assert (await notice(params))["state"] == "turn"
+    await until(lambda: gateway.of("project_take"))
+    assert (await notice(params))["state"] == "turn"   # told again while the take is out
+    await asyncio.sleep(0.2)
+    released.set()
+    events = await read_until(phub.handlers(), rid, turns_ended(2))
+    assert len(project_turns(events)) == 1
+    await asyncio.sleep(0.3)
+    assert not acks(gateway, "failed"), acks(gateway, "failed")
+    # the second notice is taken after the turn, finds nothing more and starts no turn
+    assert len(gateway.of("project_take")) <= 2
     await phub.handlers()["agent_run_close"]({"rid": rid})
 
 
