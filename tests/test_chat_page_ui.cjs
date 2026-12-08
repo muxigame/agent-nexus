@@ -387,7 +387,15 @@ test("attachments are uploaded through agent_attach_* and sent with the message"
   // the owner's answer the run's device sent as a turn (docs/agent-chat.md §10): marked as such, live and rebuilt
   assert.ok(chat.includes('origin === "mail"') && chat.includes("已作为新的一轮发给 Agent"));
   // a queued message that met that turn (busy) goes back to the front quietly, no "没有发出去"
-  assert.ok(/if \(queued && error\.code === "busy"\) \{[\s\S]{0,400}requeue\(queued, ""\);\s*return;/.test(chat));
+  // the card's toast promises a turn only where one comes (mailbox.ask_answer `reaches`)
+  assert.ok(chat.includes('result?.reaches === "next_call"') && chat.includes('result?.reaches === "offline"'));
+  const busy = chat.match(/\} catch \(error\) \{\s*if \(queued && error\.code === "busy"\) \{([\s\S]*?)\n      \}\n      setRunState\("idle"\);/);
+  assert.ok(busy, "the busy case is handled before the catch marks the run idle");
+  assert.ok(/requeue\(queued, ""\);/.test(busy[1]) && /return;\s*$/.test(busy[1]));
+  // review: setting "idle" there pumped the queue at once, which met "busy" again -- a resend loop for the whole
+  // mail turn. The run is busy; the queue goes on at that turn's end (or once, later, if the poll saw it end)
+  assert.ok(!busy[1].includes('setRunState("idle")') && busy[1].includes('setRunState("running")'));
+  assert.ok(/if \(!isBusy\(\)\) setTimeout\(pumpQueue, 1000\)/.test(busy[1]) && !/setTimeout\(pumpQueue, 0\)/.test(busy[1]));
   // thumbnails are data: URLs (the cloud console's CSP has no blob: images); never a blob opened as a page
   assert.ok(!/createObjectURL\(item\.file\)/.test(chat));
   // the stage is the conversation's (a saved session's stage is that session's own folder): another session or a

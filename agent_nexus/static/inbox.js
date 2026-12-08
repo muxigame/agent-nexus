@@ -266,6 +266,21 @@
         } }, "发送"));
     }
 
+    // how the answer reaches the asker (mailbox.ask_answer `reaches`, design §8.12): only promise what happens
+    function answeredText(result) {
+      const reaches = result?.reaches;
+      if (reaches === "offline") return "已回答，Agent 的设备上线后会收到";
+      if (reaches === "next_call") return "已回答；这个会话不会被唤醒，它下次调用工具时才看到";
+      return reaches ? "已回答，Agent 会继续" : "已回答";
+    }
+    // the reply box: what a reply to the thread's last message does (inbox.py reply_target → view.reply_ask)
+    function replyHint(view, dots) {
+      const ask = view?.reply_ask;
+      if (!ask) return `以 me 身份回复${dots}（会唤醒收件人）`;
+      if (ask.free_text) return `回复即回答 Agent 的提问${dots}`;
+      return `回复「${(ask.options || []).join("」或「")}」即回答 Agent 的提问${dots}`;
+    }
+
     function renderThread() {
       container.className = `anx-inbox${state.current || state.composing ? " has-thread" : ""}`;
       if (state.composing) { threadPane.replaceChildren(composeForm()); return; }
@@ -282,16 +297,15 @@
         if (ask) nodes.push(questionCard(ask));
       }
       const last = view.messages[view.messages.length - 1];
-      // a reply in a thread whose agent has one open question answers it (inbox.py reply_ask, design §8.12)
-      const openAsk = (view.asks || []).some((ask) => ask.state === "open");
-      const draft = el("textarea", { rows: 3, placeholder: state.viewer !== "me" ? "只读：切回 me 才能回复" : openAsk ? "回复即回答 Agent 的提问（会送到提问的 Agent，唤醒它继续）" : "以 me 身份回复（会唤醒收件人）", disabled: state.viewer !== "me" });
+      // a reply that answers the asker's one open question says so (inbox.py reply_ask, design §8.12)
+      const draft = el("textarea", { rows: 3, placeholder: state.viewer !== "me" ? "只读：切回 me 才能回复" : replyHint(view, ""), disabled: state.viewer !== "me" });
       const reply = el("div", { class: "anx-reply" }, draft,
         el("button", { disabled: state.viewer !== "me" || !last, onclick: async () => {
           if (!draft.value.trim() || !last) return;
           try {
             const sent = await call("POST", "/send", { reply_to: last.id, body: draft.value });
             draft.value = "";
-            notify(sent?.answered_ask ? "已回答，Agent 会继续" : "已回复", "ok");
+            notify(sent?.answered_ask ? answeredText(sent) : "已回复", "ok");
           } catch (err) { notify(err.message, "error"); }
           await refresh();
         } }, "回复"));

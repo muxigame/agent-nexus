@@ -4,6 +4,7 @@ Modeled on the terminal bridge tests: a fake device on /ingress answers the agen
 """
 from __future__ import annotations
 
+import queue
 import threading
 import time
 
@@ -285,11 +286,38 @@ def test_agent_scratch_asks_the_target_device_and_skips_old_ones(tmp_path, monke
             b.__exit__(None, None, None)
 
 
+_INBOXES: dict[int, "queue.Queue"] = {}
+
+
+def _inbox(ws) -> "queue.Queue":
+    """What the gateway sends ``ws``, read by a thread of its own (a blocking receive_json has no timeout)."""
+    box = _INBOXES.get(id(ws))
+    if box is None:
+        box = _INBOXES[id(ws)] = queue.Queue()
+
+        def read():
+            while True:
+                try:
+                    box.put(ws.receive_json())
+                except Exception:  # noqa: BLE001 - the socket closed: the test is over
+                    return
+        threading.Thread(target=read, daemon=True).start()
+    return box
+
+
 def _receive_until(ws, match, timeout: float = 10.0):
-    """The next message from the gateway that ``match`` accepts (toasts and other notices are skipped)."""
+    """The next message from the gateway that ``match`` accepts (toasts and other notices are skipped); fails
+    after ``timeout`` instead of hanging when it never comes."""
+    box = _inbox(ws)
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        message = ws.receive_json()
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            message = box.get(timeout=left)
+        except queue.Empty:
+            break
         if match(message):
             return message
     raise AssertionError("no matching message from the gateway")

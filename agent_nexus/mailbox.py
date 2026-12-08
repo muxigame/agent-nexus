@@ -1729,6 +1729,7 @@ class Mailbox:
                                    "AND to_addr = ? AND state = 'unread'", (now, current["message_id"], ME))
         if not changed:  # someone else answered in between
             return self.ask_answer(ask_id, choice=choice, text=text, choices=choices, via=via)
+        waiting = _is_device_ask(current["from_address"]) or self.blocked(current["from_address"])
         sent = self.send(ME, current["from_address"], body, subject=f"回答：{_clip(current['question'], 60)}",
                          reply_to=current["message_id"], kind="answer",
                          meta={"ask_id": ask_id, "answer": answer})
@@ -1738,7 +1739,19 @@ class Mailbox:
         self.event("ask_answered", current["from_address"], None, ask_id=ask_id, via=via)
         return {"ask_id": ask_id, "state": "answered", "answer": answer, "message_id": sent["message_id"],
                 "thread_id": sent["thread_id"], "asker": current["from_address"],
-                "auto_archived": bool(sent.get("auto_archived"))}
+                "auto_archived": bool(sent.get("auto_archived")),
+                "reaches": "waiting" if waiting else self._reaches(current["from_address"], sent)}
+
+    def _reaches(self, asker: str, sent: dict) -> str:
+        """How the answer gets to an asker that is not waiting for it (the UI's wording, §8.12): ``chat`` (a new
+        turn of its Agent Chat run), ``wake`` (a wake job), ``offline`` (when its device is back), ``next_call``
+        (not woken: it sees the answer on its next tool call, if it makes one)."""
+        action = next((item.get("action") for item in sent.get("deliveries") or [] if item.get("to") == asker), None)
+        if action == "wake_waiting_device":
+            return "offline"
+        if action != "wake_queued":
+            return "next_call"
+        return "chat" if self.router is not None and self.router.chat_runner(asker) is not None else "wake"
 
     def answer_taken(self, ask_id: str) -> None:
         """The asker of ``ask_id`` got the answer from the ask itself (a polling device): its answer mail is read."""

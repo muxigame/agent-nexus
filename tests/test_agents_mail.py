@@ -141,3 +141,63 @@ def test_the_mail_rpc_is_not_one_the_consoles_can_forward(box):  # noqa: F811
         assert hub_mod.MAIL_FEATURE == "agent_mail/1"
     finally:
         hub.close()
+
+
+async def test_mail_held_after_a_stop_starts_when_the_gateway_tells_it_again(mail_hub, box):
+    """Review: after a stop the run sat idle with the answer queued; the gateway's re-notice (its ack timeout) was
+    answered "queued" and did nothing, round after round, until the job failed with a misleading system mail."""
+    handlers = mail_hub.handlers()
+    opened = await handlers["agent_run_open"]({"kind": "codex", "workdir": str(box["home"] / "proj"),
+                                               "prompt": "slow", "permission": "ask"})
+    rid = opened["rid"]
+    await read_until(handlers, rid, lambda ev: any(e["type"] == "status" and e["state"] == "running" for e in ev))
+    mail_hub.gateway.mail[job(6)] = "[agent-nexus] 主人回答了你的提问「要继续吗？」：\n继续"
+    notice = mail_hub.mail_handlers()["agent_mail_notice"]
+    assert (await notice({"job_id": job(6), "address": opened["address"]}))["state"] == "queued"
+    assert (await handlers["agent_run_stop"]({"rid": rid}))["ok"]
+    await read_until(handlers, rid, turns_ended(1))
+    await asyncio.sleep(0.2)
+    assert not any(op == "agent_mail_take" for op, _ in mail_hub.gateway.calls)    # the stop holds it
+    again = await notice({"job_id": job(6), "address": opened["address"]})       # told again: now
+    assert again == {"accepted": True, "state": "turn", "rid": rid}
+    events = await read_until(handlers, rid, lambda ev: mail_turns(ev) and turns_ended(2)(ev))
+    assert "要继续吗？" in mail_turns(events)[0]["text"]
+    assert [op for op, _ in mail_hub.gateway.calls].count("agent_mail_take") == 1
+    await handlers["agent_run_close"]({"rid": rid})
+
+
+async def test_a_reopened_session_never_runs_full_and_a_failed_reopen_is_reported(mail_hub, box):
+    handlers = mail_hub.handlers()
+    opened = await handlers["agent_run_open"]({"kind": "codex", "workdir": str(box["home"] / "proj"),
+                                               "prompt": "hello", "permission": "full"})
+    rid = opened["rid"]
+    events = await read_until(handlers, rid, turns_ended(1))
+    session_id = next(e["session_id"] for e in events if e.get("session_id"))
+    await handlers["agent_run_close"]({"rid": rid})
+    assert mail_hub.meta.get("codex", session_id)["permission"] == "full"
+    notice = mail_hub.mail_handlers()["agent_mail_notice"]
+
+    # reopening fails: the gateway hears it (wake_report failed), the job does not wait for its ack timeout
+    async def refuse(params):
+        return {"error": "这个目录不存在了"}
+    mail_hub._open_one = refuse
+    assert (await notice({"job_id": job(7), "address": opened["address"]}))["state"] == "reopen"
+    for _ in range(100):
+        reports = [args for op, args in mail_hub.gateway.calls if op == "wake_report"]
+        if reports:
+            break
+        await asyncio.sleep(0.05)
+    assert reports == [{"job_id": job(7), "state": "failed", "error": "没能重新打开会话：这个目录不存在了"}]
+    del mail_hub._open_one                                  # the class's own again
+
+    # a session last run with "full" comes back as "ask", not "full" (nobody asked for it this time)
+    mail_hub.gateway.mail[job(8)] = "[agent-nexus] 主人的邮件到了。"
+    assert (await notice({"job_id": job(8), "address": opened["address"]}))["state"] == "reopen"
+    for _ in range(100):
+        run = mail_hub._live_run("codex", session_id)
+        if run is not None:
+            break
+        await asyncio.sleep(0.05)
+    assert run is not None and run.permission == "ask"
+    await read_until(handlers, run.rid, lambda ev: mail_turns(ev) and turns_ended(1)(ev))
+    await handlers["agent_run_close"]({"rid": run.rid})

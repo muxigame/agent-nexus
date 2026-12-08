@@ -198,7 +198,10 @@ def test_an_answer_to_a_chat_run_goes_to_its_chat_as_a_turn(tmp_path):
     store, mailbox, router = setup(tmp_path, now, Peer(DEV, [SESSION_WAKE]), runner)
     address = chat_run(store, mailbox)
     assert mailbox.address_row(address)["wake_policy"] == "never"   # never a second, headless process
-    assert router.wakeable(mailbox.address_row(address)) is True
+    assert router.wakeable(mailbox.address_row(address), owner=True) is True
+    # another agent's mail does not reach it: mail_who must not tell agents it is wakeable
+    assert router.wakeable(mailbox.address_row(address)) is False
+    assert mailbox.address_view(mailbox.address_row(address))["wakeable"] is False
     ask = ask_then_time_out(mailbox, now, address)
     answered = mailbox.ask_answer(ask["ask_id"], text="先发到测试环境", via="pwa")
     [job] = jobs(router, address)
@@ -340,3 +343,168 @@ def test_an_api_run_that_polled_the_answer_gets_no_second_turn_for_it(tmp_path):
     assert router.chat_take(HUB, {"job_ids": [job["id"]]})["prompt"] is None
     assert router.job(job["id"])["state"] == "skipped"
     store.close()
+
+
+# -- review findings ---------------------------------------------------------------------------------------------
+
+def test_an_answer_job_whose_answer_was_read_does_not_wake_for_mail_routed_noticed_only(tmp_path):
+    """Review: the job made for an answer went on to session_probe / session_wake once the answer was read, for
+    other unread mail that had been routed "noticed on the next call" (and past max_wakes_per_hour)."""
+    now = [1_000_000.0]
+    peer = Peer(DEV, [SESSION_WAKE, SESSION_PROBE])
+    store, mailbox, router = setup(tmp_path, now, peer)
+    address = terminal_session(mailbox)
+    ask = ask_then_time_out(mailbox, now, address)
+    other = mailbox.bind("o" * 32, DEV, workdir="/o", meta={"session_name": "other", "kind": "claude"},
+                         client_id=None)["address"]
+    note = mailbox.send(other, address, "顺便说一下")
+    assert note["deliveries"][0]["action"] == "noticed_on_next_call" and jobs(router, address) == []
+    answered = mailbox.ask_answer(ask["ask_id"], text="可以", via="pwa")
+    [job] = jobs(router, address)
+    mailbox.touch(address)
+    mailbox.read(address, message_id=answered["message_id"])     # its next call read the answer, then it ended
+    assert mailbox.unread_count(address) == 1                     # the other agent's note is still unread
+    now[0] += 400
+    run(router.tick())
+    assert peer.calls == []
+    assert router.job(job["id"])["state"] == "skipped" and router.job(job["id"])["reason"] == "the answer was read"
+    store.close()
+
+
+def test_an_answer_job_with_more_owner_mail_merged_in_still_wakes_once_idle(tmp_path):
+    now = [1_000_000.0]
+    peer = Peer(DEV, [SESSION_WAKE, SESSION_PROBE])
+    store, mailbox, router = setup(tmp_path, now, peer)
+    address = terminal_session(mailbox)
+    ask = ask_then_time_out(mailbox, now, address)
+    answered = mailbox.ask_answer(ask["ask_id"], text="可以", via="pwa")
+    later = mailbox.send(ME, address, "另外，顺便把日志也看一下")
+    [job] = jobs(router, address)
+    assert job["message_ids"] == [answered["message_id"], later["message_id"]]
+    mailbox.read(address, message_id=answered["message_id"])
+    now[0] += 400
+    run(router.tick())
+    assert peer.methods() == ["session_probe", "session_wake"]
+    store.close()
+
+
+def test_the_answer_branch_keeps_max_wakes_per_hour(tmp_path):
+    now = [1_000_000.0]
+    store, mailbox, router = setup(tmp_path, now, Peer(DEV, [SESSION_WAKE]))
+    mailbox.config["limits"]["max_wakes_per_hour"] = 1
+    address = terminal_session(mailbox)
+    mailbox.event("wake_dispatched", address, DEV, job_id="w_" + "1" * 20, adapter="claude")
+    ask = ask_then_time_out(mailbox, now, address)
+    answered = mailbox.ask_answer(ask["ask_id"], text="好", via="pwa")
+    assert jobs(router, address) == [] and answered["reaches"] == "next_call"
+    store.close()
+
+
+def test_a_chat_job_stays_open_until_the_chat_takes_it_and_is_told_again_after_the_ack_timeout(tmp_path):
+    """Review: the chat run's own tool calls (the notice middleware's ack) finished the job while its mail only
+    sat in the device's memory: a chat closed or a manager restarted meanwhile lost the answer, and the next mail
+    made a second job."""
+    now = [1_000_000.0]
+    runner = Peer(HUB, [CHAT_MAIL], reply={"accepted": True, "state": "queued"})
+    store, mailbox, router = setup(tmp_path, now, runner)
+    address = chat_run(store, mailbox)
+    first = mailbox.send(ME, address, "回答一")
+    run(router.tick())
+    [job] = jobs(router, address)
+    assert job["state"] == "dispatched"
+    now[0] += 5
+    router.ack(address)                                   # a tool call of its busy turn
+    assert router.job(job["id"])["state"] == "dispatched" and router.job(job["id"])["finished_at"] is None
+    second = mailbox.send(ME, address, "回答二")
+    assert second["deliveries"][0]["action"] == "wake_queued" and len(jobs(router, address)) == 1
+    # not taken within ack_timeout_s: told again, as often as it takes (not an attempt), until expire_s
+    for _ in range(25):
+        now[0] += float(router.cfg["ack_timeout_s"]) + 1
+        run(router.tick())
+        run(router.tick())
+    view = router.job(job["id"])
+    assert view["state"] == "dispatched" and view["attempts"] == 0
+    assert runner.methods().count("agent_mail_notice") == 26
+    assert not [m for m in mailbox.inbox(ME)["messages"] if m.get("kind") == "system"]   # no "唤醒失败" mail
+    taken = router.chat_take(HUB, {"job_ids": [job["id"]]})
+    assert taken["message_ids"] == [first["message_id"], second["message_id"]]
+    assert router.job(job["id"])["state"] == "done"
+    now[0] = view["expires_at"] + 1
+    mailbox.send(ME, address, "过期")
+    [newest] = [j for j in jobs(router, address) if j["id"] != job["id"]]
+    run(router.tick())
+    now[0] = router.job(newest["id"])["expires_at"] + 1
+    run(router.tick())
+    assert router.job(newest["id"])["state"] == "expired"
+    store.close()
+
+
+def test_the_answer_result_says_how_it_reaches_the_asker(tmp_path):
+    now = [1_000_000.0]
+    store, mailbox, router = setup(tmp_path, now, Peer(DEV, [SESSION_WAKE]), Peer(HUB, [CHAT_MAIL]))
+    terminal = terminal_session(mailbox)
+    chat = chat_run(store, mailbox)
+    unroutable = mailbox.bind("u" * 32, DEV, workdir="/x", meta={"kind": "claude"}, client_id=None,
+                              kind_hint="claude")["address"]
+    blocked = mailbox.ask_create(terminal, "a", blocking=True)
+    with mailbox.in_use("h" * 32):
+        assert mailbox.ask_answer(blocked["ask_id"], text="x", via="pwa")["reaches"] == "waiting"
+    now[0] += 600
+    assert mailbox.ask_answer(mailbox.ask_create(terminal, "b")["ask_id"], text="x", via="pwa")["reaches"] == "wake"
+    assert mailbox.ask_answer(mailbox.ask_create(chat, "c")["ask_id"], text="x", via="pwa")["reaches"] == "chat"
+    assert mailbox.ask_answer(mailbox.ask_create(unroutable, "d")["ask_id"], text="x", via="pwa")["reaches"] \
+        == "next_call"
+    store.close()
+
+
+def test_the_thread_view_says_which_question_a_reply_answers(tmp_path):
+    """Review: the reply box said "a reply answers the question" for any open ask in the thread, while the reply
+    answers only the asker's ONE open question (two open ones: a plain mail)."""
+    now = [1_000_000.0]
+    store, mailbox, router = setup(tmp_path, now, Peer(DEV, [SESSION_WAKE]))
+
+    async def answer_ask(ask_id, **kwargs):
+        return mailbox.ask_answer(ask_id, **kwargs)
+
+    inbox = InboxService(SimpleNamespace(mailbox=mailbox, answer_ask=answer_ask, mail_sent=lambda r: None))
+    address = terminal_session(mailbox)
+    first = mailbox.ask_create(address, "先做哪个？", options=["A", "B"], allow_other=False)
+    view = run(inbox.call("thread", {"thread_id": first["thread_id"]}))
+    assert view["reply_ask"] == {"ask_id": first["ask_id"], "question": "先做哪个？", "options": ["A", "B"],
+                                 "free_text": False}
+    second = mailbox.ask_create(address, "什么时候发？")
+    assert second["thread_id"] == first["thread_id"]
+    progress = mailbox.send(address, ME, "进度：做了一半", reply_to=second["message_id"])
+    view = run(inbox.call("thread", {"thread_id": first["thread_id"]}))
+    assert view["messages"][-1]["id"] == progress["message_id"] and view["reply_ask"] is None
+    plain = run(inbox.call("send", {"reply_to": progress["message_id"], "body": "明天"}))
+    assert "answered_ask" not in plain
+    assert mailbox.ask_get(first["ask_id"])["state"] == mailbox.ask_get(second["ask_id"])["state"] == "open"
+    store.close()
+
+
+def test_the_ask_get_poll_of_an_api_run_marks_its_answer_read(tmp_path, monkeypatch):
+    """Review: the gateway's ``hub_call ask_get`` path itself (an API-model chat run polls it): an "answered"
+    poll marks the answer mail read, so the chat job finds nothing and no duplicate turn follows."""
+    from starlette.testclient import TestClient
+    from test_agents_gateway import CATALOG, connect
+    from test_console_m16 import ORIGIN
+    from test_remote_m19 import TOKEN_A, hub_call, network_config
+
+    from agent_nexus.cloud import build_cloud_app
+
+    with TestClient(build_cloud_app(network_config(tmp_path, monkeypatch), tmp_path), base_url=ORIGIN) as client:
+        a = connect(client, "pc-a", TOKEN_A, ["agents/1"], CATALOG)
+        try:
+            mailbox = client.app.state.gateway.mailbox
+            bound = hub_call(a, "agent_handle", {"device_id": "pc-a", "workdir": "/srv/work/app", "kind": "other"})
+            handle, address = bound["result"]["workspace_id"], bound["result"]["address"]
+            asked = hub_call(a, "agent_ask", {"workspace_id": handle, "question": "用哪个模型？"})["result"]
+            assert hub_call(a, "ask_get", {"ask_id": asked["ask_id"]})["result"]["state"] == "open"
+            mailbox.ask_answer(asked["ask_id"], text="默认的", via="pwa")
+            assert mailbox.unread_count(address) == 1
+            polled = hub_call(a, "ask_get", {"ask_id": asked["ask_id"]})["result"]
+            assert polled["state"] == "answered" and polled["answer"]["text"] == "默认的"
+            assert mailbox.unread_count(address) == 0
+        finally:
+            a.__exit__(None, None, None)

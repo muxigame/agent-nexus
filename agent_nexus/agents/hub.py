@@ -673,7 +673,7 @@ class AgentHub:
                 "name": context.get("context_device") or ""}
 
     def _on_close(self, run) -> None:
-        self._mail.pop(run.rid, None)  # its jobs come back (ack timeout) and reopen the session
+        self._mail.pop(run.rid, None)  # the gateway tells its jobs again (ack timeout) and they reopen the session
         key = self._keys.pop(run.rid, "")
         try:
             if key and not run.own_tmpdir and key not in self._active_keys():
@@ -765,7 +765,12 @@ class AgentHub:
         if run is not None:
             queue = self._mail.setdefault(run.rid, [])
             if any(item.get("job") == job_id for item in queue):
-                return {"accepted": True, "state": "queued", "rid": run.rid}
+                # Told again (the gateway's ack timeout): the run still holds it. Busy: after that turn. Idle
+                # (the owner pressed stop on the turn it waited for): now -- the owner sent it, it must arrive.
+                if run.busy:
+                    return {"accepted": True, "state": "queued", "rid": run.rid}
+                self._mail_soon(run, 0)
+                return {"accepted": True, "state": "turn", "rid": run.rid}
             queue.append({"job": job_id})
             if run.busy:
                 return {"accepted": True, "state": "queued", "rid": run.rid}
@@ -794,7 +799,8 @@ class AgentHub:
 
     def _on_turn_end(self, run, state: str) -> None:
         """A turn ended: the owner's mail that waited for it goes next (after the console's own queue had its
-        chance, :data:`MAIL_GRACE_S`). Not after the owner pressed stop: then after the next turn."""
+        chance, :data:`MAIL_GRACE_S`). Not after the owner pressed stop: then after the next turn, or when the
+        gateway tells it again (its ack timeout, ``wake.ack_timeout_s``)."""
         if state != "stopped" and self._mail.get(run.rid):
             self._mail_soon(run, MAIL_GRACE_S)
 

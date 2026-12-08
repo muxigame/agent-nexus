@@ -255,7 +255,7 @@ def answer_wakes(mailbox: Any, address: str) -> str | bool:
     if router is None or row is None:
         return False
     try:
-        if not router.wakeable(row):
+        if not router.wakeable(row, owner=True):
             return False
         return "chat" if router.chat_runner(address) is not None else True
     except Exception:  # noqa: BLE001 - only the wording depends on it

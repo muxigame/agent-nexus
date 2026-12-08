@@ -3504,7 +3504,10 @@ export function mountChat(container, api, opts = {}) {
         if (result?.error) throw new Error(result.error);
         ingest({ ...ask, state: "answered", answer });
         refreshAsks();
-        toast(result?.already ? "已经有人回答过了" : "已回答，Agent 会继续", { type: result?.already ? "warn" : "ok", timeout: 2000 });
+        // only promise what happens (mailbox.ask_answer `reaches`): a client without agent_mail/1 gets no turn
+        const said = result?.reaches === "next_call" ? "已回答；Agent 下次调用工具时才看到（这台设备的客户端版本较旧）"
+          : result?.reaches === "offline" ? "已回答，Agent 的设备上线后会收到" : "已回答，Agent 会继续";
+        toast(result?.already ? "已经有人回答过了" : said, { type: result?.already ? "warn" : "ok", timeout: result?.reaches === "next_call" ? 5000 : 2000 });
       } catch (error) {
         submit.disabled = false;
         toast(error.message || "回答没有送达", { type: "bad" });
@@ -3884,15 +3887,21 @@ export function mountChat(container, api, opts = {}) {
         poll(S.rid, S.gen);
       }
     } catch (error) {
-      setRunState("idle");
-      if (pendingUser.includes(text)) pendingUser.splice(pendingUser.indexOf(text), 1);
       if (queued && error.code === "busy") {
-        // the run's device started a turn first (the owner's answer arriving by mail, §10): this one waits for it
+        // The run's device started a turn first (the owner's answer arriving by mail, §10): this one waits for
+        // that turn's end (its status event pumps the queue). The run IS busy: never "idle" here, or the queue
+        // would send again at once and get "busy" again, round after round. Only when the poll already saw that
+        // turn end is it sent again, once, a moment later.
+        if (pendingUser.includes(text)) pendingUser.splice(pendingUser.indexOf(text), 1);
+        if (S.runState === "starting") setRunState("running");
         if (sentEntry?.node?.isConnected) sentEntry.node.remove();
         else if (sentEntry) sentEntry.build = () => el("div", { hidden: true });
         requeue(queued, "");
+        if (!isBusy()) setTimeout(pumpQueue, 1000);
         return;
       }
+      setRunState("idle");
+      if (pendingUser.includes(text)) pendingUser.splice(pendingUser.indexOf(text), 1);
       if (queued) requeue(queued);
       else if (items.length && !liveAtts().length) { att.items = items; renderAtts(); renderComposer(); }
       if (error.code === "command_changed") slashCache.clear();   // §20: listed again, and previewed again

@@ -163,10 +163,12 @@ class WakeRouter:
             return bool(row.get("companion_route"))
         return True
 
-    def wakeable(self, row: dict) -> bool:
+    def wakeable(self, row: dict, *, owner: bool = False) -> bool:
+        """Whether mail wakes ``row``. ``owner``: mail from the owner (``me``), which also reaches an Agent Chat
+        run as a new turn of that chat (§8.7); another agent's mail does not (``mail_who`` shows that view)."""
         if not self.cfg["enabled"] or row.get("kind") == "human":
             return False
-        runner = self.chat_runner(row["address"]) if row.get("address") else None
+        runner = self.chat_runner(row["address"]) if owner and row.get("address") else None
         if runner is not None:  # an Agent Chat run: the owner's mail becomes a turn in the chat (§8.7)
             return self._has_feature(runner, CHAT_MAIL)
         if row.get("wake_policy") == "never" or row.get("ended_at"):
@@ -235,9 +237,10 @@ class WakeRouter:
                 "ORDER BY message_id" % ",".join("?" * len(message_ids)), (address, *message_ids)).fetchall()
         return [row["message_id"] for row in rows]
 
-    def _owner_answers(self, job: dict) -> bool:
-        """Whether ``job`` carries an unread answer of the owner's (``ask_user``; §8.7 "回答")."""
-        ids = self._unread_ids(job["address"], job["message_ids"])
+    def _owner_answers(self, job: dict, *, unread: bool = True) -> bool:
+        """Whether ``job`` carries an unread answer of the owner's (``ask_user``; §8.7 "回答"); ``unread=False``:
+        one read or not (the job was made for an answer)."""
+        ids = self._unread_ids(job["address"], job["message_ids"]) if unread else list(job["message_ids"])
         if not ids:
             return False
         from .mailbox import ME
@@ -396,14 +399,16 @@ class WakeRouter:
             if message_id not in active["message_ids"]:
                 self._set(active["id"], message_ids=[*active["message_ids"], message_id], hop=max(active["hop"], hop))
             return "wake_waiting_device" if active["state"] == "waiting_device" else "wake_queued"
+        per_hour = self.mailbox.config["limits"]["max_wakes_per_hour"]
         if not force and wake != "always" and self.mailbox.presence(row) == "active":
-            if owner and kind == "answer" and not self.mailbox.blocked(row["address"]):
+            if owner and kind == "answer" and not self.mailbox.blocked(row["address"]) and not (
+                    per_hour is not None and self._wakes_last_hour(row["address"]) >= int(per_hour)):
                 # Active only by its recent calls: an asker whose ask_user timed out usually ends its turn right
-                # after, so there is no "next call". Wake it once it is idle; _dispatch checks again then.
+                # after, so there is no "next call". Wake it once it is idle; _dispatch checks again then (and
+                # skips the job once the answer is read).
                 return self.create(row, [message_id], adapter=adapter, hop=hop,
                                    debounce=max(float(self.cfg["debounce_s"]), self._idle_at(row) - self.clock()))
             return "noticed_on_next_call"
-        per_hour = self.mailbox.config["limits"]["max_wakes_per_hour"]
         if per_hour is not None and self._wakes_last_hour(row["address"]) >= int(per_hour):
             return "noticed_on_next_call"
         return self.create(row, [message_id], adapter=adapter, hop=hop)
@@ -495,6 +500,7 @@ class WakeRouter:
             db = self._db()
             rows = db.execute("SELECT id, adapter FROM wake_jobs WHERE address = ? AND state IN ('dispatched', 'running') "
                               "AND dispatched_at IS NOT NULL AND dispatched_at < ?", (address, now)).fetchall()
+            rows = [row for row in rows if row["adapter"] != CHAT_ADAPTER]  # done only by agent_mail_take (§10)
             for row in rows:
                 if row["adapter"] in PROCESS_ADAPTERS:
                     db.execute("UPDATE wake_jobs SET state = 'acked', acked_at = ? WHERE id = ?", (now, row["id"]))
@@ -600,6 +606,12 @@ class WakeRouter:
                 (now - run_timeout,)).fetchall()]
         for job in unacked:
             self.mailbox.event("wake_ack_timeout", job["address"], job["agent_id"], job_id=job["id"])
+            if job["adapter"] == CHAT_ADAPTER:
+                # Not taken yet: the turn it waits for is still running, or the device lost it (the chat closed,
+                # the manager restarted). Told again (the device keeps one copy, starts it when the run is idle,
+                # reopens the session when it is gone); not an attempt -- expire_s ends it.
+                self._set(job["id"], state="queued", next_at=now, dispatched_at=None)
+                continue
             self._retry(job, f"not acknowledged within {int(ack_timeout)} s")
         for job in unreported:
             peer = self.hub.peers.get(job["agent_id"])
@@ -705,6 +717,21 @@ class WakeRouter:
             self._set(job["id"], state="skipped", finished_at=now, reason="nothing unread any more")
             return
         answer = self._owner_answers(job)
+        if not answer and self._owner_answers(job, unread=False):
+            # Made for an answer the asker has read meanwhile: only the job's own mail that is still unread
+            # counts (mail that arrived while it was active was routed noticed-only, not to wake it), and that
+            # only as route() would wake for it now -- idle, within max_wakes_per_hour.
+            per_hour = self.mailbox.config["limits"]["max_wakes_per_hour"]
+            reason = None
+            if not self._unread_ids(job["address"], job["message_ids"]):
+                reason = "the answer was read"
+            elif self.mailbox.presence(row) == "active":
+                reason = "the answer was read; the session is active (it sees the rest on its next call)"
+            elif per_hour is not None and self._wakes_last_hour(job["address"]) >= int(per_hour):
+                reason = "the answer was read; max_wakes_per_hour"
+            if reason:
+                self._set(job["id"], state="skipped", finished_at=now, reason=reason)
+                return
         if answer and self.mailbox.presence(row) == "active":
             # An answer queued while the asker was still active: it went on working (it sees the notice on its
             # next call, and once it reads the answer there is nothing left to wake for) -- checked again later.

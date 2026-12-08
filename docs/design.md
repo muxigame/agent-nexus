@@ -1006,7 +1006,8 @@ elif msg.wake == never                                              → action =
 elif msg.from == me 且 R 是 Agent 对话的 run（见下“Agent 对话”）  → chat job（R 正阻塞在 ask_user / mail_wait 里时 noticed_on_next_call）
 elif R.wake_policy == never                                         → action = noticed_on_next_call
 elif R.presence == active and msg.wake != always:
-    msg 是 me 的回答（kind=answer）且 R 没有阻塞在调用里            → 新建 job，next_at = R 变为 idle 的时刻（last_seen_at + idle_after_s）
+    msg 是 me 的回答（kind=answer）且 R 没有阻塞在调用里、
+    且未超 max_wakes_per_hour                                       → 新建 job，next_at = R 变为 idle 的时刻（last_seen_at + idle_after_s）
     否则                                                             → noticed_on_next_call
 elif R 没有路由（claude/codex 缺 resume_id 也缺 workdir；gpt 缺 companion_route）→ noticed_on_next_call
 elif R 已有活跃 job → 把 message_id 追加进该 job 的 message_ids（合并）
@@ -1040,9 +1041,14 @@ for job in due(state=queued, next_at<=now):
   内仍算 active，而它多半随即结束了这一轮，“下一次调用”不会来。所以回答不因“最近调用过”被压下：只有提问者此刻**阻塞在
   调用里**（阻塞的 `ask_user` / `mail_wait`，`Mailbox.blocked`）才不唤醒——那个调用直接拿到回答；否则建 job，到它 idle 时
   派发。派发时（`_dispatch`）带回答的 job 若提问者又 active 了（还在干活，会在提醒里看到回答），推迟到它再 idle；它读了回答
-  就“nothing unread any more”跳过。`session_probe` 说会话正在用（终端里开着的交互会话）时，带回答的 job 不终结为
+  就跳过（`the answer was read`）——只看 job 自己的邮件：提问者 active 时别人发来、按规则只提醒不唤醒的邮件不借这个 job 唤醒它；
+  回答之后合并进这个 job、仍未读的邮件，只在它此刻 idle 且未超 `max_wakes_per_hour` 时照常唤醒。`session_probe` 说会话正在用（终端里开着的交互会话）时，带回答的 job 不终结为
   `skipped_active`，而是隔 30 秒～10 分钟（job 年龄的一半）再探测，直到 `expire_s`；其他邮件仍按原规则 `skipped_active`。
-  回答邮件只在提问者真正拿到时才标为已读（阻塞调用返回它、被唤醒的会话 mail_read、或 Agent 对话把它作为提示词取走）。
+  回答邮件只在提问者真正拿到时才标为已读：阻塞调用返回它、被唤醒的会话 mail_read、Agent 对话把它作为提示词取走
+  （`agent_mail_take`），或设备轮询 `hub_call ask_get` 拿到 `answered`（API 模型的 run，§8.12 6a；`Mailbox.answer_taken`，
+  于是对话的 chat job 取不到东西，不会再开重复的一轮）。
+  作答的结果带 `reaches`，界面据此措辞、不乱许诺：`waiting`（提问者正阻塞着等，或是轮询的设备）、`chat`（对话里开新一轮）、
+  `wake`（建了唤醒 job）、`offline`（设备上线后）、`next_call`（不会被唤醒，下次调用工具时才看到）。
 - **Agent 对话的 run（docs/agent-chat.md §10）**：控制台的 run 由 `agent_handle` 绑定为 `wake_policy=never`（永远不另起一个
   无头进程去 `--resume` 同一会话），但 **me 发给它的邮件**（回答、回复）要接着那个对话进行：路由建一个 `adapter=chat` 的
   job，`agent_id` 是运行该对话的设备（句柄 meta 的 `requested_by`，即向网关要 `agent_handle` 的那台），派发时对它调用反向 RPC
@@ -1051,8 +1057,12 @@ for job in due(state=queued, next_at<=now):
   一轮：run 空闲时马上；正忙时等这一轮结束（主人点了停止则等下一轮结束；结束后先给控制台自己的发送队列 2 秒）；run 已关闭时
   按会话记录重新打开该会话（上次的权限模式，`full` 以外；未知为 `ask`）。开轮之前设备 `hub_call agent_mail_take {job_ids}`：
   网关返回这些 job 里**仍未读**的 me 的邮件拼成的提示词（回答带上原问题），同时把它们标为已读、job 置为 `done`；都已读过
-  （忙的那一轮里从提醒看到了）则返回 `prompt: null`，不开轮。只有发出 job 的那台设备取得到。其他 agent 发给对话 run 的邮件
-  不开新轮，仍由对话页的时间线和下一次调用的提醒呈现。重开会话失败时设备 `wake_report {state: failed}`。
+  （忙的那一轮里从提醒看到了）则返回 `prompt: null`，不开轮。只有发出 job 的那台设备取得到。chat job 只由 `agent_mail_take`、
+  `wake_report` 或超时结束：对话 run 自己的工具调用**不**确认它（`ack` 跳过 `chat`），因为设备只在内存里排着它；`ack_timeout_s`
+  内没被取走就重新 `agent_mail_notice`（不计入 `attempts`，直到 `expire_s`）——这一轮还在跑则设备仍排着（同一 job 只排一次），
+  run 空闲（主人点过停止）则马上开轮，对话已关闭或管理进程重启过则重新打开会话。其他 agent 发给对话 run 的邮件
+  不开新轮，仍由对话页的时间线和下一次调用的提醒呈现；所以给 agent 看的 `mail_who` 里对话 run 的 `wakeable` 为 false
+  （`WakeRouter.wakeable(row)`；只有 `owner=True` 时——`ask_user` 超时措辞用的 `answer_wakes`——才算上对话这条路）。重开会话失败时设备 `wake_report {state: failed}`。
 
 **唤醒提示词**（网关生成，所有适配器共用；句柄在此时续期，必要时生成新句柄）：
 
@@ -1191,7 +1201,9 @@ for job in due(state=queued, next_at<=now):
 3. 作答（收件箱、PWA、toast、`anx ask answer <id>` 任一处）后：`asks.state=answered`；网关以 `me` 的身份给提问者回一封 `kind=answer` 的邮件（`reply_to` 为 question 邮件，正文为“已选择：…”或自由文本，`_meta` 带结构化答案），按 §8.7 唤醒提问者（“回答一定送达”：刚超时、还算 active 的提问者到 idle 时唤醒；Agent 对话的 run 在对话里接着开一轮）；`blocking=true` 且调用仍在等待时直接在返回值里交回答案（此时仍然发邮件并标为已读，不唤醒，因为提问者正阻塞在调用里）。
    在收件箱里**回复提问所在的线程**就是作答：线程里恰有该 agent 的一个 open 提问（或回复的就是提问邮件本身）、回复没有另加收件人时，
    正文等于某个选项即选它，否则在允许自由回答时作为文字回答（`inbox.py reply_ask`）；结果带 `answered_ask`。只接受选项的提问收到
-   别的文字时照常作为邮件发出、提问保持 open。
+   别的文字时照常作为邮件发出、提问保持 open。线程视图带 `reply_ask`（对线程最后一封的回复会回答哪个提问，同一规则
+   `reply_target`；有两个 open 提问时为 null），回复框据此提示“回复即回答”（只接受选项时列出选项），不再按“线程里有 open 提问”提示；
+   作答后的提示按结果的 `reaches` 措辞（§8.7）。
 4. 同一问题只接受第一个答案，之后的作答返回“已由 <via> 回答”。`inbox.ask_expire_days` 后未答的 ask 记为 `expired`，并通知提问者。
 5. **默认阻塞与超时结果**：`blocking` 默认 `true`（上限仍是 50 秒或客户端的 `wait_max`）。等不到回答时返回 `state=open`、`owner_present` 和一句 `message`：主人 N 秒没有回答（`owner_present=false` 时说“probably away”，`true` 时说对话窗口开着、可能在忙，不要发邮件；主人开着控制台但在看别的会话时 `owner_present=true` 加 `owner_view:"other_session"`，说他在控制台、看得到你在等，不要发邮件）；问题留在收件箱，回答会作为 `kind=answer` 邮件送到、也会出现在未读提醒里；先做不依赖它的事、不要重复提问；没有别的事可做时结束这一轮并在回复里说明在等什么（回答邮件会唤醒它；Agent 对话的 run 说回答会作为对话的下一轮送到），或者用 `mail_wait` 等——提问者**唤醒不了**（没有唤醒路由、`wake_policy=never`、唤醒关闭）时改说：不要结束这一轮，用 `mail_wait` 等（`mail_tools.answer_wakes`）；主人不在而又有必须让他回来后看到的事，只给 `me` 发**一封**邮件。
 6. **主人在不在（`owner_present`）**：只用现成的信号——agent 对话窗口打开时每 4–12 秒轮询一次这个地址的 `conversation`（docs/agent-chat.md §10），网关在内存里记下每个地址最后一次被轮询的时间（`Mailbox.owner_watching`）。45 秒内轮询过为 `true`；以前轮询过、之后停了（窗口关掉或隐藏超过 10 分钟）为 `false`；本进程从没见过（终端里的会话、网关刚重启）为 `null`，表示不知道。另外记一个“控制台最后一次轮询”的时间（`Mailbox.owner_at_console`）：任何地址的 `conversation`，以及会话列表「待回答」标签每 15 秒一次的 `asks?group=from`。提问者自己的地址不是 `true`、但控制台 45 秒内轮询过时，主人在看别的会话：结果按上一条的 `other_session` 处理，而不是“probably away”。这是推测而不是事实：隐藏的窗口在前 10 分钟仍会轮询，所以措辞一律是“probably”。
