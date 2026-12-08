@@ -740,6 +740,21 @@ def chunked_raw(data: bytes):
         yield data[start:start + 500]
 
 
+def test_listing_says_which_packages_run_on_this_device():
+    """The plugins page lists the 插件库's packages this device lacks as 未安装, but only those it can run."""
+    from agent_nexus.plugins import hub_source
+    assert hub_source.runs_here([], "darwin") and hub_source.runs_here(None, "linux")
+    assert hub_source.runs_here(["win32"], "win32") and hub_source.runs_here(["windows"], "win32")
+    assert not hub_source.runs_here(["win32"], "darwin") and not hub_source.runs_here(["win32"], "linux")
+    assert hub_source.runs_here(["linux", "darwin"], "darwin") and hub_source.runs_here(["macos"], "darwin")
+    items = [{"name": "jubian-go", "version": "0.1.1", "platforms": []},
+             {"name": "wechat", "version": "0.1.0", "platforms": ["win32"]}]
+    annotated = {item["name"]: item for item in hub_source.annotate(items, {}, {})}
+    assert annotated["jubian-go"]["supported"] is True
+    assert annotated["jubian-go"]["registered"] is False and annotated["jubian-go"]["installed"] is False
+    assert annotated["wechat"]["supported"] is (sys.platform == "win32")
+
+
 def test_device_download_cap_follows_the_gateways_index(tmp_path, monkeypatch):
     from agent_nexus.plugins import hub_source
     assert hub_source.download_cap(400 * 1024 * 1024) == 400 * 1024 * 1024  # above the old fixed 300 MB

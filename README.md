@@ -346,6 +346,8 @@ make desktop                  # 先生成内嵌运行包，再构建 artifacts/a
 2. 上传：网关控制台“上传插件包”，或在已加入网关的设备上 `anx plugin publish <文件夹|zip>`（用这台设备自己的凭据经 HTTPS 上传；吊销的设备会被拒绝；设备只能发布自己的插件，不能覆盖所有者或其他设备上传的包，也不能给它们加新版本），或在网关主机上 `anx-gateway plugin-repo add --config gateway.json x.zip`。网关会重新检查清单、凭据、大小（`plugin_repo.max_package_mb`，默认 300）并计算 sha256。
 3. 安装：设备用自己的设备凭据从网关下载，校验 sha256 后走普通的安装流程（安装依赖 → 健康检查，失败回滚）；锁文件记 `source.type = "hub"`。需要账号的插件装好后在设备上填写配置。
 
+加入网关的设备上，本机控制台的插件列表会直接列出插件库里这台设备能运行、但还没装的插件（“未安装 · 网关插件库里有 x.y.z，可以直接安装”），不需要先在 `agent-nexus.json` 里登记。例如聚变云（jubian-go）：点“从插件库安装”，装好后在“配置”里填账号和登录密码；密码存为密钥 `secrets/jubian-go/password`，不写进配置文件。
+
 升级、降级或同版本重装时，写在插件代码目录里的数据（payment 的 `config.json`、`qrcodes/` 等）会搬到新版本目录，不会丢。打包时文档里的企业微信账号目录、成员 ID 和示例 UUID 会换成占位符（源文件夹不改）。
 
 插件包是私有的：存放在 `<state_dir>/plugin-repo/`（只有 owner 可读），不会出现在 `/downloads`，只有 owner 和未吊销的设备能下载；**插件包永不提交到公开仓库，也不进入 CI 或 Release**。

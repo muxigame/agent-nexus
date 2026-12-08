@@ -15,6 +15,7 @@ neither connect nor download.
 from __future__ import annotations
 
 import hashlib
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
@@ -107,8 +108,22 @@ def fetch_listing(root: Path, *, timeout: float = 15.0) -> dict[str, Any]:
     return response.json()
 
 
+#: Manifest platforms are ``sys.platform`` names; ``windows`` / ``macos`` are accepted the way the gateway accepts them.
+_PLATFORM_ALIASES = {"win32": "windows", "windows": "windows", "linux": "linux", "darwin": "darwin", "macos": "darwin"}
+
+
+def runs_here(platforms: Any, platform: str = sys.platform) -> bool:
+    """Whether a package whose manifest lists ``platforms`` runs on this device (none listed: everywhere)."""
+    if not isinstance(platforms, list) or not platforms:
+        return True
+    here = _PLATFORM_ALIASES.get(platform.lower(), platform.lower())
+    return any(_PLATFORM_ALIASES.get(str(p).lower(), str(p).lower()) == here for p in platforms)
+
+
 def annotate(items: list[dict[str, Any]], lock: dict[str, Any], installed: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    """Mark each package with what this device has: ``installed_version``, ``from_hub``, ``update_available``."""
+    """Mark each package with what this device has: ``installed_version``, ``from_hub``, ``update_available``,
+    and whether it runs here (``supported``): the plugins page lists the newest supported package of every
+    plugin this device lacks as 未安装, so the 插件库's private plugins are offered without registering them first."""
     newest: dict[str, str] = {}
     for item in items:
         if item["name"] not in newest or semver_key(item["version"]) > semver_key(newest[item["name"]]):
@@ -123,6 +138,7 @@ def annotate(items: list[dict[str, Any]], lock: dict[str, Any], installed: dict[
         result.append({**item, "installed_version": version or None, "from_hub": from_hub,
                        "installed": bool(view.get("installed")) or bool(record),
                        "registered": bool(view),  # an entry in agent-nexus.json, maybe 未安装
+                       "supported": runs_here(item.get("platforms")),
                        "update_available": bool(version and item["version"] == newest[item["name"]]
                                                 and semver_key(item["version"]) > semver_key(version))})
     return result

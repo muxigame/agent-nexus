@@ -1,6 +1,7 @@
 // 本机 · 插件 (docs/ui-spec.md §4.2; design §6.5): list, enable switch, detail drawer (概览/配置/日志), install dialog.
 import { el, mount, icon, iconHTML, fetchJSON, toast, modal, drawer, confirmDialog, pill, relTime, emptyState, skeletonRows, errorState, copy, supervisorText, bytes } from "/ui/ui.js";
 import { schemaForm } from "/ui/schema-form.js";
+import { listedPlugins } from "/ui/plugin-list.js";
 
 const ATTENTION = new Set(["needs_config", "crashed", "conflict", "invalid", "unhealthy", "update_failed"]);
 const SOURCE_TEXT = { builtin: "内置", git: "git", path: "本地文件夹", link: "链接文件夹", archive: "压缩包", hub: "插件库", external: "外部", none: "" };
@@ -65,7 +66,7 @@ export async function pluginsPage(ctx, route) {
 
   function render() {
     if (state.error && !state.plugins) { mount(listHolder, errorState(state.error, load)); return; }
-    const plugins = state.plugins || [];
+    const plugins = listedPlugins(state.plugins || [], state.repo?.packages);
     const installed = plugins.filter((p) => p.installed);
     const notInstalled = plugins.filter((p) => !p.installed);
     const disabled = installed.filter((p) => p.status === "disabled");
@@ -107,7 +108,8 @@ export async function pluginsPage(ctx, route) {
           el("div", { class: "row wrap" }, el("span", { class: "title" }, plugin.title || plugin.name), plugin.title !== plugin.name ? el("span", { class: "tag mono hide-sm" }, plugin.name) : null),
           el("span", { class: "sub truncate" }, pkg ? `网关插件库里有 ${pkg.version}，可以直接安装` : "配置里登记了这个插件，但这台电脑上还没有它的代码")),
         el("div", { class: "meta" }, pill("not_installed"),
-          el("button", { class: "btn btn-ghost btn-sm hide-sm", type: "button", title: "从配置里移除这一项", onclick: () => forget(plugin) }, "移除"),
+          plugin.library_only ? null
+            : el("button", { class: "btn btn-ghost btn-sm hide-sm", type: "button", title: "从配置里移除这一项", onclick: () => forget(plugin) }, "移除"),
           el("button", { class: `btn btn-sm ${pkg ? "btn-primary" : ""}`, type: "button", title: pkg ? "从插件库安装" : "安装",
             onclick: () => openInstall({ name: plugin.name, mode: pkg ? "repo" : null }) }, icon(pkg ? "package" : "download", { size: 14 }), pkg ? "从插件库安装" : "安装")));
     }
