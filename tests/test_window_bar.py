@@ -159,7 +159,7 @@ def test_ubuntu_bridge_messages_are_checked(launcher):
         assert launcher.window_message(bad) is None, bad
     # the message handler is visible to every frame and page: without this launch's token nothing happens
     for bad in ('{"action": "menu_state", "value": 1}', json.dumps({"token": "", "action": "menu_state", "value": 1}),
-                json.dumps({"token": token[:-1] + "x", "action": "menu_state", "value": 1}), json.dumps({"token": 1, "action": "menu_state", "value": 1})):
+                json.dumps({"token": token[:-1] + ("y" if token.endswith("x") else "x"), "action": "menu_state", "value": 1}), json.dumps({"token": 1, "action": "menu_state", "value": 1})):
         assert launcher.window_message(bad) is None, bad
     assert launcher.window_message(json.dumps({"token": "t", "action": "menu_state", "value": 2}), token="t") == ("dark", "auto", False, False)
     console = "http://127.0.0.1:8399"
