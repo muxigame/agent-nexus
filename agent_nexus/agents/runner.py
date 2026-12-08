@@ -97,6 +97,8 @@ MAX_PROMPT = 200_000
 STRIP_ENV = ("VIRTUAL_ENV", "ANX_ROOT", "MCPM_ROOT", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_PYTHON_PREFERENCE",
              "ANX_SYSTEM_SERVICE", "ANX_GUI_EXE", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT")
 STATES = ("starting", "running", "idle", "done", "failed", "stopped", "closed")
+#: The states a turn ends in (``idle``: the idle reaper closed the process after one).
+TURN_END_STATES = ("done", "failed", "stopped", "idle")
 
 
 def prepend_path(env: dict, folders: list[str], *, windows: bool = WINDOWS) -> None:
@@ -649,6 +651,9 @@ class Runs:
         #: session id, ``on_close(run)`` when a run is closed (by the console, the idle reaper or shutdown).
         self.on_session: Callable[[Run], None] | None = None
         self.on_close: Callable[[Run], None] | None = None
+        #: ``on_turn_end(run, state)``: a turn ended (``done``, ``failed``, ``stopped``, or ``idle``); the hub then
+        #: starts the owner's mail that waited for it (docs/agent-chat.md §10).
+        self.on_turn_end: Callable[[Run, str], None] | None = None
         self._server: asyncio.AbstractServer | None = None
         self._reaper: asyncio.Task | None = None
         #: Processes ended on purpose (stop, close, idle, a replaced process) that have not exited yet, by
@@ -685,6 +690,11 @@ class Runs:
             run.dropped += 1
         if event.get("type") == "status" and event.get("state") in STATES:
             run.state = event["state"]
+            if event["state"] in TURN_END_STATES and self.on_turn_end is not None:
+                try:
+                    self.on_turn_end(run, event["state"])
+                except Exception:
+                    log.exception("agent run on_turn_end hook failed")
         if event.get("type") == "commands":
             run.commands = {k: v for k, v in event.items() if k not in ("seq", "t", "type")}
             seen = {"live": run.commands, "workdir": run.workdir}
@@ -1386,9 +1396,12 @@ class Runs:
                 "model": model or None, "effort": effort or None}
 
     @staticmethod
-    def _user_event(prompt: str, files: list[dict], shown: str = "") -> dict:
-        """The message as the chat shows it: an expanded command (§20) as typed, its expansion beside it."""
+    def _user_event(prompt: str, files: list[dict], shown: str = "", origin: str | None = None) -> dict:
+        """The message as the chat shows it: an expanded command (§20) as typed, its expansion beside it.
+        ``origin`` ``mail``: the owner's mail (an answer to ask_user) that the hub sent as this turn (§10)."""
         event: dict = {"type": "user", "text": shown or prompt}
+        if origin:
+            event["origin"] = origin
         if shown:
             event["expanded"] = prompt
         if files:
@@ -1402,7 +1415,7 @@ class Runs:
             return files
         return await asyncio.to_thread(attachments.load_images, files, limit)
 
-    async def send(self, params: dict, *, files: list[dict] | None = None) -> dict:
+    async def send(self, params: dict, *, files: list[dict] | None = None, origin: str | None = None) -> dict:
         """The next message. ``files``: its attachments, already checked by the hub (§18). ``fork``: continue in
         a fork of the session (Codex ``exec fork``, "分叉继续" after a writer conflict, §5); without a prompt the
         last message is sent again there.
@@ -1445,7 +1458,7 @@ class Runs:
             self._push_all(run, run.adapter.set_effort(effort, live=run.proc is not None))
         if not again:  # "分叉继续" re-sends the message already shown
             run.last_shown = _shown(params)
-            self._push(run, self._user_event(prompt, files, run.last_shown))
+            self._push(run, self._user_event(prompt, files, run.last_shown, origin))
         run.last_prompt, run.last_files = (prompt if prompt.strip() else attachments.EMPTY_PROMPT,
                                            attachments.public(files))
         if fork:

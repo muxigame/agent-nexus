@@ -71,6 +71,14 @@ SWEEP_EVERY_S = 6 * 3600.0
 #: gateway gives the device 20 s)
 SCRATCH_TIMEOUT_S = 25.0
 NO_GATEWAY_NOTE = "无网关：ask_user / 邮件暂不可用，对话本身不受影响"
+#: The owner's mail to a run's address as a new turn of that run (docs/agent-chat.md §10): the reverse RPC the
+#: gateway calls (``agent_mail_notice``), the feature announcing it, and how long a turn that just ended leaves
+#: the console's own send queue (§21) to go first.
+MAIL_FEATURE = "agent_mail/1"
+MAIL_GRACE_S = 2.0
+_MAIL_JOB = re.compile(r"w_[0-9a-f]{20}")
+#: what a session reopened for the owner's mail runs with when its last mode is unknown (never "full" unasked)
+MAIL_REOPEN_PERMISSIONS = ("ask", "edits", "readonly")
 
 
 def call_timeout(op: str, params: dict | None = None) -> float:
@@ -378,6 +386,10 @@ class AgentHub:
         self.runs = runs or Runs(self.definitions, account=self.account, roots=self._roots)
         self.runs.on_session = self._on_session
         self.runs.on_close = self._on_close
+        self.runs.on_turn_end = self._on_turn_end
+        #: rid -> the owner's mail waiting for that run's turn to end: [{"job": id} | {"prompt": text}] (§10)
+        self._mail: dict[str, list[dict]] = {}
+        self._mail_tasks: set[asyncio.Task] = set()
         #: rid -> the key of the session folder the run uses (~/.agent-nexus/chats/<key>, §8)
         self._keys: dict[str, str] = {}
         self.tmp = TmpDirs(self.root, home=lambda: self._home(self._account()), active=self._active_keys,
@@ -624,6 +636,7 @@ class AgentHub:
             fresh = not getattr(run.opts, "resume_id", None)  # a resumed session keeps the CLI's own title
             context = run.context or {}
             self.meta.set(run.kind, session_id, managed=True, rid=run.rid, address=run.address or None,
+                          permission=run.permission or None,
                           context=self._meta_context(run.context), model=getattr(run.opts, "model", "") or None,
                           effort=getattr(run.opts, "effort", "") or None,
                           chat=self._run_key(run) or None,
@@ -660,6 +673,7 @@ class AgentHub:
                 "name": context.get("context_device") or ""}
 
     def _on_close(self, run) -> None:
+        self._mail.pop(run.rid, None)  # its jobs come back (ack timeout) and reopen the session
         key = self._keys.pop(run.rid, "")
         try:
             if key and not run.own_tmpdir and key not in self._active_keys():
@@ -672,7 +686,7 @@ class AgentHub:
         if run.session_id:
             try:  # the model the run ended on: switches made during the run (agent_run_send) included
                 self.meta.set(run.kind, run.session_id, rid=None, model=getattr(run.opts, "model", "") or None,
-                              effort=getattr(run.opts, "effort", "") or None)
+                              effort=getattr(run.opts, "effort", "") or None, permission=run.permission or None)
             except (OSError, ValueError):
                 pass
 
@@ -694,6 +708,167 @@ class AgentHub:
             return
         self._releases.add(task)
         task.add_done_callback(self._releases.discard)
+
+    # -- the owner's mail as a turn (docs/agent-chat.md §10) ----------------------------------------------------
+    def mail_handlers(self) -> dict[str, Callable[[Any], Awaitable[dict]]]:
+        """The reverse RPC only the gateway calls (feature :data:`MAIL_FEATURE`; never one of :data:`OPS`, so no
+        console forwards it). It carries no mail: the turn's text comes from ``agent_mail_take``, which the gateway
+        answers only for its own jobs of this device."""
+        async def notice(params: Any = None) -> dict:
+            try:
+                return await self.agent_mail_notice(params if isinstance(params, dict) else {})
+            except Exception as exc:  # noqa: BLE001 - a handler never raises to the wire
+                log.exception("agents: agent_mail_notice failed")
+                return {"accepted": False, "error": f"出错了：{exc}", "code": "internal"}
+        return {"agent_mail_notice": notice}
+
+    def _mail_run(self, addresses: set[str], handles: list[str]):
+        """The live run of that mailbox address: by its workspace handle first, else by its address."""
+        live = [run for run in self.runs.runs.values() if not run.closed]
+        for handle in handles:
+            for run in live:
+                if handle and (run.context or {}).get("handle") == handle:
+                    return run
+        return next((run for run in live if run.address and run.address in addresses), None)
+
+    def _mail_session(self, addresses: set[str], handles: list[str]) -> tuple[str, str, dict] | None:
+        """(kind, session id, metadata) of the session that last ran as that address, its handle preferred."""
+        best: tuple[int, float, str, str, dict] | None = None
+        for key, entry in self.meta.all().items():
+            kind, _, session_id = key.partition(":")
+            if not session_id:
+                continue
+            known = {h.get("handle") for h in entry.get("handles") or [] if isinstance(h, dict)}
+            by_handle = any(handle in known for handle in handles if handle)
+            if not by_handle and entry.get("address") not in addresses:
+                continue
+            rank = (1 if by_handle else 0, float(entry.get("updated") or 0), kind, session_id, entry)
+            if best is None or rank[:2] > best[:2]:
+                best = rank
+        return (best[2], best[3], best[4]) if best else None
+
+    async def agent_mail_notice(self, params: dict) -> dict:
+        """``{job_id, address, address_display, handles}`` from the gateway: the owner's mail (an answer to the
+        run's ask_user, a reply) for a run of this chat. Answered at once; the turn starts in the background --
+        now when the run is idle, when its turn ends when it is busy, or in the session reopened when its run
+        is gone (a session the hub never ran as that address: ``code: no_run``)."""
+        job_id = params.get("job_id")
+        if not isinstance(job_id, str) or not _MAIL_JOB.fullmatch(job_id):
+            return {"accepted": False, "error": "bad job_id", "code": "bad_request"}
+        addresses = {str(params[name]) for name in ("address", "address_display")
+                     if isinstance(params.get(name), str) and params[name]}
+        handles = [h for h in params.get("handles") or [] if isinstance(h, str)][:5] \
+            if isinstance(params.get("handles"), list) else []
+        if not addresses:
+            return {"accepted": False, "error": "address is required", "code": "bad_request"}
+        run = self._mail_run(addresses, handles)
+        if run is not None:
+            queue = self._mail.setdefault(run.rid, [])
+            if any(item.get("job") == job_id for item in queue):
+                return {"accepted": True, "state": "queued", "rid": run.rid}
+            queue.append({"job": job_id})
+            if run.busy:
+                return {"accepted": True, "state": "queued", "rid": run.rid}
+            self._mail_soon(run, 0)
+            return {"accepted": True, "state": "turn", "rid": run.rid}
+        found = self._mail_session(addresses, handles)
+        if found is None:
+            return {"accepted": False, "error": "这台设备上没有这个地址的对话", "code": "no_run"}
+        self._mail_spawn(self._mail_reopen(*found, job_id))
+        return {"accepted": True, "state": "reopen", "session_id": found[1]}
+
+    def _mail_spawn(self, coro) -> None:
+        task = asyncio.ensure_future(coro)
+        self._mail_tasks.add(task)
+        task.add_done_callback(self._mail_tasks.discard)
+
+    def _mail_soon(self, run, delay: float) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if delay <= 0:
+            self._mail_spawn(self._mail_drain(run))
+        else:
+            run.timers.append(loop.call_later(delay, lambda: self._mail_spawn(self._mail_drain(run))))
+
+    def _on_turn_end(self, run, state: str) -> None:
+        """A turn ended: the owner's mail that waited for it goes next (after the console's own queue had its
+        chance, :data:`MAIL_GRACE_S`). Not after the owner pressed stop: then after the next turn."""
+        if state != "stopped" and self._mail.get(run.rid):
+            self._mail_soon(run, MAIL_GRACE_S)
+
+    async def _mail_drain(self, run) -> None:
+        """Start the run's waiting mail as one turn: the jobs' mail is taken from the gateway (read from now on,
+        the agent has it in this prompt); mail read meanwhile (the notice of a call during the busy turn) is
+        not sent again."""
+        queue = self._mail.get(run.rid)
+        if run.closed or not queue or run.busy:
+            return
+        prompts = [item["prompt"] for item in queue if item.get("prompt")]
+        jobs = [item["job"] for item in queue if item.get("job")]
+        queue.clear()
+        if jobs:
+            taken = await self._gateway_call("agent_mail_take", {"job_ids": jobs})
+            if taken is None or "error" in taken:
+                log.info("agents: agent_mail_take failed for run %s: %s", run.rid, (taken or {}).get("error"))
+            elif isinstance(taken.get("prompt"), str) and taken["prompt"]:
+                prompts.append(taken["prompt"])
+        if not prompts:
+            return
+        prompt = "\n\n".join(prompts)
+        if run.closed:
+            log.warning("agents: run %s closed before the owner's mail could start a turn", run.rid)
+            return
+        try:
+            await self.runs.send({"rid": run.rid, "prompt": prompt}, origin="mail")
+        except RunError as exc:
+            if exc.code == "busy" and not run.closed:  # the console sent a message first: after that turn
+                self._mail.setdefault(run.rid, []).insert(0, {"prompt": prompt})
+                return
+            log.warning("agents: the owner's mail could not start a turn in run %s: %s", run.rid, exc)
+
+    async def _mail_reopen(self, kind: str, session_id: str, entry: dict, job_id: str) -> None:
+        """The run of that address is gone: open its session again (as the console does when the owner sends it
+        a message) and start the mail there; the chat lists it as running and shows the turn when opened."""
+        error = None
+        try:
+            run = self._live_run(kind, session_id)
+            if run is None:
+                account = self._account()
+                env = self._env(account)
+                cwd = entry.get("cwd")
+                if not cwd and not api_config.is_api_kind(kind):
+                    cli_defs = {k: d for k, d in self.definitions().items() if not api_config.is_api_kind(k)}
+                    found = await asyncio.to_thread(sessions.find, cli_defs, self._home(account, env), kind,
+                                                    session_id, env=env)
+                    cwd = (found or {}).get("cwd")
+                context = entry.get("context") if isinstance(entry.get("context"), dict) else None
+                permission = entry.get("permission") if entry.get("permission") in MAIL_REOPEN_PERMISSIONS else "ask"
+                params: dict = {"kind": kind, "resume_id": session_id, "workdir": cwd or "", "permission": permission,
+                                "context": {"mode": "gateway", "device": context["device"],
+                                            "workdir": context["workdir"]} if context else {"mode": "direct"}}
+                for name in ("model", "effort"):
+                    if isinstance(entry.get(name), str) and entry[name]:
+                        params[name] = entry[name]
+                result = await self._open_one(params)
+                if "error" in result:
+                    error = str(result["error"])
+                else:
+                    run = self.runs.runs.get(str(result.get("rid") or ""))
+            if run is not None and error is None:
+                queue = self._mail.setdefault(run.rid, [])
+                if not any(item.get("job") == job_id for item in queue):
+                    queue.append({"job": job_id})
+                if not run.busy:
+                    await self._mail_drain(run)
+                return
+            error = error or "会话没能重新打开"
+        except Exception as exc:  # noqa: BLE001 - reported to the gateway below
+            log.exception("agents: reopening %s:%s for the owner's mail failed", kind, session_id)
+            error = f"{type(exc).__name__}: {exc}"
+        await self._gateway_call("wake_report", {"job_id": job_id, "state": "failed",
+                                                 "error": f"没能重新打开会话：{error}"[:300]})
 
     # -- housekeeping ----------------------------------------------------------------------------------------
     def start(self) -> None:

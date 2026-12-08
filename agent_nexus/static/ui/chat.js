@@ -2778,7 +2778,7 @@ export function mountChat(container, api, opts = {}) {
   function remake(entry) {
     const ev = entry.ev;
     switch (ev.type) {
-      case "user": return () => userNode(ev.text, ev.attachments, ev.expanded);
+      case "user": return () => userNode(ev.text, ev.attachments, ev.expanded, ev.origin);
       case "command_output": return () => commandOutputNode(ev.text);
       case "message": return ev.role === "user" ? () => userNode(ev.text) : () => assistantNode(ev.text);
       case "thinking": return () => thinkingNode(ev.text, false);
@@ -2881,7 +2881,7 @@ export function mountChat(container, api, opts = {}) {
       case "user": {
         const index = pendingUser.indexOf(String(ev.text || "").trim());
         if (index >= 0) { pendingUser.splice(index, 1); return; }
-        put(null, () => userNode(ev.text, ev.attachments, ev.expanded), ev);
+        put(null, () => userNode(ev.text, ev.attachments, ev.expanded, ev.origin), ev);
         break;
       }
       // slash commands (§20): the CLI's own list, its output, /clear and /compact
@@ -3240,12 +3240,14 @@ export function mountChat(container, api, opts = {}) {
     wantScan();
   }
 
-  function userNode(text, files = null, expanded = "") {
+  function userNode(text, files = null, expanded = "", origin = "") {
     const list = Array.isArray(files) && files.length ? el("div", { class: "chat-msg-atts" }, files.map((f) => attChip(f, S.device))) : null;
     // an expanded command (§20): what was typed, and the template text that was sent
     const more = expanded ? lazyDetails(el("details", { class: "chat-cmd-expanded" }, el("summary", {}, xicon("file-text", { size: 13 }), "已展开")),
       () => el("pre", { class: "chat-cmd-expanded-body" }, String(expanded))) : null;
-    return el("div", { class: "chat-user" }, el("div", { class: "chat-bubble" }, String(text || "").trim() ? messageBody(text) : null, list, more));
+    // the owner's answer / mail that the device sent as this turn (§10): not typed here, so it says where it came from
+    const from = origin === "mail" ? el("div", { class: "chat-user-origin" }, icon("mail", { size: 12 }), "你的回答 / 邮件，已作为新的一轮发给 Agent") : null;
+    return el("div", { class: `chat-user ${origin === "mail" ? "from-mail" : ""}` }, el("div", { class: "chat-bubble" }, from, String(text || "").trim() ? messageBody(text) : null, list, more));
   }
   /** Output of a command that did not come from the model (§20): a block of its own, no model badge, no usage. */
   function commandOutputNode(text) {
@@ -3516,10 +3518,11 @@ export function mountChat(container, api, opts = {}) {
     return card;
   }
   // `waiting`: the gateway knows the asker is waiting right now (a blocking ask_user still in its wait, or a device
-  // polling for the answer); `blocking` only says how it was asked, and after the wait the answer arrives as mail
+  // polling for the answer); `blocking` only says how it was asked, and after the wait the answer arrives as mail,
+  // which the run's device starts as a new turn of this chat (docs/agent-chat.md §10)
   function askWaitLine(ask) {
     return el("div", { class: "chat-ask-wait", role: "status" }, ask.waiting ? el("span", { class: "chat-live", "aria-hidden": "true" }) : null,
-      ask.waiting ? "Agent 正在等你回答" : "回答后会以邮件发给 Agent");
+      ask.waiting ? "Agent 正在等你回答" : "回答后会以邮件发给 Agent，并接着这个对话开始新的一轮");
   }
   function mailNode(ev) {
     // a file the Agent sent (send_file, kind "file"): the preview / card instead of a mail body; the caption is its body
@@ -3805,7 +3808,7 @@ export function mountChat(container, api, opts = {}) {
     }
     pendingUser.push(text);
     const sentKey = command ? `u${seqKey++}` : null;
-    put(sentKey, userNode(text, files), { type: "user", text, attachments: files });
+    const sentEntry = put(sentKey, userNode(text, files), { type: "user", text, attachments: files });
     const showExpanded = (result) => {   // the template's text under the bubble ("/name args" is what was typed)
       if (sentKey && result?.expanded) put(sentKey, () => userNode(text, files, result.expanded), { type: "user", text, attachments: files, expanded: result.expanded });
     };
@@ -3883,6 +3886,13 @@ export function mountChat(container, api, opts = {}) {
     } catch (error) {
       setRunState("idle");
       if (pendingUser.includes(text)) pendingUser.splice(pendingUser.indexOf(text), 1);
+      if (queued && error.code === "busy") {
+        // the run's device started a turn first (the owner's answer arriving by mail, §10): this one waits for it
+        if (sentEntry?.node?.isConnected) sentEntry.node.remove();
+        else if (sentEntry) sentEntry.build = () => el("div", { hidden: true });
+        requeue(queued, "");
+        return;
+      }
       if (queued) requeue(queued);
       else if (items.length && !liveAtts().length) { att.items = items; renderAtts(); renderComposer(); }
       if (error.code === "command_changed") slashCache.clear();   // §20: listed again, and previewed again

@@ -283,3 +283,59 @@ def test_agent_scratch_asks_the_target_device_and_skips_old_ones(tmp_path, monke
         finally:
             a.__exit__(None, None, None)
             b.__exit__(None, None, None)
+
+
+def _receive_until(ws, match, timeout: float = 10.0):
+    """The next message from the gateway that ``match`` accepts (toasts and other notices are skipped)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        message = ws.receive_json()
+        if match(message):
+            return message
+    raise AssertionError("no matching message from the gateway")
+
+
+def _hub_call(ws, op, args):
+    call_id = f"d-{time.monotonic_ns()}"
+    ws.send_json({"id": call_id, "method": "hub_call", "params": {"op": op, "args": args}})
+    return _receive_until(ws, lambda m: m.get("id") == call_id and "method" not in m)
+
+
+def test_answering_a_chat_runs_question_from_the_card_or_the_inbox_goes_to_its_chat(tmp_path, monkeypatch):
+    """docs/agent-chat.md §10: the chat run asked, its ask_user timed out and its turn ended. The owner's answer --
+    from the chat's card, or as a reply in the inbox -- goes to the device running that chat (agent_mail_notice),
+    which takes it (agent_mail_take) as the prompt of a new turn in the same run. Before: wake=never, nothing."""
+    with TestClient(build_cloud_app(network_config(tmp_path, monkeypatch), tmp_path), base_url=ORIGIN) as client:
+        a = connect(client, "pc-a", TOKEN_A, ["agents/1", "agent_mail/1"], CATALOG)
+        try:
+            gateway = client.app.state.gateway
+            bound = _hub_call(a, "agent_handle", {"device_id": "pc-a", "workdir": "/srv/work/app", "kind": "claude"})
+            address = bound["result"]["address"]
+            mailbox = gateway.mailbox
+            asked = mailbox.ask_create(address, "要不要推送？", options=["推送", "先别"], blocking=True)
+            # the chat's card answers through the inbox API
+            answered = client.post(f"/api/inbox/asks/{asked['ask_id']}/answer", json={"choice": "推送"}, headers=OWNER)
+            assert answered.status_code == 200 and answered.json()["state"] == "answered"
+            notice = _receive_until(a, lambda m: m.get("method") == "agent_mail_notice")
+            params = notice["params"]
+            assert params["address"] == address and params["handles"] == [bound["result"]["workspace_id"]]
+            a.send_json({"id": notice["id"], "result": {"accepted": True, "state": "turn"}})
+            assert mailbox.unread_count(address) == 1      # not read before the chat takes it
+            taken = _hub_call(a, "agent_mail_take", {"job_ids": [params["job_id"]]})["result"]
+            assert "要不要推送？" in taken["prompt"] and "推送" in taken["prompt"]
+            assert mailbox.unread_count(address) == 0
+
+            # a reply in the inbox thread of a second question is its answer, and reaches the chat the same way
+            second = mailbox.ask_create(address, "用哪个分支？")
+            replied = client.post("/api/inbox/send", json={"reply_to": second["message_id"], "body": "用 main"},
+                                  headers=OWNER)
+            assert replied.status_code == 200 and replied.json()["answered_ask"] == second["ask_id"]
+            assert mailbox.ask_get(second["ask_id"])["answer"]["text"] == "用 main"
+            notice = _receive_until(a, lambda m: m.get("method") == "agent_mail_notice")
+            a.send_json({"id": notice["id"], "result": {"accepted": True, "state": "queued"}})
+            taken = _hub_call(a, "agent_mail_take", {"job_ids": [notice["params"]["job_id"]]})["result"]
+            assert "用哪个分支？" in taken["prompt"] and "用 main" in taken["prompt"]
+            refused = _hub_call(a, "agent_mail_take", {"job_ids": ["w_" + "0" * 20]})
+            assert "unknown chat mail job" in refused["error"]
+        finally:
+            a.__exit__(None, None, None)

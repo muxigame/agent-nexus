@@ -160,7 +160,8 @@ def register(server: "FastMCP", gateway: "Gateway") -> None:
             elsewhere = present is not True and mailbox.owner_at_console()
             return {**created, "state": "open", "owner_present": True if elsewhere else present,
                     **({"owner_view": "other_session"} if elsewhere else {}),
-                    "message": ask_timeout_message(round(loop.time() - started), present, elsewhere=elsewhere)}
+                    "message": ask_timeout_message(round(loop.time() - started), present, elsewhere=elsewhere,
+                                                   wakes=answer_wakes(mailbox, sender))}
         return {"ask_id": created["ask_id"], "message_id": created["message_id"], "state": "answered",
                 "answer": answered}
 
@@ -246,10 +247,27 @@ async def send_file_as(gateway: "Gateway", sender: str, path: Any, workspace_id:
                        "and do not also paste or mail its content."}
 
 
-def ask_timeout_message(waited_s: int, present: bool | None, *, elsewhere: bool = False) -> str:
+def answer_wakes(mailbox: Any, address: str) -> str | bool:
+    """How a later answer reaches ``address`` once it ended its turn (design §8.7): ``"chat"`` (a new turn of its
+    Agent Chat run), True (a wake job resumes it), False (it is not woken: only its next call sees it)."""
+    router = getattr(mailbox, "router", None)
+    row = mailbox.address_row(address)
+    if router is None or row is None:
+        return False
+    try:
+        if not router.wakeable(row):
+            return False
+        return "chat" if router.chat_runner(address) is not None else True
+    except Exception:  # noqa: BLE001 - only the wording depends on it
+        return False
+
+
+def ask_timeout_message(waited_s: int, present: bool | None, *, elsewhere: bool = False,
+                        wakes: str | bool | None = None) -> str:
     """What a blocking ask_user that got no answer tells the agent (design §8.12): where the answer will
     come from, to go on meanwhile, what to do when nothing else can be done, and when (not) to mail the owner.
-    ``elsewhere``: the owner's console is open on another session (they see this one's 待回答 badge)."""
+    ``elsewhere``: the owner's console is open on another session (they see this one's 待回答 badge).
+    ``wakes``: :func:`answer_wakes` (None: not known, the general wording)."""
     if present is True:
         head = (f"No answer in {waited_s} s; the owner's chat window is open, so they are probably busy. "
                 "Do not mail them about it: they see the question.")
@@ -260,7 +278,14 @@ def ask_timeout_message(waited_s: int, present: bool | None, *, elsewhere: bool 
         head = f"No answer in {waited_s} s" + ("; the owner is probably away." if present is False else ".")
         head += (" If there is something they must know when they are back, send ONE mail to \"me\" "
                  "(mail_send), not repeated mails.")
-    return (head + " The question stays in their inbox; the answer will arrive as mail (kind=answer) and in the "
-            "mailbox notice. Continue with work that does not depend on it; do not ask the same question again. "
-            "If nothing else can be done, end your turn saying what you are waiting for (the answer mail wakes "
-            "you), or wait with mail_wait.")
+    body = (head + " The question stays in their inbox; the answer will arrive as mail (kind=answer) and in the "
+            "mailbox notice. Continue with work that does not depend on it; do not ask the same question again. ")
+    if wakes == "chat":
+        return body + ("If nothing else can be done, end your turn saying what you are waiting for: the answer is "
+                       "sent to this chat as your next turn (or wait with mail_wait).")
+    if wakes is False:
+        return body + ("This session is not woken by mail (no wake route): if nothing else can be done, wait with "
+                       "mail_wait (call it again when it times out) instead of ending your turn; ended, you only see "
+                       "the answer on your next call.")
+    return body + ("If nothing else can be done, end your turn saying what you are waiting for (the answer mail wakes "
+                   "you), or wait with mail_wait.")

@@ -282,14 +282,16 @@
         if (ask) nodes.push(questionCard(ask));
       }
       const last = view.messages[view.messages.length - 1];
-      const draft = el("textarea", { rows: 3, placeholder: state.viewer === "me" ? "以 me 身份回复（会唤醒收件人）" : "只读：切回 me 才能回复", disabled: state.viewer !== "me" });
+      // a reply in a thread whose agent has one open question answers it (inbox.py reply_ask, design §8.12)
+      const openAsk = (view.asks || []).some((ask) => ask.state === "open");
+      const draft = el("textarea", { rows: 3, placeholder: state.viewer !== "me" ? "只读：切回 me 才能回复" : openAsk ? "回复即回答 Agent 的提问（会送到提问的 Agent，唤醒它继续）" : "以 me 身份回复（会唤醒收件人）", disabled: state.viewer !== "me" });
       const reply = el("div", { class: "anx-reply" }, draft,
         el("button", { disabled: state.viewer !== "me" || !last, onclick: async () => {
           if (!draft.value.trim() || !last) return;
           try {
-            await call("POST", "/send", { reply_to: last.id, body: draft.value });
+            const sent = await call("POST", "/send", { reply_to: last.id, body: draft.value });
             draft.value = "";
-            notify("已回复", "ok");
+            notify(sent?.answered_ask ? "已回答，Agent 会继续" : "已回复", "ok");
           } catch (err) { notify(err.message, "error"); }
           await refresh();
         } }, "回复"));

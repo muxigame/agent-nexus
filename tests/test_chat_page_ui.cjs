@@ -383,7 +383,11 @@ test("attachments are uploaded through agent_attach_* and sent with the message"
   assert.ok(/sendParams\.attachments = files\.map/.test(chat) && /params\.attachments = files\.map/.test(chat), "both send paths pass the paths");
   assert.ok(chat.includes("S.caps?.attachments"), "the paperclip only where the device's AgentHub takes attachments");
   assert.ok(chat.includes('addEventListener("paste"') && chat.includes('addEventListener("drop"'), "paste and drag & drop");
-  assert.ok(/case "user": return \(\) => userNode\(ev\.text, ev\.attachments, ev\.expanded\)/.test(chat), "a rebuilt user block keeps its attachments");
+  assert.ok(/case "user": return \(\) => userNode\(ev\.text, ev\.attachments, ev\.expanded, ev\.origin\)/.test(chat), "a rebuilt user block keeps its attachments");
+  // the owner's answer the run's device sent as a turn (docs/agent-chat.md §10): marked as such, live and rebuilt
+  assert.ok(chat.includes('origin === "mail"') && chat.includes("已作为新的一轮发给 Agent"));
+  // a queued message that met that turn (busy) goes back to the front quietly, no "没有发出去"
+  assert.ok(/if \(queued && error\.code === "busy"\) \{[\s\S]{0,400}requeue\(queued, ""\);\s*return;/.test(chat));
   // thumbnails are data: URLs (the cloud console's CSP has no blob: images); never a blob opened as a page
   assert.ok(!/createObjectURL\(item\.file\)/.test(chat));
   // the stage is the conversation's (a saved session's stage is that session's own folder): another session or a

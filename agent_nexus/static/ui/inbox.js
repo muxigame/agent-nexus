@@ -315,7 +315,8 @@ export function mountInbox(target, { base = "/api/inbox", threadId = null, onUnr
     const openAsk = (view.asks || []).some((a) => a.state === "open");
     const subject = (messages.find((m) => m.subject) || {}).subject || "（无主题）";
     const draft = el("textarea", { class: "textarea", rows: 2, "aria-label": "回复", disabled: state.viewer !== "me",
-      placeholder: state.viewer === "me" ? "以 me 身份回复…（会唤醒收件人）" : "只读：切回 me 才能回复" });
+      // a reply in a thread whose agent has one open question answers it (inbox.py reply_ask, design §8.12)
+      placeholder: state.viewer !== "me" ? "只读：切回 me 才能回复" : openAsk ? "回复即回答 Agent 的提问…（会送到提问的 Agent，唤醒它继续）" : "以 me 身份回复…（会唤醒收件人）" });
     const send = el("button", { class: "btn btn-primary btn-icon", type: "button", "aria-label": "发送", disabled: state.viewer !== "me" || !last,
       html: iconHTML("send", { size: 16 }), onclick: async () => {
         if (!draft.value.trim() || !last) return;
@@ -323,7 +324,7 @@ export function mountInbox(target, { base = "/api/inbox", threadId = null, onUnr
         try {
           const sent = await call("POST", "/send", { reply_to: last.id, body: draft.value });
           draft.value = "";
-          archivedToast("已回复", sent);
+          archivedToast(sent?.answered_ask ? "已回答，Agent 会继续" : "已回复", sent);
         } catch { /* toasted */ }
         send.disabled = false;
         await refresh();

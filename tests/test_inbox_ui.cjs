@@ -225,3 +225,9 @@ test("the design-system inbox builds the same viewer groups", async () => {
   assert.deepEqual(plain(module.viewerGroups(VIEWER_ADDRESSES, "me")), EXPECTED_GROUPS);
   assert.equal(module.viewerLabel({ address: "x@d", name: "x" }), "x（只读）");
 });
+
+test("a reply in a thread with an open question is presented as its answer (design §8.12, inbox.py reply_ask)", () => {
+  const ui = fs.readFileSync(path.join(STATIC, "ui/inbox.js"), "utf8");
+  assert.ok(ui.includes("openAsk ? \"回复即回答 Agent 的提问"), "the reply box says the reply answers the question");
+  assert.ok(ui.includes('sent?.answered_ask ? "已回答，Agent 会继续" : "已回复"'), "and the toast says it was answered");
+});

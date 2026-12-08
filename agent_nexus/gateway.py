@@ -1178,7 +1178,9 @@ class Gateway:
         that holds ``workdir`` (the closest one; else its default), and the address is bound with ``workdir``
         itself, ``kind`` and ``name`` (a free ``session_name``; without one an automatic name such as
         ``codex-proj``). ``caller``: the device asking for it (None = the owner's console). Console runs are
-        never woken by mail (``wake: never``): the chat shows their mail itself."""
+        never woken as a second, headless process (``wake: never``): the owner's mail to them (an answer to
+        their ask_user, a reply) goes to the chat on ``caller`` as a new turn of the same run (wake.py
+        ``chat`` jobs, ``agent_mail_notice``); other mail the chat shows and the notice names."""
         if not isinstance(args, dict):
             raise RoutingError("agent_handle needs an object")
         device = args.get("device_id") or caller
@@ -1482,10 +1484,18 @@ class Gateway:
             if ask["state"] == "open":
                 self.mailbox.ask_wait(ask["ask_id"], ASK_POLL_WAIT_S)
                 ask["waiting"] = True
+            elif ask["state"] == "answered":
+                # the polling asker has the answer in hand: its answer mail is read (no notice, and no chat turn
+                # repeating it -- agent_mail_take finds nothing left)
+                self.mailbox.answer_taken(ask["ask_id"])
             return ask
         if op == "wake_report":
             # The device that ran a wake job reports its process (design §8.7).
             return self.wake.report(peer.agent_id, args)
+        if op == "agent_mail_take":
+            # An Agent Chat run of this device starts the turn for the owner's mail (docs/agent-chat.md §10):
+            # the mail still unread, as that turn's prompt (now read).
+            return self.wake.chat_take(peer.agent_id, args)
         if op == "presence_report":
             # Claude / Codex hooks via the local manager (design §8.3 source 1).
             return self.mailbox.presence_report(peer.agent_id, args)

@@ -1710,6 +1710,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                                          gateway=agents_gateway, device=agents_device, mcp_link=mcp_link)
         agents_state["hub"] = agents
         agents_state["handlers"] = agents.handlers()
+        # The owner's mail to a chat run's address becomes a turn of that run (docs/agent-chat.md §10): only the
+        # gateway calls it, whether or not other devices may drive the chat here (agents.remote).
+        hub.handlers.update(agents.mail_handlers())
+        hub.extra_features = (*hub.extra_features, agents_hub_mod.MAIL_FEATURE)
         # Other devices and the cloud console only when allowed: an agent runs commands like a terminal does,
         # so ``agents.remote`` follows ``terminal.enabled`` unless set (registry.load_manager_config).
         if getattr(sup.cfg, "agents_remote", True):
