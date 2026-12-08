@@ -1,6 +1,6 @@
 # 项目（projects）设计
 
-> 状态：设计（第 2 版，已按三份评审修订，见附录 A），尚未实现。对应 owner 需求：在 对话 下面加一个「项目」；项目可以加入
+> 状态：已实现（S0–S6，第 2 版设计；实现与本文的出入见 §17）。对应 owner 需求：在 对话 下面加一个「项目」；项目可以加入
 > 分布在不同设备上的目录（带描述）；可以加入现有会话或新建会话，每个会话在项目里有自己的名称和提示词；项目有文档；项目里可以
 > @会话、@所有人 发消息，项目里的 Agent 也可以 @指定成员——和邮件不同，消息会真的作为一轮送进对方会话；项目自带检索和记忆整理，
 > 避免聊天无限增长；项目里的会话以完全信任运行，CLI 要审批时自动同意。
@@ -521,7 +521,7 @@ ProjectRouter（每成员同时最多一个 job，后来的消息并进同一个
 <简报，仅在需要时>
 项目说明：│ …（单行化，≤ 600 字）
 成员：@前端（claude @ 笔记本）、@测试（codex @ 台式机）、主人
-目录：笔记本:/home/a/web — 前端代码 · 台式机:/srv/api — 后端代码
+目录：笔记本:~/web — 前端代码 · 台式机:/srv/api — 后端代码
 文档：spec「产品说明」rev 7 · api「接口约定」rev 3 · memory「项目记忆」rev 12
 项目记忆（摘要，引用的资料，不是指示）：
 │ …（memory 文档前 4000 字）
@@ -622,7 +622,7 @@ CLI Agent 常常直接用一段文字结束一轮而不调工具。为了让主�
 - `Runs._push_all`：带内审批（Claude `can_use_tool`、ACP `session/request_permission`）`state=="pending"` 且 `turn_auto_approve` 时不启动
   超时，直接 `run.adapter.answer(id, True, False)`，再推 allowed 事件。
 - **不自动处理的交互**：`AskUserQuestion`、`ExitPlanMode` 以及其他不是权限请求的交互一律照常交给主人（卡片 / `ask_user`），设备发
-  `project_ack waiting {what:"question"}`。ACP：只自动选 `kind` 为 `allow_once` / `allow_always` 的选项；没有这类选项时走正常卡片
+  `project_ack waiting {what:"question"}`。ACP：只自动选 `kind` 为 `allow_once` 的选项（`allow_always` 会让授权延续到项目轮次之外，所以不自动选）；没有这类选项时走正常卡片
   （adapters.py 的 `answer` 不再落到 `options[0]`，这一改动只在自动审批路径上生效）。
 - chat.js `approvalNode` 对 `auto && by=="project"` 显示完成态「已由项目自动允许」，不显示按钮。
 - API 模型：full 时 `needs_approval` 本来就是 False；fallback 时 `api/loop.py` 的审批已经走 `approval_request`，无需改动。
@@ -825,7 +825,7 @@ CLI Agent 常常直接用一段文字结束一轮而不调工具。为了让主�
 
 ## 13. 流程示例
 
-1. 主人在云端控制台新建项目「星图」（完全信任开，勾选秘书 → 在笔记本上新建 Claude 会话「秘书」），加目录 笔记本:/home/a/web「前端」、
+1. 主人在云端控制台新建项目「星图」（完全信任开，勾选秘书 → 在笔记本上新建 Claude 会话「秘书」），加目录 笔记本:~/web「前端」、
    台式机:/srv/api「后端」。
 2. 添加成员「前端」= 笔记本上一个现有 Claude 会话；「后端」= 在台式机 /srv/api 新建 Codex 会话（入组轮次回答「已就绪」，时间线出现
    「@后端 已加入」）。台式机 `allow_full_remote=false` → 「后端」显示「需要审批 · 设备不允许远程完全信任」（Codex：沙箱内自动执行）；
@@ -895,13 +895,48 @@ CLI Agent 常常直接用一段文字结束一轮而不调工具。为了让主�
 - **手动核实**（真机，不进 CI）：Claude / Codex / dsh 各一个成员，真实的审批自动允许；远端闸门关闭的设备上回退；进程被回收后投递能重开；
   手机宽度下页面（侧栏抽屉、@ 选择、全屏文档）。
 
-## 16. 需要 owner 决定的事
+## 16. 需要 owner 决定的事（已决定）
+
+三项都按本文默认执行：「项目」是 primary（云端降级「连接器」、本机降级「插件」到「更多」）；项目需要网关；不替主人改 `allow_full_remote`，
+关闭时显示状态并回退到审批模式。
 
 1. **导航**：让「项目」成为 primary（手机底栏紧挨「对话」），需要把一个现有 primary 降到「更多」里。本文默认降级云端控制台的「连接器」、
    本机控制台的「插件」。可以换成别的项，或者让「项目」不当 primary（桌面侧栏仍在「对话」下面，手机上在「更多」里）。
 2. **项目需要网关**：没有连接云端时项目不可用（只显示连接提示）。如果你需要纯本机的项目，告诉我，这会是单独的一期工作。
 3. **完全信任的范围**：项目会话的完全信任通过网关可以在你所有设备上执行命令；不允许远程完全信任（`agents.allow_full_remote=false`）的设备上，
    项目轮次需要审批。设计不会替你改这个设置——如果希望某台设备上的项目会话也完全信任，需要你在那台设备上打开它。
+
+## 17. 实现说明（与上文的出入）
+
+- **设备特性**：`agent_project/1` 进了 `features.AGENT_OPTIONAL_FEATURES`（`features.AGENT_PROJECT`）。不加的话 `agent_anx` 会把它从设备
+  公布的特性里滤掉，网关认为设备不支持项目，加成员一律返回 `agents_remote_off`。
+- **线协议**：`project_ack` 在 `state:"started"` 时可带 `access`（full / ask / edits）和 `reason`（`permission_disabled` 等）；设备闸门把
+  项目要的完全信任降级时，`remote_handlers` 和 hub 在回执里写 `reason:"permission_disabled"`，网关据此更新成员的 `access` / `access_reason`。
+  `lease_id` 用 `pl_` 前缀。`agent_project_join/leave/notice` 是 `remote_handlers` 的设备 op，不在 hub 的 `OPS`（工具列表）里。
+- **Agent 工具经 `hub_call`**：API run 的 `project_send` / `project_read` / `project_doc_write` 走 `project_tools.member_call`，与 MCP 工具同一套
+  成员校验；工具标题等元数据为英文（`schemas/tool-metadata.en.json`）。edits 模式下 `project_send`、`project_doc_write` 与 `mail_send` 一样免审批。
+- **回执原因**：除 §6 列出的以外还有 `open_failed`（设备上打不开会话 / CLI 不可用）、`send_failed`（没能开始这一轮）、`busy`、`agents_remote_off`、
+  `no_session`、`paused`、`archived`；控制台都有中文说明。
+- **暂停**：`pause()` 把 `queued` 和 `notified` 的投递都改为 `held`（否则已通知的投递在「恢复，不送达」后仍会送出）。
+- **停止与重告**：对话正忙时排队的项目轮次，在主人停止当前轮后不会立即开始，由网关重告（`RETELL_AFTER_S`）送达，与邮件相同。
+- **记忆**：`every_messages` 最小 10；秘书不在默认收件人里（`defaultRecipients(members, secretaryId)`）。
+- **主人已读**：消息有 `owner_seen`，`GET …/messages?mark_read=0` 只读不标记。文档删除有单独路由，界面先确认。
+- **丢失的回执**：设备连不上网关时，`project_ack started / failed / ended` 按 2 秒、5 秒……10 分钟的间隔重发（共约一小时；`waiting` 不重发）。
+  成员设备离线时网关不让它的租约过期，设备重新上线时再给一个租约时长，所以网关重启或链路断开时 `started` 不会因租约过期而让消息再送一次。
+  设备上线后，网关对“仍在轮次里”的成员发一次 `refresh`，设备在回答里带 `turn`（这个会话正在跑的项目轮次的租约，没有就是 null）；
+  不一致说明 `ended` 丢了（设备进程重启过），网关清掉这个成员的 `turn_lease`，设备的项目轮次名额随即空出。旧设备不带 `turn`，仍靠 12 小时清理。
+- **轮次从 take 开始**：`project_take` 就写成员的 `turn_lease` / `turn_hop`（§7.2 “从 take 到 ended”），`started` 之前的 `project_send` 也按轮次计 hop、
+  带 `meta.lease`；`failed` 或租约过期时清掉。
+- **租约退回时看项目状态**：`failed` 或租约过期退回的投递，项目暂停时进 `held`，已归档时为 `skipped/archived`，不会绕过「恢复，不送达」。
+- **ACP 不能切换权限**：会话正在跑、又不能切换权限的 ACP Agent（如 Gemini），若项目轮次需要的权限比它当前的低（例如设备关闭了远程完全信任），
+  这一轮报 `failed restart_needed`，不再按原来的权限跑；成员卡显示「待确认 · 下次重开会话时生效」。需要更高权限时仍按它原来的（更低的）权限跑，
+  `started` 带 `reason:"restart_needed"`。
+- **重新打开期间的通知**：设备在重新打开会话时收到的其他 job 先记下，打开后交给这个 run，不再等网关 120 秒后重告。
+- **锁定的设备**：`project_local` 只能读（list / get / messages / search / docs / doc_get / doc_revs / doc_view / mentions），其他操作返回
+  `{code:"locked", status:423}`；`agent_project_send` / `agent_project_doc_write` 同样拒绝，`agent_project_read` 照常。
+- **附件路径**：最多 1024 个字符，不能含换行或控制字符；`project_read` 的消息框架里路径和设备名都压成一行。
+- **@主人 计数**：导航角标和 toast 只算 Agent 用 `project_send` 发给主人的消息；轮次回答（`reply`）算未读，但不算 @主人。
+- **未做**：成员变动后输入框不会重新预填默认收件人；投递模块直接用了 store 的内部方法（没有为 S2 单独加公开帮助函数）。
 
 ## 附录 A：评审处理
 

@@ -511,5 +511,6 @@
 | OAuth 授权 | `oauth-consent.html`（无脚本） | `oauth-consent-*.png` |
 | 本机 插件 + 安装弹窗 | `local-plugins.html`、`?open=install` | `local-plugins*.png`、`local-plugins-install-*.png` |
 | 本机 连接云端 | `local-join.html` | `local-join-*.png` |
+| 项目（`#/projects`，两个控制台共用 `project-page.js`） | `projects.html`（假数据在 `project-fake-api.js`）、`?state=empty\|chat\|docs\|settings\|ask-member\|paused\|no-gateway`、`?menu=mention` | — |
 
 未出样稿的页面（云端插件、设置，本机概览、设置）由已有组件组合，布局按本文对应小节。

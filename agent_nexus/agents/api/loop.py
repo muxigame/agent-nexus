@@ -432,7 +432,8 @@ class ApiAdapter(Adapter):
         if entry is not None:
             denied = None
             if not entry["read_only"] and entry["name"] != "ask_user" and permission != "full" and \
-                    (permission == "ask" or entry["name"] not in ("mail_send", "send_file")):
+                    (permission == "ask" or entry["name"] not in ("mail_send", "send_file", "project_send",
+                                                                    "project_doc_write")):
                 denied = await self._approve(name, args, call_id)
             outcome = tools.Outcome(denied, error=True) if denied is not None else await self._mcp_call(entry, args)
         elif not tools.allowed(name, permission) or (self.model.get("tools") is False):
@@ -458,6 +459,8 @@ class ApiAdapter(Adapter):
 
     async def _gateway_tool(self, name: str, args: dict) -> tools.Outcome:
         """ask_user / mail_send / send_file through the gateway, as this run's mailbox address (§10, §16.4)."""
+        if name in tools.PROJECT_TOOLS:  # docs/projects.md §4.3: hub_call agent_project_*, as this run's handle
+            return await tools.project_tool(self._gateway, self.handle, name, args)
         if self._gateway is None:
             return tools.Outcome("这个对话没有网关邮箱，ask_user / mail_send / send_file 不可用", error=True)
         if name == "send_file":

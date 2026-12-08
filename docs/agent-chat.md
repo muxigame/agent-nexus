@@ -315,7 +315,10 @@ Codex 用 `~/.codex/thread-writer-locks/<thread>.lock` 上的系统文件锁保�
 
 内置片段（中文）：身份与环境、工作目录与会话文件夹（`$folder_hint`，两种模式都有，见 §8）、与用户沟通（ask_user / mail）、团队协作（mail_who / @all）、
 Agent Nexus MCP 与工作区（`$mcp_hint`）、用命令行操作其他设备（`$devices_cli`）、
-网关工作方式（仅 gateway 模式，含 use_device + $handle）、项目说明（提示读取 AGENTS.md / CLAUDE.md）。
+网关工作方式（仅 gateway 模式，含 use_device + $handle）、项目说明（提示读取 AGENTS.md / CLAUDE.md）、
+项目协作（`project_team`，见 docs/projects.md §5.3：只在属于某个「项目」的会话里有内容，并且总是开启——即使预设关了它）。
+项目变量：`$project $project_member $project_prompt $project_member_prompt $project_members $project_dirs $project_hint`，
+来自会话上的项目快照；项目外为空，片段被跳过。
 
 **与用户沟通**（`communicate`）的口径：用户一般在对话窗口里看着，进展和结果直接写在回复里，不发邮件；要决定或补充信息用 `ask_user`
 （默认等回答，一次只问一件事，2–4 个选项加推荐；等不到时先做不依赖它的事，没有别的事可做就结束这一轮、在回复里说明在等什么）；只有 `ask_user` 超时或结果说用户可能不在而有事必须让他之后看到（只发一封）、
@@ -463,6 +466,11 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
   标为空闲（否则会立即重发、再撞 `busy`，循环到那一轮结束），等那一轮的结束事件再发。API 模型的 run 轮询 `ask_get` 拿到回答时，
   网关把回答邮件标为已读，不会再为它开一轮。卡片作答后的提示按结果的 `reaches` 措辞（旧客户端没有 `agent_mail/1` 时说 Agent
   下次调用工具时才看到）。
+- **项目消息**（docs/projects.md §6.2）走同一条“开新的一轮”的路，但不是邮件：网关发 `agent_project_notice`（设备特性
+  `agent_project/1`），设备先 `hub_call project_take` 取回这一轮的提示词和权限，再开轮，并用 `project_ack` 报告
+  started / waiting / ended（带租约，丢了会重告）。和邮件共用设备上的排队：一次只开一种轮次；点了停止的 run 也要等网关重告才开。
+  这一轮的 `user` 事件是 `origin: "project"`（带 `origin_meta`），气泡上方写「来自项目 X · @成员」。`mail_send` 只是邮件，不开轮次；
+  项目里找人用 `project_send`。
 - 前端轮询 `/api/inbox/conversation?address=` （新 op：`me` 与该地址之间的消息 + asks，按时间）。网关把这次轮询记作“主人开着
   这个会话的窗口”：`ask_user` 超时时据此给出 `owner_present`（45 秒内轮询过为 true，轮询过但停了为 false，没见过为 null；
   控制台 45 秒内轮询过别的会话或「待回答」计数时也算在场，只是在看别的会话；设计 §8.12）。owner 在收件箱里删除的线程（设计 §8.12“归档与删除”）不再出现在这里，被删线程里的提问也一起去掉；归档不影响对话页。
@@ -985,6 +993,9 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
   云端控制台的 CSP 不允许外部图片，点了在新标签页打开（`noopener noreferrer`）。适配器上的 `externalImages` 决定是哪种。
 - 下载：分块读成 `application/octet-stream` 的 Blob，用 `<a download>` 保存，最多 256 MB；旧设备在本地控制台走 files/1 的下载地址。
   **从不在页面里打开 `blob:` / `data:` 文件**（SVG、HTML 文件在本站源下打开会运行脚本），也不用 iframe / object：图片只进 `<img>`，其他只下载。
+- **唯一的例外：项目文档**（docs/projects.md §10.3）。项目里的 Web 文档先在网关上按白名单消毒，再由 `GET …/docs/{doc}/view`
+  以 `Content-Security-Policy: sandbox …; default-src 'none'` 返回，页面用没有 `allow-scripts`、没有 `allow-same-origin` 的
+  `<iframe sandbox>` 加载这个地址（不用 `srcdoc` / `blob:` / `data:`）。设备上的文件仍按上面的规则：从不内联显示 HTML。
 
 ## 18. 附件（上传到运行设备，再交给 CLI）
 

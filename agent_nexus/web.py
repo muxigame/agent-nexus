@@ -1393,6 +1393,12 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         args["op"] = name
         return await gateway_call("mail_local", args, "inbox/1")
 
+    # projects (docs/projects.md §4.1, §11): the same routes as the cloud console's, through hub_call project_local
+    # ({op, args}); without a gateway that has projects/1 every route answers {"code": "no_gateway"} (the page then
+    # asks to connect)
+    from . import projects_web as anx_projects_web
+    project_routes = anx_projects_web.ProjectsWeb(call=anx_projects_web.local_call(hub)).routes()
+
     def inbox_route(path: str, name: str, methods: list[str]) -> Route:
         async def endpoint(request: Request, name=name):
             request.scope["route_name"] = name
@@ -1706,8 +1712,14 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return {"id": cloud.get("agent_id") or "", "gateway": gateway_url,
                     "name": joining.local_hostname()}
 
+        def allow_full_remote() -> bool:
+            """``agents.allow_full_remote`` as it is now (docs/projects.md §8.1): never changed from here, read on
+            every remote open and every project turn."""
+            return bool(getattr(sup.cfg, "agents_allow_full_remote", True))
+
         agents = agents_hub_mod.AgentHub(sup.cfg.root, account=lambda: anx_accounts_agents.effective(sup.cfg.root, "terminal"),
-                                         gateway=agents_gateway, device=agents_device, mcp_link=mcp_link)
+                                         gateway=agents_gateway, device=agents_device, mcp_link=mcp_link,
+                                         allow_full_remote=allow_full_remote)
         agents_state["hub"] = agents
         agents_state["handlers"] = agents.handlers()
         # The owner's mail to a chat run's address becomes a turn of that run (docs/agent-chat.md §10): only the
@@ -1718,10 +1730,12 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         # so ``agents.remote`` follows ``terminal.enabled`` unless set (registry.load_manager_config).
         if getattr(sup.cfg, "agents_remote", True):
             hub.handlers.update(agents_hub_mod.remote_handlers(
-                agents_state["handlers"], allow_full=getattr(sup.cfg, "agents_allow_full_remote", True),
+                # projects (docs/projects.md §4.2): join / leave / notice only from the gateway, only when other
+                # devices may drive the chat here -- a device with agents.remote off hosts no project member
+                {**agents_state["handlers"], **agents.project_handlers()}, allow_full=allow_full_remote,
                 # files.enabled off: remote file views only reach the chat's attachments (managed tmp area)
                 files=None if getattr(sup.cfg, "files", True) else agents.files))
-            hub.extra_features = (*hub.extra_features, agents_hub_mod.FEATURE)
+            hub.extra_features = (*hub.extra_features, agents_hub_mod.FEATURE, agents_hub_mod.PROJECT_FEATURE)
 
     async def agents_body(request: Request) -> dict | None:
         raw = await request.body()
@@ -2271,6 +2285,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         inbox_route("/api/inbox/asks/{ask_id}/answer", "answer", ["POST"]),
         inbox_route("/api/inbox/addresses", "addresses", ["GET"]),
         inbox_route("/api/inbox/addresses/{address}", "set_address", ["PUT"]),
+        *project_routes,
         Route("/api/agents/presence", agents_presence, methods=["POST"]),
         Route("/api/asks/status", asks_status),
         Route("/api/asks", asks_create, methods=["POST"]),

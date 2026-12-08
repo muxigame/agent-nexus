@@ -292,9 +292,13 @@ def build_cloud_app(config: dict, root: Path):
             # Legacy agents only check method == "ready"; params.anx is ignored.
             await peer.send({"method": "ready", "params": {
                 "agent_id": agent_id, "anx": anx_features.gateway_anx(
-                    facade.devices.display_name(agent_id), mcp_path=mcp_path, device_mcp=devices_may_use_mcp())}})
+                    facade.devices.display_name(agent_id), mcp_path=mcp_path, device_mcp=devices_may_use_mcp(),
+                    projects=facade.projects is not None)}})
             # on_device_online (design §8.7): its queued wakes go out now, after "ready".
             facade.wake.device_online(agent_id)
+            if facade.project_router is not None:
+                # docs/projects.md §6.2: the device's project to-dos and notices go out now too
+                facade.project_router.device_online(agent_id)
             # With p2p.reflector_hosts configured the reflector starts with the first device
             # (otherwise on the first p2p_config).
             p2p = getattr(facade, "p2p", None)
@@ -451,6 +455,11 @@ def build_cloud_app(config: dict, root: Path):
     console = Console(config=config, facade=facade, hub=hub, store=store, server=server, inbox_web=inbox_web,
                       enrollment=enrollment, downloads=downloads)
     app.router.routes[0:0] = console.routes()
+    if facade.projects is not None:
+        # 项目 (docs/projects.md §4.1): /api/projects/*, in-process; the local console reaches the same operations
+        # through hub_call project_local.
+        from .projects_web import ProjectsWeb
+        app.router.routes[0:0] = ProjectsWeb(call=facade.projects.call, owner=console.owner).routes()
     # Remote terminal: GET /api/devices/{id}/terminal and its WebSocket (term/1 devices).
     from .terminal_bridge import TerminalBridge
     app.router.routes[0:0] = TerminalBridge(console, device_credential=device_credential).routes()
@@ -510,6 +519,8 @@ def build_cloud_app(config: dict, root: Path):
                 tasks.append(asyncio.create_task(facade.wake.run()))       # design §8.7
             if facade.mailbox_config["enabled"]:
                 tasks.append(asyncio.create_task(facade.escalation.run()))  # decision D9, §8.11
+            if facade.project_router is not None:
+                tasks.append(asyncio.create_task(facade.project_router.run()))  # docs/projects.md §6.2
             try:
                 yield state
             finally:

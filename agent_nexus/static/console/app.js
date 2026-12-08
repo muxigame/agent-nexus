@@ -8,15 +8,18 @@ import { terminalPage, loadVendor } from "/ui/terminal.js";
 import { topologyPage } from "/console/topology.js";
 import { agentPage, cloudAgentApi, loginHandler } from "/ui/agent-wire.js";
 import { chatPage } from "/ui/chat-page.js";
+import { projectsPage, watchProjectMentions } from "/ui/project-page.js";
+import { projectApi } from "/ui/project-wire.js";
 
 restoreTheme();
 const NAV = [
   { path: "/", label: "概览", icon: "layout-dashboard", primary: true },
   { path: "/chat", label: "对话", icon: "message-square", primary: true },
+  { path: "/projects", label: "项目", icon: "folders", primary: true },
   { path: "/devices", label: "设备", icon: "monitor", primary: true },
   { path: "/agent", label: "Agent", icon: "bot" },
   { path: "/topology", label: "拓扑", icon: "network" },
-  { path: "/connectors", label: "连接器", icon: "plug", primary: true },
+  { path: "/connectors", label: "连接器", icon: "plug" },
   { path: "/plugins", label: "插件", icon: "puzzle" },
   { path: "/inbox", label: "收件箱", icon: "inbox", primary: true },
   { section: "其他" },
@@ -101,9 +104,12 @@ async function downloadsPage() {
 
 // One transport for the 对话 page: its chat instance outlives the page (docs/agent-chat.md §16.2).
 const agentApi = cloudAgentApi();
+// The 项目 page keeps one instance too (docs/projects.md §12): its long poll outlives a visit to another page.
+const projectsApi = projectApi();
 const router = createRouter({
   "/": (route) => overviewPage(context("概览", { wide: true }), route),
   "/chat": (route) => chatPage(context("对话", { wide: true }), route, { api: agentApi, local: false, onLogin: loginHandler() }),
+  "/projects/:id?": (route) => projectsPage(context("项目", { wide: true }), route, { api: agentApi, projects: projectsApi, local: false }),
   "/agent": (route) => agentPage(context("Agent", { wide: true }), route, { api: agentApi }),
   "/devices": (route) => devicesPage(context("设备"), route),
   "/topology": (route) => topologyPage(context("拓扑", { wide: true }), route),
@@ -120,4 +126,8 @@ router.start();
 refreshStatus();
 setInterval(() => { if (!document.hidden) refreshStatus(); }, 15000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshStatus(); });
+// 项目's nav badge: Agents' @主人 not read yet (docs/projects.md §12.1)
+const refreshMentions = watchProjectMentions({ shell, projects: projectsApi });
+refreshMentions();
+setInterval(() => { if (!document.hidden) refreshMentions(); }, 30000);
 export { gatewayInfo };

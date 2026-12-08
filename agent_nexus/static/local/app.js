@@ -13,6 +13,8 @@ import { terminalPage, loadVendor } from "/ui/terminal.js";
 import { CLIENT_TERMINAL_API } from "/ui/terminal-config.js";
 import { agentPage, localAgentApi, loginHandler } from "/ui/agent-wire.js";
 import { chatPage } from "/ui/chat-page.js";
+import { projectsPage, watchProjectMentions } from "/ui/project-page.js";
+import { projectApi } from "/ui/project-wire.js";
 import { mountWindowBar } from "/ui/winbar.js";
 
 restoreTheme();
@@ -30,7 +32,8 @@ if (location.pathname === "/cloud") {
 const NAV = [
   { path: "/", label: "概览", icon: "layout-dashboard", primary: true },
   { path: "/chat", label: "对话", icon: "message-square", primary: true },
-  { path: "/plugins", label: "插件", icon: "puzzle", primary: true },
+  { path: "/projects", label: "项目", icon: "folders", primary: true },
+  { path: "/plugins", label: "插件", icon: "puzzle" },
   { path: "/devices", label: "设备", icon: "monitor", primary: true },
   { path: "/agent", label: "Agent", icon: "bot" },
   { path: "/connectors", label: "连接器", icon: "plug" },
@@ -126,9 +129,12 @@ function inboxPage({ params }) {
 
 // One transport for the 对话 page: its chat instance outlives the page (docs/agent-chat.md §16.2).
 const agentApi = localAgentApi();
+// The 项目 page keeps one instance too; its routes are proxied to the gateway (docs/projects.md §4.1, §12).
+const projectsApi = projectApi();
 const router = createRouter({
   "/": (route) => overviewPage(context("概览", { wide: true }), route),
   "/chat": (route) => chatPage(context("对话", { wide: true }), route, { api: agentApi, local: true, onLogin: loginHandler({ local: true }) }),
+  "/projects/:id?": (route) => projectsPage(context("项目", { wide: true }), route, { api: agentApi, projects: projectsApi, local: true }),
   "/agent": (route) => agentPage(context("Agent", { wide: true }), route, { api: agentApi, local: true }),
   "/plugins/:name?": (route) => pluginsPage(context("插件"), route),
   "/cloud": (route) => cloudPage(context("连接云端"), route),
@@ -151,8 +157,15 @@ function preload() {
   idle(() => { loadVendor().catch(() => {}); loadNoVNC().catch(() => {}); }, { timeout: 5000 });
 }
 
-refreshStatus().finally(() => { router.start(); warm(); preload(); });
+refreshStatus().finally(() => { router.start(); warm(); preload(); mentions(); });
 setInterval(warm, 30000);
 setInterval(() => { if (visible()) refreshStatus(); }, 10000);
 window.addEventListener("mcpmvisibilitychange", () => { if (visible()) refreshStatus(); });
 document.addEventListener("visibilitychange", () => { if (visible()) refreshStatus(); });
+// 项目's nav badge (docs/projects.md §12.1): projects live on the gateway, so only while connected to one.
+const refreshMentions = watchProjectMentions({ shell, projects: projectsApi });
+function mentions() {
+  if (cloudState?.state === "connected" && visible()) refreshMentions();
+  else if (cloudState && cloudState.state !== "connected") shell.setBadge("/projects", 0);
+}
+setInterval(mentions, 30000);

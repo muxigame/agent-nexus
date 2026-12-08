@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import contextlib
+import functools
 import json
 import asyncio
 import logging
@@ -119,7 +120,7 @@ META_LISTING = "anx/listing"
 #: Gateway-native tools that are rarely needed: unlisted (compact) but callable,
 #: by name or through tooluse (they appear in toolsearch as MCP "nexus").
 HIDDEN_GATEWAY_TOOLS = frozenset({"mail_bye", "mail_recall", "mail_status", "file_copy_cancel",
-                                  "file_copy_list", "mcpdetail"})
+                                  "file_copy_list", "mcpdetail", "project_doc_write"})
 NEXUS_MCP = "nexus"
 #: ``gateway.tool_wait_max_s``: the longest one tool call blocks before it returns
 #: a resumable handle. MCP clients (Claude Code: 60 s) cut a call themselves.
@@ -449,6 +450,44 @@ async def progress_heartbeat(label: str, interval: float | None = None):
         task.cancel()
 
 
+#: ``hub_call`` ops of projects (docs/projects.md §4.2) and the member tools API model runs reach through it,
+#: mapped to the service's member operations (§4.3).
+PROJECT_TOOL_OPS = {"agent_project_send": "member_send", "agent_project_read": "member_read",
+                    "agent_project_doc_write": "member_doc_write"}
+PROJECT_TOOL_NAMES = {"agent_project_send": "project_send", "agent_project_read": "project_read",
+                      "agent_project_doc_write": "project_doc_write"}
+#: ``project_local`` ops a locked device may still run (reading only; docs/projects.md §4.1).
+PROJECT_LOCKED_READS = frozenset({"list", "get", "messages", "search", "docs", "doc_get", "doc_revs", "doc_view",
+                                  "mentions"})
+PROJECT_HUB_OPS = frozenset({"project_take", "project_ack", "project_bind", "project_local", *PROJECT_TOOL_OPS})
+
+
+@functools.cache
+def _project_wire_validators() -> dict[str, Draft202012Validator]:
+    from referencing import Registry, Resource
+    schema = json.loads(device_contract.schema_path("project-wire.v1.json").read_text(encoding="utf-8"))
+    registry = Registry().with_resource(schema["$id"], Resource.from_contents(schema))
+    return {op: Draft202012Validator({"$ref": f"{schema['$id']}#/ops/{op}/params"}, registry=registry)
+            for op in ("project_take", "project_ack", "project_bind", "project_local")}
+
+
+def check_project_wire(op: str, args: dict) -> None:
+    """A device -> gateway projects call against ``schemas/project-wire.v1.json``; RoutingError when malformed."""
+    try:
+        validator = _project_wire_validators().get(op)
+    except (OSError, ValueError, KeyError) as exc:   # the schema is not installed: the handlers check what they use
+        log.warning("projects: project-wire schema unavailable (%s)", exc)
+        validator = None
+    if validator is None:
+        if not isinstance(args, dict):
+            raise RoutingError(f"{op} needs an object")
+        return
+    error = next(iter(sorted(validator.iter_errors(args), key=lambda item: list(item.path))), None)
+    if error is not None:
+        where = "/".join(str(part) for part in error.absolute_path) or "params"
+        raise RoutingError(f"{op}: invalid {where}: {error.message[:200]}")
+
+
 class Gateway:
     def __init__(self, hub: Hub, store: GatewayStore | None = None, *, legacy_tools: str = "listed",
                  mailbox: dict | None = None, tool_listing: str = "full",
@@ -477,6 +516,15 @@ class Gateway:
         self.wake = WakeRouter(self)
         self.mailbox.router = self.wake if self.mailbox_config["wake"]["enabled"] else None
         self.escalation = Escalation(self)
+        # Projects (docs/projects.md §3): only with the mailbox, since members are known by their run handles.
+        self.projects = None
+        self.project_router = None
+        if self.mailbox_config["enabled"]:
+            from .projects import ProjectService
+            from .projects.delivery import ProjectRouter
+            self.project_router = ProjectRouter(self)
+            self.projects = ProjectService(self.store, self.mailbox, self.project_router)
+            self.project_router.service = self.projects
         #: DCR client_id -> session kind (set by the cloud app from its OAuth store).
         self.client_kind: Callable[[str | None], str | None] = lambda client_id: None
         #: DCR client_id -> its client_name (automatic session names, design §8.2 layer 1).
@@ -787,6 +835,13 @@ class Gateway:
                     log.info("mailbox retention: %s", removed)
             except Exception as exc:
                 log.warning("mailbox retention failed (%s)", type(exc).__name__)
+            if self.projects is not None:
+                try:   # docs/projects.md §2.4: expired deliveries, message and revision limits
+                    removed = self.projects.retention()
+                    if any(removed.values()):
+                        log.info("projects retention: %s", removed)
+                except Exception as exc:  # noqa: BLE001 - the loop must go on
+                    log.warning("projects retention failed (%s)", type(exc).__name__)
             await asyncio.sleep(max(0.0, interval - 300.0))
 
     async def _touch(self, workspace_id: str | None) -> None:
@@ -1460,6 +1515,9 @@ class Gateway:
             return self.agent_mail_send(args, caller=peer.agent_id)
         if op == "agent_send_file":
             return await self.agent_send_file(args, caller=peer.agent_id)
+        if op in PROJECT_HUB_OPS:
+            # Projects (docs/projects.md §4.2): member devices' turns, the local console, API runs' project tools.
+            return await self.project_hub_call(peer, op, args)
         if op == "mail_local":
             # The local console's inbox page (design §8.12).
             return await self.inbox.call(args.get("op"), args, via="inbox")
@@ -1504,6 +1562,68 @@ class Gateway:
             return await self.answer_ask(str(args.get("ask_id") or ""), choice=args.get("choice"),
                                          text=args.get("text"), choices=args.get("choices"), via=via)
         raise RoutingError(f"unsupported hub_call op {op!r}")
+
+    # -- projects (docs/projects.md §4.2, §4.3) --------------------------------------------------------------------
+    def project_member(self, workspace_id: Any, caller: str | None = None) -> dict:
+        """The active project member whose run holds ``workspace_id`` (§4.3): a live console run's handle
+        (:meth:`agent_handle`), presented by the device it points at or the device that asked for it (``caller``;
+        None = the gateway's own MCP), that is some active member's current ``handle``. Addresses can be taken over
+        by another session, handles cannot, so the address plays no part. Raises ``ProjectError(not_member)``."""
+        from .projects import ProjectError
+        refused = ProjectError("not_member", "这个会话不在任何项目里，或者 workspace_id 不是这个会话的", 403)
+        if self.projects is None or not isinstance(workspace_id, str) or not workspace_id:
+            raise refused
+        record = self.store.handle_record(workspace_id)
+        meta = (record or {}).get("meta") or {}
+        if record is None or not meta.get("console_run"):
+            raise refused
+        if caller is not None and caller not in (record.get("agent_id"), meta.get("requested_by")):
+            raise refused
+        member = self.projects.db.member_by_handle(workspace_id)
+        if member is None or member["device_id"] not in (record.get("agent_id"), meta.get("requested_by")):
+            raise refused
+        if self.store.touch_handle(workspace_id) is None:
+            raise refused
+        return member
+
+    async def project_hub_call(self, peer, op: str, args: dict) -> dict:
+        """``hub_call`` ops of projects. Device -> gateway params are checked against
+        ``schemas/project-wire.v1.json`` (a malformed call is a RoutingError, not an in-band error); refusals are
+        in-band ``{error, code}``."""
+        from .projects import ProjectError
+        if self.projects is None:
+            raise RoutingError("projects are not available on this gateway (its mailbox is off)")
+        locked = getattr(peer, "locked", False)
+        if op == "project_local":
+            # The local console's 项目 page (§4.1), the same operations as the cloud console's.
+            check_project_wire(op, args)
+            if locked and args["op"] not in PROJECT_LOCKED_READS:
+                # 锁定 (as device_admin): a locked device reads, but never acts as the owner -- a project send starts
+                # turns on other devices
+                return {"error": "这台设备已锁定，解锁后才能操作项目", "code": "locked", "status": 423}
+            try:
+                return await self.projects.call(args["op"], args["args"], via="local")
+            except ProjectError as exc:
+                return {**exc.payload(), "status": exc.status}
+        if op in PROJECT_TOOL_OPS:
+            # An API model run's project_* tools (§4.3): the member is the one whose handle the run holds; the same
+            # path as the MCP tools, so attachments are normalized (display names, relative paths) here too.
+            from .project_tools import member_call
+            if locked and op != "agent_project_read":
+                return {"error": "这台设备已锁定，解锁后才能在项目里发消息或写文档", "code": "locked"}
+            try:
+                tool_args = {key: value for key, value in args.items() if key != "workspace_id"}
+                return await member_call(self, PROJECT_TOOL_NAMES[op], args.get("workspace_id"), tool_args,
+                                         caller=peer.agent_id)
+            except ProjectError as exc:
+                return exc.payload()
+        check_project_wire(op, args)
+        router = self.project_router
+        if op == "project_take":
+            return router.take(peer.agent_id, args)
+        if op == "project_ack":
+            return router.ack(peer.agent_id, args)
+        return router.bind(peer.agent_id, args)
 
     async def device_admin_enrollment(self, action: str, args: dict) -> dict:
         """The local console's invite and revoke buttons (same bodies as the gateway console API)."""
@@ -1795,6 +1915,14 @@ class Gateway:
             from . import mail_tools
             from .mail_notice import MailNoticeMiddleware
             mail_tools.register(server, self)
+            if self.projects is not None:
+                # project_send / project_read / project_doc_write (docs/projects.md §4.3)
+                try:
+                    from . import project_tools
+                except ImportError:   # an install without the project tools: projects still work for the owner
+                    project_tools = None
+                if project_tools is not None:
+                    project_tools.register(server, self)
             # Added last: the notice goes on the final result (design §8.6).
             server.add_middleware(MailNoticeMiddleware(self))
         return server

@@ -74,13 +74,16 @@ def size(tools: list[dict]) -> int:
 async def test_tools_list_is_less_than_half_of_the_0834_size_and_full_mode_keeps_everything():
     full = await listed(Gateway(hub_with(FakePeer("pc", device_tools()))))
     # full: every tool listed (60, plus the exec_wait the gateway adds for this 0.8.34 device, plus send_file,
-    # design §8.5); only the shortened descriptions (schemas/tool-metadata.en.json) make it smaller than the baseline.
-    assert len(full) == 62 and size(full) > BASELINE_CHARS * 0.85
+    # design §8.5, plus project_send / project_read / project_doc_write, docs/projects.md §4.3); only the shortened
+    # descriptions (schemas/tool-metadata.en.json) make it smaller than the baseline.
+    assert len(full) == 65 and size(full) > BASELINE_CHARS * 0.85
+    assert {"project_send", "project_read", "project_doc_write"} <= {tool["name"] for tool in full}
     lean = await listed(compact(hub_with(FakePeer("pc", device_tools()))))
     assert size(lean) <= BASELINE_CHARS * 0.5, size(lean)
     names = {tool["name"] for tool in lean}
     assert {"exec_command", "exec_wait", "write_stdin", "file_read", "edit_file", "toolsearch", "tooluse",
-            "use_device", "mail_send", "file_copy"} <= names
+            "use_device", "mail_send", "file_copy", "project_send", "project_read"} <= names
+    assert "project_doc_write" in HIDDEN_GATEWAY_TOOLS and "project_doc_write" not in names
     assert not names & (LEGACY_TOOL_NAMES | HIDDEN_GATEWAY_TOOLS)
     assert not names & {"screenshot", "mouse", "read_ui", "watch_create", "request_user_input", "notify",
                         "device_info", "sleep", "curr_time", "update_plan", "agent_sessions"}
@@ -140,6 +143,14 @@ async def test_hidden_gateway_tools_and_legacy_aliases_stay_callable():
         assert via.structured_content is not None
         detail = await client.call_tool("tooluse", {"tool": "nexus.mcpdetail", "arguments": {"mcp_id": "pc/device"}})
         assert detail.structured_content["mcp_id"] == "pc/device"
+        # docs/projects.md §4.3: the project document tool is unlisted in compact mode but found and callable
+        found = (await client.call_tool("toolsearch", {"query": "write project document"})).data["tools"]
+        hit = next(item for item in found if item["name"] == "project_doc_write")
+        assert hit["mcp_id"] == "nexus" and set(hit["inputSchema"]["required"]) == {"workspace_id", "doc", "op",
+                                                                                   "content"}
+        refused = await client.call_tool("tooluse", {"tool": "project_doc_write", "arguments": {
+            "workspace_id": "nope", "doc": "spec", "op": "replace", "content": "x"}}, raise_on_error=False)
+        assert refused.is_error and refused.content[0].text.startswith("not_member: ")
 
 
 async def test_tooluse_bare_name_on_two_devices_needs_a_choice():

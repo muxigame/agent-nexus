@@ -1,0 +1,304 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-nexus:schema:project-tools:v1",
+  "title": "agent-nexus project member tools (docs/projects.md 4.3), input schemas",
+  "description": "Generated from the gateway's tool list; tests/compat/test_project_tools.py keeps it in sync. Changes may only add optional properties. Titles are the Chinese source titles; the live tools carry their English translations from schemas/tool-metadata.en.json. Every call needs workspace_id: the caller's console run handle, which must be an active project member's handle (else the error not_member). Refusals are tool errors whose text starts with the error code; the hub_call versions (agent_project_send / agent_project_read / agent_project_doc_write, schemas/project-wire.v1.json) take the same inputs and answer {error, code, ...} in-band.",
+  "errors": {
+    "not_member": "the workspace_id is not a live console run's handle of an active project member (or another device presented it)"
+  },
+  "tools": {
+    "project_send": {
+      "title": "项目内发消息",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "workspace_id": {
+            "description": "Your run's handle ($handle)",
+            "type": "string"
+          },
+          "to": {
+            "description": "Member names (@ optional), \"all\" (every other member) or \"owner\" (the owner)",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 24,
+            "minItems": 1,
+            "type": "array"
+          },
+          "body": {
+            "description": "At most 16 KiB of UTF-8; @ in the body is not parsed, only to counts",
+            "maxLength": 16000,
+            "type": "string"
+          },
+          "reply_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Id of the message this answers"
+          },
+          "attachments": {
+            "anyOf": [
+              {
+                "items": {
+                  "properties": {
+                    "device_id": {
+                      "description": "Device id or name (device_list)",
+                      "type": "string"
+                    },
+                    "path": {
+                      "description": "A file in a project dir or in your own workdir",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "device_id",
+                    "path"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 8,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "File references (not copied): only files in a project dir or your own workdir"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "to",
+          "body"
+        ]
+      },
+      "result": "{message_id, queued:[name], skipped:[{name, reason, text}], hop, owner?}; refused with rate_limited (and retry_after seconds), unknown_member, body_too_large, attachment_outside_project, archived, storage_full"
+    },
+    "project_read": {
+      "title": "读取项目",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "workspace_id": {
+            "description": "Your run's handle ($handle)",
+            "type": "string"
+          },
+          "what": {
+            "enum": [
+              "info",
+              "messages",
+              "search",
+              "doc"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "what=search: words to find"
+          },
+          "doc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "what=doc: the document slug; \"memory\" is the project memory"
+          },
+          "section": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "what=doc: one section id only"
+          },
+          "before": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "what=messages: older than this message id"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "maximum": 50,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "workspace_id",
+          "what"
+        ]
+      },
+      "result": "info -> {project, you, members, dirs, docs, memory_rev}; messages -> {messages:[{id, from, kind}], text (the frame format of docs/projects.md 6.3), before}; search -> {hits:[{ref, title, snippet, at, doc?, section?}], search: fts|like}; doc -> {doc, title, rev, format, sections, text, memory_upto?}"
+    },
+    "project_doc_write": {
+      "title": "写项目文档",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "workspace_id": {
+            "description": "Your run's handle ($handle)",
+            "type": "string"
+          },
+          "doc": {
+            "description": "Slug; a new slug with op=replace creates the document (title needed)",
+            "type": "string"
+          },
+          "op": {
+            "enum": [
+              "replace",
+              "replace_section",
+              "append_section",
+              "delete_section"
+            ],
+            "type": "string"
+          },
+          "content": {
+            "description": "HTML fragment or Markdown, at most 2 MiB of UTF-8",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "format": {
+            "anyOf": [
+              {
+                "enum": [
+                  "html",
+                  "md"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "For a new document (default html); memory is always md"
+          },
+          "section": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Section id for the section ops"
+          },
+          "base_rev": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The rev you read (omit when creating)"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "What changed, one line"
+          },
+          "memory_upto": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Only for memory, only the secretary"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "doc",
+          "op",
+          "content"
+        ]
+      },
+      "result": "{rev, sections, warnings:[what sanitizing removed]}; refused with conflict (the current rev, the section table and that section's current content), forbidden (memory: owner and secretary only), rate_limited (retry_after), doc_too_large, too_many_docs, bad_slug, no_section, not_found"
+    }
+  }
+}

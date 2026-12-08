@@ -274,9 +274,16 @@ class Adapter:
         self.stopping = True
         return []
 
-    def answer(self, approval_id: str, allow: bool, remember: bool) -> list[dict] | None:
-        """An in-band approval's answer (queues stdin); None when this adapter does not hold ``approval_id``."""
+    def answer(self, approval_id: str, allow: bool, remember: bool, *, strict: bool = False) -> list[dict] | None:
+        """An in-band approval's answer (queues stdin); None when this adapter does not hold ``approval_id``.
+        ``strict`` (the project's automatic approval, docs/projects.md §8.2): only an answer that really allows --
+        never a fallback to some other option; None (nothing answered) when there is none."""
         return None
+
+    def auto_allowable(self, approval_id: str) -> bool:
+        """Whether the pending in-band request ``approval_id`` is a permission request an "allow once" answers
+        (the project's automatic approval, docs/projects.md §8.2)."""
+        return False
 
     def pending_approvals(self) -> list[str]:
         return []
@@ -709,10 +716,13 @@ class ClaudeStream(Adapter):
         return [{"type": "approval", "id": approval_id, "tool": name, "summary": tool_title(name, data),
                  "input": _small(data), "state": "pending"}]
 
-    def answer(self, approval_id: str, allow: bool, remember: bool) -> list[dict] | None:
+    def answer(self, approval_id: str, allow: bool, remember: bool, *, strict: bool = False) -> list[dict] | None:
         if approval_id not in self._approvals:
             return None
         return self._settle(approval_id, allow, remember, "")
+
+    def auto_allowable(self, approval_id: str) -> bool:
+        return approval_id in self._approvals
 
     def _settle(self, approval_id: str, allow: bool, remember: bool, reason: str) -> list[dict]:
         entry = self._approvals.pop(approval_id)
@@ -1665,10 +1675,13 @@ class Acp(Adapter):
                                    "error": {"code": -32601, "message": f"method not supported: {method}"}}))
         return []
 
-    def answer(self, approval_id: str, allow: bool, remember: bool) -> list[dict] | None:
-        entry = self._permissions.pop(approval_id, None)
+    def answer(self, approval_id: str, allow: bool, remember: bool, *, strict: bool = False) -> list[dict] | None:
+        entry = self._permissions.get(approval_id)
         if entry is None:
             return None
+        if strict and allow and not self.auto_allowable(approval_id):
+            return None  # the automatic path picks only an allow option, never options[0] (docs/projects.md §8.2)
+        self._permissions.pop(approval_id, None)
         options = entry["options"]
         wanted = (["allow_always", "allow_once"] if remember else ["allow_once", "allow_always"]) if allow else \
             (["reject_always", "reject_once"] if remember else ["reject_once", "reject_always"])
@@ -1689,6 +1702,12 @@ class Acp(Adapter):
 
     def pending_approvals(self) -> list[str]:
         return list(self._permissions)
+
+    def auto_allowable(self, approval_id: str) -> bool:
+        """Only a request offering ``allow_once``: anything else (``allow_always`` too -- the grant would outlive the
+        project turn) goes to the owner's card (docs/projects.md §8.2)."""
+        entry = self._permissions.get(approval_id)
+        return entry is not None and any(o.get("kind") == "allow_once" for o in entry["options"])
 
     # -- notifications
     def _notification(self, obj: dict) -> list[dict]:

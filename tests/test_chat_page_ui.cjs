@@ -383,7 +383,7 @@ test("attachments are uploaded through agent_attach_* and sent with the message"
   assert.ok(/sendParams\.attachments = files\.map/.test(chat) && /params\.attachments = files\.map/.test(chat), "both send paths pass the paths");
   assert.ok(chat.includes("S.caps?.attachments"), "the paperclip only where the device's AgentHub takes attachments");
   assert.ok(chat.includes('addEventListener("paste"') && chat.includes('addEventListener("drop"'), "paste and drag & drop");
-  assert.ok(/case "user": return \(\) => userNode\(ev\.text, ev\.attachments, ev\.expanded, ev\.origin\)/.test(chat), "a rebuilt user block keeps its attachments");
+  assert.ok(/case "user": return \(\) => userNode\(ev\.text, ev\.attachments, ev\.expanded, ev\.origin, ev\.origin_meta\)/.test(chat), "a rebuilt user block keeps its attachments");
   // the owner's answer the run's device sent as a turn (docs/agent-chat.md §10): marked as such, live and rebuilt
   assert.ok(chat.includes('origin === "mail"') && chat.includes("已作为新的一轮发给 Agent"));
   // a queued message that met that turn (busy) goes back to the front quietly, no "没有发出去"
@@ -470,7 +470,8 @@ test("an open run's permission mode: the chip shows the run's own, a change goes
   assert.match(attach, /if \(S\.runPermission\) S\.permission = S\.runPermission;/);
   // sending into a run: the permission only when the chip differs from the run's mode; the run's answer is kept
   const send = chat.slice(chat.indexOf('const sendParams = { rid: S.rid, prompt: text };'), chat.indexOf('call("agent_run_open", params)'));
-  assert.match(send, /if \(S\.runPermission && S\.permission !== S\.runPermission\) sendParams\.permission = askedPermission = S\.permission;/);
+  // (a project member's session never sends one: its permission is the project's, docs/projects.md §8.3)
+  assert.match(send, /if \(!S\.project && S\.runPermission && S\.permission !== S\.runPermission\) sendParams\.permission = askedPermission = S\.permission;/);
   // full is sent only when confirmed in this window, never a chip adopted from another run
   assert.match(send, /if \(S\.runPermission && S\.permission === "full" && S\.ownPermission !== "full"\) \{ S\.permission = S\.runPermission;/);
   assert.match(send, /if \(sent\?\.permission\) S\.runPermission = sent\.permission;/);
@@ -495,7 +496,7 @@ test("an open run's permission mode: the chip shows the run's own, a change goes
   }
   assert.ok((chat.match(/leaveRunPermission\(\);/g) || []).length >= 5);
   // a new run opened with a chip at full that was not confirmed here sends the owner's own mode
-  assert.ok(chat.includes('permission: S.permission === "full" && S.ownPermission !== "full" ? S.ownPermission : S.permission'));
+  assert.ok(chat.includes('permission: S.project ? "ask" : S.permission === "full" && S.ownPermission !== "full" ? S.ownPermission : S.permission'));
   // another window's switch: the chip follows unless it holds a change not sent yet
   assert.match(chat, /const follow = S\.permission === S\.runPermission;\s*S\.runPermission = ev\.permission;\s*if \(follow && S\.permission !== ev\.permission\) \{ S\.permission = ev\.permission; renderBar\(\); renderComposer\(\); \}/);
   // the menu says when a switch applies while a run is open; the switch's notice line is never deduplicated

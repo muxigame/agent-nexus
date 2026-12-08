@@ -38,6 +38,7 @@ import { mountSideResize } from "./side-resize.js";
 import { toolDisplay, formatToolInput, formatToolOutput, baseName, toolImages, viewPrefs } from "./tool-format.js";
 import { fileMessageNode, imagePlaceholder, showImageModal } from "./file-message.js";
 import * as SQ from "./send-queue.js";
+import { projectPermissionChip } from "./project-model.js";
 
 const PERMISSIONS = [
   ["ask", "需要审批", "改文件、运行命令前先问你"],
@@ -570,6 +571,9 @@ export function mountChat(container, api, opts = {}) {
     // caps: what the device's AgentHub can do beyond the first agents/1 ops (agent_info.caps: attachments, relocate);
     // relocateTo: the folder a session whose own folder is gone will be continued in (§19)
     caps: null, relocateTo: null,
+    // project: the open session's project ({id, name, member_id, member_name}, docs/projects.md §12.6): its permission
+    // is the project's (the chip is locked, a send carries none) and the context line names the project
+    project: null,
   };
   { const stored = store.read().modelByKind; if (stored && typeof stored === "object") S.modelByKind = { ...stored }; }
   { const stored = store.read().effortBy; if (stored && typeof stored === "object") S.effortBy = { ...stored }; }
@@ -690,7 +694,8 @@ export function mountChat(container, api, opts = {}) {
   const deviceName = (id = S.device) => {
     const d = S.devices.find((item) => item.id === id);
     if (d) return d.self ? "本机" : d.name || d.id;
-    if (id === undefined) return "未选择";
+    // the cloud console has no 本机: before its device list arrives (null) nothing is chosen yet
+    if (id === undefined || (id === null && opts.localDevice === false)) return "未选择";
     return opts.localDevice === false ? id : "本机";
   };
 
@@ -1406,6 +1411,16 @@ export function mountChat(container, api, opts = {}) {
       icon("circle-question-mark", { size: 11 }), el("span", { "aria-hidden": "true" }, n > 1 ? `待回答 ${n}` : "待回答"));
   }
 
+  // a session that is a project's member (docs/projects.md §12.6): a small tag with the project's name, which opens it
+  // (inside the row's button, so not a focusable link of its own: the context line has the link)
+  function projectTag(project) {
+    if (!project?.id) return null;
+    const name = project.name || "项目";
+    return el("span", { class: "chat-sess-proj", title: `项目 ${name}${project.member_name ? ` · @${project.member_name}` : ""}（点击打开项目）`,
+      onclick: (event) => { event.stopPropagation(); event.preventDefault(); location.hash = `#/projects/${encodeURIComponent(project.id)}`; } },
+    xicon("folders", { size: 11 }), el("span", { class: "truncate" }, name));
+  }
+
   function runItem(run, showKind) {
     const active = S.rid === run.rid;
     const busy = ["starting", "running"].includes(active ? S.runState : run.state);
@@ -1414,7 +1429,7 @@ export function mountChat(container, api, opts = {}) {
         showKind ? kindMark(run.kind, { label: kindLabel(run.kind, agentInfo(run.kind)) }) : null,
         el("span", { class: "chat-sess-body" },
           el("span", { class: "chat-sess-title" }, busy ? el("span", { class: "chat-live", title: "进行中" }) : null, el("span", { class: "truncate" }, run.title || "新对话"), askBadge(run.address)),
-          el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(run.context, run.workdir, run.where)), el("span", { class: "chat-sess-time" }, busy ? "进行中" : "空闲")))));
+          el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(run.context, run.workdir, run.where)), projectTag(run.project), el("span", { class: "chat-sess-time" }, busy ? "进行中" : "空闲")))));
   }
 
   function sessionItem(s, showKind, row = null) {
@@ -1436,6 +1451,7 @@ export function mountChat(container, api, opts = {}) {
         el("span", { class: "chat-sess-body" }, title,
           el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(s.context, s.cwd, s.where)),
             s.subagents > 0 ? el("span", { class: "chat-sess-subagents", title: `${s.subagents} 个子代理会话` }, `子代理 ${s.subagents}`) : null,
+            projectTag(s.project),
             el("span", { class: "chat-sess-time" }, relTime(s.updated_at))),
           hint ? el("span", { class: `chat-sess-fork ${hint.missing ? "missing" : ""}`, title: hint.text }, icon("git-branch", { size: 11 }), el("span", { class: "truncate" }, hint.text)) : null)),
       more);
@@ -1560,8 +1576,11 @@ export function mountChat(container, api, opts = {}) {
     const dir = chip({ name: folder.title, cls: `chat-chip-dir ${folder.gateway ? "via" : goneDir ? "warn" : S.workdir ? "" : "no-dir"} ${folder.gateway && contextProblem() ? "warn" : ""}`,
       value: folder.gateway ? [el("span", { class: "truncate chat-chip-folder" }, folder.value), el("span", { class: "truncate chat-chip-on" }, `· ${folder.device}`)] : folder.value,
       iconNode: xicon(folder.gateway ? "network" : "folder", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => dirMenu(event.currentTarget) });
-    const perm = chip({ name: `权限：${permLabel()}`, value: permShort(), cls: `chat-chip-perm ${S.permission === "full" ? "danger" : ""}`,
-      iconNode: icon(S.permission === "full" ? "triangle-alert" : "shield-check", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => permissionMenu(event.currentTarget) });
+    const locked = S.project?.id ? projectPermission(info) : null;
+    const perm = locked ? chip({ name: `权限：${locked.label}，由项目设置`, value: locked.label, cls: `chat-chip-perm locked ${locked.full ? "danger" : ""}`,
+      iconNode: icon(locked.full ? "triangle-alert" : "lock", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => projectPermissionMenu(event.currentTarget) })
+      : chip({ name: `权限：${permLabel()}`, value: permShort(), cls: `chat-chip-perm ${S.permission === "full" ? "danger" : ""}`,
+        iconNode: icon(S.permission === "full" ? "triangle-alert" : "shield-check", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => permissionMenu(event.currentTarget) });
     // no model chosen: only the cpu icon (its title says 默认模型), so on a phone the folder and permission stay visible
     const modelChip = modelChoosable(info, S.kind) ? chip({ name: `模型：${modelLabel(currentModel(), S.modelLists[modelKey(S.kind)])}`,
       value: currentModel() ? modelLabel(currentModel(), S.modelLists[modelKey(S.kind)]) : null, cls: `chat-chip-model ${currentModel() ? "" : "dim icon-only"}`,
@@ -1723,8 +1742,13 @@ export function mountChat(container, api, opts = {}) {
       el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => { const anchor = dirChip(); if (anchor) dirMenu(anchor); } }, "更改"),
       el("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", "aria-label": `改回 ${deviceName()} 上的目录`, title: `改回 ${deviceName()} 上的目录`,
         onclick: () => { S.context = directContext(); persist(); renderBar(); renderComposer(); renderWelcome(); } }, icon("x", { size: 14 }))) : null;
-    mount(ctxLine, deviceBanner, gateway);
-    ctxLine.hidden = !deviceBanner && !gateway;
+    const p = S.project;
+    const project = p?.id ? el("div", { class: "chat-ctx chat-ctx-proj" }, xicon("folders", { size: 14 }),
+      el("span", { class: "grow chat-ctx-text" }, "项目 ", el("a", { class: "chat-proj-link", href: `#/projects/${encodeURIComponent(p.id)}` }, p.name || "项目"),
+        p.member_name ? ` · @${p.member_name}` : ""),
+      el("span", { class: "chat-ctx-note" }, "权限由项目设置")) : null;
+    mount(ctxLine, deviceBanner, gateway, project);
+    ctxLine.hidden = !deviceBanner && !gateway && !project;
   }
 
   function deviceMenu(anchor) {
@@ -1739,6 +1763,19 @@ export function mountChat(container, api, opts = {}) {
       })),
       ...(S.devicesNote ? ["sep", { heading: S.devicesNote }] : []),
     ], { label: "运行设备" });
+  }
+
+  // A project member's session runs with the project's permission (docs/projects.md §8.3): the chip says which and is
+  // locked; the device never gets full trust from the project unless it allows remote full trust (shown, not changed)
+  function projectPermission(info = agentInfo()) {
+    return projectPermissionChip(S.runPermission, { gateOff: S.policy?.full === false, modeLabel: (mode) => permLabel(mode, info) });
+  }
+  function projectPermissionMenu(anchor) {
+    const p = S.project;
+    menu(anchor, [
+      { heading: `这个会话是项目「${p.name || "项目"}」的成员${p.member_name ? ` @${p.member_name}` : ""}` },
+      { label: "由项目设置", desc: "在项目的 设置 里修改权限", onClick: () => { location.hash = `#/projects/${encodeURIComponent(p.id)}?tab=settings`; } },
+    ], { label: "权限" });
   }
 
   function permissionMenu(anchor) {
@@ -2778,7 +2815,7 @@ export function mountChat(container, api, opts = {}) {
   function remake(entry) {
     const ev = entry.ev;
     switch (ev.type) {
-      case "user": return () => userNode(ev.text, ev.attachments, ev.expanded, ev.origin);
+      case "user": return () => userNode(ev.text, ev.attachments, ev.expanded, ev.origin, ev.origin_meta);
       case "command_output": return () => commandOutputNode(ev.text);
       case "message": return ev.role === "user" ? () => userNode(ev.text) : () => assistantNode(ev.text);
       case "thinking": return () => thinkingNode(ev.text, false);
@@ -2881,7 +2918,7 @@ export function mountChat(container, api, opts = {}) {
       case "user": {
         const index = pendingUser.indexOf(String(ev.text || "").trim());
         if (index >= 0) { pendingUser.splice(index, 1); return; }
-        put(null, () => userNode(ev.text, ev.attachments, ev.expanded, ev.origin), ev);
+        put(null, () => userNode(ev.text, ev.attachments, ev.expanded, ev.origin, ev.origin_meta), ev);
         break;
       }
       // slash commands (§20): the CLI's own list, its output, /clear and /compact
@@ -3240,14 +3277,25 @@ export function mountChat(container, api, opts = {}) {
     wantScan();
   }
 
-  function userNode(text, files = null, expanded = "", origin = "") {
+  function userNode(text, files = null, expanded = "", origin = "", meta = null) {
     const list = Array.isArray(files) && files.length ? el("div", { class: "chat-msg-atts" }, files.map((f) => attChip(f, S.device))) : null;
     // an expanded command (§20): what was typed, and the template text that was sent
     const more = expanded ? lazyDetails(el("details", { class: "chat-cmd-expanded" }, el("summary", {}, xicon("file-text", { size: 13 }), "已展开")),
       () => el("pre", { class: "chat-cmd-expanded-body" }, String(expanded))) : null;
     // the owner's answer / mail that the device sent as this turn (§10): not typed here, so it says where it came from
-    const from = origin === "mail" ? el("div", { class: "chat-user-origin" }, icon("mail", { size: 12 }), "你的回答 / 邮件，已作为新的一轮发给 Agent") : null;
-    return el("div", { class: `chat-user ${origin === "mail" ? "from-mail" : ""}` }, el("div", { class: "chat-bubble" }, from, String(text || "").trim() ? messageBody(text) : null, list, more));
+    const from = origin === "mail" ? el("div", { class: "chat-user-origin" }, icon("mail", { size: 12 }), "你的回答 / 邮件，已作为新的一轮发给 Agent")
+      : origin === "project" ? projectOrigin(meta) : null;
+    const cls = origin === "mail" ? "from-mail" : origin === "project" ? "from-project" : "";
+    return el("div", { class: `chat-user ${cls}` }, el("div", { class: "chat-bubble" }, from, String(text || "").trim() ? messageBody(text) : null, list, more));
+  }
+  /** A turn the gateway sent for a project (docs/projects.md §6.2): 「来自项目 X · @成员」, the name links to the project. */
+  function projectOrigin(meta) {
+    const pid = meta?.project_id || S.project?.id || "";
+    const name = meta?.project_name || (S.project && S.project.id === pid ? S.project.name : "") || "项目";
+    const member = meta?.member_name || (S.project && S.project.id === pid ? S.project.member_name : "") || "";
+    return el("div", { class: "chat-user-origin chat-user-project" }, icon("folders", { size: 12 }), "来自项目 ",
+      pid ? el("a", { class: "chat-proj-link", href: `#/projects/${encodeURIComponent(pid)}` }, name) : el("span", {}, name),
+      member ? ` · @${member}` : "");
   }
   /** Output of a command that did not come from the model (§20): a block of its own, no model badge, no usage. */
   function commandOutputNode(text) {
@@ -3430,9 +3478,11 @@ export function mountChat(container, api, opts = {}) {
     const state = ev.state || "pending";
     if (state !== "pending") {
       const allowed = state === "allowed";
-      return el("div", { class: `chat-approval done ${allowed ? "allowed" : "denied"}` },
+      // a project turn with full access allowed it itself (docs/projects.md §8.2): done, nothing to answer
+      const byProject = allowed && ev.auto && ev.by === "project";
+      return el("div", { class: `chat-approval done ${allowed ? "allowed" : "denied"} ${byProject ? "by-project" : ""}` },
         icon(allowed ? "circle-check" : "circle-x", { size: 15 }),
-        el("span", {}, allowed ? (ev.remembered ? "已总是允许" : "已允许") : ev.timeout ? "超时未批准，已拒绝" : "已拒绝"),
+        el("span", {}, byProject ? "已由项目自动允许" : allowed ? (ev.remembered ? "已总是允许" : "已允许") : ev.timeout ? "超时未批准，已拒绝" : "已拒绝"),
         approvalName(ev),
         el("span", { class: "chat-tool-title truncate" }, ev.summary || ""));
     }
@@ -3613,7 +3663,7 @@ export function mountChat(container, api, opts = {}) {
     S.gen += 1;
     stopConversation();
     if (S.rid || S.session) clearAtts();   // uploaded for that conversation; a fresh chat stages its own
-    Object.assign(S, { session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null, convKey: `n:${++convSeq}` });
+    Object.assign(S, { session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null, project: null, convKey: `n:${++convSeq}` });
     leaveRunPermission();
     persist();
     clearStream();
@@ -3628,7 +3678,7 @@ export function mountChat(container, api, opts = {}) {
     const gen = S.gen;
     stopConversation();
     if (S.rid || S.session?.id !== s.id) clearAtts();
-    Object.assign(S, { session: s, rid: null, cursor: 0, runState: "idle", sessionId: s.id, address: s.address || null, kind: s.kind || S.kind, lastModel: "", runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null, convKey: `s:${s.id}` });
+    Object.assign(S, { session: s, rid: null, cursor: 0, runState: "idle", sessionId: s.id, address: s.address || null, kind: s.kind || S.kind, lastModel: "", runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null, project: s.project || null, convKey: `s:${s.id}` });
     leaveRunPermission();
     // the session's context comes back with it: a gateway session works on its device's folder again (its cwd is
     // only the run device's base then), a direct one on its folder -- a dead folder never becomes the next chat's
@@ -3651,6 +3701,8 @@ export function mountChat(container, api, opts = {}) {
       if (result.address) S.address = result.address;
       S.lastModel = result.model || "";   // the model the console last asked for in this session (§16.7)
       if (result.effort && result.kind) setEffort(result.kind, result.effort, { quiet: true, session: true });   // and its 思考强度
+      // the device's word on the project (a session list from before it joined may not say)
+      if (result.project !== undefined && gen === S.gen) { S.project = result.project || null; renderBar(); }
     } catch (error) {
       if (gen !== S.gen) return;
       if (restoring && error.code === "not_found") {
@@ -3691,7 +3743,9 @@ export function mountChat(container, api, opts = {}) {
       clearStream();
       if (S.rid !== run.rid) clearAtts();
       Object.assign(S, { session: S.sessions.find((x) => x.id === run.session_id) || null, sessionId: run.session_id || null, convKey: `r:${run.rid}` });
+      S.project = S.session?.project || null;
     }
+    if (run.project !== undefined) S.project = run.project || null;
     Object.assign(S, { rid: run.rid, cursor: 0, runState: run.state || "running", kind: run.kind || S.kind, address: run.address || S.address,
       runModel: run.model !== undefined ? run.model || "" : null, runEffort: run.effort !== undefined ? run.effort || "" : null,
       runPermission: PERMISSION_LABEL[run.permission] ? run.permission : null });
@@ -3832,7 +3886,8 @@ export function mountChat(container, api, opts = {}) {
         // the permission like the model: a mode changed on the chip switches the run from this message on (§5)
         // "full" only when confirmed in this window (confirmFull), never a chip left over from another run
         if (S.runPermission && S.permission === "full" && S.ownPermission !== "full") { S.permission = S.runPermission; renderBar(); }
-        if (S.runPermission && S.permission !== S.runPermission) sendParams.permission = askedPermission = S.permission;
+        // a project member's run keeps the project's permission: no switch (and no restart) when the owner writes in it
+        if (!S.project && S.runPermission && S.permission !== S.runPermission) sendParams.permission = askedPermission = S.permission;
         const sent = await call("agent_run_send", sendParams);
         showExpanded(sent);
         if (sendParams.model !== undefined) S.runModel = model;
@@ -3847,7 +3902,7 @@ export function mountChat(container, api, opts = {}) {
         const params = {
           // gateway mode: the folder is the other device's; the CLI starts in the session's own folder when resuming
           // (Claude keys its sessions by folder), else in the run device's home (the hub's default)
-          kind: S.kind, workdir: relocate || (gatewayCtx() ? S.session?.cwd || "" : S.workdir), prompt: text, permission: S.permission === "full" && S.ownPermission !== "full" ? S.ownPermission : S.permission, preset: S.preset,
+          kind: S.kind, workdir: relocate || (gatewayCtx() ? S.session?.cwd || "" : S.workdir), prompt: text, permission: S.project ? "ask" : S.permission === "full" && S.ownPermission !== "full" ? S.ownPermission : S.permission, preset: S.preset,
           resume_id: (S.session ? canResume(S.session.kind) : canResume(S.kind)) ? (S.session?.id || S.sessionId || undefined) : undefined,
           title: S.session ? sessionTitle(S.session) : text.replace(/\s+/g, " ").slice(0, 80),
           context: gatewayCtx() ? { mode: "gateway", device: S.context.device, workdir: S.context.workdir } : { mode: "direct" },

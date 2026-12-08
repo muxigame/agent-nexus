@@ -12,6 +12,7 @@ problems come back as ``{"error": "中文说明", "code": "..."}``, never as an 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -79,6 +80,28 @@ MAIL_GRACE_S = 2.0
 _MAIL_JOB = re.compile(r"w_[0-9a-f]{20}")
 #: what a session reopened for the owner's mail runs with when its last mode is unknown (never "full" unasked)
 MAIL_REOPEN_PERMISSIONS = ("ask", "edits", "readonly")
+#: Projects (docs/projects.md §4.2): the reverse RPCs only the gateway calls (never among :data:`OPS`), the feature
+#: announcing them, and the wire formats of schemas/project-wire.v1.json
+PROJECT_FEATURE = "agent_project/1"
+PROJECT_OPS = ("agent_project_join", "agent_project_leave", "agent_project_notice")
+#: what a caller may never set on a project call (the device decides them itself, §4.2)
+PRIVATE_FIELDS = ("_remote", "via", "auto_approve")
+PROJECT_FALLBACKS = ("ask", "edits")
+#: How much a permission mode lets a run do without the owner (projects: never more than granted, §8.4).
+_PERMISSION_RANK = {"full": 3, "edits": 2, "ask": 1}
+#: ``project_ack waiting`` at most this often per turn (§8.2)
+PROJECT_WAITING_EVERY_S = 5.0
+#: A ``project_ack`` started / failed / ended the gateway could not be reached for is sent again after these delays
+#: (about an hour in all): a lost ``started`` would let the lease run out and the messages go out a second time, a
+#: lost ``ended`` would keep the member "in a turn" and the device's project turns full (docs/projects.md §6.2).
+PROJECT_ACK_RETRY_S = (2.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 600.0, 600.0, 600.0, 600.0)
+#: ``project_ack ended``'s ``final_text`` at most (UTF-8 bytes, §6.4)
+FINAL_TEXT_MAX = 16 * 1024
+_PROJECT_JOB = re.compile(r"pj_[0-9a-f]{20}")
+_PROJECT_ID = re.compile(r"p_[0-9a-f]{12}")
+_MEMBER_ID = re.compile(r"m_[0-9a-f]{12}")
+_LEASE_ID = re.compile(r"pl_[0-9a-f]{20}")
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
 def call_timeout(op: str, params: dict | None = None) -> float:
@@ -361,17 +384,30 @@ def _host_name() -> str:
     return device_name() or socket.gethostname()
 
 
+
+def _wants_full(project: Any) -> bool:
+    """Whether the project asked for full trust (before this device's setting): the reason reported when the device
+    says no (§8.1). Through remote_handlers this is already false, so the reason only shows for local calls."""
+    return isinstance(project, dict) and project.get("full") is True
+
 class AgentHub:
     """``root``: the anx root (``.anx/agents/*`` lives there). ``account``: () -> the run-as account or None.
     ``gateway``: async (op, args) -> dict, a ``hub_call`` to this device's gateway, or None; it returns None
     (or raises) when the gateway is unreachable or too old. ``device``: () -> ``{id, name, gateway}`` of this
-    device. ``workspaces``: () -> ``[{name, path}]`` (default: :func:`configured_workspaces`)."""
+    device. ``workspaces``: () -> ``[{name, path}]`` (default: :func:`configured_workspaces`).
+    ``allow_full_remote``: () -> whether this device allows remote full trust now (``agents.allow_full_remote``,
+    read on every project turn, docs/projects.md §8.1); a bool is taken as a constant."""
 
     def __init__(self, root: Path, *, account: Callable[[], Any] | None = None,
                  gateway: Callable[[str, dict], Awaitable[dict | None]] | None = None,
                  device: Callable[[], dict] | None = None, workspaces: Callable[[], list[dict]] | None = None,
-                 config: Callable[[], dict] | None = None, runs: Runs | None = None, mcp_link: Any = None):
+                 config: Callable[[], dict] | None = None, runs: Runs | None = None, mcp_link: Any = None,
+                 allow_full_remote: Callable[[], bool] | bool | None = None):
         self.root = Path(root)
+        if allow_full_remote is None or isinstance(allow_full_remote, bool):
+            fixed = allow_full_remote is not False
+            allow_full_remote = lambda: fixed
+        self.allow_full_remote: Callable[[], bool] = allow_full_remote
         self.account = account or (lambda: None)
         self.gateway = gateway
         self.device = device or (lambda: {"id": "", "name": _host_name(), "gateway": ""})
@@ -387,8 +423,15 @@ class AgentHub:
         self.runs.on_session = self._on_session
         self.runs.on_close = self._on_close
         self.runs.on_turn_end = self._on_turn_end
-        #: rid -> the owner's mail waiting for that run's turn to end: [{"job": id} | {"prompt": text}] (§10)
+        self.runs.on_waiting = self._on_waiting
+        #: rid -> what waits for that run's turn to end: the owner's mail ({"job": id} | {"prompt": text}, §10) and
+        #: project jobs ({"project": job id, project_id, member_id}, docs/projects.md §6.2); one kind per turn
         self._mail: dict[str, list[dict]] = {}
+        #: (kind, session id) of project members being reopened for a delivery (one reopen at a time)
+        self._reopening: set[tuple[str, str]] = set()
+        #: the job a reopen was started for, and jobs told while it runs (they follow it, §6.2)
+        self._reopening_job: dict[tuple[str, str], str] = {}
+        self._reopen_waiting: dict[tuple[str, str], list[dict]] = {}
         self._mail_tasks: set[asyncio.Task] = set()
         #: rid -> the key of the session folder the run uses (~/.agent-nexus/chats/<key>, §8)
         self._keys: dict[str, str] = {}
@@ -618,14 +661,18 @@ class AgentHub:
 
     async def _gateway_call(self, op: str, args: dict) -> dict | None:
         """``hub_call`` to the gateway; None when there is none (not joined, offline, too old) or it failed."""
+        return (await self._gateway_try(op, args))[0]
+
+    async def _gateway_try(self, op: str, args: dict) -> tuple[dict | None, bool]:
+        """:meth:`_gateway_call` and whether the gateway answered at all (False: none, unreachable, it raised)."""
         if self.gateway is None:
-            return None
+            return None, False
         try:
             result = await self.gateway(op, args)
         except Exception as exc:  # noqa: BLE001 - no gateway is a normal state for 本机
             log.info("agents: gateway %s unavailable (%s)", op, exc)
-            return None
-        return result if isinstance(result, dict) else None
+            return None, False
+        return (result if isinstance(result, dict) else None), True
 
     # -- hooks from the runs -----------------------------------------------------------------------------------
     def _on_session(self, run) -> None:
@@ -656,6 +703,13 @@ class AgentHub:
                     self.meta.set(run.kind, session_id, alias=source["alias"])
         except (OSError, ValueError):
             log.warning("agents: could not record session %s", session_id)
+        if isinstance((run.context or {}).get("project"), dict):
+            # a project's run (docs/projects.md §5.2, §5.5): its first session id, or a fork's -- the pointer
+            # follows the run and the gateway hears of it
+            forked = getattr(run.adapter, "forked_from", None)
+            bound = run.context.get("project_bound")
+            old = forked if forked and forked != session_id else (bound if bound and bound != session_id else None)
+            self._project_bound(run, session_id, old)
         key = self._run_key(run)
         if key:
             try:
@@ -674,6 +728,9 @@ class AgentHub:
 
     def _on_close(self, run) -> None:
         self._mail.pop(run.rid, None)  # the gateway tells its jobs again (ack timeout) and they reopen the session
+        turn = (run.context or {}).pop("project_turn", None) if run.context else None
+        if isinstance(turn, dict) and not turn.get("sending"):
+            self._ack_later(turn, "ended")  # closed mid-turn: what it was given was delivered (§6.2)
         key = self._keys.pop(run.rid, "")
         try:
             if key and not run.own_tmpdir and key not in self._active_keys():
@@ -800,7 +857,19 @@ class AgentHub:
     def _on_turn_end(self, run, state: str) -> None:
         """A turn ended: the owner's mail that waited for it goes next (after the console's own queue had its
         chance, :data:`MAIL_GRACE_S`). Not after the owner pressed stop: then after the next turn, or when the
-        gateway tells it again (its ack timeout, ``wake.ack_timeout_s``)."""
+        gateway tells it again (its ack timeout, ``wake.ack_timeout_s``).
+
+        A project turn ends with ``project_ack ended`` and its last answer (docs/projects.md §6.4)."""
+        context = run.context or {}
+        turn = context.get("project_turn")
+        if isinstance(turn, dict):
+            if turn.get("sending"):
+                turn["ended"] = state  # it failed while being sent: the sender acks it
+            else:
+                context.pop("project_turn", None)
+                self._ack_later(turn, "ended", final_text=self._final_text(run))
+        if context.get("project_reset"):
+            self._mail_spawn(self._reset_permission(run))
         if state != "stopped" and self._mail.get(run.rid):
             self._mail_soon(run, MAIL_GRACE_S)
 
@@ -811,9 +880,17 @@ class AgentHub:
         queue = self._mail.get(run.rid)
         if run.closed or not queue or run.busy:
             return
-        prompts = [item["prompt"] for item in queue if item.get("prompt")]
-        jobs = [item["job"] for item in queue if item.get("job")]
-        queue.clear()
+        if queue[0].get("project"):
+            # one kind per turn (docs/projects.md §6.2): a project job is a turn of its own, with its own origin and
+            # permission; what follows it waits for that turn to end
+            await self._project_turn(run, queue.pop(0))
+            if queue and not run.busy and not run.closed:
+                self._mail_soon(run, 0)
+            return
+        mail = [item for item in queue if not item.get("project")]
+        queue[:] = [item for item in queue if item.get("project")]
+        prompts = [item["prompt"] for item in mail if item.get("prompt")]
+        jobs = [item["job"] for item in mail if item.get("job")]
         if jobs:
             taken = await self._gateway_call("agent_mail_take", {"job_ids": jobs})
             if taken is None or "error" in taken:
@@ -821,6 +898,8 @@ class AgentHub:
             elif isinstance(taken.get("prompt"), str) and taken["prompt"]:
                 prompts.append(taken["prompt"])
         if not prompts:
+            if queue and not run.closed:
+                self._mail_soon(run, 0)  # the project jobs behind it
             return
         prompt = "\n\n".join(prompts)
         if run.closed:
@@ -875,6 +954,600 @@ class AgentHub:
             error = f"{type(exc).__name__}: {exc}"
         await self._gateway_call("wake_report", {"job_id": job_id, "state": "failed",
                                                  "error": f"没能重新打开会话：{error}"[:300]})
+
+    # -- projects (docs/projects.md §4.2, §5, §6.2, §8) --------------------------------------------------------
+    def _allow_full(self) -> bool:
+        """``agents.allow_full_remote`` right now (read on every call: a changed setting counts from the next
+        project turn on, §8.4). Never raises; an unreadable setting is "no"."""
+        try:
+            return bool(self.allow_full_remote())
+        except Exception:  # noqa: BLE001
+            log.exception("agents: reading allow_full_remote failed")
+            return False
+
+    def _snapshot(self, value: Any) -> dict | None:
+        """The project snapshot the gateway sent (§4.2), cleaned; None when it is not one. ``full`` is only true when
+        this device allows remote full trust now (remote_handlers forces it too)."""
+        if not isinstance(value, dict):
+            return None
+        pid, mid = value.get("id"), value.get("member_id")
+        if not isinstance(pid, str) or not _PROJECT_ID.fullmatch(pid) or not isinstance(mid, str) \
+                or not _MEMBER_ID.fullmatch(mid):
+            return None
+        name, member_name = value.get("name"), value.get("member_name")
+        if not isinstance(name, str) or not name.strip() or not isinstance(member_name, str) or not member_name.strip():
+            return None
+        try:
+            rev = max(1, int(value.get("rev") or 1))
+        except (TypeError, ValueError):
+            rev = 1
+
+        def text(key: str, limit: int) -> str:
+            item = value.get(key)
+            return item[:limit] if isinstance(item, str) else ""
+
+        def items(key: str, fields: tuple[str, ...], limit: int) -> list[dict]:
+            out = []
+            for item in value.get(key) or [] if isinstance(value.get(key), list) else []:
+                if isinstance(item, dict):
+                    out.append({f: str(item[f])[:4096] for f in fields if isinstance(item.get(f), str)})
+            return out[:limit]
+
+        return {"id": pid, "name": name[:64], "rev": rev, "prompt": text("prompt", 8000), "member_id": mid,
+                "member_name": member_name[:32], "member_prompt": text("member_prompt", 4000),
+                "full": value.get("full") is True and self._allow_full(),
+                "fallback": value.get("fallback") if value.get("fallback") in PROJECT_FALLBACKS else "ask",
+                "dirs": items("dirs", ("device", "device_id", "path", "description"), 64),
+                "members": items("members", ("name", "kind", "device", "device_id"), 23)}
+
+    @staticmethod
+    def _pointer(snapshot: dict) -> dict:
+        """What the session's metadata keeps of a snapshot: a pointer, never a grant (§4.2)."""
+        return {key: snapshot.get(key) for key in ("id", "member_id", "name", "member_name", "rev")}
+
+    def _project_permission(self, d: registry.AgentDef, want: str, fallback: str) -> tuple[str, bool, str, str | None]:
+        """``(permission the run uses, whether its permission requests may be allowed automatically, access, reason)``
+        for a project turn (§8.1): the smaller of what the project grants (``want``) and this device's policy, landed
+        on what the CLI can do. Full without a full mode (dsh) runs as ``ask`` with automatic approval."""
+        flags = d.permission_flags
+        fallback = fallback if fallback in PROJECT_FALLBACKS else "ask"
+        reason: str | None = None
+        if want == "full" and not self._allow_full():
+            want, reason = fallback, "permission_disabled"
+        if want == "full":
+            if "full" in flags:
+                return "full", True, "full", None
+            return ("ask" if "ask" in flags or not flags else next(iter(flags))), True, "full", "no_full_mode"
+        want = want if want in PROJECT_FALLBACKS else "ask"
+        permission = want if want in flags or not flags else ("ask" if "ask" in flags else next(iter(flags)))
+        return permission, False, permission if permission in PROJECT_FALLBACKS else "pending", reason
+
+    def _project_find(self, kind: str, *, rid: Any = None, session_id: Any = None, handle: Any = None):
+        """``(live run or None, session id or None)`` of a member: by rid, then session id, then handle (§6.2)."""
+        live = [run for run in self.runs.runs.values() if not run.closed and run.kind == kind]
+        run = None
+        if isinstance(rid, str) and rid:
+            run = next((r for r in live if r.rid == rid), None)
+        if run is None and isinstance(session_id, str) and session_id:
+            run = next((r for r in live if r.session_id == session_id), None)
+        if run is None and isinstance(handle, str) and handle:
+            run = next((r for r in live if (r.context or {}).get("handle") == handle), None)
+        found = (run.session_id if run is not None else None) or \
+            (session_id if isinstance(session_id, str) and _SESSION_ID.fullmatch(session_id) else None)
+        if run is None and found is None and isinstance(handle, str) and handle:
+            for key, entry in self.meta.all().items():
+                known = {h.get("handle") for h in entry.get("handles") or [] if isinstance(h, dict)}
+                meta_kind, _, meta_session = key.partition(":")
+                if meta_kind == kind and meta_session and handle in known:
+                    found = meta_session
+                    break
+        return run, found
+
+    async def _session_known(self, kind: str, session_id: str) -> bool:
+        """The session exists here: known to the console's metadata, the API store, or the CLI's own files."""
+        if self.meta.get(kind, session_id):
+            return True
+        if api_config.is_api_kind(kind):
+            return await asyncio.to_thread(self.api.store.exists, session_id)
+        defs = {k: d for k, d in self.cli_definitions().items() if k == kind}
+        if not defs:
+            return False
+        account = self._account()
+        env = self._env(account)
+        try:
+            found = await asyncio.to_thread(sessions.find, defs, self._home(account, env), kind, session_id, env=env)
+        except Exception:  # noqa: BLE001 - an unreadable transcript: not known
+            return False
+        return bool(found)
+
+    def _project_of(self, run, kind: str, session_id: str | None) -> dict | None:
+        """The project pointer of a member: its run's snapshot, else its session's metadata."""
+        snapshot = (run.context or {}).get("project") if run is not None else None
+        if isinstance(snapshot, dict):
+            return self._pointer(snapshot)
+        if session_id:
+            return sessions.project_pointer(self.meta.get(kind, session_id).get("project"))
+        return None
+
+    def _project_set(self, run, kind: str, session_id: str | None, snapshot: dict) -> None:
+        """Make the session a member (or refresh what it knows): the pointer and the snapshot in its metadata, the
+        snapshot on its live run, whose system prompt is rendered again (§5.3). Never a permission change."""
+        if session_id:
+            try:
+                self.meta.set(kind, session_id, project=self._pointer(snapshot), project_snapshot=snapshot)
+            except (OSError, ValueError):
+                log.warning("agents: could not record the project of %s:%s", kind, session_id)
+        if run is not None and not run.closed:
+            run.context = run.context or {}
+            run.context["project"] = snapshot
+            run.project_id = snapshot["id"]
+            self._rerender(run)
+
+    async def _project_clear(self, run, kind: str, session_id: str | None) -> None:
+        """The session leaves its project (§5.5): pointer and snapshot gone, the prompt rendered again, project items
+        no longer queued, and its run back to ``ask`` (after the turn when one is running)."""
+        if session_id:
+            try:
+                self.meta.set(kind, session_id, project=None, project_snapshot=None)
+            except (OSError, ValueError):
+                log.warning("agents: could not clear the project of %s:%s", kind, session_id)
+        if run is None or run.closed:
+            return
+        context = run.context or {}
+        had = context.pop("project", None) is not None
+        context.pop("project_bound", None)
+        run.project_id = None
+        run.turn_auto_approve = False
+        queue = self._mail.get(run.rid)
+        if queue:
+            queue[:] = [item for item in queue if not item.get("project")]
+        if had:
+            self._rerender(run)
+        if run.permission != "ask":
+            if run.busy:
+                context["project_reset"] = True
+            else:
+                await self._reset_permission(run)
+
+    async def _reset_permission(self, run) -> None:
+        run.context.pop("project_reset", None)
+        if run.closed or run.busy or run.permission == "ask" or run.context.get("project"):
+            return
+        try:
+            await self.runs._switch_permission(run, "ask")
+        except RunError as exc:
+            log.info("agents: run %s could not go back to ask after leaving its project: %s", run.rid, exc)
+
+    def _rerender(self, run) -> bool:
+        """Render the run's system prompt again from what ``_open`` rendered it with and the project it is in now
+        (§5.3), and hand it to the run (``Runs.set_system_prompt``: now when idle, after the turn when busy)."""
+        context = run.context or {}
+        saved = context.get("render")
+        if not isinstance(saved, dict) or saved.get("off"):
+            return False
+        snapshot = context.get("project") if isinstance(context.get("project"), dict) else None
+        values = {**saved.get("variables", {}),
+                  **prompts_mod.project_variables(snapshot, str(context.get("handle") or ""))}
+        try:
+            text = self.prompts.render(saved.get("preset"), values, draft=saved.get("draft"),
+                                       force=(prompts_mod.PROJECT_FRAGMENT,) if snapshot else ())["text"]
+        except Exception as exc:  # noqa: BLE001 - a bad fragment never breaks the run
+            log.warning("agents: rendering the system prompt again failed: %s", exc)
+            return False
+        return self.runs.set_system_prompt(run, text)
+
+    def project_handlers(self) -> dict[str, Callable[[Any], Awaitable[dict]]]:
+        """The reverse RPCs only the gateway calls (feature :data:`PROJECT_FEATURE`, docs/projects.md §4.2): never
+        among :data:`OPS`, so no console forwards them; web.py registers them only when ``agents.remote`` is on, and
+        through :func:`remote_handlers` (private fields stripped, ``full`` forced off when the device says no)."""
+        def guard(name: str, fn: Callable[[dict], Awaitable[dict]]):
+            async def handler(params: Any = None) -> dict:
+                try:
+                    result = await fn(params if isinstance(params, dict) else {})
+                except RunError as exc:
+                    return _error(str(exc), exc.code)
+                except Exception as exc:  # noqa: BLE001 - a handler never raises to the wire
+                    log.exception("agents: %s failed", name)
+                    return _error(f"出错了：{exc}", "internal")
+                return result if isinstance(result, dict) else _error("出错了", "internal")
+            handler.__name__ = name
+            return handler
+
+        table = {"agent_project_join": self.agent_project_join, "agent_project_leave": self.agent_project_leave,
+                 "agent_project_notice": self.agent_project_notice}
+        return {name: guard(name, table[name]) for name in PROJECT_OPS}
+
+    async def agent_project_join(self, params: dict) -> dict:
+        """``{kind, session_id?, rid?, project}``: make that session a member of the project (§5.1). Only a pointer
+        and the snapshot -- the permission of each project turn is worked out when it starts (§8.1); a live idle run
+        switches to it now. ``{access, reason?, session_id, rid, handle}``."""
+        kind = params.get("kind")
+        snapshot = self._snapshot(params.get("project"))
+        if not isinstance(kind, str) or not kind or snapshot is None:
+            return _error("加入项目的参数不对", "bad_request")
+        d = self.definitions().get(kind)
+        if d is None:
+            return _error(f"不认识的 Agent：{kind}", "unknown_kind")
+        run, session_id = self._project_find(kind, rid=params.get("rid"), session_id=params.get("session_id"))
+        if run is None and (not session_id or not await self._session_known(kind, session_id)):
+            return _error("这台设备上没有这个会话", "no_session")
+        current = self._project_of(run, kind, session_id)
+        if current and current["id"] != snapshot["id"]:
+            return _error(f"这个会话已经在项目「{current.get('name') or current['id']}」里", "in_other_project",
+                          project_id=current["id"], project_name=current.get("name") or "")
+        self._project_set(run, kind, session_id, snapshot)
+        permission, _auto, access, reason = self._project_permission(
+            d, "full" if _wants_full(params.get("project")) else snapshot["fallback"], snapshot["fallback"])
+        if run is not None and not run.closed and not run.busy and run.permission != permission:
+            try:
+                await self.runs._switch_permission(run, permission)
+            except RunError as exc:
+                if exc.code != "permission_switch_unsupported":
+                    raise
+                access, reason = "pending", "restart_needed"
+        result: dict[str, Any] = {"access": access, "session_id": session_id or None,
+                                  "rid": run.rid if run is not None else None,
+                                  "handle": (run.context or {}).get("handle") or None if run is not None else None}
+        if reason:
+            result["reason"] = reason
+        return result
+
+    async def agent_project_leave(self, params: dict) -> dict:
+        """``{kind, session_id?, rid?, project_id}``: the session is no longer that project's member (§5.5).
+        Idempotent: ``{left: false}`` when it was not (or is unknown here)."""
+        kind, project_id = params.get("kind"), params.get("project_id")
+        if not isinstance(kind, str) or not kind or not isinstance(project_id, str) \
+                or not _PROJECT_ID.fullmatch(project_id):
+            return _error("移出项目的参数不对", "bad_request")
+        run, session_id = self._project_find(kind, rid=params.get("rid"), session_id=params.get("session_id"))
+        pointer = self._project_of(run, kind, session_id)
+        if not pointer or pointer["id"] != project_id:
+            return {"left": False, "session_id": session_id or None}
+        await self._project_clear(run, kind, session_id)
+        return {"left": True, "session_id": session_id or None}
+
+    async def agent_project_notice(self, params: dict) -> dict:
+        """``{type: deliver|refresh, job_id?, project_id, member_id, kind, session_id?, rid?, handle?, snapshot?}``
+        (§6.2). ``refresh``: the snapshot and the prompt, never the permission. ``deliver``: answered at once, the
+        turn starts in the background -- now when the run is idle, after its turn when busy, in the session reopened
+        when there is no run (the turn's text and permission come from ``project_take``)."""
+        kind, kind_ok = params.get("kind"), isinstance(params.get("kind"), str) and bool(params.get("kind"))
+        project_id, member_id, notice = params.get("project_id"), params.get("member_id"), params.get("type")
+        if not kind_ok or notice not in ("deliver", "refresh") or not isinstance(project_id, str) \
+                or not _PROJECT_ID.fullmatch(project_id) or not isinstance(member_id, str) \
+                or not _MEMBER_ID.fullmatch(member_id):
+            return _error("项目通知的参数不对", "bad_request")
+        job_id = params.get("job_id")
+        snapshot = self._snapshot(params.get("snapshot")) if notice == "refresh" else None
+        if notice == "deliver" and (not isinstance(job_id, str) or not _PROJECT_JOB.fullmatch(job_id)):
+            return _error("bad job_id", "bad_request")
+        if notice == "refresh" and (snapshot is None or snapshot["id"] != project_id
+                                    or snapshot["member_id"] != member_id):
+            return _error("bad snapshot", "bad_request")
+        run, session_id = self._project_find(kind, rid=params.get("rid"), session_id=params.get("session_id"),
+                                             handle=params.get("handle"))
+        if run is None and (not session_id or not await self._session_known(kind, session_id)):
+            return _error("这台设备上没有这个会话", "no_session")
+        pointer = self._project_of(run, kind, session_id)
+        if not pointer or pointer["id"] != project_id or pointer["member_id"] != member_id:
+            return _error("这个会话已经不在这个项目里", "gone")
+        where: dict[str, Any] = {}
+        if run is not None:
+            where["rid"] = run.rid
+        if session_id:
+            where["session_id"] = session_id
+        if notice == "refresh":
+            self._project_set(run, kind, session_id, snapshot)
+            # which project turn runs here now: after a restart none, and the gateway forgets a turn whose ended
+            # ack was lost (§6.2)
+            turn = (run.context or {}).get("project_turn") if run is not None else None
+            lease = turn.get("lease_id") if isinstance(turn, dict) and turn.get("project_id") == project_id else None
+            return {"accepted": True, "state": "refreshed", **where, "turn": lease}
+        item = {"project": job_id, "project_id": project_id, "member_id": member_id}
+        if run is not None:
+            queue = self._mail.setdefault(run.rid, [])
+            if not any(entry.get("project") == job_id for entry in queue):
+                queue.append(item)
+            if run.busy:
+                return {"accepted": True, "state": "queued", "rid": run.rid}
+            self._mail_soon(run, 0)
+            return {"accepted": True, "state": "turn", "rid": run.rid}
+        key = (kind, session_id)
+        if key not in self._reopening:
+            self._reopening.add(key)
+            self._mail_spawn(self._project_reopen(kind, session_id, item))
+        elif item["project"] != self._reopening_job.get(key):
+            # another job while the session is being reopened: it goes to the reopened run afterwards
+            waiting = self._reopen_waiting.setdefault(key, [])
+            if not any(entry.get("project") == item["project"] for entry in waiting):
+                waiting.append(item)
+        return {"accepted": True, "state": "reopen", "session_id": session_id}
+
+    async def _project_take(self, item: dict, *, kind: str, session_id: str | None, run=None,
+                            fresh: bool, snapshot_rev: int | None) -> dict | None:
+        """``project_take`` (§6.2): the turn's prompt, lease and permission, or None (nothing to send now; the
+        gateway tells again when there is). ``gone``: the session leaves the project here too."""
+        taken = await self._gateway_call("project_take", {
+            "job_id": item["project"], "project_id": item["project_id"], "member_id": item["member_id"],
+            "rid": run.rid if run is not None else None, "fresh": bool(fresh), "snapshot_rev": snapshot_rev})
+        if taken is None:
+            log.info("agents: project_take for %s found no gateway", item["project"])
+            return None
+        if "error" in taken:
+            if taken.get("code") == "gone":
+                live, found = (run, session_id) if run is not None else self._project_find(kind, session_id=session_id)
+                pointer = self._project_of(live, kind, found)
+                if pointer and pointer["id"] == item["project_id"]:
+                    await self._project_clear(live, kind, found)
+            else:
+                log.info("agents: project_take %s: %s", item["project"], taken.get("code"))
+            return None
+        prompt, lease = taken.get("prompt"), taken.get("lease_id")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return None
+        if not isinstance(lease, str) or not _LEASE_ID.fullmatch(lease):
+            log.warning("agents: project_take returned no usable lease")
+            return None
+        snapshot = self._snapshot(taken.get("snapshot"))
+        if snapshot is not None and (snapshot["id"] != item["project_id"] or snapshot["member_id"] != item["member_id"]):
+            snapshot = None
+        return {**taken, "snapshot": snapshot}
+
+    def _turn_permission(self, d: registry.AgentDef, taken: dict, snapshot: dict | None,
+                         turn: dict | None = None) -> tuple[str, bool]:
+        """The permission of this project turn and whether it approves automatically (§8.1): what the gateway
+        grants now, never more than this device allows now, landed on what the CLI can do. ``turn`` keeps the access
+        it amounts to (and why), which ``project_ack started`` reports so the member card follows the device's gate."""
+        want = taken.get("permission") if taken.get("permission") in ("full", *PROJECT_FALLBACKS) else "ask"
+        fallback = (snapshot or {}).get("fallback") or (want if want in PROJECT_FALLBACKS else "ask")
+        permission, auto, access, reason = self._project_permission(d, want, fallback)
+        if turn is not None:
+            turn["access"], turn["reason"] = access, reason
+        return permission, auto and taken.get("auto_approve") is True
+
+    @staticmethod
+    def _origin_meta(snapshot: dict | None, item: dict, taken: dict | None = None, **extra: Any) -> dict:
+        """What the chat's user bubble says about a project turn (§6.2): ``来自项目 X · @成员``."""
+        meta = {"project_id": item.get("project_id"), "member_id": item.get("member_id"),
+                "project_name": (snapshot or {}).get("name") or None,
+                "member_name": (snapshot or {}).get("member_name") or None, **extra}
+        if taken is not None:
+            meta.update(lease_id=taken.get("lease_id"), hop=taken.get("hop"),
+                        message_ids=[m for m in taken.get("message_ids") or [] if isinstance(m, str)][:50])
+        return {k: v for k, v in meta.items() if v is not None}
+
+    def _ack_later(self, turn: dict, state: str, **fields: Any) -> None:
+        """``project_ack`` for the turn's lease, in order (started before waiting before ended), never awaited by the
+        run's hooks. started / failed / ended are sent again while the gateway cannot be reached
+        (:data:`PROJECT_ACK_RETRY_S`; the gateway keeps an offline device's leases); a refusal is only logged."""
+        previous = turn.get("chain")
+
+        async def ack() -> None:
+            if previous is not None:
+                with contextlib.suppress(Exception):
+                    await previous
+            args = {"lease_id": turn["lease_id"], "state": state,
+                    **{k: v for k, v in fields.items() if v not in (None, "")}}
+            delays = PROJECT_ACK_RETRY_S if state != "waiting" else ()
+            for attempt in range(len(delays) + 1):
+                answer, reached = await self._gateway_try("project_ack", args)
+                if reached or attempt == len(delays) or self.gateway is None:
+                    break
+                await asyncio.sleep(delays[attempt])
+            if answer is None or "error" in answer:
+                log.info("agents: project_ack %s %s: %s", state, turn["lease_id"], (answer or {}).get("code"))
+
+        try:
+            task = asyncio.get_running_loop().create_task(ack())
+        except RuntimeError:
+            return
+        turn["chain"] = task
+        self._mail_tasks.add(task)
+        task.add_done_callback(self._mail_tasks.discard)
+
+    def _project_started(self, run, turn: dict) -> None:
+        turn["sending"] = False
+        run.context["project_turns"] = int(run.context.get("project_turns") or 0) + 1
+        self._ack_later(turn, "started", access=turn.get("access"), reason=turn.get("reason"))
+        if turn.pop("ended", None):  # the turn already ended while it was being sent
+            run.context.pop("project_turn", None)
+            self._ack_later(turn, "ended", final_text=self._final_text(run))
+
+    async def _project_turn(self, run, item: dict) -> None:
+        """One project job as a turn of this live run (§6.2): take, work out the permission, send, ack."""
+        snapshot = (run.context or {}).get("project")
+        snapshot = snapshot if isinstance(snapshot, dict) else None
+        taken = await self._project_take(
+            item, kind=run.kind, session_id=run.session_id, run=run,
+            fresh=not run.context.get("project_turns"),
+            snapshot_rev=snapshot.get("rev") if snapshot and snapshot["id"] == item["project_id"] else None)
+        if taken is None:
+            return
+        if taken.get("snapshot") is not None:
+            snapshot = taken["snapshot"]
+            self._project_set(run, run.kind, run.session_id, snapshot)
+        turn = {"lease_id": taken["lease_id"], "project_id": item["project_id"], "member_id": item["member_id"],
+                "sending": True}
+        if run.closed or run.busy:
+            self._ack_later(turn, "failed", error="busy")
+            return
+        permission, auto = self._turn_permission(run.d, taken, snapshot, turn)
+        meta = self._origin_meta(snapshot, item, taken)
+        run.context["project_turn"] = turn
+        try:
+            try:
+                await self.runs.send({"rid": run.rid, "prompt": taken["prompt"], "permission": permission},
+                                     origin="project", origin_meta=meta, auto_approve=auto)
+            except RunError as exc:
+                if exc.code != "permission_switch_unsupported":
+                    raise
+                if _PERMISSION_RANK.get(run.permission, 0) > _PERMISSION_RANK.get(permission, 0):
+                    # an ACP run that cannot switch would run this turn with more than the project or this device
+                    # allows now (the device turned remote full trust off): never -- the turn fails until the
+                    # session is reopened with the lower permission (§8.4)
+                    raise RunError("这个会话不能切换权限，需要重新打开后才能按更低的权限运行",
+                                   "restart_needed") from exc
+                # an ACP run that cannot switch to more: the turn in the run's own (lower) mode, its cards to the
+                # owner (§5.5); the member card says so
+                turn["access"] = run.permission if run.permission in ("full", *PROJECT_FALLBACKS) else "pending"
+                turn["reason"] = "restart_needed"
+                await self.runs.send({"rid": run.rid, "prompt": taken["prompt"]}, origin="project",
+                                     origin_meta=meta, auto_approve=False)
+        except RunError as exc:
+            if run.context.get("project_turn") is turn:
+                run.context.pop("project_turn", None)
+            self._ack_later(turn, "failed", error=exc.code or "send_failed")
+            return
+        self._project_started(run, turn)
+
+    async def _project_reopen(self, kind: str, session_id: str, item: dict) -> None:
+        """The member's session has no run here: take first, then open it with the turn's permission and prompt
+        (never open then switch: a switch kills the process just started, §6.2); ``project_bind live`` and
+        ``started`` follow. A full device (MAX_RUNS) closes nothing: ``failed too_many_runs``."""
+        self._reopening_job[(kind, session_id)] = item["project"]
+        try:
+            run = self._live_run(kind, session_id)
+            if run is not None:
+                queue = self._mail.setdefault(run.rid, [])
+                if not any(entry.get("project") == item["project"] for entry in queue):
+                    queue.append(item)
+                if not run.busy:
+                    await self._mail_drain(run)
+                return
+            entry = self.meta.get(kind, session_id)
+            stored = self._snapshot(entry.get("project_snapshot"))
+            taken = await self._project_take(item, kind=kind, session_id=session_id, fresh=True, snapshot_rev=None)
+            if taken is None:
+                return
+            snapshot = taken.get("snapshot") or (stored if stored and stored["id"] == item["project_id"] else None)
+            turn = {"lease_id": taken["lease_id"], "project_id": item["project_id"], "member_id": item["member_id"],
+                    "sending": True}
+            d = self.definitions().get(kind)
+            if d is None:
+                self._ack_later(turn, "failed", error="unknown_kind")
+                return
+            if snapshot is None:  # only the pointer is known: the names, until the next snapshot (§5.4)
+                pointer = sessions.project_pointer(entry.get("project")) or {}
+                snapshot = self._snapshot({**pointer, "id": item["project_id"], "member_id": item["member_id"],
+                                           "name": pointer.get("name") or "项目",
+                                           "member_name": pointer.get("member_name") or "成员",
+                                           "full": taken.get("permission") == "full"})
+            permission, auto = self._turn_permission(d, taken, snapshot, turn)
+            params = await self._reopen_params(kind, session_id, entry, permission)
+            params["prompt"] = taken["prompt"]
+            result = await self._open_one(params, internal={
+                "project": snapshot, "origin": "project", "auto_approve": auto, "project_turn": turn,
+                "origin_meta": self._origin_meta(snapshot, item, taken)})
+            if "error" in result:
+                self._ack_later(turn, "failed", error=str(result.get("code") or "open_failed"))
+        except Exception:  # noqa: BLE001 - the gateway's lease expires and it tells again
+            log.exception("agents: reopening %s:%s for its project failed", kind, session_id)
+        finally:
+            key = (kind, session_id)
+            self._reopening.discard(key)
+            self._reopening_job.pop(key, None)
+            waiting = self._reopen_waiting.pop(key, [])
+            if waiting:
+                # jobs told while it reopened: the reopened run queues them (or another reopen takes the first)
+                self._reopening.add(key)
+                self._reopen_waiting[key] = waiting[1:]
+                self._mail_spawn(self._project_reopen(kind, session_id, waiting[0]))
+
+    async def _reopen_params(self, kind: str, session_id: str, entry: dict, permission: str) -> dict:
+        """``agent_run_open`` params that continue a closed session as it last ran (folder, context, model)."""
+        account = self._account()
+        env = self._env(account)
+        cwd = entry.get("cwd")
+        if not cwd and not api_config.is_api_kind(kind):
+            cli_defs = {k: d for k, d in self.definitions().items() if not api_config.is_api_kind(k)}
+            found = await asyncio.to_thread(sessions.find, cli_defs, self._home(account, env), kind, session_id,
+                                            env=env)
+            cwd = (found or {}).get("cwd")
+        context = entry.get("context") if isinstance(entry.get("context"), dict) else None
+        params: dict = {"kind": kind, "resume_id": session_id, "workdir": cwd or "", "permission": permission,
+                        "context": {"mode": "gateway", "device": context["device"], "workdir": context["workdir"]}
+                        if context else {"mode": "direct"}}
+        for name in ("model", "effort"):
+            if isinstance(entry.get(name), str) and entry[name]:
+                params[name] = entry[name]
+        return params
+
+    def _project_bound(self, run, session_id: str, old: str | None = None) -> None:
+        """A project run has its session id (a new member's first turn, a reopen, a fork): the pointer moves with
+        it and the gateway learns the session, run and handle (``project_bind``, §5.2, §5.5)."""
+        snapshot = (run.context or {}).get("project")
+        if not isinstance(snapshot, dict) or run.context.get("project_bound") == session_id:
+            return
+        run.context["project_bound"] = session_id
+        try:
+            self.meta.set(run.kind, session_id, project=self._pointer(snapshot), project_snapshot=snapshot)
+            if old:
+                self.meta.set(run.kind, old, project=None, project_snapshot=None)
+        except (OSError, ValueError):
+            log.warning("agents: could not record the project of %s:%s", run.kind, session_id)
+        args = {"project_id": snapshot["id"], "member_id": snapshot["member_id"], "kind": run.kind,
+                "session_id": session_id, "rid": run.rid, "handle": run.context.get("handle") or None,
+                "state": "forked" if old else "live"}
+        if old:
+            args["old_session_id"] = old
+        self._bind_soon(args, run)
+
+    def _bind_soon(self, args: dict, run=None) -> None:
+        async def bind() -> None:
+            answer = await self._gateway_call("project_bind", args)
+            if isinstance(answer, dict) and answer.get("code") == "gone":
+                live = run if run is not None and not run.closed else None
+                pointer = self._project_of(live, args["kind"], args["session_id"])
+                if pointer and pointer["id"] == args["project_id"]:
+                    await self._project_clear(live, args["kind"], args["session_id"])
+            elif answer is None or "error" in answer:
+                log.info("agents: project_bind %s: %s", args.get("state"), (answer or {}).get("code"))
+        try:
+            task = asyncio.get_running_loop().create_task(bind())
+        except RuntimeError:
+            return
+        self._mail_tasks.add(task)
+        task.add_done_callback(self._mail_tasks.discard)
+
+    def _on_waiting(self, run, what: str) -> None:
+        """A card waits for the owner in a project turn: the member card says so (``waiting``, ≤ 1 per 5 s, §8.2)."""
+        turn = (run.context or {}).get("project_turn")
+        if not isinstance(turn, dict) or turn.get("sending"):
+            return
+        now = time.monotonic()
+        if now - float(turn.get("waiting_at") or -1e9) < PROJECT_WAITING_EVERY_S:
+            return
+        turn["waiting_at"] = now
+        self._ack_later(turn, "waiting", what=what if what in ("approval", "question") else "approval")
+
+    @staticmethod
+    def _final_text(run) -> str:
+        """The turn's last assistant text (§6.4), at most :data:`FINAL_TEXT_MAX` bytes of UTF-8."""
+        blocks: list[list] = []  # [id, text, open]
+        start = None
+        events = [event for event, _size in run.events]
+        for index in range(len(events) - 1, -1, -1):
+            if events[index].get("type") == "user":
+                start = index + 1
+                break
+        for event in events[start or 0:]:
+            if event.get("type") == "message" and event.get("role") == "assistant" and isinstance(event.get("text"), str):
+                block_id = event.get("id")
+                if event.get("delta") and blocks and blocks[-1][2] and blocks[-1][0] == block_id:
+                    blocks[-1][1] += event["text"]
+                    continue
+                same = next((b for b in blocks if block_id and b[0] == block_id), None)
+                if same is not None and not event.get("delta"):
+                    same[1] = event["text"]
+                    continue
+                blocks.append([block_id, event["text"], bool(event.get("delta"))])
+            elif event.get("type") in ("tool", "approval", "file_change", "command_output") and blocks:
+                blocks[-1][2] = False
+        text = (blocks[-1][1] if blocks else "").strip()
+        data = text.encode("utf-8")
+        if len(data) > FINAL_TEXT_MAX:
+            text = data[:FINAL_TEXT_MAX].decode("utf-8", "ignore")
+        return text
 
     # -- housekeeping ----------------------------------------------------------------------------------------
     def start(self) -> None:
@@ -1078,6 +1751,9 @@ class AgentHub:
             result["model"] = entry["model"]  # the model the console last asked for (§16.7)
         if entry.get("effort"):
             result["effort"] = entry["effort"]
+        pointer = sessions.project_pointer(entry.get("project"))
+        if pointer:  # the chat's 「项目 X · @成员」 and its locked permission chip (docs/projects.md §8.3, §12.6)
+            result["project"] = {k: pointer[k] for k in ("id", "name", "member_id", "member_name")}
         run = next((r for r in self.runs.runs.values() if r.kind == kind and r.session_id == session_id), None)
         if run is not None:
             result["rid"] = run.rid
@@ -1087,6 +1763,7 @@ class AgentHub:
         before = self.meta.get(str(params.get("kind") or ""), str(params.get("id") or "")) \
             if params.get("delete_file") and params.get("kind") and params.get("id") else {}
         chat_key = before.get("chat") if tmpdirs.valid_key(before.get("chat")) else ""
+        member = sessions.project_pointer(before.get("project"))
         if api_config.is_api_kind(params.get("kind")) and params.get("delete_file"):
             session_id = str(params.get("id") or "")
             if self._busy(str(params["kind"]), session_id):
@@ -1100,6 +1777,7 @@ class AgentHub:
             self.meta.forget(str(params["kind"]), session_id)
             await asyncio.to_thread(self.tmp.clean_session, session_id, str(params["kind"]), [chat_key])
             self._drop_remote_scratch(before.get("scratch_on"), chat_key)
+            self._member_gone(member, str(params["kind"]), session_id)
             return {"ok": True, "deleted": 1}
         account = self._account()
         env = self._env(account)
@@ -1113,7 +1791,14 @@ class AgentHub:
             if cleaned:
                 result["tmp_removed"] = len(cleaned)
             self._drop_remote_scratch(before.get("scratch_on"), chat_key)
+            self._member_gone(member, str(params.get("kind") or ""), str(params.get("id") or ""))
         return result
+
+    def _member_gone(self, member: dict | None, kind: str, session_id: str) -> None:
+        """A project member's session was deleted here: the gateway marks the member missing (§5.5)."""
+        if member and kind and session_id:
+            self._bind_soon({"project_id": member["id"], "member_id": member["member_id"], "kind": kind,
+                             "session_id": session_id, "rid": None, "handle": None, "state": "gone"})
 
     # -- runs ------------------------------------------------------------------------------------------------
     async def _bind(self, kind: str, workdir: str, mode: str, context: dict, name: str | None) -> dict | None:
@@ -1140,7 +1825,13 @@ class AgentHub:
     async def agent_run_open(self, params: dict) -> dict:
         """Open a run; opens of the same session are serialised (§5), so the second sees the first's run.
         ``command: {id, args}``: the prompt sent is that command's expansion and the chat shows ``/name args`` (§20)."""
-        params = {k: v for k, v in params.items() if k != "shown"} if isinstance(params, dict) else {}
+        params = {k: v for k, v in params.items() if k not in ("shown", *PRIVATE_FIELDS)} \
+            if isinstance(params, dict) else {}
+        project = params.pop("project", None)
+        params.pop("origin", None)  # a project's own (below), never a console's
+        origin_meta = params.pop("origin_meta", None)
+        if project is not None:
+            return await self._open_member(params, project, origin_meta)
         if params.get("command") is None:
             return await self._open_one(params)
         done = await self._expand_command(str(params.get("kind") or ""), params.pop("command"),
@@ -1152,22 +1843,53 @@ class AgentHub:
             result["expanded"] = done["text"]
         return result
 
-    async def _open_one(self, params: dict) -> dict:
+    async def _open_member(self, params: dict, project: Any, origin_meta: Any) -> dict:
+        """``agent_run_open`` with ``project`` (docs/projects.md §5.2): a new member's session opened with its intro
+        turn. The permission is this device's own computation (§8.1); the caller's ``permission`` is ignored."""
+        snapshot = self._snapshot(project)
+        if snapshot is None:
+            return _error("项目快照不对", "bad_request")
+        kind = str(params.get("kind") or "")
+        d = self.definitions().get(kind)
+        if d is None:
+            return _error(f"不认识的 Agent：{kind or '（未选择）'}", "unknown_kind")
+        prompt = params.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return _error("新成员的入组消息是空的", "bad_request")
+        params.pop("command", None)
+        permission, _auto, access, reason = self._project_permission(
+            d, "full" if _wants_full(project) else snapshot["fallback"], snapshot["fallback"])
+        params["permission"] = permission
+        given = origin_meta if isinstance(origin_meta, dict) else {}
+        meta = self._origin_meta(snapshot, {"project_id": snapshot["id"], "member_id": snapshot["member_id"]},
+                                 intro=given.get("intro") is True or None)
+        result = await self._open_one(params, internal={"project": snapshot, "origin": "project",
+                                                        "origin_meta": meta, "auto_approve": False})
+        if isinstance(result, dict) and "error" not in result:
+            result["access"] = access
+            if reason:
+                result["reason"] = reason
+        return result
+
+    async def _open_one(self, params: dict, internal: dict | None = None) -> dict:
+        """``internal``: what only the hub sets (a project run: its snapshot, the turn's origin and automatic approval,
+        the lease of the turn it opens with), never a console's parameters."""
         resume_id = str(params.get("resume_id") or "").strip()
         if not resume_id:
-            return await self._open(params)
+            return await self._open(params, internal)
         key = (str(params.get("kind") or ""), resume_id)
         entry = self._open_locks.setdefault(key, [asyncio.Lock(), 0])
         entry[1] += 1
         try:
             async with entry[0]:
-                return await self._open(params)
+                return await self._open(params, internal)
         finally:
             entry[1] -= 1
             if not entry[1]:
                 self._open_locks.pop(key, None)
 
-    async def _open(self, params: dict) -> dict:
+    async def _open(self, params: dict, internal: dict | None = None) -> dict:
+        given = internal or {}
         defs = self.definitions()
         kind = str(params.get("kind") or "")
         d = defs.get(kind)
@@ -1199,6 +1921,8 @@ class AgentHub:
         # second CLI process on one transcript -- hand that run over, with this message when it can take one.
         live = self._live_run(kind, resume_id) if resume_id else None
         if live is not None:
+            if given.get("project"):  # a project turn never rides on a console's open: it is told again
+                return _error("这个会话已经在运行", "busy", rid=live.rid)
             return await self._attach(live, params)
         stage = params.get("stage") if isinstance(params.get("stage"), str) else ""
         if stage and (not self._stage_for(stage, kind, resume_id) or stage in self._active_keys()):
@@ -1353,8 +2077,16 @@ class AgentHub:
         if draft is None and isinstance(params.get("fragments"), list):
             draft = {"fragments": params["fragments"], "presets": self.prompts.load()["presets"]}
         preset = params.get("preset") if isinstance(params.get("preset"), str) else None
+        # a project's session (docs/projects.md §5.3): the snapshot the hub was handed, else the one its metadata keeps
+        snapshot = given.get("project") if isinstance(given.get("project"), dict) else None
+        if snapshot is None and resume_id:
+            snapshot = self._snapshot(self.meta.get(kind, resume_id).get("project_snapshot"))
+        saved_vars = dict(variables)
+        variables.update(prompts_mod.project_variables(snapshot, handle))
+        rendered = None
         try:
-            rendered = self.prompts.render(preset, variables, draft=draft)
+            rendered = self.prompts.render(preset, variables, draft=draft,
+                                           force=(prompts_mod.PROJECT_FRAGMENT,) if snapshot else ())
             system_prompt = rendered["text"]
         except Exception as exc:  # noqa: BLE001 - a bad fragment never blocks the chat
             log.warning("agents: rendering the system prompt failed: %s", exc)
@@ -1362,6 +2094,10 @@ class AgentHub:
             events.append({"type": "error", "level": "warn", "text": f"系统提示词没能生成（{exc}），这次不带提示词"})
         if params.get("system_prompt") is False:
             system_prompt = ""
+        # what _rerender renders again from when the project changes (§5.3); the clock as it was at the start
+        render_inputs = {"preset": preset, "draft": draft, "off": params.get("system_prompt") is False or rendered is None,
+                         "variables": {**saved_vars, **{k: (rendered or {}).get("variables", {}).get(k, "")
+                                                        for k in ("date", "time", "os")}}}
 
         console = {key: params[key] for key in ("kind", "workdir", "prompt", "resume_id", "permission", "title",
                                                 "model", "effort", "shown") if key in params}
@@ -1435,17 +2171,15 @@ class AgentHub:
             result = await self.runs.open(console, binary=binary, system_prompt=system_prompt, tmpdir=str(tmpdir),
                                           address=address, rid=rid, events=events, extra=extra, workdir_ok=True,
                                           env=cli_env or None, path_first=cli_path or None, files=files,
-                                          strict_resume=strict)
+                                          strict_resume=strict, origin=given.get("origin"),
+                                          origin_meta=given.get("origin_meta"),
+                                          auto_approve=bool(given.get("auto_approve")))
         except RunError as exc:
             self._keys.pop(rid, None)
             await discard()
             if handle:
                 await self._release(handle)
             return _error(str(exc), exc.code)
-        staged = self._stages.pop(stage, None) if stage else None
-        if stage and stage != key and staged and staged["fresh"] and not await asyncio.to_thread(self._claimed, stage):
-            # a folder made for this new chat's uploads, whose files moved into the session's own folder: not needed
-            await asyncio.to_thread(self.tmp.remove, stage)
         run = self.runs.runs.get(rid)
         if run is None and handle:  # closed already (it failed at once): its on_close had no handle to release
             self._release_soon(handle)
@@ -1465,7 +2199,22 @@ class AgentHub:
                            "connector": {"state": (nx or {}).get("state"), "use": connector_name(nx) or None,
                                          "attach": (nx or {}).get("attach")},
                            # the session folder (§8): the cwd when ``scratch``; the target device's own (gateway)
-                           "chat_key": key, "scratch": workdir == str(chat_dir), "target_scratch": target_scratch}
+                           "chat_key": key, "scratch": workdir == str(chat_dir), "target_scratch": target_scratch,
+                           "render": render_inputs}
+            if snapshot is not None:  # a project's run (docs/projects.md §5.2, §6.2)
+                run.context["project"] = snapshot
+                run.project_id = snapshot["id"]
+                turn = given.get("project_turn")
+                if isinstance(turn, dict):
+                    run.context["project_turn"] = turn
+                    self._project_started(run, turn)
+                if run.session_id:
+                    self._project_bound(run, run.session_id)
+        # (after the run's context is set: a turn that ends meanwhile finds its project turn)
+        staged = self._stages.pop(stage, None) if stage else None
+        if stage and stage != key and staged and staged["fresh"] and not await asyncio.to_thread(self._claimed, stage):
+            # a folder made for this new chat's uploads, whose files moved into the session's own folder: not needed
+            await asyncio.to_thread(self.tmp.remove, stage)
         try:
             if mode == "direct" and workdir != str(chat_dir) and not sessions.same_dir(workdir, str(self._home(account))):
                 # a chosen project folder only: gateway mode's and a session folder are no folder anyone picked
@@ -1596,6 +2345,9 @@ class AgentHub:
                     if run.context.get("mode") == "gateway":
                         view["context"] = {"mode": "gateway", "device": run.context.get("context_device_id") or "",
                                            "workdir": run.context.get("context_workdir_raw") or ""}
+                    project = run.context.get("project")
+                    if isinstance(project, dict):  # docs/projects.md §12.6
+                        view["project"] = {k: project.get(k) for k in ("id", "name", "member_id", "member_name")}
             return result
 
         async def send(params: dict) -> dict:
@@ -2215,45 +2967,108 @@ def _threaded(fn: Callable[[dict], dict]) -> Callable[[Any], Awaitable[dict]]:
     return call
 
 
-def remote_handlers(handlers: dict, *, allow_full: bool, files: FileView | None = None) -> dict:
+def _scrub(params: Any, allow_full: Callable[[], bool], *snapshots: str) -> dict:
+    """A gateway's project call made safe (docs/projects.md §4.2): the private fields (:data:`PRIVATE_FIELDS`) gone,
+    also from the snapshot, and the snapshot's ``full`` forced off when the device does not allow remote full now."""
+    params = {k: v for k, v in params.items() if k not in PRIVATE_FIELDS} if isinstance(params, dict) else {}
+    full_ok = None
+    for key in snapshots:
+        value = params.get(key)
+        if isinstance(value, dict):
+            value = {k: v for k, v in value.items() if k not in PRIVATE_FIELDS}
+            if full_ok is None:
+                full_ok = bool(allow_full())
+            if not full_ok:
+                value["full"] = False
+            params[key] = value
+    return params
+
+
+def _forced_full(params: Any, key: str, allowed: Callable[[], bool]) -> bool:
+    """Whether ``params[key].full`` asks for full trust that this device does not allow remotely right now."""
+    snapshot = params.get(key) if isinstance(params, dict) else None
+    return isinstance(snapshot, dict) and snapshot.get("full") is True and not allowed()
+
+
+def _disabled_reason(result: Any, forced: bool) -> Any:
+    """The project wanted full trust and the device's gate said no (§8.4): the member card says why
+    (``reason: permission_disabled``), which the device itself cannot tell once ``full`` was forced to false."""
+    if forced and isinstance(result, dict) and result.get("access") in ("ask", "edits") and not result.get("reason"):
+        return {**result, "reason": "permission_disabled"}
+    return result
+
+
+def remote_handlers(handlers: dict, *, allow_full: bool | Callable[[], bool],
+                    files: FileView | None = None) -> dict:
     """The handlers other devices and the cloud console reach (feature ``agents/1``): the same table, except
     that ``permission: full`` is refused unless the device allows it (``agents.allow_full_remote``), and
     ``agent_info`` says so (``policy.full``) so the console can grey the mode out instead of failing later; so is
     switching a run to ``full`` (``agent_run_send``).
 
+    ``allow_full`` is read on every call when it is a callable (the device's setting as it is now). The project
+    handlers (``project_handlers``: join, notice; and ``agent_run_open`` with a ``project``) lose any private field a
+    caller sent and get ``project.full`` / ``snapshot.full`` forced to false while the device says no
+    (docs/projects.md §4.2); ``agent_run_open`` with a ``project`` ignores ``permission`` (the device works it out).
+
     ``files`` is the hub's file view when the device's file share (``files.enabled``) is OFF: then
     ``agent_file_stat`` / ``agent_file_read`` only reach the managed tmp area (the chat's attachments), so
     the agents table is no way around the owner's "other devices may not fetch files here" switch."""
+    if not callable(allow_full):
+        fixed = bool(allow_full)
+        allow_full = lambda: fixed
+    full_ok: Callable[[], bool] = allow_full
+
+    def allowed() -> bool:
+        try:
+            return bool(full_ok())
+        except Exception:  # noqa: BLE001 - an unreadable setting is "no"
+            return False
+
     out = dict(handlers)
     if files is not None:
         confined = files.confined_view().handlers()
         out["agent_file_stat"] = _threaded(confined["agent_file_stat"])
         out["agent_file_read"] = _threaded(confined["agent_file_read"])
-    if allow_full:
-        return out
     base_open, base_info, base_send = handlers["agent_run_open"], handlers["agent_info"], handlers["agent_run_send"]
 
     async def run_open(params: Any = None) -> dict:
         params = params if isinstance(params, dict) else {}
-        if str(params.get("permission") or "") == "full":
+        if "project" in params:
+            forced = _forced_full(params, "project", allowed)
+            params = _scrub(params, allowed, "project")
+            params.pop("permission", None)  # a project's run: the device decides (§8.1)
+            return _disabled_reason(await base_open(params), forced)
+        params = {k: v for k, v in params.items() if k not in PRIVATE_FIELDS}
+        if str(params.get("permission") or "") == "full" and not allowed():
             return _error(FULL_REFUSED, "permission_disabled")
         return await base_open(params)
 
     async def run_send(params: Any = None) -> dict:
         # switching a run to full (§5) is refused like opening one in it
         params = params if isinstance(params, dict) else {}
-        if str(params.get("permission") or "") == "full":
+        if str(params.get("permission") or "") == "full" and not allowed():
             return _error(FULL_REFUSED, "permission_disabled")
         return await base_send(params)
 
     async def info(params: Any = None) -> dict:
         result = await base_info(params)
-        if isinstance(result, dict) and "error" not in result:
+        if isinstance(result, dict) and "error" not in result and not allowed():
             result = {**result, "policy": {**(result.get("policy") or {}), "full": False,
                                            "full_reason": "这台设备不允许远程使用完全信任"}}
         return result
 
-    return {**out, "agent_run_open": run_open, "agent_run_send": run_send, "agent_info": info}
+    def scrubbed(base: Callable[[Any], Awaitable[dict]], *snapshots: str) -> Callable[[Any], Awaitable[dict]]:
+        async def handler(params: Any = None) -> dict:
+            forced = any(_forced_full(params, key, allowed) for key in snapshots)
+            return _disabled_reason(await base(_scrub(params, allowed, *snapshots)), forced)
+        return handler
+
+    out.update(agent_run_open=run_open, agent_run_send=run_send, agent_info=info)
+    for name, key in (("agent_project_join", "project"), ("agent_project_notice", "snapshot"),
+                      ("agent_project_leave", "")):
+        if name in handlers:
+            out[name] = scrubbed(handlers[name], *([key] if key else []))
+    return out
 
 
 __all__ = [
@@ -2262,6 +3077,8 @@ __all__ = [
     "FULL_REFUSED",
     "NO_GATEWAY_NOTE",
     "OPS",
+    "PROJECT_FEATURE",
+    "PROJECT_OPS",
     "READ_WAIT_S",
     "AgentHub",
     "call_timeout",
