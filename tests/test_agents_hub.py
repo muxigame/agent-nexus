@@ -473,14 +473,23 @@ async def test_opening_a_session_that_already_runs_attaches_to_that_run(hub, box
     assert len(hub.runs.runs) == 1
     events = await read_until(handlers, first["rid"], turns_ended(2))
     assert any(e["type"] == "user" and e["text"] == "from another tab" for e in events)
-    # the chip's mode goes with the message (§5): never silently the live run's
     assert again["permission"] == "ask"
+    # a window that merely opened the session (a reload, a stale run list) never changes the live run's mode (§5)
+    stale = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "resume_id": session_id,
+                                              "prompt": "from a stale tab", "permission": "readonly"})
+    assert stale["attached"] and stale.get("sent") and stale["permission"] == "ask"
+    assert hub.runs.runs[first["rid"]].permission == "ask"
+    await read_until(handlers, first["rid"], turns_ended(3))
+    # the owner changed the chip in that window: the message runs in the mode chosen there, and it is the session's
     stricter = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "resume_id": session_id,
-                                                 "prompt": "read only", "permission": "readonly"})
+                                                 "prompt": "read only", "permission": "readonly",
+                                                 "permission_explicit": True})
     assert stricter["attached"] and stricter.get("sent") and stricter["permission"] == "readonly"
     assert hub.runs.runs[first["rid"]].permission == "readonly"
-    await read_until(handlers, first["rid"], turns_ended(3))
+    assert stricter["permission_chosen"] == "readonly"
+    await read_until(handlers, first["rid"], turns_ended(4))
     await handlers["agent_run_close"]({"rid": first["rid"]})
+    assert hub.meta.get("codex", session_id)["permission"] == "readonly"
 
 
 async def test_two_opens_of_one_session_at_once_start_one_cli(hub, box):

@@ -462,61 +462,141 @@ test("phones: the folder chip comes right after an icon-only device chip", () =>
   assert.ok(/@container chat \(max-width: 440px\) \{[\s\S]*\.chat-chip-dir \{ order: -1; \}[\s\S]*\.chat-chip-device \.chat-chip-value \{ display: none; \}/.test(css));
 });
 
-test("an open run's permission mode: the chip shows the run's own, a change goes with the next message (§5)", () => {
+test("an open run's permission mode: the chip shows the session's choice, a change goes with the next message (§5)", () => {
   const chat = read("ui/chat.js");
-  // attaching to a run (listing / another window / a session reopened): the chip is set to the run's real mode
+  // attaching to a run (listing / another window / a session reopened): its mode, and the device's record of the
+  // owner's choice for the session (permission_chosen; an older device: the run's mode) -- then the chip from them
   const attach = chat.slice(chat.indexOf("function attachRun("), chat.indexOf("async function poll("));
   assert.match(attach, /runPermission: PERMISSION_LABEL\[run\.permission\] \? run\.permission : null/);
-  assert.match(attach, /if \(S\.runPermission\) S\.permission = S\.runPermission;/);
+  assert.match(attach, /if \(PERMISSION_LABEL\[run\.permission_chosen\]\) S\.sessionPermission = run\.permission_chosen;/);
+  assert.match(attach, /if \(S\.runPermission\) fitPermission\(\{ quiet: true \}\);/);
   // sending into a run: the permission only when the chip differs from the run's mode; the run's answer is kept
   const send = chat.slice(chat.indexOf('const sendParams = { rid: S.rid, prompt: text };'), chat.indexOf('call("agent_run_open", params)'));
   // (a project member's session never sends one: its permission is the project's, docs/projects.md §8.3)
   assert.match(send, /if \(!S\.project && S\.runPermission && S\.permission !== S\.runPermission\) sendParams\.permission = askedPermission = S\.permission;/);
-  // full is sent only when confirmed in this window, never a chip adopted from another run
-  assert.match(send, /if \(S\.runPermission && S\.permission === "full" && S\.ownPermission !== "full"\) \{ S\.permission = S\.runPermission;/);
+  assert.match(send, /if \(sendParams\.permission !== undefined && S\.permissionCapped\) sendParams\.permission_wanted = S\.permissionCapped;/);
   assert.match(send, /if \(sent\?\.permission\) S\.runPermission = sent\.permission;/);
   assert.match(send, /if \(S\.permission !== S\.runPermission\) \{ S\.permission = S\.runPermission; renderBar\(\); \}/);
-  // a new run: its mode is what agent_run_open answered
+  assert.ok(send.includes("rememberSessionPermission(sent.permission_chosen || S.permissionCapped || sent.permission)"));
+  // full trust is the session's own choice now: no guard drops a remembered full back to the window's default
+  assert.ok(!chat.includes('S.ownPermission !== "full"'), "the old 'full only when confirmed in this window' guards are gone");
+  // a new run: the chip as it is, what the gate lowers as permission_wanted, `permission_explicit` only for a change
+  // made here (a window that merely opened the session never lowers a live run, hub._attach)
+  assert.ok(send.includes('permission: S.project ? "ask" : S.permission, preset: S.preset,'));
+  assert.ok(send.includes("permission_wanted: !S.project && S.permissionCapped ? S.permissionCapped : undefined,"));
+  assert.ok(send.includes("permission_explicit: S.project ? undefined : !!S.chosenPermission,"));
   assert.match(chat, /S\.runPermission = PERMISSION_LABEL\[result\.permission\] \? result\.permission : S\.permission;/);
   // refused (agents.allow_full_remote) or unsupported: back to the run's mode
   assert.match(chat, /askedPermission && S\.runPermission && \["permission_disabled", "bad_permission", "permission_switch_unsupported"\]\.includes\(error\.code\)\) \{ S\.permission = S\.runPermission;/);
   // every reset forgets the run's mode with its model and effort
   assert.equal((chat.match(/runModel: null, runEffort: null, runPermission: null/g) || []).length, 4);
-  // what is remembered is the owner's own choice, never a mode adopted from a run, and never "full"
+  // remembered: the window's default for a new chat (never full) and each session's own choice (full included)
   assert.match(chat, /permission: S\.ownPermission === "full" \? "ask" : S\.ownPermission/);
-  // the owner's choice: the menu, the confirmation, the device's stored value
-  assert.match(chat, /else \{ S\.permission = S\.ownPermission = key; persist\(\);/);
-  assert.match(chat, /S\.permission = S\.ownPermission = "full"; renderBar\(\);/);
-  assert.match(chat, /S\.permission = S\.ownPermission = PERMISSION_LABEL\[prefs\.permission\] && prefs\.permission !== "full"/);
-  // leaving a run puts the chip back to it: a new chat / another session / the run closed never inherits the run's full
-  assert.match(chat, /function leaveRunPermission\(\) \{ S\.runPermission = null; S\.permission = S\.ownPermission; \}/);
+  assert.ok(chat.includes("S.permMemory = rememberPermission(S.permMemory, `${session.kind}:${session.id}`, S.sessionPermission)"));
+  assert.ok(chat.includes('[S.device ?? "local"]: { ...prefs, perms: S.permMemory }'));
+  assert.ok(chat.includes('S.permMemory = prefs.perms && typeof prefs.perms === "object" ? prefs.perms : {};'));
+  // a session opens with its remembered choice, then the device's (agent_session_read `permission`)
+  const open = chat.slice(chat.indexOf("async function openSession("), chat.indexOf("function attachRun("));
+  assert.ok(open.includes("sessionPermission: S.permMemory[`${s.kind}:${s.id}`] || null, chosenPermission: null"));
+  assert.ok(open.includes("if (PERMISSION_LABEL[result.permission] && gen === S.gen && !S.project) { S.sessionPermission = result.permission; persist(); }"));
+  // the owner's choice: the menu and the confirmation (which no longer says "不会被记住")
+  assert.match(chat, /else \{ choosePermission\(key\); persist\(\);/);
+  assert.match(chat, /choosePermission\("full"\); persist\(\); renderBar\(\);/);
+  assert.ok(!chat.includes("不会被记住") && chat.includes("这个选择会记在这个会话上"));
   for (const fn of ["function newChat(", "async function openSession("]) {
     const body = chat.slice(chat.indexOf(fn), chat.indexOf("\n  }\n", chat.indexOf(fn)));
     assert.ok(body.includes("leaveRunPermission();"), fn);
   }
   assert.ok((chat.match(/leaveRunPermission\(\);/g) || []).length >= 5);
-  // a new run opened with a chip at full that was not confirmed here sends the owner's own mode
-  assert.ok(chat.includes('permission: S.project ? "ask" : S.permission === "full" && S.ownPermission !== "full" ? S.ownPermission : S.permission'));
-  // another window's switch: the chip follows unless it holds a change not sent yet
-  assert.match(chat, /const follow = S\.permission === S\.runPermission;\s*S\.runPermission = ev\.permission;\s*if \(follow && S\.permission !== ev\.permission\) \{ S\.permission = ev\.permission; renderBar\(\); renderComposer\(\); \}/);
+  // another window's switch: the chip follows unless it holds a change not sent yet; the owner's switch (`chosen`)
+  // is the session's choice
+  assert.match(chat, /const follow = S\.permission === S\.runPermission;\s*S\.runPermission = ev\.permission;/);
+  assert.match(chat, /if \(ev\.chosen\) rememberSessionPermission\(wanted\);/);
+  // the device's gate lowering the session's full is said on the chip and in the menu, never silently
+  assert.ok(chat.includes('"受设备限制"') && chat.includes('S.permissionCapped ? ["sep", { heading: gateNote() }]'));
   // the menu says when a switch applies while a run is open; the switch's notice line is never deduplicated
-  assert.match(chat, /\.concat\(S\.rid \? \["sep", \{ heading: permSwitchHint\(info\) \}\] : \[\]\)/);
+  assert.ok(chat.includes('S.rid ? ["sep", { heading: permSwitchHint(info) }] : []'));
   assert.ok(chat.includes("切换后从下一条消息起生效") && chat.includes("会重新启动并续接这个会话") && chat.includes("不支持续接会话的代理不能切换"));
   assert.match(chat, /if \(ev\.level === "notice" && ev\.permission\) \{/);
+  // what full trust allowed by itself is shown as such (by: "full"), like a project's automatic approval
+  assert.ok(chat.includes('const byFull = allowed && ev.auto && ev.by === "full";') && chat.includes("完全信任，已自动允许"));
 });
 
-test("a run adopted in full: leaving it never carries full to the next run without confirmFull (§5)", () => {
+test("permission helpers: the wanted mode, what the chip shows for it, the per-session memory (§5)", async () => {
+  const { wantedPermission, permissionView, rememberPermission } = await load("ui/chat.js");
+  assert.equal(wantedPermission({ chosen: null, session: "full", own: "ask" }), "full");
+  assert.equal(wantedPermission({ chosen: "edits", session: "full", own: "ask" }), "edits");
+  assert.equal(wantedPermission({ chosen: null, session: null, own: "readonly" }), "readonly");
+  assert.equal(wantedPermission({ chosen: "bogus", session: null, own: null }), "ask");
+  const all = ["ask", "edits", "readonly", "full"];
+  assert.deepEqual(permissionView("full", { modes: all, fullAllowed: true }), { mode: "full", capped: null });
+  assert.deepEqual(permissionView("full", { modes: all, fullAllowed: false }), { mode: "ask", capped: "gate" });
+  assert.deepEqual(permissionView("full", { modes: ["ask"], fullAllowed: true }), { mode: "ask", capped: "cli" });
+  assert.deepEqual(permissionView("edits", { modes: ["ask", "full"], fullAllowed: true }), { mode: "ask", capped: "cli" });
+  let perms = rememberPermission({}, "codex:a", "full");
+  perms = rememberPermission(perms, "codex:b", "ask");
+  perms = rememberPermission(perms, "codex:a", "full");
+  assert.deepEqual(Object.keys(perms), ["codex:b", "codex:a"], "the most recent last");
+  assert.deepEqual(rememberPermission(perms, "codex:c", "nope"), perms, "only real modes");
+  const many = [0, 1, 2, 3, 4].reduce((acc, i) => rememberPermission(acc, `k:${i}`, "ask", { max: 3 }), {});
+  assert.deepEqual(Object.keys(many), ["k:2", "k:3", "k:4"]);
+});
+
+test("full trust sticks: a reload, a closed run, another session, the device's gate (§5)", async () => {
+  const { wantedPermission, permissionView } = await load("ui/chat.js");
   const chat = read("ui/chat.js");
-  const start = chat.indexOf("function leaveRunPermission(");
-  const leave = chat.slice(start, chat.indexOf("\n", start));
-  const fn = new Function("S", `${leave}; return leaveRunPermission;`);
-  // attached to another window's run in full: the chip shows it, the owner's own choice stays ask
-  const S = { permission: "full", runPermission: "full", ownPermission: "ask" };
-  fn(S)();
-  assert.equal(S.permission, "ask");
+  const grab = (name) => { const at = chat.indexOf(`function ${name}(`); return chat.slice(at, chat.indexOf("\n  }\n", at) + 4); };
+  const leaveAt = chat.indexOf("function leaveRunPermission(");
+  const source = [grab("fitPermission"), chat.slice(leaveAt, chat.indexOf("\n", leaveAt))].join("\n");
+  const make = (S, { full = true } = {}) => {
+    const toasts = [];
+    const env = new Function("S", "wantedPermission", "permissionView", "agentInfo", "permModes", "fullAllowed", "toast", "gateNote", "kindShort", "permLabel",
+      `${source}; return { fitPermission, leaveRunPermission };`);
+    const fns = env(S, wantedPermission, permissionView, () => ({ kind: "codex" }), () => ["ask", "edits", "readonly", "full"], () => full,
+      (text) => toasts.push(text), () => "gate", () => "Codex", (key) => key);
+    return { ...fns, toasts };
+  };
+  // a reload: the session's choice (device metadata / this window's memory) is full, no run -> the chip is full
+  const S = { permission: "ask", ownPermission: "ask", sessionPermission: "full", chosenPermission: null, rid: null, runPermission: null, permissionCapped: null };
+  const a = make(S);
+  a.leaveRunPermission();
+  assert.equal(S.permission, "full");
+  // its run (adopted after the reload) closes: the chip stays full -- the next message reopens it in full
+  Object.assign(S, { rid: "r1", runPermission: "full" });
+  a.fitPermission({ quiet: true });
+  assert.equal(S.permission, "full");
+  S.rid = null;
+  a.leaveRunPermission();
+  assert.equal(S.permission, "full");
   assert.equal(S.runPermission, null);
-  // confirmed here: full stays the owner's choice for this window
-  const T = { permission: "full", runPermission: "full", ownPermission: "full" };
-  fn(T)();
+  // a run that came back lower (an older reopen): the chip shows the session's choice, sent with the next message
+  Object.assign(S, { rid: "r2", runPermission: "ask" });
+  a.fitPermission({ quiet: true });
+  assert.equal(S.permission, "full");
+  // another session without a remembered choice: the window's default, never the previous session's full
+  Object.assign(S, { rid: null, runPermission: null, sessionPermission: null, chosenPermission: null });
+  a.leaveRunPermission();
+  assert.equal(S.permission, "ask");
+  // the device does not allow remote full trust: the chip runs ask, says why, and keeps the session's choice
+  const T = { permission: "full", ownPermission: "ask", sessionPermission: "full", chosenPermission: null, rid: null, runPermission: null, permissionCapped: null };
+  const b = make(T, { full: false });
+  b.fitPermission({ quiet: false });
+  assert.equal(T.permission, "ask");
+  assert.equal(T.permissionCapped, "full");
+  assert.equal(T.sessionPermission, "full");
+  assert.deepEqual(b.toasts, ["gate"], "said once, never silently");
+  // a live run in full (started on the device itself): shown as it is, never lowered by this window
+  Object.assign(T, { rid: "r3", runPermission: "full" });
+  b.fitPermission({ quiet: true });
   assert.equal(T.permission, "full");
+  assert.equal(T.permissionCapped, null);
+});
+
+test("a gate-lowered switch is remembered as the owner's choice; an untouched chip never overrides the stored one (§5)", () => {
+  const chat = read("ui/chat.js");
+  // the switch notice: the owner's wanted mode (`wanted`) is what other windows remember, not the lowered mode
+  assert.match(chat, /const wanted = ev\.chosen && PERMISSION_LABEL\[ev\.wanted\] \? ev\.wanted : ev\.permission;\s*\n\s*if \(ev\.chosen\) rememberSessionPermission\(wanted\);/);
+  assert.doesNotMatch(chat, /if \(ev\.chosen\) rememberSessionPermission\(ev\.permission\)/);
+  // open says false (not undefined) when the chip was not changed in this window, so the device keeps its stored choice
+  assert.match(chat, /permission_explicit: S\.project \? undefined : !!S\.chosenPermission,/);
 });

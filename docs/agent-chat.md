@@ -238,7 +238,7 @@ POSIX 是一个 `#!/bin/sh` 脚本，`exec <这个客户端的 python> -P -m age
 | `readonly` 只读 | `--permission-mode plan` | `--sandbox read-only` | — |
 | `full` 完全信任 | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | — |
 
-`full` 在 UI 上需要明确勾选，且不作为默认值。界面的权限菜单按 `agent_info.permissions` 列出该 CLI 支持的模式（不支持的灰显并注明），
+`full` 在 UI 上需要明确勾选，且不作为新对话的默认值；选过之后它是这个会话的选择（见下面“权限是会话的”）。界面的权限菜单按 `agent_info.permissions` 列出该 CLI 支持的模式（不支持的灰显并注明），
 `supports.approvals` 为假时（Codex）“需要审批”显示为“沙箱内自动执行”，如实说明不会逐项询问。
 
 **远程访问策略**（`agent-nexus.json` 的 `agents`）：本机控制台总能用进程内的 AgentHub；其他设备和云端控制台只有在 `agents.remote` 为真时才看得到
@@ -246,6 +246,11 @@ POSIX 是一个 `#!/bin/sh` 脚本，`exec <这个客户端的 python> -P -m age
 `agents.allow_full_remote`（默认同样跟随 `terminal.enabled`）为假时，远程调用以 `full` 打开 run 会被拒绝（`code: permission_disabled`），
 `agent_info` 带 `policy: {full: false}`，界面把“完全信任”灰显；同样的远程调用用 `agent_run_send {permission: "full"}` 把已开的 run
 切到完全信任也会被拒绝（同一个 `code: permission_disabled`），界面提示错误并把权限芯片改回 run 当前的模式。
+设置本身从不被界面或 AgentHub 改动。会话记住的选择是完全信任、而闸门此刻不允许时，远程控制台不再悄悄降级：芯片显示实际运行的模式
+并标“受设备限制”（悬停 / 菜单里写明“这个会话选的是完全信任，但设备不允许远程使用……设备允许后会恢复”，第一次出现时另有一条提示），
+打开 / 发送带 `permission: "ask"` 和 `permission_wanted: "full"`：这次按需要审批运行，会话记住的仍是完全信任，事件流里有一条警告说明原因；
+闸门重新允许后，下次打开就按完全信任运行。经 `remote_handlers` 的 `agent_run_open` / `agent_run_send` 一律带上 `permission_remote: true`，
+所以远程做出的完全信任选择以后被自动沿用（邮件重开、离开项目、不带模式的续接）时也要先过闸门。
 
 **对话中切换权限**：run 已经开着时改权限芯片，下一条消息的 `agent_run_send` 带上 `permission`（只在和 run 当前模式不同时带），
 从这条消息起生效：模式的校验和回退与打开时相同（CLI 没有“自动改文件”/“只读”时改为逐项审批并提示，其他不支持的模式 `code: bad_permission`）；
@@ -263,20 +268,41 @@ run 正忙时照旧 `code: busy`，不会在一轮中途切换。切换放在附
 - AgentHub 按模式推出的内容（Claude 免审批的连接器工具 `--allowedTools`、Codex 连接器的 `enabled_tools` / 免审批清单）随之重新计算；
   系统提示词里与模式有关的提示（如 `anx` 命令行是否可用）仍是打开时的。
 
-切换成功时事件流里有一条提示“权限已切换为「完全信任」，从这条消息起生效”（`{type: error, level: notice, permission}`），
-`agent_run_send` 的结果和 `agent_run_list` 都带 run 当前的 `permission`。界面记着 run 的实际模式（`runPermission`）：附着到已有 run
-（列表、另一个窗口、重开会话）时芯片显示 run 的真实模式，而不是保存的默认值——芯片从不撒谎。另一个窗口切换了模式时，这里收到那条提示，
-芯片跟着变（这个窗口里改了芯片、还没发出时不覆盖），不会在下一条消息里把模式切回去。
-界面另记着主人在这个窗口里自己的选择（`ownPermission`：权限菜单、确认框、设备的保存值），保存的偏好只写它；从 run 带来的模式不算主人的选择：
-离开这个 run（新对话、打开别的会话、换设备、run 已关闭）时芯片回到主人自己的选择。所以“完全信任”只经确认框进入新的 run——
-附着到仍以完全信任运行的 run 时芯片如实显示完全信任，但随后新开对话会回到原来的模式；“完全信任”仍然从不被记住（重新载入后新对话回到需要审批），
-发消息时芯片上的完全信任不是这个窗口确认过的也不会被发出。
+切换成功时事件流里有一条提示“权限已切换为「完全信任」，从这条消息起生效”（`{type: error, level: notice, permission}`；主人自己从控制台
+发起的切换另带 `chosen: true` 和主人要的模式 `wanted`——设备闸门把完全信任降成需要审批时 `permission` 是 `ask`、`wanted` 是 `full`，
+其他窗口记住的是 `wanted`，不是降下来的模式），`agent_run_send` 的结果和 `agent_run_list` 都带 run 当前的 `permission` 和主人为这个会话的选择
+`permission_chosen`。界面记着 run 的实际模式（`runPermission`）；另一个窗口切换了模式时，这里收到那条提示，芯片跟着变（这个窗口里改了芯片、
+还没发出时不覆盖），不会在下一条消息里把模式切回去。
 run 开着时权限菜单底部写明“切换后从下一条消息起生效”（Claude / ACP 另注明 CLI 会重新启动并续接这个会话，ACP 并注明不支持续接的代理不能切换），
 切到完全信任仍需在确认框里勾选。
 
+**权限是会话的**（取代早先“完全信任从不被记住”的规则）：主人在芯片上为一个会话选的模式——包括确认过的完全信任——就是这个会话的选择，
+一直保留到主人再改：
+- 设备上：`Run.chosen_permission`（控制台打开 / 切换时设，项目轮次和 hub 自己的切换不改它）写进会话元数据的 `permission`
+  （远程做出的选择另记 `permission_remote`）。`agent_session_read` 返回它；`agent_run_open` 续接会话而没带 `permission` 时按它运行；
+  run 关闭后被主人的邮件重新打开（§10）时也按它运行，包括完全信任（远程做出的完全信任要闸门此刻允许，否则这次按需要审批并在聊天里说明）；
+  离开项目时 run 回到它（docs/projects.md §5.5），没有记录时才回到 `ask`；分叉出的新会话沿用它。
+- 界面：`sessionPermission` 是打开的会话的选择（先用本窗口按设备记住的 `perms["kind:id"]`，再以 `agent_session_read` 的 `permission` 为准；
+  附着到 run 时以 run 的 `permission_chosen` 为准）。重新载入、换窗口、换设备再回来、run 空闲回收后再发消息，芯片都还是这个选择，
+  下一条消息按它打开或切换。芯片上没发出的改动是 `chosenPermission`，发出后成为会话的选择。`ownPermission` 只是本窗口新对话的默认值，
+  仍然从不是完全信任——新对话的完全信任每次都要在确认框里勾选；一个会话的完全信任不会带到别的会话或新对话。
+- 只打开会话的窗口不会降低正在运行的 run：`agent_run_open` 命中已经在跑的 run 时，只有带 `permission_explicit: true`（主人在那个窗口里
+  改过芯片）才把 `permission` 转给它（见下一段）。没有在跑的 run 时也一样：界面续接会话总带 `permission_explicit`（没改过芯片时是
+  `false`），这时设备用会话元数据里的选择而不是这个（可能已过时的）芯片，例如另一台设备之后改成了完全信任；不带这个字段的旧控制台仍按它的芯片。
+  沿用存下的选择时 `permission_remote` 也一起沿用：远程选的完全信任，被本机不带模式的续接接手后，之后的邮件重开仍要闸门允许。
+
+**完全信任时自动允许**：run 处于完全信任时，CLI 仍然发来的审批一律立即允许，事件流里记一条 `{type: approval, state: allowed, auto: true,
+by: "full"}`，聊天区显示“完全信任，已自动允许”，不出卡片、不等超时：Claude 的审批 MCP（`approval_request`，例如切换前启动的进程）和
+`can_use_tool`、ACP 的 `session/request_permission`（先选 `allow_once`，没有就选 `allow_always` 或其他 `allow*` 选项；一个允许选项都没有时
+照常给主人卡片）。Codex 完全信任时本来不发审批；API 模型完全信任时本来不审批（工具事件照常显示）。**问题不自动回答**：`AskUserQuestion`、
+`ExitPlanMode` 和 `ask_user` 仍然交给主人——这与 Claude Code 自己的 bypassPermissions 模式一致：那两个工具要求用户交互，跳过权限也不会
+替用户回答，计划模式的“是否开始执行”仍由主人决定。项目成员的 run 不走这条，只按项目的自动审批（docs/projects.md §8.2）：只选 `allow_once`、只在授予它的那一轮有效。
+dsh 没有完全信任模式（只有 ask），对话页里照旧不能选。
+
 **同一会话只跑一个进程**：`agent_run_open` 带的 `resume_id` 已经有在跑的 run（另一个标签页、云端和本机同时打开）时，不再启动第二个 CLI，
-而是返回那个 run（`attached: true`，有 prompt 时连同模型、思考强度和权限模式转给它——消息按芯片上的模式运行，不会悄悄沿用那个 run 的模式，
-结果带切换后的 `permission`；它正忙则 `code: busy` 并带 `rid`），界面切到那个对话。
+而是返回那个 run（`attached: true`，有 prompt 时连同模型、思考强度转给它；权限模式只在带 `permission_explicit: true` 时转给它——
+主人在那个窗口里改过芯片才算，一个只是重新载入、或者 run 列表过时的窗口不会把完全信任的 run 降回需要审批；结果带 run 的 `permission` 和
+`permission_chosen`；它正忙则 `code: busy` 并带 `rid`），界面切到那个对话。
 
 **超时与回收**：所有审批（审批 MCP、ACP `session/request_permission`、claude `can_use_tool`）10 分钟无人回应即拒绝；
 一轮在 4 个空闲周期（2 小时）里既没有任何输出、也没有人读取时视为卡住，结束进程、让出名额（会话仍可续接）。
@@ -456,8 +482,8 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
 - **回答（和主人的其他邮件）接着这个对话进行**：run 的地址是 `wake_policy=never`（不另起无头进程），但主人在卡片、收件箱（回复提问
   线程即作答）、toast 或 PWA 里给出的回答，提问者没有阻塞在 `ask_user` 里时，网关建一个 `chat` job 发给运行这个对话的设备
   （`agent_mail_notice`，设备特性 `agent_mail/1`；设计 §8.7“Agent 对话的 run”）。设备在**同一个 run** 里开新的一轮：空闲时马上；
-  忙时等这一轮结束（点了停止则等下一轮；控制台自己的发送队列先走，2 秒）；run 已关闭时按会话记录（地址、句柄、上次的权限模式、
-  模型）重新打开会话。开轮前 `hub_call agent_mail_take` 取回仍未读的邮件作为这一轮的提示词（回答带上原问题；取走即已读；
+  忙时等这一轮结束（点了停止则等下一轮；控制台自己的发送队列先走，2 秒）；run 已关闭时按会话记录（地址、句柄、主人为会话选的权限模式——完全信任也照样，
+  §5“权限是会话的”——、模型）重新打开会话。开轮前 `hub_call agent_mail_take` 取回仍未读的邮件作为这一轮的提示词（回答带上原问题；取走即已读；
   忙的那一轮里已从提醒读过的不再发）。这一轮的 `user` 事件带 `origin: "mail"`，聊天区在气泡上注明“你的回答 / 邮件，已作为新的
   一轮发给 Agent”；控制台排队的消息若撞上这一轮（`busy`），悄悄放回队首，等它结束再发。其他 agent 发来的邮件不开新轮。
   `ask_user` 超时时据此告诉 Agent：回答会作为这个对话的下一轮送到，可以结束这一轮。

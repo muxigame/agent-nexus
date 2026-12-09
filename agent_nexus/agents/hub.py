@@ -78,8 +78,11 @@ NO_GATEWAY_NOTE = "无网关：ask_user / 邮件暂不可用，对话本身不�
 MAIL_FEATURE = "agent_mail/1"
 MAIL_GRACE_S = 2.0
 _MAIL_JOB = re.compile(r"w_[0-9a-f]{20}")
-#: what a session reopened for the owner's mail runs with when its last mode is unknown (never "full" unasked)
-MAIL_REOPEN_PERMISSIONS = ("ask", "edits", "readonly")
+#: the permission modes a session's metadata may keep as the owner's own choice (docs/agent-chat.md §5): what a reload,
+#: another window, a mail reopen or a resume continue with -- ``full`` included, the owner chose it for this session
+OWNER_PERMISSIONS = ("ask", "edits", "readonly", "full")
+GATE_NOTE = ("这个会话选的是「完全信任」，但这台设备现在不允许远程使用完全信任（agents.allow_full_remote），"
+             "这次按「需要审批」运行；设备允许后会恢复")
 #: Projects (docs/projects.md §4.2): the reverse RPCs only the gateway calls (never among :data:`OPS`), the feature
 #: announcing them, and the wire formats of schemas/project-wire.v1.json
 PROJECT_FEATURE = "agent_project/1"
@@ -685,7 +688,7 @@ class AgentHub:
             fresh = not getattr(run.opts, "resume_id", None)  # a resumed session keeps the CLI's own title
             context = run.context or {}
             self.meta.set(run.kind, session_id, managed=True, rid=run.rid, address=run.address or None,
-                          permission=run.permission or None,
+                          **self._chosen_meta(run),
                           context=self._meta_context(run.context), model=getattr(run.opts, "model", "") or None,
                           effort=getattr(run.opts, "effort", "") or None,
                           chat=self._run_key(run) or None,
@@ -720,6 +723,23 @@ class AgentHub:
                 pass
 
     @staticmethod
+    def _chosen_meta(run) -> dict:
+        """The owner's permission choice as the session's metadata keeps it (docs/agent-chat.md §5); nothing for a run
+        without one (a project member's run, whose turns follow the project: the owner's earlier choice stays)."""
+        chosen = getattr(run, "chosen_permission", "") or ""
+        if chosen not in OWNER_PERMISSIONS:
+            return {}
+        return {"permission": chosen, "permission_remote": bool(getattr(run, "chosen_remote", False))}
+
+    def _stored_permission(self, kind: str, session_id: str, *, remote: bool) -> tuple[str | None, bool]:
+        """``(the owner's stored choice for the session or None, whether the device's gate lowers it now)``: ``full``
+        chosen or reused through ``remote_handlers`` needs agents.allow_full_remote to allow it at that moment."""
+        entry = self.meta.get(kind, session_id) if session_id else {}
+        chosen = entry.get("permission") if entry.get("permission") in OWNER_PERMISSIONS else None
+        gated = chosen == "full" and (remote or entry.get("permission_remote") is True) and not self._allow_full()
+        return chosen, gated
+
+    @staticmethod
     def _meta_context(context: dict | None) -> dict | None:
         """What the session metadata keeps of a run's context: the gateway target, or None (direct: cleared)."""
         context = context or {}
@@ -745,7 +765,7 @@ class AgentHub:
         if run.session_id:
             try:  # the model the run ended on: switches made during the run (agent_run_send) included
                 self.meta.set(run.kind, run.session_id, rid=None, model=getattr(run.opts, "model", "") or None,
-                              effort=getattr(run.opts, "effort", "") or None, permission=run.permission or None)
+                              effort=getattr(run.opts, "effort", "") or None, **self._chosen_meta(run))
             except (OSError, ValueError):
                 pass
 
@@ -943,8 +963,18 @@ class AgentHub:
                                                     session_id, env=env)
                     cwd = (found or {}).get("cwd")
                 context = entry.get("context") if isinstance(entry.get("context"), dict) else None
-                permission = entry.get("permission") if entry.get("permission") in MAIL_REOPEN_PERMISSIONS else "ask"
+                # the mode the owner chose for this session, full trust included (docs/agent-chat.md §5); a full
+                # chosen from another device needs the device's gate now, else ask (and the chat says why)
+                chosen, gated = self._stored_permission(kind, session_id, remote=False)
+                permission = "ask" if gated or chosen is None else chosen
+                if sessions.project_pointer(entry.get("project")):
+                    # a project member's session follows its project (docs/projects.md §8): never more than its
+                    # fallback; the owner's own choice is kept for when it leaves
+                    snapshot = self._snapshot(entry.get("project_snapshot"))
+                    permission = (snapshot or {}).get("fallback") or "ask"
                 params: dict = {"kind": kind, "resume_id": session_id, "workdir": cwd or "", "permission": permission,
+                                "permission_wanted": chosen or permission,
+                                "permission_remote": entry.get("permission_remote") is True,
                                 "context": {"mode": "gateway", "device": context["device"],
                                             "workdir": context["workdir"]} if context else {"mode": "direct"}}
                 for name in ("model", "effort"):
@@ -1117,20 +1147,35 @@ class AgentHub:
             queue[:] = [item for item in queue if not item.get("project")]
         if had:
             self._rerender(run)
-        if run.permission != "ask":
+        if run.permission != self._owner_mode(run):
             if run.busy:
                 context["project_reset"] = True
             else:
                 await self._reset_permission(run)
 
+    def _owner_mode(self, run) -> str:
+        """The mode a run goes back to when no project decides it any more (§5.5): the owner's own choice for the
+        session (the run's, else its metadata's; docs/agent-chat.md §5), lowered to ``ask`` when it is a remote
+        choice of full the device's gate does not allow now; ``ask`` when the owner never chose one."""
+        chosen = getattr(run, "chosen_permission", "") or ""
+        remote = bool(getattr(run, "chosen_remote", False))
+        if chosen not in OWNER_PERMISSIONS:
+            stored = self.meta.get(run.kind, run.session_id) if run.session_id else {}
+            chosen = stored.get("permission") if stored.get("permission") in OWNER_PERMISSIONS else "ask"
+            remote = stored.get("permission_remote") is True
+        if chosen == "full" and remote and not self._allow_full():
+            return "ask"
+        return chosen
+
     async def _reset_permission(self, run) -> None:
         run.context.pop("project_reset", None)
-        if run.closed or run.busy or run.permission == "ask" or run.context.get("project"):
+        target = self._owner_mode(run)
+        if run.closed or run.busy or run.permission == target or run.context.get("project"):
             return
         try:
-            await self.runs._switch_permission(run, "ask")
+            await self.runs._switch_permission(run, target)
         except RunError as exc:
-            log.info("agents: run %s could not go back to ask after leaving its project: %s", run.rid, exc)
+            log.info("agents: run %s could not go back to %s after leaving its project: %s", run.rid, target, exc)
 
     def _rerender(self, run) -> bool:
         """Render the run's system prompt again from what ``_open`` rendered it with and the project it is in now
@@ -1765,6 +1810,9 @@ class AgentHub:
             result["model"] = entry["model"]  # the model the console last asked for (§16.7)
         if entry.get("effort"):
             result["effort"] = entry["effort"]
+        if entry.get("permission") in OWNER_PERMISSIONS:
+            # the owner's own choice for this session (docs/agent-chat.md §5): the chip opens with it again
+            result["permission"] = entry["permission"]
         pointer = sessions.project_pointer(entry.get("project"))
         if pointer:  # the chat's 「项目 X · @成员」 and its locked permission chip (docs/projects.md §8.3, §12.6)
             result["project"] = {k: pointer[k] for k in ("id", "name", "member_id", "member_name")}
@@ -1938,6 +1986,26 @@ class AgentHub:
             if given.get("project"):  # a project turn never rides on a console's open: it is told again
                 return _error("这个会话已经在运行", "busy", rid=live.rid)
             return await self._attach(live, params)
+        member = bool(given.get("project")) or bool(resume_id and self.meta.get(kind, resume_id).get("project"))
+        if resume_id and not given.get("project"):
+            stored, gated = self._stored_permission(kind, resume_id, remote=params.get("permission_remote") is True)
+            # the stored choice carries on with where it was made: a full chosen remotely stays under the device's
+            # gate (agents.allow_full_remote) even when a local open inherits it without naming a mode of its own
+            inherited = {"permission_remote": params.get("permission_remote") is True
+                         or self.meta.get(kind, resume_id).get("permission_remote") is True}
+            if member:
+                if stored is not None and params.get("permission_wanted") is None:
+                    # a project member's session opened by the console (its chip locked, docs/projects.md §8.3):
+                    # the owner's own earlier choice stays the session's, for when it leaves the project
+                    params = {**params, "permission_wanted": stored, **inherited}
+            elif stored is not None and (params.get("permission") is None or params.get("permission_explicit") is False):
+                # no mode named (an older console, a script), or a console whose chip the owner did not change in
+                # that window (`permission_explicit: false`: possibly stale, another device chose since): the session
+                # goes on in the owner's stored choice (§5), as a live run's attach does
+                params = {**params, "permission": "ask" if gated else stored, "permission_wanted": stored, **inherited}
+        # the owner's full trust, lowered by the device's gate: the chat says so, never silently (§5)
+        gate_note = not member and params.get("permission_wanted") == "full" and params.get("permission") != "full" \
+            and not self._allow_full()
         stage = params.get("stage") if isinstance(params.get("stage"), str) else ""
         if stage and (not self._stage_for(stage, kind, resume_id) or stage in self._active_keys()):
             # unknown here (another device, a restart), handed out for another session, or a live run's: its files
@@ -2034,6 +2102,8 @@ class AgentHub:
             name = previous.rsplit("@", 1)[0]
         bound = await self._bind(kind, workdir, mode, context, name)
         events: list[dict] = []
+        if gate_note:  # the owner's full trust, lowered by the device's gate: said in the chat, never silently
+            events.append({"type": "error", "level": "warn", "text": GATE_NOTE})
         handle = address = ""
         if bound is not None and "error" not in bound:
             handle = bound.get("workspace_id") or ""
@@ -2114,7 +2184,8 @@ class AgentHub:
                                                         for k in ("date", "time", "os")}}}
 
         console = {key: params[key] for key in ("kind", "workdir", "prompt", "resume_id", "permission", "title",
-                                                "model", "effort", "shown") if key in params}
+                                                "model", "effort", "shown", "permission_wanted",
+                                                "permission_remote") if key in params}
         console["workdir"] = workdir
         if api_spec is not None and handle:
             # ask_user / mail_send of an API model (§16.4): through the gateway, as this run's mailbox address
@@ -2311,15 +2382,21 @@ class AgentHub:
             return _error(str(exc), getattr(exc, "code", "bad_attachment"), rid=run.rid)
         view = {"rid": run.rid, "attached": True, "session_id": run.session_id, "state": run.state,
                 "address": run.address, "adapter": run.adapter.name, "tmpdir": run.tmpdir,
-                "permission": run.permission, "mode": (run.context or {}).get("mode", "direct"),
+                "permission": run.permission, "permission_chosen": run.chosen_permission or None,
+                "mode": (run.context or {}).get("mode", "direct"),
                 "handle": (run.context or {}).get("handle") or None,
                 "note": "这个会话已经在另一个窗口运行，已切换到那个对话"}
         if prompt.strip() or files:
             try:
                 sent = {"rid": run.rid, "prompt": prompt}
-                # the chip's mode too: the message runs in the mode the owner chose, never silently in the live
-                # run's (a remote "full" was refused before this, agents.allow_full_remote)
-                for key in ("model", "effort", "shown", "permission"):
+                # the chip's mode only when the owner changed it in that window (``permission_explicit``): a window
+                # that merely opened the session (a reload, a stale run list, another device) never lowers the
+                # live run's mode -- the owner's full trust stays (docs/agent-chat.md §5). A remote "full" was
+                # refused before this (agents.allow_full_remote).
+                keys = ["model", "effort", "shown"]
+                if params.get("permission_explicit") is True:
+                    keys += ["permission", "permission_wanted", "permission_remote"]
+                for key in keys:
                     if params.get(key) is not None:
                         sent[key] = params[key]
                 await self.runs.send(sent, files=files)
@@ -2330,6 +2407,7 @@ class AgentHub:
                 return _error(str(exc), exc.code, rid=run.rid)
             view["state"] = run.state
             view["permission"] = run.permission
+            view["permission_chosen"] = run.chosen_permission or None
             view["sent"] = True
         return view
 
@@ -3055,14 +3133,16 @@ def remote_handlers(handlers: dict, *, allow_full: bool | Callable[[], bool],
         params = {k: v for k, v in params.items() if k not in PRIVATE_FIELDS}
         if str(params.get("permission") or "") == "full" and not allowed():
             return _error(FULL_REFUSED, "permission_disabled")
-        return await base_open(params)
+        # the owner's choice made here is a remote one: reusing its full later (a mail reopen, leaving a project, a
+        # resume without a mode) needs this gate again then (docs/agent-chat.md §5)
+        return await base_open({**params, "permission_remote": True})
 
     async def run_send(params: Any = None) -> dict:
         # switching a run to full (§5) is refused like opening one in it
         params = params if isinstance(params, dict) else {}
         if str(params.get("permission") or "") == "full" and not allowed():
             return _error(FULL_REFUSED, "permission_disabled")
-        return await base_send(params)
+        return await base_send({**params, "permission_remote": True})
 
     async def info(params: Any = None) -> dict:
         result = await base_info(params)

@@ -166,7 +166,7 @@ async def test_mail_held_after_a_stop_starts_when_the_gateway_tells_it_again(mai
     await handlers["agent_run_close"]({"rid": rid})
 
 
-async def test_a_reopened_session_never_runs_full_and_a_failed_reopen_is_reported(mail_hub, box):
+async def test_a_reopened_session_keeps_the_owners_full_trust_and_a_failed_reopen_is_reported(mail_hub, box):
     handlers = mail_hub.handlers()
     opened = await handlers["agent_run_open"]({"kind": "codex", "workdir": str(box["home"] / "proj"),
                                                "prompt": "hello", "permission": "full"})
@@ -190,7 +190,7 @@ async def test_a_reopened_session_never_runs_full_and_a_failed_reopen_is_reporte
     assert reports == [{"job_id": job(7), "state": "failed", "error": "没能重新打开会话：这个目录不存在了"}]
     del mail_hub._open_one                                  # the class's own again
 
-    # a session last run with "full" comes back as "ask", not "full" (nobody asked for it this time)
+    # the owner chose full trust for this session (docs/agent-chat.md §5): the reopened session keeps it
     mail_hub.gateway.mail[job(8)] = "[agent-nexus] 主人的邮件到了。"
     assert (await notice({"job_id": job(8), "address": opened["address"]}))["state"] == "reopen"
     for _ in range(100):
@@ -198,6 +198,7 @@ async def test_a_reopened_session_never_runs_full_and_a_failed_reopen_is_reporte
         if run is not None:
             break
         await asyncio.sleep(0.05)
-    assert run is not None and run.permission == "ask"
+    assert run is not None and run.permission == "full" and run.chosen_permission == "full"
     await read_until(handlers, run.rid, lambda ev: mail_turns(ev) and turns_ended(1)(ev))
     await handlers["agent_run_close"]({"rid": run.rid})
+    assert mail_hub.meta.get("codex", session_id)["permission"] == "full", "the reopen never overwrites the choice"

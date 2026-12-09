@@ -274,15 +274,18 @@ class Adapter:
         self.stopping = True
         return []
 
-    def answer(self, approval_id: str, allow: bool, remember: bool, *, strict: bool = False) -> list[dict] | None:
+    def answer(self, approval_id: str, allow: bool, remember: bool, *, strict: bool = False,
+               any_allow: bool = False) -> list[dict] | None:
         """An in-band approval's answer (queues stdin); None when this adapter does not hold ``approval_id``.
-        ``strict`` (the project's automatic approval, docs/projects.md §8.2): only an answer that really allows --
-        never a fallback to some other option; None (nothing answered) when there is none."""
+        ``strict`` (an automatic approval: a project's, docs/projects.md §8.2, or full trust's, docs/agent-chat.md §5):
+        only an answer that really allows -- never a fallback to some other option; None (nothing answered) when
+        there is none. ``any_allow``: full trust's, which may also pick an "allow always" option."""
         return None
 
-    def auto_allowable(self, approval_id: str) -> bool:
+    def auto_allowable(self, approval_id: str, *, any_allow: bool = False) -> bool:
         """Whether the pending in-band request ``approval_id`` is a permission request an "allow once" answers
-        (the project's automatic approval, docs/projects.md §8.2)."""
+        (the project's automatic approval, docs/projects.md §8.2), or with ``any_allow`` any allow option (full
+        trust, docs/agent-chat.md §5)."""
         return False
 
     def pending_approvals(self) -> list[str]:
@@ -716,12 +719,13 @@ class ClaudeStream(Adapter):
         return [{"type": "approval", "id": approval_id, "tool": name, "summary": tool_title(name, data),
                  "input": _small(data), "state": "pending"}]
 
-    def answer(self, approval_id: str, allow: bool, remember: bool, *, strict: bool = False) -> list[dict] | None:
+    def answer(self, approval_id: str, allow: bool, remember: bool, *, strict: bool = False,
+               any_allow: bool = False) -> list[dict] | None:
         if approval_id not in self._approvals:
             return None
         return self._settle(approval_id, allow, remember, "")
 
-    def auto_allowable(self, approval_id: str) -> bool:
+    def auto_allowable(self, approval_id: str, *, any_allow: bool = False) -> bool:
         return approval_id in self._approvals
 
     def _settle(self, approval_id: str, allow: bool, remember: bool, reason: str) -> list[dict]:
@@ -1675,11 +1679,12 @@ class Acp(Adapter):
                                    "error": {"code": -32601, "message": f"method not supported: {method}"}}))
         return []
 
-    def answer(self, approval_id: str, allow: bool, remember: bool, *, strict: bool = False) -> list[dict] | None:
+    def answer(self, approval_id: str, allow: bool, remember: bool, *, strict: bool = False,
+               any_allow: bool = False) -> list[dict] | None:
         entry = self._permissions.get(approval_id)
         if entry is None:
             return None
-        if strict and allow and not self.auto_allowable(approval_id):
+        if strict and allow and not self.auto_allowable(approval_id, any_allow=any_allow):
             return None  # the automatic path picks only an allow option, never options[0] (docs/projects.md §8.2)
         self._permissions.pop(approval_id, None)
         options = entry["options"]
@@ -1703,11 +1708,17 @@ class Acp(Adapter):
     def pending_approvals(self) -> list[str]:
         return list(self._permissions)
 
-    def auto_allowable(self, approval_id: str) -> bool:
-        """Only a request offering ``allow_once``: anything else (``allow_always`` too -- the grant would outlive the
-        project turn) goes to the owner's card (docs/projects.md §8.2)."""
+    def auto_allowable(self, approval_id: str, *, any_allow: bool = False) -> bool:
+        """A project turn: only a request offering ``allow_once`` -- anything else (``allow_always`` too: the grant
+        would outlive the project turn) goes to the owner's card (docs/projects.md §8.2). ``any_allow`` (full trust,
+        docs/agent-chat.md §5): any allow option (``allow_once`` / ``allow_always`` / another ``allow*`` kind); a
+        request with none still goes to the owner."""
         entry = self._permissions.get(approval_id)
-        return entry is not None and any(o.get("kind") == "allow_once" for o in entry["options"])
+        if entry is None:
+            return False
+        if any_allow:
+            return any(str(o.get("kind") or "").startswith("allow") for o in entry["options"])
+        return any(o.get("kind") == "allow_once" for o in entry["options"])
 
     # -- notifications
     def _notification(self, obj: dict) -> list[dict]:

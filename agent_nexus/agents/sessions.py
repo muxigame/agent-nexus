@@ -2869,10 +2869,18 @@ class SessionMeta:
                         entry["forked_from"] = value[:200]
                     else:
                         entry.pop("forked_from", None)
+                elif name == "permission_remote" and (value is None or isinstance(value, bool)):
+                    # the owner's permission choice was made from another device (reusing its full needs the
+                    # device's gate then, docs/agent-chat.md §5)
+                    if value:
+                        entry[name] = True
+                    else:
+                        entry.pop(name, None)
                 elif name in ("rid", "address", "model", "effort", "permission") and (value is None or isinstance(value, str)):
                     # rid: the console run using it; address: its mailbox address (§10), shown again on reopen;
                     # model / effort: the model and reasoning effort the console last asked for (§16.7);
-                    # permission: the mode it last ran in (a session reopened for the owner's mail, §10)
+                    # permission: the owner's own permission choice for the session, full trust included (§5): a
+                    # reload, another window, a mail reopen (§10) and a resume go on with it
                     if value:
                         entry[name] = value[:200]
                     else:

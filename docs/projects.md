@@ -279,7 +279,7 @@ expire 到期结束。
 | op | 参数 | 作用 |
 |---|---|---|
 | `agent_project_join` | `{kind, session_id?, rid?, project:<快照>}` | 把会话标为项目成员：`run.context["project"] = 快照`（live run 时），`SessionMeta.project = {id, member_id, name, member_name, rev}`（**只是指针，不授予任何权限**）。重渲染系统提示词（§5.3）。返回 `{access, reason?, session_id, rid, handle}` |
-| `agent_project_leave` | `{kind, session_id?, rid?, project_id}` | 清掉 meta 和 run 上的项目快照，重渲染提示词；run 的权限回到 `ask` |
+| `agent_project_leave` | `{kind, session_id?, rid?, project_id}` | 清掉 meta 和 run 上的项目快照，重渲染提示词；run 的权限回到主人为这个会话的选择（docs/agent-chat.md §5，远程选的完全信任要闸门允许），没有记录时回到 `ask` |
 | `agent_run_open` + `project:<快照>` | 新建会话（§5.2） | 有 `project` 时设备**忽略**参数里的 `permission`，自己按 §8.1 计算 |
 | `agent_project_notice` | `{type:"deliver"|"refresh", job_id?, project_id, member_id, kind, session_id?, rid?, snapshot?}` | `deliver`：有投递在等这个成员（§6.2）；`refresh`：只更新快照和提示词，**从不提高权限**。没有这个会话 → `{code:"no_session"}`；会话的 meta 不在这个项目 → `{code:"gone"}` |
 
@@ -599,8 +599,8 @@ CLI Agent 常常直接用一段文字结束一轮而不调工具。为了让主�
 
 - 项目设置 `full_access`（默认开）。创建对话框里的勾选项「项目里的会话使用完全信任，审批自动允许」，下方说明：
   “Agent 可以不经确认地执行命令、修改文件，也能通过网关在你所有设备上执行命令。不允许远程完全信任的设备会以需要审批运行。”
-  这是**主人显式、可见、可撤销的长期授权**，存在项目里，不是某次 run 的模式。现有规则不变：对话页给普通会话选 full 仍然每次确认、
-  不记住；`MAIL_REOPEN_PERMISSIONS` 仍不含 full。
+  这是**主人显式、可见、可撤销的长期授权**，存在项目里，不是某次 run 的模式。对话页给普通会话选 full 仍然要在确认框里确认；
+  确认后它是那个会话自己的选择（docs/agent-chat.md §5“权限是会话的”），与项目授权无关：项目轮次从不改写它，项目会话的轮次照旧按本节计算。
 - **每个项目轮次都算远端轮次**：项目轮次的内容来自网关（其他设备上的 Agent 或云端控制台），不管成员当初是从哪台控制台加入的。
   所以权限**按轮次、在设备上**计算，取下面两者中较小的：
   1. 网关此刻的项目设置（`project_take` 返回的 `permission`：`full_access` 开 → `full`，否则 `fallback_permission`）；
@@ -634,7 +634,10 @@ CLI Agent 常常直接用一段文字结束一轮而不调工具。为了让主�
 - **对话页的权限 chip 在项目会话上锁定**，显示「完全信任（项目）」或「需要审批 · 设备不允许远程完全信任」（Codex：「沙箱内自动执行 ·
   设备不允许远程完全信任」），菜单里只有一项「由项目设置」链接到项目的 设置。对话页给项目会话发 `agent_run_send` 时不带 `permission`，
   所以主人的轮次和项目轮次交替时不会来回切换、反复重启进程。
-- 对话页重开一个已关闭的项目会话时用 `ask` 打开；下一个项目轮次需要时再切到项目权限（一次重启）。
+- 对话页重开一个已关闭的项目会话时用 `ask` 打开；下一个项目轮次需要时再切到项目权限（一次重启）。这样的打开不改写主人为会话的选择
+  （hub 以会话元数据里的选择作 `permission_wanted`），邮件重开项目会话时用项目快照的 `fallback`。
+- 不是项目成员的完全信任 run 自动允许 CLI 仍然发来的审批（`by: "full"`，docs/agent-chat.md §5）；项目成员的 run 只按 §8.2
+  （`by: "project"`，只在授予它的那一轮），不管项目让它停在什么模式。
 
 ### 8.4 设备闸门关闭时
 

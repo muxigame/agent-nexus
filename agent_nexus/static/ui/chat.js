@@ -86,6 +86,48 @@ export function devicePrefs(stored, id) {
   return st.device === id ? st : {};   // a state written before byDevice existed
 }
 
+// ---------------------------------------------------------------- permission modes (docs/agent-chat.md §5)
+
+const PERMISSION_KEYS = PERMISSIONS.map(([key]) => key);
+
+/**
+ * The mode a conversation's permission chip stands for (§5): what the owner changed on the chip in this window for
+ * it (`chosen`), else the session's own remembered choice (`session`: the device's metadata, full trust included),
+ * else this window's default for a new chat (`own`, never full).
+ */
+export function wantedPermission({ chosen = null, session = null, own = "ask" } = {}) {
+  for (const mode of [chosen, session, own]) if (PERMISSION_LABEL[mode]) return mode;
+  return "ask";
+}
+
+/**
+ * What the chip shows for the wanted mode `want`: the mode itself when the CLI has it (`modes`) and the device allows
+ * it (`fullAllowed`: agent_info.policy.full, agents.allow_full_remote), else the first allowed mode below it (never
+ * full). `capped`: why it is lower -- "gate" (the device does not allow remote full trust: the session keeps its
+ * choice, which applies again once the device allows it), "cli" (the CLI lacks the mode), or null.
+ */
+export function permissionView(want, { modes = PERMISSION_KEYS, fullAllowed = true } = {}) {
+  const usable = (key) => modes.includes(key) && (key !== "full" || fullAllowed);
+  if (usable(want)) return { mode: want, capped: null };
+  const mode = modes.find((key) => key !== "full" && usable(key)) || "ask";
+  return { mode, capped: want === "full" && modes.includes("full") && !fullAllowed ? "gate" : "cli" };
+}
+
+/**
+ * A device's remembered permission choice per session (`perms`: "kind:id" -> mode) with `mode` for `key`, the most
+ * recent last and at most `max` of them. The device's metadata is the source (agent_session_read `permission`); this
+ * is what a window shows before that answer arrives, and for devices too old to give one.
+ */
+export function rememberPermission(perms, key, mode, { max = 200 } = {}) {
+  const next = { ...(perms && typeof perms === "object" ? perms : {}) };
+  if (!key || !PERMISSION_LABEL[mode]) return next;
+  delete next[key];
+  next[key] = mode;
+  const keys = Object.keys(next);
+  for (const old of keys.slice(0, Math.max(0, keys.length - max))) delete next[old];
+  return next;
+}
+
 // ---------------------------------------------------------------- folders on other devices (§1 mode gateway)
 
 // file names a sent attachment previews as text (the rest download)
@@ -561,10 +603,13 @@ export function mountChat(container, api, opts = {}) {
     // the model per CLI kind (aliases are the same everywhere, so not per device); modelLists: per "device:kind"; runModel: what the open run uses
     modelByKind: {}, modelLists: {}, runModel: null,
     // runPermission: the open run's own permission mode (the chip may show another one: sent with the next message);
-    // ownPermission: the owner's own choice in this window -- what persist() remembers and what the chip goes back to
-    // when a run is left. A mode only adopted from a run (another window's, a reload's) never becomes it: "full"
-    // reaches a new run only through confirmFull here
-    runPermission: null, ownPermission: "ask",
+    // sessionPermission: the open session's own remembered choice (§5: the device's metadata, full trust included --
+    // a reload, another window, a closed and reopened run all continue with it); chosenPermission: a change the owner
+    // made on the chip in this window for this conversation, until it is sent; ownPermission: this window's default
+    // for a new chat (never full: a new chat's full trust needs confirmFull); permissionCapped: the wanted mode the
+    // device's gate (agents.allow_full_remote) runs lower right now, shown on the chip, or null; permMemory: the
+    // device's remembered choices per session (persist(), `perms`)
+    runPermission: null, ownPermission: "ask", sessionPermission: null, chosenPermission: null, permissionCapped: null, permMemory: {},
     // 思考强度 per "device:kind" ("" = the CLI's default), changed only when the owner picks one; sessionEffort: the
     // open session's / run's own level (shown while it is open, never written to effortBy); runEffort: what the run uses
     effortBy: {}, sessionEffort: null, runEffort: null,
@@ -680,16 +725,34 @@ export function mountChat(container, api, opts = {}) {
   const canResume = (kind) => agentInfo(kind)?.supports?.resume !== false;
   // a session continued in another folder than its own (§19): Codex and Claude Code; the device must know it too
   const canRelocate = (kind) => agentInfo(kind)?.supports?.relocate === true;
-  // After the Agent changes: a mode it does not have falls back to its first one, and the user is told.
+  // The chip from the conversation's wanted mode (§5): the owner's change here, else the session's remembered choice,
+  // else the window's default -- landed on what the CLI has and the device allows. An open run's mode is kept when
+  // nothing else is wanted, and a live run already in a mode this window could not choose (full started on the
+  // device itself while remote full is off) is shown as it is, never lowered by the next message. A mode the device's
+  // gate lowers stays the session's choice (permissionCapped: said on the chip, applies again once allowed).
   function fitPermission({ quiet = false } = {}) {
     const info = agentInfo();
-    if (!info || permUsable(S.permission, info)) return;
-    const next = permModes(info).find((key) => key !== "full" && permUsable(key, info)) || "ask";
-    if (next === S.permission) return;
-    const before = permLabel(S.permission, info);
-    S.permission = next;
-    if (!S.rid) S.ownPermission = next;
-    if (!quiet) toast(`${kindShort(S.kind, info)} 没有“${before}”模式，已改为“${permLabel(next, info)}”`, { type: "info", timeout: 3200 });
+    const want = S.rid && S.runPermission ? S.chosenPermission || S.sessionPermission || S.runPermission
+      : wantedPermission({ chosen: S.chosenPermission, session: S.sessionPermission, own: S.ownPermission });
+    let view = info ? permissionView(want, { modes: permModes(info), fullAllowed: fullAllowed() }) : { mode: want, capped: null };
+    if (S.rid && view.capped && want === S.runPermission) view = { mode: want, capped: null };
+    const before = S.permission;
+    S.permission = view.mode;
+    const capped = view.capped === "gate" ? want : null;
+    const newly = capped && capped !== S.permissionCapped;
+    S.permissionCapped = capped;
+    if (newly && !quiet) toast(gateNote(), { type: "info", timeout: 4200 });
+    else if (view.capped === "cli" && !quiet && before !== view.mode) toast(`${kindShort(S.kind, info)} 没有“${permLabel(want, info)}”模式，已改为“${permLabel(view.mode, info)}”`, { type: "info", timeout: 3200 });
+  }
+  // the session's full trust while the device does not allow it remotely (agents.allow_full_remote): what it runs as
+  function gateNote() {
+    return `这个会话选的是“完全信任”，但${deviceName()}不允许远程使用完全信任（${S.policy?.full_reason || "agents.allow_full_remote"}），按“${permLabel()}”运行；设备允许后会恢复`;
+  }
+  // the session's choice changed (sent, adopted from its run or the device's answer): remembered for this device
+  function rememberSessionPermission(mode) {
+    if (!PERMISSION_LABEL[mode] || S.project) return;
+    S.sessionPermission = mode;
+    persist();
   }
   const deviceName = (id = S.device) => {
     const d = S.devices.find((item) => item.id === id);
@@ -1164,13 +1227,16 @@ export function mountChat(container, api, opts = {}) {
     S.device = id;
     store.write({ device: id });
     Object.assign(S, { agents: [], policy: null, caps: null, dirs: null, presets: [], runs: [], sessions: [], sessionsState: "loading", deviceError: "", loading: true,
-      session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null });
+      session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null,
+      sessionPermission: null, chosenPermission: null, permissionCapped: null });
     clearAtts();
     for (const entry of installs.values()) entry.watch?.stop();
     installs.clear();
     S.kind = prefs.kind || null;
     S.workdir = prefs.workdir || "";
+    // the window's default for a new chat (never full); a session's own choice comes with the session (§5)
     S.permission = S.ownPermission = PERMISSION_LABEL[prefs.permission] && prefs.permission !== "full" ? prefs.permission : "ask";
+    S.permMemory = prefs.perms && typeof prefs.perms === "object" ? prefs.perms : {};
     S.preset = prefs.preset || "default";
     adoptContext(prefs.context);
     clearStream();
@@ -1244,10 +1310,12 @@ export function mountChat(container, api, opts = {}) {
 
   function persist() {
     const session = S.session ? { kind: S.session.kind, id: S.session.id } : S.sessionId && S.kind ? { kind: S.kind, id: S.sessionId } : null;
-    // "full" is never remembered: it needs its explicit confirmation every time
+    // the window's default for a new chat is never "full" (a new chat's full trust is confirmed each time); a
+    // session's own choice, full trust included, is remembered with the session (§5: `perms`, and the device's metadata)
+    if (session && S.sessionPermission && !S.project) S.permMemory = rememberPermission(S.permMemory, `${session.kind}:${session.id}`, S.sessionPermission);
     const prefs = { kind: S.kind, workdir: S.workdir, permission: S.ownPermission === "full" ? "ask" : S.ownPermission, preset: S.preset, context: S.context, session, rid: S.rid || null };
     const st = store.read();
-    const byDevice = { ...(st.byDevice && typeof st.byDevice === "object" ? st.byDevice : {}), [S.device ?? "local"]: prefs };
+    const byDevice = { ...(st.byDevice && typeof st.byDevice === "object" ? st.byDevice : {}), [S.device ?? "local"]: { ...prefs, perms: S.permMemory } };
     store.write({ device: S.device, ...prefs, byDevice });
   }
 
@@ -1579,7 +1647,7 @@ export function mountChat(container, api, opts = {}) {
     const locked = S.project?.id ? projectPermission(info) : null;
     const perm = locked ? chip({ name: `权限：${locked.label}，由项目设置`, value: locked.label, cls: `chat-chip-perm locked ${locked.full ? "danger" : ""}`,
       iconNode: icon(locked.full ? "triangle-alert" : "lock", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => projectPermissionMenu(event.currentTarget) })
-      : chip({ name: `权限：${permLabel()}`, value: permShort(), cls: `chat-chip-perm ${S.permission === "full" ? "danger" : ""}`,
+      : chip({ name: `权限：${S.permissionCapped ? gateNote() : permLabel()}`, value: permChipValue(), cls: `chat-chip-perm ${S.permission === "full" ? "danger" : ""} ${S.permissionCapped ? "warn" : ""}`,
         iconNode: icon(S.permission === "full" ? "triangle-alert" : "shield-check", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => permissionMenu(event.currentTarget) });
     // no model chosen: only the cpu icon (its title says 默认模型), so on a phone the folder and permission stay visible
     const modelChip = modelChoosable(info, S.kind) ? chip({ name: `模型：${modelLabel(currentModel(), S.modelLists[modelKey(S.kind)])}`,
@@ -1708,6 +1776,10 @@ export function mountChat(container, api, opts = {}) {
   }
 
   // the chip's short form of the permission ("沙箱内自动"); the menu and the chip's name keep the full one
+  // the chip's text; a session choice the device's gate runs lower says so (§5)
+  function permChipValue() {
+    return S.permissionCapped ? [el("span", { class: "truncate" }, permShort()), el("span", { class: "chat-chip-status" }, "受设备限制")] : permShort();
+  }
   function permShort() { return S.permission === "ask" && noApprovals() ? NO_APPROVAL_ASK[0].replace(/执行$/, "") : permLabel(); }
 
   function renderTitle() {
@@ -1791,9 +1863,16 @@ export function mountChat(container, api, opts = {}) {
         checked: S.permission === key, danger: key === "full",
         disabled: !supported || blocked,
         hint: !supported ? `${name} 不支持` : blocked ? (S.policy?.full_reason || "这台设备不允许") : "",
-        onClick: () => { if (key === "full" && S.permission !== "full") confirmFull(); else { S.permission = S.ownPermission = key; persist(); renderBar(); renderComposer(); } },
+        onClick: () => { if (key === "full" && S.permission !== "full") confirmFull(); else { choosePermission(key); persist(); renderBar(); renderComposer(); } },
       };
-    }).concat(S.rid ? ["sep", { heading: permSwitchHint(info) }] : []), { label: "权限" });
+    }).concat(S.permissionCapped ? ["sep", { heading: gateNote() }] : [], S.rid ? ["sep", { heading: permSwitchHint(info) }] : []), { label: "权限" });
+  }
+  // the owner's own pick on the chip (§5): this conversation's from now on, and the window's default for a new chat
+  // (never full); it becomes the session's choice once sent
+  function choosePermission(key) {
+    S.permission = S.chosenPermission = key;
+    S.permissionCapped = null;
+    if (key !== "full") S.ownPermission = key;
   }
   // an open run switches its mode with the next message (§5); a CLI that keeps one process restarts, resuming the
   // session -- an ACP agent only when it can continue one (else the device refuses the switch: a new chat takes it)
@@ -1807,7 +1886,7 @@ export function mountChat(container, api, opts = {}) {
     const check = el("input", { type: "checkbox" });
     const body = el("div", { class: "stack" },
       el("p", { class: "muted" }, `${kindLabel(S.kind)} 将不再请求批准，可以在 ${deviceName()} 上以执行账户的权限运行任何命令、修改或删除任何文件。`),
-      el("p", { class: "muted" }, "只在你信任这次任务、并且目录有备份时使用。这个选择只对当前对话有效，不会被记住。"),
+      el("p", { class: "muted" }, "只在你信任这次任务、并且目录有备份时使用。这个选择会记在这个会话上：刷新页面、换窗口或设备、重新打开会话都保持完全信任；新对话不会沿用。"),
       el("label", { class: "check chat-full-check" }, check, "我了解风险，允许完全信任"));
     const dialog = modal({
       title: "使用完全信任模式？", size: "sm", body,
@@ -1815,7 +1894,7 @@ export function mountChat(container, api, opts = {}) {
         { label: "取消" },
         { label: "完全信任", variant: "danger solid", onClick: () => {
           if (!check.checked) { toast("先勾选“我了解风险”", { type: "warn" }); return false; }
-          S.permission = S.ownPermission = "full"; renderBar(); renderComposer();
+          choosePermission("full"); persist(); renderBar(); renderComposer();
           return true;
         } },
       ],
@@ -3054,7 +3133,12 @@ export function mountChat(container, api, opts = {}) {
             // switched here or in another window: the chip follows unless it holds a change not sent yet
             const follow = S.permission === S.runPermission;
             S.runPermission = ev.permission;
-            if (follow && S.permission !== ev.permission) { S.permission = ev.permission; renderBar(); renderComposer(); }
+            // the owner's own switch (here or in another window, `chosen`) is the session's choice from now on (§5)
+            // (`wanted`: the owner's choice when the device's gate runs it lower -- never remember the lowered mode)
+            const wanted = ev.chosen && PERMISSION_LABEL[ev.wanted] ? ev.wanted : ev.permission;
+            if (ev.chosen) rememberSessionPermission(wanted);
+            if (follow && wanted !== ev.permission) { S.chosenPermission = null; fitPermission({ quiet: true }); renderBar(); renderComposer(); }
+            else if (follow && S.permission !== ev.permission) { S.permission = ev.permission; S.chosenPermission = null; S.permissionCapped = null; renderBar(); renderComposer(); }
           }
           put(null, noticeNode(text), ev);
           break;
@@ -3478,11 +3562,13 @@ export function mountChat(container, api, opts = {}) {
     const state = ev.state || "pending";
     if (state !== "pending") {
       const allowed = state === "allowed";
-      // a project turn with full access allowed it itself (docs/projects.md §8.2): done, nothing to answer
+      // a project turn with full access allowed it itself (docs/projects.md §8.2), or the run is in 完全信任 and
+      // allowed what the CLI still asked (docs/agent-chat.md §5): done, nothing to answer
       const byProject = allowed && ev.auto && ev.by === "project";
-      return el("div", { class: `chat-approval done ${allowed ? "allowed" : "denied"} ${byProject ? "by-project" : ""}` },
+      const byFull = allowed && ev.auto && ev.by === "full";
+      return el("div", { class: `chat-approval done ${allowed ? "allowed" : "denied"} ${byProject ? "by-project" : ""} ${byFull ? "by-full" : ""}` },
         icon(allowed ? "circle-check" : "circle-x", { size: 15 }),
-        el("span", {}, byProject ? "已由项目自动允许" : allowed ? (ev.remembered ? "已总是允许" : "已允许") : ev.timeout ? "超时未批准，已拒绝" : "已拒绝"),
+        el("span", {}, byProject ? "已由项目自动允许" : byFull ? "完全信任，已自动允许" : allowed ? (ev.remembered ? "已总是允许" : "已允许") : ev.timeout ? "超时未批准，已拒绝" : "已拒绝"),
         approvalName(ev),
         el("span", { class: "chat-tool-title truncate" }, ev.summary || ""));
     }
@@ -3655,15 +3741,17 @@ export function mountChat(container, api, opts = {}) {
 
   // ============================================================ sessions and runs
 
-  // a run left (new chat, another session, the run closed): the chip goes back to the owner's own choice -- a mode
-  // adopted from that run, "full" above all, is never the next run's without its confirmation here
-  function leaveRunPermission() { S.runPermission = null; S.permission = S.ownPermission; }
+  // a run left (new chat, another session, the run closed): the chip goes back to the conversation's wanted mode --
+  // the session's own remembered choice (full trust included, §5), else the window's default for a new chat; never a
+  // mode adopted from that run alone
+  function leaveRunPermission() { S.runPermission = null; fitPermission({ quiet: true }); }
 
   function newChat() {
     S.gen += 1;
     stopConversation();
     if (S.rid || S.session) clearAtts();   // uploaded for that conversation; a fresh chat stages its own
-    Object.assign(S, { session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null, project: null, convKey: `n:${++convSeq}` });
+    Object.assign(S, { session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null, runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null, project: null, convKey: `n:${++convSeq}`,
+      sessionPermission: null, chosenPermission: null });
     leaveRunPermission();
     persist();
     clearStream();
@@ -3678,7 +3766,9 @@ export function mountChat(container, api, opts = {}) {
     const gen = S.gen;
     stopConversation();
     if (S.rid || S.session?.id !== s.id) clearAtts();
-    Object.assign(S, { session: s, rid: null, cursor: 0, runState: "idle", sessionId: s.id, address: s.address || null, kind: s.kind || S.kind, lastModel: "", runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null, project: s.project || null, convKey: `s:${s.id}` });
+    Object.assign(S, { session: s, rid: null, cursor: 0, runState: "idle", sessionId: s.id, address: s.address || null, kind: s.kind || S.kind, lastModel: "", runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null, project: s.project || null, convKey: `s:${s.id}`,
+      // the session's own choice as this window last knew it; the device's answer below is the word (§5)
+      sessionPermission: S.permMemory[`${s.kind}:${s.id}`] || null, chosenPermission: null });
     leaveRunPermission();
     // the session's context comes back with it: a gateway session works on its device's folder again (its cwd is
     // only the run device's base then), a direct one on its folder -- a dead folder never becomes the next chat's
@@ -3703,6 +3793,10 @@ export function mountChat(container, api, opts = {}) {
       if (result.effort && result.kind) setEffort(result.kind, result.effort, { quiet: true, session: true });   // and its 思考强度
       // the device's word on the project (a session list from before it joined may not say)
       if (result.project !== undefined && gen === S.gen) { S.project = result.project || null; renderBar(); }
+      // and on the owner's permission choice for this session, full trust included (§5); a device gate lowering it
+      // is said on the chip (and once as a notice), never silently
+      if (PERMISSION_LABEL[result.permission] && gen === S.gen && !S.project) { S.sessionPermission = result.permission; persist(); }
+      if (gen === S.gen) { fitPermission({ quiet: false }); renderBar(); }
     } catch (error) {
       if (gen !== S.gen) return;
       if (restoring && error.code === "not_found") {
@@ -3749,8 +3843,15 @@ export function mountChat(container, api, opts = {}) {
     Object.assign(S, { rid: run.rid, cursor: 0, runState: run.state || "running", kind: run.kind || S.kind, address: run.address || S.address,
       runModel: run.model !== undefined ? run.model || "" : null, runEffort: run.effort !== undefined ? run.effort || "" : null,
       runPermission: PERMISSION_LABEL[run.permission] ? run.permission : null });
-    // the chip never lies: it shows the mode the open run really uses (persist() remembers the owner's own choice)
-    if (S.runPermission) S.permission = S.runPermission;
+    // the run's word on the session's choice (§5): the device's own record of the owner's choice (permission_chosen);
+    // an older device names only the run's mode, which is then taken as the choice
+    if (!S.project) {
+      if (PERMISSION_LABEL[run.permission_chosen]) S.sessionPermission = run.permission_chosen;
+      else if (run.permission_chosen === undefined && S.runPermission) S.sessionPermission = S.runPermission;
+    }
+    // the chip: the run's mode, or the session's choice when that differs (sent with the next message); a choice the
+    // device's gate runs lower is shown as such (fitPermission)
+    if (S.runPermission) fitPermission({ quiet: true });
     // the open run's 思考强度 is the one the chip shows (a change applies from its next turn)
     if (run.effort !== undefined && S.kind) setEffort(S.kind, run.effort || "", { quiet: true, session: true });
     if (run.context) adoptContext({ ...run.context, name: run.context.name || run.context_device });
@@ -3884,10 +3985,11 @@ export function mountChat(container, api, opts = {}) {
         // the 思考强度 like the model: only a change is sent ("" = back to the default); an older device ignores it
         if (S.runEffort !== null && effort !== (S.runEffort || "")) sendParams.effort = effort;
         // the permission like the model: a mode changed on the chip switches the run from this message on (§5)
-        // "full" only when confirmed in this window (confirmFull), never a chip left over from another run
-        if (S.runPermission && S.permission === "full" && S.ownPermission !== "full") { S.permission = S.runPermission; renderBar(); }
+        // (the chip is the session's own choice, full trust included (§5); a mode the device's gate lowers goes as
+        // `permission_wanted`, so the session keeps the owner's choice)
         // a project member's run keeps the project's permission: no switch (and no restart) when the owner writes in it
         if (!S.project && S.runPermission && S.permission !== S.runPermission) sendParams.permission = askedPermission = S.permission;
+        if (sendParams.permission !== undefined && S.permissionCapped) sendParams.permission_wanted = S.permissionCapped;
         const sent = await call("agent_run_send", sendParams);
         showExpanded(sent);
         if (sendParams.model !== undefined) S.runModel = model;
@@ -3897,12 +3999,26 @@ export function mountChat(container, api, opts = {}) {
           if (sent?.permission) S.runPermission = sent.permission;
           else toast("这台设备的版本不能在对话中切换权限：新开对话时生效", { type: "info", timeout: 3600 });
           if (S.permission !== S.runPermission) { S.permission = S.runPermission; renderBar(); }
+          // sent: the session's choice now (the device keeps it too)
+          S.chosenPermission = null;
+          if (sent?.permission) rememberSessionPermission(sent.permission_chosen || S.permissionCapped || sent.permission);
+        }
+        else if (S.chosenPermission && S.chosenPermission === S.runPermission) {
+          // picked here and already the run's mode: nothing to switch, still the session's choice from now on
+          S.chosenPermission = null; rememberSessionPermission(S.runPermission);
         }
       } else {
         const params = {
           // gateway mode: the folder is the other device's; the CLI starts in the session's own folder when resuming
           // (Claude keys its sessions by folder), else in the run device's home (the hub's default)
-          kind: S.kind, workdir: relocate || (gatewayCtx() ? S.session?.cwd || "" : S.workdir), prompt: text, permission: S.project ? "ask" : S.permission === "full" && S.ownPermission !== "full" ? S.ownPermission : S.permission, preset: S.preset,
+          // the chip is the session's own choice (§5), full trust included; a mode the device's gate lowers goes as
+          // `permission_wanted`; `permission_explicit`: changed here, so it may also switch a run that already exists
+          // (another window's) -- a window that merely opened the session never lowers that run
+          kind: S.kind, workdir: relocate || (gatewayCtx() ? S.session?.cwd || "" : S.workdir), prompt: text, permission: S.project ? "ask" : S.permission, preset: S.preset,
+          permission_wanted: !S.project && S.permissionCapped ? S.permissionCapped : undefined,
+          // false (not left out): the device then prefers the session's stored choice over this chip, which may be
+          // stale (another device chose since); an older console sends neither and keeps its chip
+          permission_explicit: S.project ? undefined : !!S.chosenPermission,
           resume_id: (S.session ? canResume(S.session.kind) : canResume(S.kind)) ? (S.session?.id || S.sessionId || undefined) : undefined,
           title: S.session ? sessionTitle(S.session) : text.replace(/\s+/g, " ").slice(0, 80),
           context: gatewayCtx() ? { mode: "gateway", device: S.context.device, workdir: S.context.workdir } : { mode: "direct" },
@@ -3926,6 +4042,8 @@ export function mountChat(container, api, opts = {}) {
         S.runEffort = result.effort !== undefined ? result.effort || "" : effort;
         S.runPermission = PERMISSION_LABEL[result.permission] ? result.permission : S.permission;
         if (S.runPermission !== S.permission) { S.permission = S.runPermission; renderBar(); }   // a mode the CLI lacks fell back
+        // what the session runs with is the owner's choice for it from now on (§5; remembered once its id is known)
+        if (!S.project) { S.sessionPermission = PERMISSION_LABEL[result.permission_chosen] ? result.permission_chosen : S.permissionCapped || S.runPermission; S.chosenPermission = null; }
         if (relocate && S.session) {
           // the session lives in the new folder now (the device lists it there too): no longer "目录已不存在"
           Object.assign(S.session, { cwd: relocate, cwd_missing: false });
@@ -3961,7 +4079,7 @@ export function mountChat(container, api, opts = {}) {
       else if (items.length && !liveAtts().length) { att.items = items; renderAtts(); renderComposer(); }
       if (error.code === "command_changed") slashCache.clear();   // §20: listed again, and previewed again
       // a mode the device refuses (agents.allow_full_remote) or the CLI lacks: the chip goes back to the run's own
-      if (askedPermission && S.runPermission && ["permission_disabled", "bad_permission", "permission_switch_unsupported"].includes(error.code)) { S.permission = S.runPermission; renderBar(); renderComposer(); }
+      if (askedPermission && S.runPermission && ["permission_disabled", "bad_permission", "permission_switch_unsupported"].includes(error.code)) { S.permission = S.runPermission; S.chosenPermission = null; renderBar(); renderComposer(); }
       if (error.data?.attached && error.data.rid && !S.rid) {
         attachRun({ rid: error.data.rid, kind: S.kind, workdir: S.workdir, state: "running", session_id: S.session?.id });
       }
