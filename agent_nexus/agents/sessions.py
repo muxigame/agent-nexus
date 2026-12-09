@@ -2659,6 +2659,29 @@ def same_dir(a: str | None, b: str | None) -> bool:
 
 # ============================================================================================ SessionMeta
 
+_PROJECT_ID = re.compile(r"p_[0-9a-f]{12}")
+_MEMBER_ID = re.compile(r"m_[0-9a-f]{12}")
+#: the largest project snapshot a session's metadata keeps (JSON characters)
+PROJECT_SNAPSHOT_MAX = 64 * 1024
+
+
+def project_pointer(value: Any) -> dict | None:
+    """A session's project pointer ``{id, member_id, name, member_name, rev}`` cleaned (None when it is not one):
+    the ids in their formats, the names one line and bounded."""
+    if not isinstance(value, dict):
+        return None
+    pid, mid = value.get("id"), value.get("member_id")
+    if not isinstance(pid, str) or not _PROJECT_ID.fullmatch(pid) or not isinstance(mid, str) \
+            or not _MEMBER_ID.fullmatch(mid):
+        return None
+    try:
+        rev = max(0, int(value.get("rev") or 0))
+    except (TypeError, ValueError):
+        rev = 0
+    return {"id": pid, "member_id": mid, "name": " ".join(str(value.get("name") or "").split())[:64],
+            "member_name": " ".join(str(value.get("member_name") or "").split())[:32], "rev": rev}
+
+
 class SessionMeta:
     """The console's own metadata per session in ``<root>/.anx/agents/sessions.json``:
     ``{"version": 1, "sessions": {"<kind>:<id>": {alias, pinned, archived, hidden, managed, rid, context, updated}}}``.
@@ -2668,7 +2691,9 @@ class SessionMeta:
     ``scratch_on``: the other devices that made a scratch folder for it (gateway mode), removed with the session.
     ``forked_from``: the session a console fork (分叉继续) came from, for CLIs whose files do not say; ``detached``:
     the owner moved the fork out from under that session in the list (移出到顶层), kept here so every device and
-    viewer sees the same tree.
+    viewer sees the same tree. ``project``: ``{id, member_id, name, member_name, rev}``, the project the session is a
+    member of (docs/projects.md §4.2) -- only a pointer, it grants nothing; ``project_snapshot``: that project's last
+    snapshot (never listed).
     Only keys that were set are stored; writes are atomic (temporary file + ``os.replace``)."""
 
     FIELDS = ("alias", "pinned", "archived", "hidden", "managed", "detached")
@@ -2810,6 +2835,24 @@ class SessionMeta:
                         if isinstance(value.get("name"), str) and value["name"].strip():
                             item["name"] = value["name"].strip()[:200]
                         entry["handles"] = (known + [item])[-8:]
+                elif name == "project" and (value is None or isinstance(value, dict)):
+                    # the project pointer (docs/projects.md §4.2): never a permission, only which project and member
+                    pointer = project_pointer(value)
+                    if pointer:
+                        entry["project"] = pointer
+                    else:
+                        entry.pop("project", None)
+                elif name == "project_snapshot" and (value is None or isinstance(value, dict)):
+                    # the project's last snapshot, so a console or mail reopen renders the project's prompt; the
+                    # hub cleans it before use. Bounded, and never listed (apply() leaves it out)
+                    try:
+                        text = json.dumps(value, ensure_ascii=False) if value else ""
+                    except (TypeError, ValueError):
+                        text = ""
+                    if value and len(text) <= PROJECT_SNAPSHOT_MAX:
+                        entry["project_snapshot"] = json.loads(text)
+                    else:
+                        entry.pop("project_snapshot", None)
                 elif name == "scratch_on" and isinstance(value, str) and value.strip():
                     devices = [d for d in entry.get("scratch_on") or [] if isinstance(d, str) and d != value.strip()]
                     entry["scratch_on"] = (devices + [value.strip()[:200]])[-8:]
@@ -2826,10 +2869,18 @@ class SessionMeta:
                         entry["forked_from"] = value[:200]
                     else:
                         entry.pop("forked_from", None)
+                elif name == "permission_remote" and (value is None or isinstance(value, bool)):
+                    # the owner's permission choice was made from another device (reusing its full needs the
+                    # device's gate then, docs/agent-chat.md §5)
+                    if value:
+                        entry[name] = True
+                    else:
+                        entry.pop(name, None)
                 elif name in ("rid", "address", "model", "effort", "permission") and (value is None or isinstance(value, str)):
                     # rid: the console run using it; address: its mailbox address (§10), shown again on reopen;
                     # model / effort: the model and reasoning effort the console last asked for (§16.7);
-                    # permission: the mode it last ran in (a session reopened for the owner's mail, §10)
+                    # permission: the owner's own permission choice for the session, full trust included (§5): a
+                    # reload, another window, a mail reopen (§10) and a resume go on with it
                     if value:
                         entry[name] = value[:200]
                     else:
@@ -2873,6 +2924,9 @@ class SessionMeta:
                 session["address"] = entry["address"]
             if isinstance(entry.get("context"), dict):
                 session["context"] = {"mode": "gateway", **entry["context"]}
+            pointer = project_pointer(entry.get("project"))
+            if pointer:  # the session list's project tag (docs/projects.md §12.6)
+                session["project"] = {key: pointer[key] for key in ("id", "name", "member_id", "member_name")}
             moved = entry.get("cwd")
             if isinstance(moved, str) and moved and moved != session.get("cwd") \
                     and float(entry.get("cwd_at") or 0) >= float(session.get("updated_at") or 0) - 1:

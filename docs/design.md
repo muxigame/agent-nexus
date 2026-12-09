@@ -188,6 +188,13 @@ agent-nexus/
 - `hub_call` 的 op：`wake_report`、`presence_report`、`mail_local`（本机控制台的收件箱页和 `anx mail` CLI 用）、`ask_create` / `ask_answer`（device 插件并入的 `request_user_input`、toast 按钮或本机收件箱作答，§8.12）、`connector_registry`（本机控制台的“连接器 → 添加”写入网关注册表，§7.2）、`device_admin`（本机控制台的设备页：备注名、吊销、“安装到此设备”）、`relay_report`（插件中转的安装进度，§6.11）。网关托管连接器的 OAuth 登录在网关域名上完成，也不走这个通道（§7.3）。
 - `plugin_pack` / `plugin_install` 是网关→设备的反向 RPC，包内容按 1 MiB 分块（`{transfer_id, seq, data_b64, last}`）在两条 ingress 连接之间流式转发，见 §6.11。
 - 设备的主机名放在 catalog 的 `device.hostname`（§5.2），网关据此生成显示名（决策 D6）。
+- **项目**（docs/projects.md）：网关在邮箱开启时声明 `projects/1`（`features.gateway_anx(..., projects=…)`；邮箱关闭时不声明，
+  因为成员靠 `agent_handle` 发的句柄识别）；设备在 `agents.remote` 开着时声明 `agent_project/1`（`AGENT_OPTIONAL_FEATURES`
+  里有它，否则 `agent_anx` 会把它滤掉）。网关只给声明了 `agent_project/1` 的设备发 `agent_project_join/leave/notice` 和带
+  `project` 的 `agent_run_open`；设备的 `hub_call project_take / project_ack / project_bind` 只在项目会话里发生（项目会话只能由声明了 `projects/1` 的网关建立），设备本身不检查这个特性；会话删除时的 `project_bind gone` 发给不认识它的旧网关，只会被拒绝并记一条日志。
+  本机控制台的项目页走 `hub_call project_local {op, args}`（同 `mail_local`）；API 模型 run 的项目工具走
+  `hub_call agent_project_send / agent_project_read / agent_project_doc_write`。这些消息的格式冻结在 `schemas/project-wire.v1.json`，
+  网关对 device→gateway 的调用按它校验（不合格是 `RoutingError`，不是带内错误）。
 - M4 实现备注：`hub_call` 的 params 形如 `{"op": "<op>", "args": {...}}`，例如 `{"op":"device_admin","args":{"op":"set_alias","device_id":…,"alias":…}}`；回复为 `{"id","result"}` 或 `{"id","error"}`。M4 只实现 `device_admin` 的 `list` 与 `set_alias`，其余 op 按名字拒绝，随各自里程碑加入；features 只声明已实现的项（M4：设备 `mcp-alias/1`、`hub_call/1`，网关 `hub_call/1`、`mcp-alias/1`）。网关 API：`GET /api/devices`、`PUT /api/devices/{device_id}` `{"alias"}`，凭据与 MCP 端点相同。
 
 ### 3.3 兼容矩阵（`tests/compat/`，M0 起每个里程碑都要跑）
@@ -870,6 +877,10 @@ CREATE TABLE events(id INTEGER PRIMARY KEY, at REAL, type TEXT, address TEXT, ag
 CREATE TABLE counters(name TEXT PRIMARY KEY, value INTEGER NOT NULL);   -- 例如 notice_missed、notice_fallback_used
 ```
 
+- **项目的表**（docs/projects.md §2.2）也在 gateway.sqlite3 里：`projects`、`project_dirs`、`project_members`、`project_messages`、
+  `project_deliveries`、`project_device_todo`、`project_docs`、`project_doc_revs` 和 FTS5 表 `project_fts`（trigram；不支持时退化为
+  LIKE）。它们由 `agent_nexus/projects/store.py` 用不编号的 `CREATE TABLE IF NOT EXISTS` 在第一次用到时建立，`schema_version` 不变，
+  旧网关回滚时只是忽略它们；不用外键，删除项目在一个事务里显式删子行。保留（过期投递、消息和修订的上限）跑在网关现有的保留循环里。
 - 附件：只存小段文本（≤64 KiB，与 body 合计计算），或者存引用（`media_url`、`{mcp_id, tool, arguments}`），**数据库里不存二进制**。
 - **保留策略**（`retention.py`，每天跑一次；决策 D9）：已读邮件保留 `read_days`（默认 90 天）；未读邮件不再永久保留，由 §8.11 的升级流程在 30 天时归档为 `expired`，`expired` 和 `recalled` 的投递记录再按 `read_days` 清理；已结束的 asks 跟随其邮件清理；`events` 保留 30 天；`done/failed/expired` 状态的 wake_jobs 保留 14 天；过期句柄每天清理。每周执行一次 `VACUUM`（WAL checkpoint 之后）。估算：每天 1000 封 2 KB 的邮件，一年约 0.7 GB，所以设一个告警阈值 `retention.warn_db_mb: 1024`，在 `/healthz` 的 detail 里体现。
 - systemd 加 `ReadWritePaths=/var/lib/agent-nexus`（对应 deploy_cloud_host.sh:89-95 的写法）。`upgrade.py` 在备份 `oauth.sqlite3` 的同一处（upgrade_cloud_release.py:20-23）用 `.backup` 备份这个库。

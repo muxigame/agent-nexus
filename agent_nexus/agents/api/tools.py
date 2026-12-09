@@ -4,7 +4,9 @@
 (both in :mod:`.fileops`); ``run_command`` runs a shell command in the work folder as the run-as account (the same
 process path as the agent CLIs: :class:`~agent_nexus.agents.runner._Proc`), at most :data:`COMMAND_TIMEOUT_S`,
 output truncated. With a gateway handle the run also gets ``ask_user`` / ``mail_send`` / ``send_file``
-(:data:`GATEWAY_TOOLS`, executed by the loop through the gateway as the run's mailbox address).
+(:data:`GATEWAY_TOOLS`, executed by the loop through the gateway as the run's mailbox address) and the project
+member tools ``project_send`` / ``project_read`` / ``project_doc_write`` (:data:`PROJECT_TOOLS`, docs/projects.md
+§4.3: ``hub_call agent_project_*``, the gateway finds the member by the run's handle; :func:`project_tool`).
 
 Every path is confined to the work folder and the run's temp folder *after resolving symlinks*: a link inside the
 work folder that points elsewhere is refused like ``../../etc/passwd`` is; anx's own state folder is refused even
@@ -14,7 +16,9 @@ an approval is decided by :func:`specs` / :func:`needs_approval`:
 
 =========  ==========================  =========================  ======================
 mode       offered                     write_file / edit_file /   run_command
-                                       mail_send / send_file
+                                       mail_send / send_file /
+                                       project_send /
+                                       project_doc_write
 =========  ==========================  =========================  ======================
 readonly   read tools (+ ask_user)     —                          —
 ask        all                         approval                   approval
@@ -42,8 +46,17 @@ READ_TOOLS = ("read_file", "list_dir", "glob", "grep")
 WRITE_TOOLS = ("write_file", "edit_file")
 EXEC_TOOLS = ("run_command",)
 ALL_TOOLS = READ_TOOLS + WRITE_TOOLS + EXEC_TOOLS
+#: the project member tools (docs/projects.md §4.3), through the gateway as the run's handle
+PROJECT_TOOLS = ("project_send", "project_read", "project_doc_write")
 #: through the gateway, as the run's mailbox address; only offered when the run has a handle
-GATEWAY_TOOLS = ("ask_user", "mail_send", "send_file")
+GATEWAY_TOOLS = ("ask_user", "mail_send", "send_file", *PROJECT_TOOLS)
+#: project tool -> its ``hub_call`` op (schemas/project-wire.v1.json ``x-anx-delegated-ops``) and the arguments it takes
+PROJECT_HUB_OPS = {"project_send": "agent_project_send", "project_read": "agent_project_read",
+                   "project_doc_write": "agent_project_doc_write"}
+PROJECT_ARGS = {"project_send": ("to", "body", "reply_to", "attachments"),
+                "project_read": ("what", "query", "doc", "section", "before", "limit"),
+                "project_doc_write": ("doc", "op", "content", "title", "format", "section", "base_rev", "note",
+                                      "memory_upto")}
 COMMAND_TIMEOUT_S = 120.0
 HELPER_TIMEOUT_S = 60.0
 OUTPUT_MAX = 30_000
@@ -106,12 +119,57 @@ GATEWAY_SPECS: list[dict] = [
                             "caption": {"type": "string", "description": "A short note shown with it"},
                             "to": {"type": "string", "description": "Recipient, \"me\" (the owner) by default"}},
                            ["path"])},
+    # docs/projects.md §4.3: the same tools (and inputs, schemas/project-tools.v1.json) as the gateway MCP's; the
+    # run's handle is the workspace_id the loop fills in. A run that is not a project member gets not_member.
+    {"name": "project_send", "description": "Message members of your project: each recipient gets it as a real turn "
+     "in its session (mail_send does not start one). Use it to hand work to a member or to tell the owner something "
+     "they must see. Do not send acknowledgements; your final answer reaches the owner by itself.",
+     "parameters": _schema({"to": {"type": "array", "minItems": 1, "maxItems": 24, "items": {"type": "string"},
+                                   "description": "Member names (@ optional), \"all\" (every other member) or "
+                                                  "\"owner\" (the owner)"},
+                            "body": {"type": "string", "maxLength": 16000,
+                                     "description": "At most 16 KiB of UTF-8; @ in the body is not parsed, only to "
+                                                    "counts"},
+                            "reply_to": {"type": "string", "description": "Id of the message this answers"},
+                            "attachments": {"type": "array", "maxItems": 8, "description": "File references (not "
+                                            "copied): only files in a project dir or your own workdir",
+                                            "items": {"type": "object", "required": ["device_id", "path"],
+                                                      "properties": {"device_id": {"type": "string"},
+                                                                     "path": {"type": "string"}}}}},
+                           ["to", "body"])},
+    {"name": "project_read", "description": "Read your project: info (members, dirs, documents), messages (the newest "
+     "page as text; before= for older ones), search (messages and documents), doc (a document's text, sections and "
+     "rev).",
+     "parameters": _schema({"what": {"type": "string", "enum": ["info", "messages", "search", "doc"]},
+                            "query": {"type": "string", "maxLength": 200, "description": "what=search: words to find"},
+                            "doc": {"type": "string", "description": "what=doc: the document slug; \"memory\" is the "
+                                                                     "project memory"},
+                            "section": {"type": "string", "description": "what=doc: one section id only"},
+                            "before": {"type": "string", "description": "what=messages: older than this message id"},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, ["what"])},
+    {"name": "project_doc_write", "description": "Write a project document. Pass the base_rev you read: a section op "
+     "on a section nobody changed since merges, anything else that is stale returns conflict with the current "
+     "version. Unsafe HTML is removed (see warnings).",
+     "parameters": _schema({"doc": {"type": "string", "description": "Slug; a new slug with op=replace creates the "
+                                                                     "document (title needed)"},
+                            "op": {"type": "string", "enum": ["replace", "replace_section", "append_section",
+                                                              "delete_section"]},
+                            "content": {"type": "string", "description": "HTML fragment or Markdown, at most 2 MiB"},
+                            "title": {"type": "string", "maxLength": 120},
+                            "format": {"type": "string", "enum": ["html", "md"],
+                                       "description": "For a new document (default html); memory is always md"},
+                            "section": {"type": "string", "description": "Section id for the section ops"},
+                            "base_rev": {"type": "integer", "description": "The rev you read (omit when creating)"},
+                            "note": {"type": "string", "maxLength": 200, "description": "What changed, one line"},
+                            "memory_upto": {"type": "string", "description": "Only for memory, only the secretary"}},
+                           ["doc", "op", "content"])},
 ]
 
 
 def specs(permission: str, *, gateway: bool = False) -> list[dict]:
-    """The tools offered in ``permission`` mode (readonly: read tools only, and ask_user); ``gateway``: the run
-    has a handle, so ask_user / mail_send / send_file work."""
+    """The tools offered in ``permission`` mode (readonly: read tools only, and ask_user; project turns are never
+    readonly);
+    ``gateway``: the run has a handle, so ask_user / mail_send / send_file and the project tools work."""
     offered = [spec for spec in SPECS if allowed(spec["name"], permission)]
     if gateway:
         offered += [spec for spec in GATEWAY_SPECS if allowed(spec["name"], permission)]
@@ -125,11 +183,70 @@ def allowed(name: str, permission: str) -> bool:
 
 
 def needs_approval(name: str, permission: str) -> bool:
-    if name in READ_TOOLS or name == "ask_user" or permission == "full":
+    if name in READ_TOOLS or name in ("ask_user", "project_read") or permission == "full":
         return False
-    if name in WRITE_TOOLS or name in ("mail_send", "send_file"):
+    if name in WRITE_TOOLS or name in ("mail_send", "send_file", "project_send", "project_doc_write"):
         return permission == "ask"
     return True  # run_command in ask / edits
+
+
+async def project_tool(gateway: Any, handle: str, name: str, args: dict) -> Outcome:
+    """A project tool (:data:`PROJECT_TOOLS`) of an API model run: ``hub_call agent_project_*`` with the run's
+    ``handle`` as ``workspace_id`` (``gateway``: the loop's async ``(op, args) -> dict | None``), the result as the
+    text the model reads. Refusals (``{error, code, ...}`` in-band) are errors that start with the code."""
+    if gateway is None or not handle:
+        return Outcome("这个对话没有网关，项目工具不可用", error=True)
+    args = args if isinstance(args, dict) else {}
+    payload = {key: args[key] for key in PROJECT_ARGS[name] if args.get(key) is not None}
+    payload["workspace_id"] = handle
+    result = await gateway(PROJECT_HUB_OPS[name], payload)
+    if not isinstance(result, dict):
+        return Outcome("网关不可达，项目工具暂时不可用", error=True)
+    if "error" in result:
+        extra = {key: value for key, value in result.items() if key not in ("error", "code", "status")}
+        text = f"{result.get('code') or 'error'}: {result['error']}"
+        if extra:
+            text += "\n" + json.dumps(extra, ensure_ascii=False, default=str)
+        return Outcome(clip_output(text), error=True)
+    return Outcome(clip_output(project_text(name, args, result)))
+
+
+def project_text(name: str, args: dict, result: dict) -> str:
+    """What the model reads for a project tool's result."""
+    if name == "project_send":
+        queued = "、".join("@" + str(item) for item in result.get("queued") or [])
+        skipped = "；".join(f"@{item.get('name')}（{item.get('text') or item.get('reason')}）"
+                           for item in result.get("skipped") or [] if isinstance(item, dict))
+        parts = [f"已发出（消息 #{result.get('message_id') or '?'}）"]
+        if queued:
+            parts.append(f"会送达 {queued}")
+        if result.get("owner"):
+            parts.append("主人会在群聊里看到")
+        if skipped:
+            parts.append(f"未送达：{skipped}")
+        return "，".join(parts[:2]) + "".join("；" + part for part in parts[2:])
+    if name == "project_doc_write":
+        sections = "、".join(str(item.get("id")) for item in result.get("sections") or [] if isinstance(item, dict))
+        text = f"已写入文档 {args.get('doc')}，现在是 rev {result.get('rev')}" + (f"；节：{sections}" if sections else "")
+        warnings = [str(item) for item in result.get("warnings") or []]
+        if warnings:
+            text += "\n消毒时去掉了：" + "；".join(warnings)
+        return text
+    if args.get("what") == "messages":
+        text = str(result.get("text") or "（没有消息）")
+        return text + (f"\n（更早的消息：project_read(what=\"messages\", before=\"{result['before']}\")）"
+                       if result.get("before") and len(result.get("messages") or []) >= int(args.get("limit") or 20)
+                       else "")
+    if args.get("what") == "doc":
+        sections = "、".join(f"{item.get('id')}「{item.get('title')}」" for item in result.get("sections") or []
+                            if isinstance(item, dict))
+        head = f"文档 {result.get('doc')}「{result.get('title')}」rev {result.get('rev')}（{result.get('format')}）"
+        if sections:
+            head += f"\n节：{sections}"
+        if result.get("memory_upto"):
+            head += f"\n已整理到：#{result['memory_upto']}"
+        return head + "\n\n" + str(result.get("text") or "")
+    return json.dumps(result, ensure_ascii=False, indent=1, default=str)
 
 
 ToolError = fileops.ToolError
@@ -340,5 +457,6 @@ def _int(value: Any, default: int) -> int:
     return default
 
 
-__all__ = ["ALL_TOOLS", "EXEC_TOOLS", "GATEWAY_SPECS", "GATEWAY_TOOLS", "READ_TOOLS", "SPECS", "WRITE_TOOLS", "Outcome",
-           "ToolError", "Toolbox", "allowed", "clip_output", "needs_approval", "other_account", "specs", "trunc"]
+__all__ = ["ALL_TOOLS", "EXEC_TOOLS", "GATEWAY_SPECS", "GATEWAY_TOOLS", "PROJECT_HUB_OPS", "PROJECT_TOOLS", "READ_TOOLS",
+           "SPECS", "WRITE_TOOLS", "Outcome", "ToolError", "Toolbox", "allowed", "clip_output", "needs_approval",
+           "other_account", "project_text", "project_tool", "specs", "trunc"]

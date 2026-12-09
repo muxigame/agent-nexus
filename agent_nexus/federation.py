@@ -16,7 +16,9 @@ RESERVED_TOOLS = {"set_workspace", "workspace_list", "device_list", "use_device"
                   "mail_send", "mail_inbox", "mail_read", "mail_wait", "mail_who", "mail_bye",
                   "mail_status", "mail_recall", "ask_user", "send_file",
                   # Device-to-device file copy (docs/design.md §18).
-                  "file_copy", "file_copy_status", "file_copy_cancel", "file_copy_list"}
+                  "file_copy", "file_copy_status", "file_copy_cancel", "file_copy_list",
+                  # Project members' tools (docs/projects.md §4.3).
+                  "project_send", "project_read", "project_doc_write"}
 MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 #: The device plugin was called ``workspace`` before agent-nexus. Either name
 #: reaches it, whichever one a connected (old or new) agent reports.

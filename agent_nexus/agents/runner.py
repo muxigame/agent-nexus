@@ -99,6 +99,9 @@ STRIP_ENV = ("VIRTUAL_ENV", "ANX_ROOT", "MCPM_ROOT", "UV_CACHE_DIR", "UV_PYTHON_
 STATES = ("starting", "running", "idle", "done", "failed", "stopped", "closed")
 #: The states a turn ends in (``idle``: the idle reaper closed the process after one).
 TURN_END_STATES = ("done", "failed", "stopped", "idle")
+#: Tools that ask the owner something rather than for a permission (docs/projects.md §8.2): never allowed
+#: automatically, even in a project turn with ``turn_auto_approve``; the card goes to the owner as always.
+INTERACTIVE_TOOLS = ("AskUserQuestion", "ExitPlanMode")
 
 
 def prepend_path(env: dict, folders: list[str], *, windows: bool = WINDOWS) -> None:
@@ -508,6 +511,22 @@ class Run:
     settle_task: asyncio.Task | None = None
     writer_retries: int = 0  # writer-conflict retries of the current turn
     context: dict = field(default_factory=dict)  # the hub's notes (kind of context, handle, preset…)
+    #: this turn's permission requests are allowed at once (docs/projects.md §8.2): set only by the hub for a project
+    #: turn whose project grants full trust; cleared when the turn ends, the permission switches, or the next turn
+    #: is sent without it
+    turn_auto_approve: bool = False
+    #: the project the run's session is a member of (docs/projects.md §1), or None
+    project_id: str | None = None
+    #: a new system prompt (set_system_prompt) waits for the turn to end before the persistent process restarts
+    restart_after_turn: bool = False
+    #: the owner's own permission choice for this session (docs/agent-chat.md §5): what the console opened or last
+    #: switched it to -- also when the device's gate (agents.allow_full_remote) runs it lower (``permission_wanted``).
+    #: Never a project turn's or the hub's own reset. The hub keeps it in the session's metadata, so a reload, another
+    #: window, a reopen (mail) or a resume continue with it. "" = none (a project member's run).
+    chosen_permission: str = ""
+    #: that choice came through ``remote_handlers`` (another device / the cloud console): reusing ``full`` without the
+    #: owner sending it again (a mail reopen, leaving a project) needs the device's gate to allow it then
+    chosen_remote: bool = False
 
     @property
     def kind(self) -> str:
@@ -527,7 +546,8 @@ class Run:
                 "adapter": self.adapter.name, "started_at": self.created, "address": self.address,
                 "title": self.title, "busy": self.busy, "process": self.proc is not None,
                 "pending_approvals": len(self.approvals) + len(self.adapter.pending_approvals()),
-                "tmpdir": self.tmpdir, "model": self.opts.model or None, "effort": self.opts.effort or None}
+                "tmpdir": self.tmpdir, "model": self.opts.model or None, "effort": self.opts.effort or None,
+                "permission_chosen": self.chosen_permission or None}
 
 
 def _shown(params: dict) -> str:
@@ -560,6 +580,14 @@ def _permission(d: AgentDef, value: Any, notices: list[str]) -> str:
                        "改为逐项审批：每个需要权限的操作都会先问你")
         return "ask"
     raise RunError(f"{d.label} 不支持“{_MODE_NAMES.get(permission, permission)}”权限模式", "bad_permission")
+
+
+def _wanted(params: dict, permission: str) -> str:
+    """The owner's choice a console message carries: ``permission_wanted`` (a mode the device's gate runs lower now,
+    e.g. ``full`` from a remote console while agents.allow_full_remote is off) when it names a mode, else the mode the
+    run got."""
+    wanted = params.get("permission_wanted")
+    return wanted if isinstance(wanted, str) and wanted in _MODE_NAMES else permission
 
 
 def _model(params: dict) -> str | None:
@@ -654,6 +682,9 @@ class Runs:
         #: ``on_turn_end(run, state)``: a turn ended (``done``, ``failed``, ``stopped``, or ``idle``); the hub then
         #: starts the owner's mail that waited for it (docs/agent-chat.md §10).
         self.on_turn_end: Callable[[Run, str], None] | None = None
+        #: ``on_waiting(run, what)``: a card waits for the owner (``approval`` or ``question``, docs/projects.md
+        #: §8.2); the hub reports it for a project turn (``project_ack waiting``)
+        self.on_waiting: Callable[[Run, str], None] | None = None
         self._server: asyncio.AbstractServer | None = None
         self._reaper: asyncio.Task | None = None
         #: Processes ended on purpose (stop, close, idle, a replaced process) that have not exited yet, by
@@ -690,11 +721,15 @@ class Runs:
             run.dropped += 1
         if event.get("type") == "status" and event.get("state") in STATES:
             run.state = event["state"]
-            if event["state"] in TURN_END_STATES and self.on_turn_end is not None:
-                try:
-                    self.on_turn_end(run, event["state"])
-                except Exception:
-                    log.exception("agent run on_turn_end hook failed")
+            if event["state"] in TURN_END_STATES:
+                run.turn_auto_approve = False  # an automatic approval never outlives its turn (§8.2 projects.md)
+                if run.restart_after_turn:
+                    self._restart_soon(run)
+                if self.on_turn_end is not None:
+                    try:
+                        self.on_turn_end(run, event["state"])
+                    except Exception:
+                        log.exception("agent run on_turn_end hook failed")
         if event.get("type") == "commands":
             run.commands = {k: v for k, v in event.items() if k not in ("seq", "t", "type")}
             seen = {"live": run.commands, "workdir": run.workdir}
@@ -718,10 +753,71 @@ class Runs:
 
     def _push_all(self, run: Run, events: list[dict]) -> None:
         for event in events:
+            if event.get("type") == "approval" and event.get("state") == "pending" and event.get("id") \
+                    and self._auto_allow_in_band(run, event):
+                continue
             self._push(run, event)
             if event.get("type") == "approval" and event.get("state") == "pending" and event.get("id"):
                 self._time_out_in_band(run, str(event["id"]))
+                self._waiting(run, str(event.get("tool") or ""))
         self._flush(run)
+
+    @staticmethod
+    def _auto_by(run: Run) -> str | None:
+        """Who allows this run's permission requests without a card: ``project`` (a project turn with
+        ``turn_auto_approve``, docs/projects.md §8.2), ``full`` (the run is in 完全信任: whatever the CLI still asks is
+        allowed, docs/agent-chat.md §5), else None (the owner's card). A project member's run follows its project's
+        rules alone (§8.2: only the project turn that grants it), whatever mode the project left it in."""
+        if run.turn_auto_approve:
+            return "project"
+        if run.permission == "full" and not run.project_id:
+            return "full"
+        return None
+
+    def _auto_allow_in_band(self, run: Run, event: dict) -> bool:
+        """An in-band permission request (claude ``can_use_tool``, ACP ``session/request_permission``) of a run that
+        allows them automatically (:meth:`_auto_by`) is answered "allow" at once and shown as allowed (``auto``,
+        ``by``), without a card. Never a question (:data:`INTERACTIVE_TOOLS`: AskUserQuestion, ExitPlanMode go to the
+        owner as in Claude Code's own bypass mode), and never an ACP request that offers no allow option (the owner's
+        card as usual). A project turn takes only "allow once" (its grant must not outlive the turn); full trust takes
+        "allow once", else "allow always" -- the run allows everything anyway."""
+        by = self._auto_by(run)
+        if by is None or str(event.get("tool") or "") in INTERACTIVE_TOOLS:
+            return False
+        approval_id = str(event["id"])
+        adapter = run.adapter
+        any_allow = by == "full"
+        if not adapter.auto_allowable(approval_id, any_allow=any_allow):
+            return False
+        answered = adapter.answer(approval_id, True, False, strict=True, any_allow=any_allow)
+        if answered is None:
+            return False
+        self._push(run, {"type": "approval", "id": approval_id, "tool": event.get("tool"),
+                         "summary": event.get("summary"), "input": event.get("input"), "state": "allowed",
+                         "auto": True, "by": by})
+        return True
+
+    def _waiting(self, run: Run, tool: str) -> None:
+        if self.on_waiting is None:
+            return
+        try:
+            self.on_waiting(run, "question" if tool in INTERACTIVE_TOOLS else "approval")
+        except Exception:
+            log.exception("agent run on_waiting hook failed")
+
+    def _restart_soon(self, run: Run) -> None:
+        """After the turn: a persistent process ends so the next turn starts with the new system prompt."""
+        def restart() -> None:
+            if run.closed or not run.restart_after_turn or run.busy or run.approvals \
+                    or run.adapter.pending_approvals():
+                return
+            run.restart_after_turn = False
+            if run.adapter.persistent and run.proc is not None:
+                self._kill(run)
+        try:
+            asyncio.get_running_loop().call_soon(restart)
+        except RuntimeError:  # no running loop (a unit test feeding lines by hand)
+            pass
 
     def _time_out_in_band(self, run: Run, approval_id: str) -> None:
         """An approval the CLI asked in-band (ACP ``session/request_permission``, claude ``can_use_tool``) is
@@ -1063,12 +1159,20 @@ class Runs:
             self._push(run, {"type": "approval", "id": approval_id, "tool": tool, "summary": summary,
                              "state": "allowed", "remembered": True, "auto": True})
             return {"behavior": "allow", "updatedInput": data}
+        by = self._auto_by(run)
+        if by is not None and tool not in INTERACTIVE_TOOLS:
+            # a project turn of a project that grants full trust (docs/projects.md §8.2): allowed for this turn only;
+            # a run in full trust (a Claude process still asking through the approval server): allowed (§5)
+            self._push(run, {"type": "approval", "id": approval_id, "tool": tool, "summary": summary,
+                             "input": adapters._small(data), "state": "allowed", "auto": True, "by": by})
+            return {"behavior": "allow", "updatedInput": data}
         future = asyncio.get_running_loop().create_future()
         run.approvals[approval_id] = _Approval(future, tool, data)
         self._push(run, {"type": "approval", "id": approval_id, "tool": tool, "summary": summary,
                          "input": adapters._small(data), "tool_use_id": payload.get("tool_use_id") or None,
                          "state": "pending", "remember": True,
                          "remember_scope": "command" if tool in SHELL_TOOLS else "tool"})
+        self._waiting(run, tool)
         try:
             allow, _remember, reason = await asyncio.wait_for(asyncio.shield(future), self.approval_timeout_s)
         except TimeoutError:
@@ -1185,7 +1289,7 @@ class Runs:
             notices.append(f"本次对话的 MCP 配置没能写入（{exc}）" if not url else
                            f"审批服务没能启动（{exc}），需要权限的操作会被拒绝")
 
-    async def _switch_permission(self, run: Run, value: Any) -> None:
+    async def _switch_permission(self, run: Run, value: Any, *, chosen: bool = False, wanted: Any = None) -> None:
         """Switch an idle run to the permission mode ``value`` from its next turn on (§5): the same modes and
         fallbacks as :meth:`open`. A per-turn CLI's next argv takes the new flags, an API model checks each tool call
         against it; a live persistent process (Claude, ACP) is ended, and the next turn starts a fresh one that
@@ -1205,6 +1309,7 @@ class Runs:
             raise RunError(f"{run.d.label} 不支持续接会话：切换权限要重新启动它，这段对话的上下文会丢失。"
                            "新开对话时再选这个权限", "permission_switch_unsupported")
         run.settling = True  # busy meanwhile: no turn starts on the process being replaced
+        run.turn_auto_approve = False  # an automatic approval is granted for one turn in one mode (projects.md §8.2)
         try:
             run.permission = run.opts.permission = permission
             derive = run.opts.extra.get("permission_extra")
@@ -1226,8 +1331,14 @@ class Runs:
             run.settling = False
         for text in notices:
             self._push(run, {"type": "error", "level": "warn", "text": text})
-        self._push(run, {"type": "error", "level": "notice", "permission": permission,
-                         "text": f"权限已切换为「{_MODE_NAMES.get(permission, permission)}」，从这条消息起生效"})
+        notice = {"type": "error", "level": "notice", "permission": permission,
+                  "text": f"权限已切换为「{_MODE_NAMES.get(permission, permission)}」，从这条消息起生效"}
+        if chosen:
+            notice["chosen"] = True  # the owner's own switch: other windows remember it for the session too
+            # what the owner chose: above `permission` when the device's gate runs it lower (full from a remote
+            # console while agents.allow_full_remote is off) -- the session's choice is that, never the lowered mode
+            notice["wanted"] = wanted if isinstance(wanted, str) and wanted in _MODE_NAMES else permission
+        self._push(run, notice)
 
     # -- handlers
     def _run(self, params: dict) -> Run:
@@ -1261,7 +1372,8 @@ class Runs:
                    run_as: dict | None | bool = False, system_prompt: str | None = None, tmpdir: str | None = None,
                    address: str = "", rid: str | None = None, events: list[dict] | None = None,
                    extra: dict | None = None, workdir_ok: bool = False, path_first: list[str] | None = None,
-                   files: list[dict] | None = None, strict_resume: bool = False) -> dict:
+                   files: list[dict] | None = None, strict_resume: bool = False, origin: str | None = None,
+                   origin_meta: dict | None = None, auto_approve: bool = False) -> dict:
         """Start a run. ``params`` (from the console): ``kind, workdir, prompt, resume_id?, permission?,
         title?``. The keyword arguments come from the hub, never from the console: an explicit ``binary``,
         extra ``env``, ``run_as`` (``Account.popen_args()``; False = the account's), the rendered
@@ -1270,7 +1382,9 @@ class Runs:
         the work folder (it also accepts folders this device ran a CLI in), so the roots are not checked again.
         ``path_first``: folders put first on the run's PATH (the hub's private ``anx``, agents/anx_shim.py).
         ``files``: the first message's attachments, already checked by the hub (§18; ``params`` never carries them).
-        ``strict_resume``: the session is continued in another folder; an agent that refuses fails the run."""
+        ``strict_resume``: the session is continued in another folder; an agent that refuses fails the run.
+        ``origin`` / ``origin_meta``: where the first message came from (the chat's user bubble, docs/projects.md
+        §6.2); ``auto_approve``: its permission requests are allowed at once (a project turn, §8.2)."""
         self._reap()
         self._ensure_reaper()
         if len(self.runs) >= self.max_runs:
@@ -1352,6 +1466,9 @@ class Runs:
                   title=str(params.get("title") or "")[:200], tmpdir=str(tmpdir), own_tmpdir=own,
                   home=str(getattr(account, "home", None) or (run_env.get("USERPROFILE") if WINDOWS else None)
                            or run_env.get("HOME") or Path.home()))
+        if origin != "project":  # the owner's choice (a project's run follows the project, docs/projects.md §8)
+            run.chosen_permission = _wanted(params, permission)
+            run.chosen_remote = params.get("permission_remote") is True
         await self._claude_mcp(run, notices)
         if getattr(run.adapter, "in_process", False):
             run.adapter.attach(self, run)
@@ -1376,7 +1493,8 @@ class Runs:
             if prompt.strip() or files:
                 files = await self._load_files(run, files)
                 run.last_shown = _shown(params)
-                self._push(run, self._user_event(prompt, files, run.last_shown))
+                self._push(run, self._user_event(prompt, files, run.last_shown, origin, origin_meta))
+                run.turn_auto_approve = bool(auto_approve)
                 # kept without the image bytes: only the text fallback re-sends it, and it names the paths
                 run.last_prompt, run.last_files = (prompt if prompt.strip() else attachments.EMPTY_PROMPT,
                                                    attachments.public(files))
@@ -1393,15 +1511,19 @@ class Runs:
             raise
         return {"rid": rid, "session_id": run.session_id, "state": run.state, "address": address,
                 "adapter": run.adapter.name, "tmpdir": run.tmpdir, "permission": permission,
-                "model": model or None, "effort": effort or None}
+                "permission_chosen": run.chosen_permission or None, "model": model or None, "effort": effort or None}
 
     @staticmethod
-    def _user_event(prompt: str, files: list[dict], shown: str = "", origin: str | None = None) -> dict:
+    def _user_event(prompt: str, files: list[dict], shown: str = "", origin: str | None = None,
+                    origin_meta: dict | None = None) -> dict:
         """The message as the chat shows it: an expanded command (§20) as typed, its expansion beside it.
-        ``origin`` ``mail``: the owner's mail (an answer to ask_user) that the hub sent as this turn (§10)."""
+        ``origin`` ``mail``: the owner's mail (an answer to ask_user) that the hub sent as this turn (§10);
+        ``project``: a project's messages (docs/projects.md §6.2), ``origin_meta`` naming the project and the member."""
         event: dict = {"type": "user", "text": shown or prompt}
         if origin:
             event["origin"] = origin
+            if isinstance(origin_meta, dict) and origin_meta:
+                event["origin_meta"] = dict(origin_meta)
         if shown:
             event["expanded"] = prompt
         if files:
@@ -1415,13 +1537,17 @@ class Runs:
             return files
         return await asyncio.to_thread(attachments.load_images, files, limit)
 
-    async def send(self, params: dict, *, files: list[dict] | None = None, origin: str | None = None) -> dict:
+    async def send(self, params: dict, *, files: list[dict] | None = None, origin: str | None = None,
+                   origin_meta: dict | None = None, auto_approve: bool = False) -> dict:
         """The next message. ``files``: its attachments, already checked by the hub (§18). ``fork``: continue in
         a fork of the session (Codex ``exec fork``, "分叉继续" after a writer conflict, §5); without a prompt the
         last message is sent again there.
 
         A per-turn CLI's previous process may still be running (Codex reports the turn's end before it exits and
-        lets go of the thread): the turn then starts once it has exited (:meth:`_settle`), the run busy meanwhile."""
+        lets go of the thread): the turn then starts once it has exited (:meth:`_settle`), the run busy meanwhile.
+
+        ``origin`` / ``origin_meta``: shown on the user bubble (§10; docs/projects.md §6.2). ``auto_approve``: this turn's
+        permission requests are allowed at once (only the hub's project turns, §8.2); any other send clears it."""
         run = self._run(params)
         prompt = params.get("prompt") if isinstance(params.get("prompt"), str) else ""
         files = list(files or [])
@@ -1449,16 +1575,22 @@ class Runs:
         if permission is not None and str(permission) != run.permission:
             # after what can still fail (the images, the busy checks): a refused message never switches the run.
             # Before the model / effort: a persistent process it replaces takes them from its argv
-            await self._switch_permission(run, permission)
+            await self._switch_permission(run, permission, chosen=origin is None,
+                                          wanted=params.get("permission_wanted") if origin is None else None)
             if run.busy or run.closed:
                 raise RunError("上一轮还没有结束：等它结束，或者先停止", "busy")
+        if origin is None and (permission is not None or params.get("permission_wanted") is not None):
+            # the console's message: the mode it chose (or wanted, above the device's gate) is the session's now
+            run.chosen_permission = _wanted(params, run.permission)
+            run.chosen_remote = params.get("permission_remote") is True
         if model is not None and model != (run.opts.model or "") and run.d.adapter != "api":
             self.set_model(run, model)
         if effort is not None and effort != (run.opts.effort or "") and run.d.adapter != "api":
             self._push_all(run, run.adapter.set_effort(effort, live=run.proc is not None))
         if not again:  # "分叉继续" re-sends the message already shown
             run.last_shown = _shown(params)
-            self._push(run, self._user_event(prompt, files, run.last_shown, origin))
+            self._push(run, self._user_event(prompt, files, run.last_shown, origin, origin_meta))
+        run.turn_auto_approve = bool(auto_approve)
         run.last_prompt, run.last_files = (prompt if prompt.strip() else attachments.EMPTY_PROMPT,
                                            attachments.public(files))
         if fork:
@@ -1468,7 +1600,32 @@ class Runs:
         else:
             self._start_turn(run, run.last_prompt, files)
         return {"ok": True, "session_id": run.session_id, "state": run.state, "model": run.opts.model or None,
-                "effort": run.opts.effort or None, "permission": run.permission}
+                "effort": run.opts.effort or None, "permission": run.permission,
+                "permission_chosen": run.chosen_permission or None}
+
+    def set_system_prompt(self, run: Run, text: str) -> bool:
+        """Use the system prompt ``text`` from the run's next turn on (docs/projects.md §5.3), without touching its
+        permission (never through :meth:`_switch_permission`). A per-turn CLI (Codex) and an API model read it each
+        turn; a CLI that gets it as a prefix of a message gets it again with the next one; a persistent process that
+        took it as an argument (Claude) is ended -- now when idle, after the turn when busy -- and the next turn
+        resumes the session in a fresh process. Returns whether the text changed."""
+        text = text or ""
+        if run.closed or text == (run.opts.system_prompt or ""):
+            return False
+        run.opts.system_prompt = text
+        adapter = run.adapter
+        if getattr(adapter, "in_process", False):
+            return True
+        if not adapter._system_prompt_in_argv():
+            adapter._prefix_pending = bool(text)
+            return True
+        if adapter.persistent and run.proc is not None:
+            if run.busy or run.approvals or adapter.pending_approvals():
+                run.restart_after_turn = True
+            else:
+                run.restart_after_turn = False
+                self._kill(run)
+        return True
 
     def set_model(self, run: Run, model: str) -> None:
         """Switch ``run`` to ``model`` ("" = the CLI's default) from its next turn on (§16.7)."""
@@ -1680,4 +1837,4 @@ class Runs:
 
 _MODE_NAMES = {"ask": "需要审批", "edits": "自动改文件", "readonly": "只读", "full": "完全信任"}
 
-__all__ = ["MAX_BYTES", "MAX_EVENTS", "Run", "RunError", "Runs", "command_line", "launcher", "npm_shim_target"]
+__all__ = ["INTERACTIVE_TOOLS", "MAX_BYTES", "MAX_EVENTS", "Run", "RunError", "Runs", "command_line", "launcher", "npm_shim_target"]

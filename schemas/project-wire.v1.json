@@ -1,0 +1,1809 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-nexus:schema:project-wire:v1",
+  "title": "agent-nexus projects: device <-> gateway wire (docs/projects.md §4.2)",
+  "description": "Frozen contract (docs/projects.md §4.0, slice S0) for the messages between the gateway's ProjectService / ProjectRouter (S2) and a device's AgentHub (S3). `ops.<name>` gives each op's direction, params, result, in-band error codes and examples; tests/test_project_wire.py validates every example, and the S2 / S3 tests build their requests from the same examples. In-band failures are the usual `{error, code, ...}` envelope (agents/hub.py `_error`) with `code` from the op's `errors`; a malformed device->gateway call (missing or mistyped params) is not in-band: the gateway raises RoutingError and the device's `_gateway_call` sees no result. Changes may only add optional properties or new error codes; anything else is project-wire.v2.",
+  "x-anx-features": {
+    "gateway": "projects/1",
+    "device": "agent_project/1"
+  },
+  "x-anx-constants": {
+    "lease_s": 300,
+    "notice_timeout_s": 30,
+    "retell_after_s": 120,
+    "notice_retry_s": [
+      30,
+      120,
+      600,
+      1800
+    ],
+    "delivery_expire_s": 86400,
+    "device_project_turns": 3,
+    "waiting_ack_min_interval_s": 5,
+    "max_hop": 6,
+    "turn_prompt_max_chars": 30000,
+    "final_text_max_bytes": 16384,
+    "member_backlog": 50,
+    "max_members": 24,
+    "max_dirs": 64
+  },
+  "x-anx-private-fields": {
+    "description": "Keys a device's remote_handlers deletes from every gateway->device call (agent_project_join, agent_project_notice, agent_run_open) before the hub sees it; the gateway never sends them (the params schemas reject them).",
+    "fields": [
+      "_remote",
+      "via",
+      "auto_approve"
+    ]
+  },
+  "x-anx-delegated-ops": {
+    "description": "Device->gateway hub_call ops whose args are the Agent tool inputs of schemas/project-tools.v1.json (S4, docs/projects.md §4.3) and whose results are those tools' results; the gateway authenticates them with _console_run_address and finds the member by the run's handle (workspace_id). A locked calling device gets {error, code: \"locked\"} for agent_project_send and agent_project_doc_write; agent_project_read still works.",
+    "ops": {
+      "agent_project_send": "project_send",
+      "agent_project_read": "project_read",
+      "agent_project_doc_write": "project_doc_write"
+    }
+  },
+  "$defs": {
+    "project_id": {
+      "type": "string",
+      "pattern": "^p_[0-9a-f]{12}$"
+    },
+    "member_id": {
+      "type": "string",
+      "pattern": "^m_[0-9a-f]{12}$"
+    },
+    "job_id": {
+      "description": "One notice job per member at a time (ProjectRouter).",
+      "type": "string",
+      "pattern": "^pj_[0-9a-f]{20}$"
+    },
+    "lease_id": {
+      "description": "Handed out by project_take, valid lease_s seconds until project_ack started.",
+      "type": "string",
+      "pattern": "^pl_[0-9a-f]{20}$"
+    },
+    "message_id": {
+      "description": "mailbox.ulid: Crockford base32, sorts by time.",
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "device_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,100}$"
+    },
+    "kind": {
+      "description": "A CLI kind (registry._KIND) or an API model run (api:<provider>).",
+      "type": "string",
+      "pattern": "^(?:[a-z][a-z0-9_-]{0,31}|api:[a-z0-9][a-z0-9_-]{0,31})$"
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "rid": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+    },
+    "handle": {
+      "description": "The run's workspace handle (gateway agent_handle, uuid4 hex); the member's identity for the project_* tools.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "member_name": {
+      "description": "Name inside the project (the @ name). The service rule is Python re `^[\\w.-]{1,32}$` (Unicode \\w); reserved names are compared case-insensitively.",
+      "type": "string",
+      "pattern": "^[\\w.-]{1,32}$",
+      "not": {
+        "pattern": "^(?:[Aa][Ll][Ll]|所有人|[Oo][Ww][Nn][Ee][Rr]|主人)$"
+      }
+    },
+    "permission": {
+      "enum": [
+        "full",
+        "ask",
+        "edits"
+      ]
+    },
+    "fallback": {
+      "description": "settings.fallback_permission.",
+      "enum": [
+        "ask",
+        "edits"
+      ]
+    },
+    "access": {
+      "description": "What the device computed for project turns right now (project_members.access, §8); a report for the console, never a grant.",
+      "enum": [
+        "full",
+        "ask",
+        "edits",
+        "pending",
+        "refused"
+      ]
+    },
+    "access_reason": {
+      "description": "permission_disabled: the device does not allow remote full (agents.allow_full_remote), fallback used; no_full_mode: the CLI has no full mode (dsh), turns run as ask with auto approval; restart_needed: the live run cannot switch permission (ACP), applies when the session reopens; device_offline / too_many_runs: set by the gateway while it could not reach / open on the device.",
+      "enum": [
+        "permission_disabled",
+        "no_full_mode",
+        "restart_needed",
+        "device_offline",
+        "too_many_runs"
+      ]
+    },
+    "snapshot": {
+      "description": "What a device keeps about its member's project (run.context[\"project\"]) and renders into the project_team prompt fragment. `full` is the project's full_access setting as the gateway sent it; a device whose allow_full() is false forces it to false. `members` are the other active members (not this one; the owner is never listed). `device` is the display name shown to the Agent.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "rev",
+        "prompt",
+        "member_id",
+        "member_name",
+        "member_prompt",
+        "full",
+        "fallback",
+        "dirs",
+        "members"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/project_id"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "rev": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "member_id": {
+          "$ref": "#/$defs/member_id"
+        },
+        "member_name": {
+          "$ref": "#/$defs/member_name"
+        },
+        "member_prompt": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "full": {
+          "type": "boolean"
+        },
+        "fallback": {
+          "$ref": "#/$defs/fallback"
+        },
+        "dirs": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "device",
+              "path",
+              "description"
+            ],
+            "properties": {
+              "device": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              "device_id": {
+                "$ref": "#/$defs/device_id"
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              "description": {
+                "type": "string",
+                "maxLength": 1000
+              }
+            }
+          }
+        },
+        "members": {
+          "type": "array",
+          "maxItems": 23,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "kind",
+              "device"
+            ],
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/member_name"
+              },
+              "kind": {
+                "$ref": "#/$defs/kind"
+              },
+              "device": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              "device_id": {
+                "$ref": "#/$defs/device_id"
+              }
+            }
+          }
+        }
+      }
+    },
+    "session_ref": {
+      "description": "How a device finds the session / run: at least one of session_id, rid (handle too where the op has it).",
+      "anyOf": [
+        {
+          "required": [
+            "session_id"
+          ]
+        },
+        {
+          "required": [
+            "rid"
+          ]
+        },
+        {
+          "required": [
+            "handle"
+          ]
+        }
+      ]
+    },
+    "error": {
+      "description": "In-band failure (agents/hub.py _error): a Chinese message for people and a machine code; ops may add fields (named in their errors).",
+      "type": "object",
+      "required": [
+        "error",
+        "code"
+      ],
+      "properties": {
+        "error": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "code": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,39}$"
+        }
+      }
+    }
+  },
+  "ops": {
+    "agent_project_join": {
+      "direction": "gateway->device",
+      "transport": "peer.call",
+      "timeout_s": 30,
+      "description": "Mark an existing session as the member: SessionMeta.project = {id, member_id, name, member_name, rev} (a pointer, never a grant), run.context[\"project\"] = snapshot when live, re-render the system prompt. Returns the access the device computes for project turns now.",
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "project"
+        ],
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "required": [
+                  "session_id"
+                ]
+              },
+              {
+                "required": [
+                  "rid"
+                ]
+              }
+            ]
+          }
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/kind"
+          },
+          "session_id": {
+            "$ref": "#/$defs/session_id"
+          },
+          "rid": {
+            "$ref": "#/$defs/rid"
+          },
+          "project": {
+            "$ref": "#/$defs/snapshot"
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "access",
+          "session_id",
+          "rid",
+          "handle"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/$defs/access"
+          },
+          "reason": {
+            "$ref": "#/$defs/access_reason"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/session_id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rid": {
+            "description": "null: the session has no live run.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/rid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "handle": {
+            "description": "null: no live run, or the run got no handle.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/handle"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "errors": {
+        "in_other_project": "The session's meta already points at another project; extra fields project_id and project_name. The gateway deletes the member row it just inserted and answers 409.",
+        "no_session": "No such session or run on this device.",
+        "unknown_kind": "The device does not know this kind.",
+        "agents_remote_off": "Made by the gateway, never by a device: the device does not announce agent_project/1 (agents.remote is off), so it cannot host members.",
+        "bad_request": "Params the device cannot use.",
+        "internal": "The handler failed."
+      },
+      "examples": [
+        {
+          "title": "existing Claude session on a laptop that allows remote full",
+          "params": {
+            "kind": "claude",
+            "session_id": "3f2a9c1e-5b7d-4e8f-9a01-23456789abcd",
+            "project": {
+              "id": "p_0a1b2c3d4e5f",
+              "name": "星图",
+              "rev": 3,
+              "prompt": "把登录改成 OAuth，保持旧接口可用。",
+              "member_id": "m_111111111111",
+              "member_name": "前端",
+              "member_prompt": "负责 web 前端。",
+              "full": true,
+              "fallback": "ask",
+              "dirs": [
+                {
+                  "device": "笔记本",
+                  "device_id": "laptop-7f3e",
+                  "path": "/home/user/web",
+                  "description": "前端代码"
+                },
+                {
+                  "device": "台式机",
+                  "device_id": "desktop-2c91",
+                  "path": "/srv/api",
+                  "description": "后端代码"
+                }
+              ],
+              "members": [
+                {
+                  "name": "后端",
+                  "kind": "codex",
+                  "device": "台式机",
+                  "device_id": "desktop-2c91"
+                }
+              ]
+            }
+          },
+          "result": {
+            "access": "full",
+            "session_id": "3f2a9c1e-5b7d-4e8f-9a01-23456789abcd",
+            "rid": "a1b2c3d4e5f6",
+            "handle": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "title": "device does not allow remote full; session not running",
+          "params": {
+            "kind": "codex",
+            "session_id": "0199aa10-2b3c-7d4e-8f50-6a7b8c9d0e1f",
+            "project": {
+              "id": "p_0a1b2c3d4e5f",
+              "name": "星图",
+              "rev": 4,
+              "prompt": "",
+              "member_id": "m_222222222222",
+              "member_name": "后端",
+              "member_prompt": "",
+              "full": false,
+              "fallback": "ask",
+              "dirs": [],
+              "members": []
+            }
+          },
+          "result": {
+            "access": "ask",
+            "reason": "permission_disabled",
+            "session_id": "0199aa10-2b3c-7d4e-8f50-6a7b8c9d0e1f",
+            "rid": null,
+            "handle": null
+          }
+        },
+        {
+          "title": "live ACP run cannot switch permission now",
+          "params": {
+            "kind": "gemini",
+            "rid": "b2c3d4e5f6a7",
+            "project": {
+              "id": "p_0a1b2c3d4e5f",
+              "name": "星图",
+              "rev": 5,
+              "prompt": "",
+              "member_id": "m_333333333333",
+              "member_name": "测试",
+              "member_prompt": "写测试。",
+              "full": true,
+              "fallback": "edits",
+              "dirs": [],
+              "members": []
+            }
+          },
+          "result": {
+            "access": "pending",
+            "reason": "restart_needed",
+            "session_id": null,
+            "rid": "b2c3d4e5f6a7",
+            "handle": "fedcba9876543210fedcba9876543210"
+          }
+        },
+        {
+          "title": "session already in another project",
+          "params": {
+            "kind": "claude",
+            "session_id": "3f2a9c1e-5b7d-4e8f-9a01-23456789abcd",
+            "project": {
+              "id": "p_0a1b2c3d4e5f",
+              "name": "星图",
+              "rev": 3,
+              "prompt": "",
+              "member_id": "m_111111111111",
+              "member_name": "前端",
+              "member_prompt": "",
+              "full": true,
+              "fallback": "ask",
+              "dirs": [],
+              "members": []
+            }
+          },
+          "result": {
+            "error": "这个会话已经在项目「支付迁移」里",
+            "code": "in_other_project",
+            "project_id": "p_999999999999",
+            "project_name": "支付迁移"
+          }
+        }
+      ]
+    },
+    "agent_project_leave": {
+      "direction": "gateway->device",
+      "transport": "peer.call",
+      "timeout_s": 30,
+      "description": "Clear the meta pointer and the run's snapshot, re-render the prompt; the run's permission goes back to ask and turn_auto_approve is cleared. Idempotent: a session that is gone or not in this project answers left:false (the gateway's todo is then done).",
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "project_id"
+        ],
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "required": [
+                  "session_id"
+                ]
+              },
+              {
+                "required": [
+                  "rid"
+                ]
+              }
+            ]
+          }
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/kind"
+          },
+          "session_id": {
+            "$ref": "#/$defs/session_id"
+          },
+          "rid": {
+            "$ref": "#/$defs/rid"
+          },
+          "project_id": {
+            "$ref": "#/$defs/project_id"
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "left"
+        ],
+        "properties": {
+          "left": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/session_id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "errors": {
+        "bad_request": "Params the device cannot use.",
+        "internal": "The handler failed; the gateway keeps the todo and retries."
+      },
+      "examples": [
+        {
+          "title": "member removed",
+          "params": {
+            "kind": "codex",
+            "session_id": "0199aa10-2b3c-7d4e-8f50-6a7b8c9d0e1f",
+            "project_id": "p_0a1b2c3d4e5f"
+          },
+          "result": {
+            "left": true,
+            "session_id": "0199aa10-2b3c-7d4e-8f50-6a7b8c9d0e1f"
+          }
+        },
+        {
+          "title": "already gone (session deleted on the device)",
+          "params": {
+            "kind": "claude",
+            "session_id": "3f2a9c1e-5b7d-4e8f-9a01-23456789abcd",
+            "project_id": "p_0a1b2c3d4e5f"
+          },
+          "result": {
+            "left": false,
+            "session_id": null
+          }
+        },
+        {
+          "title": "handler failed",
+          "params": {
+            "kind": "claude",
+            "rid": "a1b2c3d4e5f6",
+            "project_id": "p_0a1b2c3d4e5f"
+          },
+          "result": {
+            "error": "出错了：磁盘已满",
+            "code": "internal"
+          }
+        }
+      ]
+    },
+    "agent_run_open": {
+      "direction": "gateway->device",
+      "transport": "peer.call",
+      "timeout_s": 60,
+      "description": "The existing agent_run_open, as the gateway calls it to create a member's new session (§5.2): opened with a real first turn (the intro turn from brief.py). Only the project additions are frozen here; the other params and result keys are agent_run_open's own. With `project` the device ignores `permission` and computes it (§8.1); the snapshot goes into run.context[\"project\"] and the meta pointer is written when the session id arrives (then project_bind live).",
+      "params": {
+        "type": "object",
+        "required": [
+          "kind",
+          "prompt",
+          "project",
+          "origin",
+          "origin_meta"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "_remote"
+              ]
+            },
+            {
+              "required": [
+                "via"
+              ]
+            },
+            {
+              "required": [
+                "auto_approve"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/kind"
+          },
+          "workdir": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "context": {
+            "type": "object"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "description": "The address name: the member name made ASCII (_SESSION_NAME); never shown.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 30000
+          },
+          "project": {
+            "$ref": "#/$defs/snapshot"
+          },
+          "origin": {
+            "const": "project"
+          },
+          "origin_meta": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "intro"
+            ],
+            "properties": {
+              "intro": {
+                "const": true
+              },
+              "project_id": {
+                "$ref": "#/$defs/project_id"
+              },
+              "member_id": {
+                "$ref": "#/$defs/member_id"
+              }
+            }
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "rid",
+          "access"
+        ],
+        "properties": {
+          "rid": {
+            "$ref": "#/$defs/rid"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/session_id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "handle": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/handle"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "access": {
+            "$ref": "#/$defs/access"
+          },
+          "reason": {
+            "$ref": "#/$defs/access_reason"
+          }
+        }
+      },
+      "errors_open": true,
+      "errors": {
+        "too_many_runs": "MAX_RUNS reached (RunError); the member stays pending / too_many_runs and the page offers retry.",
+        "unknown_kind": "The device does not know this kind.",
+        "not_installed": "The CLI is not installed on the device.",
+        "bad_workdir": "The working directory does not exist.",
+        "bad_context": "Gateway mode without a target device and folder.",
+        "no_gateway": "Gateway mode but no handle could be issued."
+      },
+      "examples": [
+        {
+          "title": "new Codex member in /srv/api; the device does not allow remote full",
+          "params": {
+            "kind": "codex",
+            "workdir": "/srv/api",
+            "name": "houduan",
+            "prompt": "【项目「星图」· 入组】你是 @后端。……读完回复「已就绪」一句即可，不要开始工作。",
+            "origin": "project",
+            "origin_meta": {
+              "intro": true,
+              "project_id": "p_0a1b2c3d4e5f",
+              "member_id": "m_222222222222"
+            },
+            "project": {
+              "id": "p_0a1b2c3d4e5f",
+              "name": "星图",
+              "rev": 6,
+              "prompt": "",
+              "member_id": "m_222222222222",
+              "member_name": "后端",
+              "member_prompt": "负责 /srv/api。",
+              "full": false,
+              "fallback": "ask",
+              "dirs": [
+                {
+                  "device": "台式机",
+                  "path": "/srv/api",
+                  "description": "后端代码"
+                }
+              ],
+              "members": [
+                {
+                  "name": "前端",
+                  "kind": "claude",
+                  "device": "笔记本"
+                }
+              ]
+            }
+          },
+          "result": {
+            "rid": "c3d4e5f6a7b8",
+            "session_id": null,
+            "handle": "00112233445566778899aabbccddeeff",
+            "access": "ask",
+            "reason": "permission_disabled",
+            "mode": "direct",
+            "gateway": true
+          }
+        },
+        {
+          "title": "device full of runs",
+          "params": {
+            "kind": "claude",
+            "workdir": "/home/user/web",
+            "name": "mishu",
+            "prompt": "【项目「星图」· 入组】你是 @秘书。……",
+            "origin": "project",
+            "origin_meta": {
+              "intro": true
+            },
+            "project": {
+              "id": "p_0a1b2c3d4e5f",
+              "name": "星图",
+              "rev": 7,
+              "prompt": "",
+              "member_id": "m_444444444444",
+              "member_name": "秘书",
+              "member_prompt": "整理项目记忆。",
+              "full": true,
+              "fallback": "ask",
+              "dirs": [],
+              "members": []
+            }
+          },
+          "result": {
+            "error": "这台设备上同时打开的对话已满",
+            "code": "too_many_runs"
+          }
+        }
+      ]
+    },
+    "agent_project_notice": {
+      "direction": "gateway->device",
+      "transport": "peer.call",
+      "timeout_s": 30,
+      "description": "deliver: deliveries wait for this member; answered at once, the device drains in the background (idle: now; busy: MAIL_GRACE_S after the turn; no run: _project_reopen, take first). A repeated job_id (a retell) is not queued twice. refresh: update the snapshot and re-render the prompt; never raises permission. The device finds the run by rid, then session_id, then handle. A refresh answer also says which project turn the session runs now (turn), which the gateway uses after the device reconnects to forget turns whose ended ack was lost.",
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "project_id",
+          "member_id",
+          "kind"
+        ],
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "required": [
+                  "session_id"
+                ]
+              },
+              {
+                "required": [
+                  "rid"
+                ]
+              },
+              {
+                "required": [
+                  "handle"
+                ]
+              }
+            ]
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "deliver"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "job_id"
+              ],
+              "not": {
+                "required": [
+                  "snapshot"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "refresh"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "snapshot"
+              ],
+              "not": {
+                "required": [
+                  "job_id"
+                ]
+              }
+            }
+          }
+        ],
+        "properties": {
+          "type": {
+            "enum": [
+              "deliver",
+              "refresh"
+            ]
+          },
+          "job_id": {
+            "$ref": "#/$defs/job_id"
+          },
+          "project_id": {
+            "$ref": "#/$defs/project_id"
+          },
+          "member_id": {
+            "$ref": "#/$defs/member_id"
+          },
+          "kind": {
+            "$ref": "#/$defs/kind"
+          },
+          "session_id": {
+            "$ref": "#/$defs/session_id"
+          },
+          "rid": {
+            "$ref": "#/$defs/rid"
+          },
+          "handle": {
+            "$ref": "#/$defs/handle"
+          },
+          "snapshot": {
+            "$ref": "#/$defs/snapshot"
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "accepted",
+          "state"
+        ],
+        "properties": {
+          "accepted": {
+            "const": true
+          },
+          "state": {
+            "description": "turn: starts now; queued: after the running turn; reopen: the session is being reopened; refreshed: snapshot and prompt updated.",
+            "enum": [
+              "turn",
+              "queued",
+              "reopen",
+              "refreshed"
+            ]
+          },
+          "rid": {
+            "$ref": "#/$defs/rid"
+          },
+          "session_id": {
+            "$ref": "#/$defs/session_id"
+          },
+          "turn": {
+            "description": "refresh only: the lease_id of the project turn this session runs on the device now, or null when none (a device that restarted lost its turns); the gateway clears a member's stale turn_lease with it when the device comes back online. Absent from older devices.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/lease_id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "errors": {
+        "no_session": "No such session on this device: the gateway marks the member missing.",
+        "gone": "The session's meta is not in this project: the gateway marks the member left.",
+        "bad_request": "Params the device cannot use.",
+        "internal": "The handler failed; the gateway backs off and retries."
+      },
+      "examples": [
+        {
+          "title": "idle run: turn starts now",
+          "params": {
+            "type": "deliver",
+            "job_id": "pj_0123456789abcdef0123",
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_111111111111",
+            "kind": "claude",
+            "session_id": "3f2a9c1e-5b7d-4e8f-9a01-23456789abcd",
+            "rid": "a1b2c3d4e5f6",
+            "handle": "0123456789abcdef0123456789abcdef"
+          },
+          "result": {
+            "accepted": true,
+            "state": "turn",
+            "rid": "a1b2c3d4e5f6"
+          }
+        },
+        {
+          "title": "process reaped: reopen",
+          "params": {
+            "type": "deliver",
+            "job_id": "pj_00000000000000000001",
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_222222222222",
+            "kind": "codex",
+            "session_id": "0199aa10-2b3c-7d4e-8f50-6a7b8c9d0e1f"
+          },
+          "result": {
+            "accepted": true,
+            "state": "reopen",
+            "session_id": "0199aa10-2b3c-7d4e-8f50-6a7b8c9d0e1f"
+          }
+        },
+        {
+          "title": "snapshot refresh after a rename",
+          "params": {
+            "type": "refresh",
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_111111111111",
+            "kind": "claude",
+            "session_id": "3f2a9c1e-5b7d-4e8f-9a01-23456789abcd",
+            "snapshot": {
+              "id": "p_0a1b2c3d4e5f",
+              "name": "星图 2",
+              "rev": 8,
+              "prompt": "",
+              "member_id": "m_111111111111",
+              "member_name": "前端",
+              "member_prompt": "",
+              "full": true,
+              "fallback": "ask",
+              "dirs": [],
+              "members": []
+            }
+          },
+          "result": {
+            "accepted": true,
+            "state": "refreshed",
+            "turn": null
+          }
+        },
+        {
+          "title": "session deleted on the device",
+          "params": {
+            "type": "deliver",
+            "job_id": "pj_00000000000000000002",
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_333333333333",
+            "kind": "gemini",
+            "session_id": "deleted-session-01"
+          },
+          "result": {
+            "error": "这台设备上没有这个会话",
+            "code": "no_session"
+          }
+        },
+        {
+          "title": "session moved out of the project",
+          "params": {
+            "type": "deliver",
+            "job_id": "pj_00000000000000000003",
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_111111111111",
+            "kind": "claude",
+            "session_id": "3f2a9c1e-5b7d-4e8f-9a01-23456789abcd"
+          },
+          "result": {
+            "error": "这个会话已经不在这个项目里",
+            "code": "gone"
+          }
+        }
+      ]
+    },
+    "project_take": {
+      "direction": "device->gateway",
+      "transport": "hub_call",
+      "description": "Take the member's queued / notified deliveries as one turn. The gateway re-checks pause, member state, hop, rate limits and per-device concurrency now; what may still go is marked leased (lease_s). `permission` / `auto_approve` are the project's setting now (full_access on: full + true; off: fallback + false); the device takes the smaller of that and its own allow_full() (§8.1). `fresh`: the session was (re)opened and this is its first project turn (full brief). `snapshot_rev`: the rev of the snapshot the device holds (null: none); a newer one comes back as `snapshot`. `rid` is absent when taking before a reopen. A finished or merged job still takes whatever the member has; nothing left: {prompt: null}. Caller must be the member's running device.",
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "job_id",
+          "project_id",
+          "member_id",
+          "fresh",
+          "snapshot_rev"
+        ],
+        "properties": {
+          "job_id": {
+            "$ref": "#/$defs/job_id"
+          },
+          "project_id": {
+            "$ref": "#/$defs/project_id"
+          },
+          "member_id": {
+            "$ref": "#/$defs/member_id"
+          },
+          "rid": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/rid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fresh": {
+            "type": "boolean"
+          },
+          "snapshot_rev": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "result": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "prompt",
+              "lease_id",
+              "permission",
+              "auto_approve",
+              "hop",
+              "message_ids"
+            ],
+            "allOf": [
+              {
+                "oneOf": [
+                  {
+                    "properties": {
+                      "permission": {
+                        "const": "full"
+                      },
+                      "auto_approve": {
+                        "const": true
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "permission": {
+                        "$ref": "#/$defs/fallback"
+                      },
+                      "auto_approve": {
+                        "const": false
+                      }
+                    }
+                  }
+                ]
+              }
+            ],
+            "properties": {
+              "prompt": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 30000
+              },
+              "lease_id": {
+                "$ref": "#/$defs/lease_id"
+              },
+              "permission": {
+                "$ref": "#/$defs/permission"
+              },
+              "auto_approve": {
+                "type": "boolean"
+              },
+              "hop": {
+                "description": "The largest hop of the messages in this turn; the member's sends during the turn get hop + 1.",
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 6
+              },
+              "message_ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "uniqueItems": true,
+                "items": {
+                  "$ref": "#/$defs/message_id"
+                }
+              },
+              "snapshot": {
+                "$ref": "#/$defs/snapshot"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "prompt"
+            ],
+            "properties": {
+              "prompt": {
+                "type": "null"
+              }
+            }
+          }
+        ]
+      },
+      "errors": {
+        "gone": "The member left, the project was deleted, or the member is not this session any more: the device clears the meta pointer and the snapshot.",
+        "paused": "The project is paused: the deliveries are held; no turn.",
+        "forbidden": "The caller is not the member's running device."
+      },
+      "examples": [
+        {
+          "title": "one message from the owner, full trust",
+          "params": {
+            "job_id": "pj_0123456789abcdef0123",
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_111111111111",
+            "rid": "a1b2c3d4e5f6",
+            "fresh": false,
+            "snapshot_rev": 3
+          },
+          "result": {
+            "prompt": "【项目「星图」· 群聊消息】你是 @前端。\n规则：\n- ……\n\n本次消息：\n── #01JDX0Q8ZK3M5N7P9R1S2T3V4W · 10:15 · 来自 主人 → @前端、@后端 ──\n│ 把登录接口改成 OAuth",
+            "lease_id": "pl_aaaaaaaaaaaaaaaaaaaa",
+            "permission": "full",
+            "auto_approve": true,
+            "hop": 0,
+            "message_ids": [
+              "01JDX0Q8ZK3M5N7P9R1S2T3V4W"
+            ]
+          }
+        },
+        {
+          "title": "before a reopen, project full off, newer snapshot",
+          "params": {
+            "job_id": "pj_00000000000000000001",
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_222222222222",
+            "fresh": true,
+            "snapshot_rev": null
+          },
+          "result": {
+            "prompt": "【项目「星图」· 群聊消息】你是 @后端。……",
+            "lease_id": "pl_bbbbbbbbbbbbbbbbbbbb",
+            "permission": "ask",
+            "auto_approve": false,
+            "hop": 1,
+            "message_ids": [
+              "01JDX0Q8ZK3M5N7P9R1S2T3V4W",
+              "01JDX0R2AB3C4D5E6F7G8H9J0K"
+            ],
+            "snapshot": {
+              "id": "p_0a1b2c3d4e5f",
+              "name": "星图",
+              "rev": 9,
+              "prompt": "",
+              "member_id": "m_222222222222",
+              "member_name": "后端",
+              "member_prompt": "",
+              "full": false,
+              "fallback": "ask",
+              "dirs": [],
+              "members": [
+                {
+                  "name": "前端",
+                  "kind": "claude",
+                  "device": "笔记本"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "title": "nothing left to deliver",
+          "params": {
+            "job_id": "pj_00000000000000000004",
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_111111111111",
+            "rid": "a1b2c3d4e5f6",
+            "fresh": false,
+            "snapshot_rev": 9
+          },
+          "result": {
+            "prompt": null
+          }
+        },
+        {
+          "title": "project paused",
+          "params": {
+            "job_id": "pj_00000000000000000005",
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_111111111111",
+            "rid": "a1b2c3d4e5f6",
+            "fresh": false,
+            "snapshot_rev": 9
+          },
+          "result": {
+            "error": "项目已暂停",
+            "code": "paused"
+          }
+        },
+        {
+          "title": "member removed",
+          "params": {
+            "job_id": "pj_00000000000000000006",
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_333333333333",
+            "fresh": false,
+            "snapshot_rev": 5
+          },
+          "result": {
+            "error": "这个会话已经不在项目里",
+            "code": "gone"
+          }
+        }
+      ]
+    },
+    "project_ack": {
+      "direction": "device->gateway",
+      "transport": "hub_call",
+      "description": "started: after runs.send succeeded, deliveries become taken, turn_lease is set. failed (or lease_s without started): deliveries back to queued and retold; `error` is a short code (too_many_runs: the device's runs are full). waiting: the turn waits for an approval or an answer (member card; at most once per run every waiting_ack_min_interval_s). ended: the turn ended; turn_lease cleared, final_text (the turn's last assistant text, at most final_text_max_bytes UTF-8) posted as a reply when §6.4 allows (posted). Caller must be the member's running device.",
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "lease_id",
+          "state"
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "waiting"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "what"
+              ]
+            },
+            "else": {
+              "not": {
+                "required": [
+                  "what"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "failed"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "error"
+              ]
+            },
+            "else": {
+              "not": {
+                "required": [
+                  "error"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "ended"
+                }
+              }
+            },
+            "then": true,
+            "else": {
+              "not": {
+                "required": [
+                  "final_text"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "started"
+                }
+              }
+            },
+            "then": true,
+            "else": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "access"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "reason"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "properties": {
+          "lease_id": {
+            "$ref": "#/$defs/lease_id"
+          },
+          "state": {
+            "enum": [
+              "started",
+              "failed",
+              "waiting",
+              "ended"
+            ]
+          },
+          "what": {
+            "enum": [
+              "approval",
+              "question"
+            ]
+          },
+          "final_text": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "error": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "access": {
+            "$ref": "#/$defs/access",
+            "description": "started only: the access this turn runs with on the device (its gate now, §8.1); the gateway shows it on the member card"
+          },
+          "reason": {
+            "$ref": "#/$defs/access_reason",
+            "description": "started only: why access is less than the project grants (or no_full_mode)"
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "posted": {
+            "description": "ended only: whether final_text became a reply on the timeline.",
+            "type": "boolean"
+          }
+        }
+      },
+      "errors": {
+        "unknown_lease": "No such lease (expired and re-leased, or the project / member is gone); the device only logs it.",
+        "forbidden": "The caller is not the member's running device."
+      },
+      "examples": [
+        {
+          "title": "turn started",
+          "params": {
+            "lease_id": "pl_aaaaaaaaaaaaaaaaaaaa",
+            "state": "started"
+          },
+          "result": {
+            "ok": true
+          }
+        },
+        {
+          "title": "turn started on a device that does not allow remote full trust: the fallback, and why",
+          "params": {
+            "lease_id": "pl_aaaaaaaaaaaaaaaaaaaa",
+            "state": "started",
+            "access": "ask",
+            "reason": "permission_disabled"
+          },
+          "result": {
+            "ok": true
+          }
+        },
+        {
+          "title": "device full",
+          "params": {
+            "lease_id": "pl_bbbbbbbbbbbbbbbbbbbb",
+            "state": "failed",
+            "error": "too_many_runs"
+          },
+          "result": {
+            "ok": true
+          }
+        },
+        {
+          "title": "waiting for an approval",
+          "params": {
+            "lease_id": "pl_aaaaaaaaaaaaaaaaaaaa",
+            "state": "waiting",
+            "what": "approval"
+          },
+          "result": {
+            "ok": true
+          }
+        },
+        {
+          "title": "turn ended with an answer",
+          "params": {
+            "lease_id": "pl_aaaaaaaaaaaaaaaaaaaa",
+            "state": "ended",
+            "final_text": "已把 /login 改为 OAuth，测试通过。"
+          },
+          "result": {
+            "ok": true,
+            "posted": true
+          }
+        },
+        {
+          "title": "late ack after the lease expired",
+          "params": {
+            "lease_id": "pl_cccccccccccccccccccc",
+            "state": "started"
+          },
+          "result": {
+            "error": "租约已过期",
+            "code": "unknown_lease"
+          }
+        }
+      ]
+    },
+    "project_bind": {
+      "direction": "device->gateway",
+      "transport": "hub_call",
+      "description": "Sent whenever a project session is opened or reopened (live: its session id, rid and new handle), forks (forked: the pointer moved from old_session_id to session_id), or is deleted (gone: the member becomes missing). The gateway updates the member row (session_id, rid, handle); the first live bind of a new member posts \"@名字 已加入\". Caller must be the member's running device.",
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "project_id",
+          "member_id",
+          "kind",
+          "session_id",
+          "rid",
+          "handle",
+          "state"
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "forked"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "old_session_id"
+              ]
+            },
+            "else": {
+              "not": {
+                "required": [
+                  "old_session_id"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "enum": [
+                    "live",
+                    "forked"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "rid": {
+                  "$ref": "#/$defs/rid"
+                }
+              }
+            }
+          }
+        ],
+        "properties": {
+          "project_id": {
+            "$ref": "#/$defs/project_id"
+          },
+          "member_id": {
+            "$ref": "#/$defs/member_id"
+          },
+          "kind": {
+            "$ref": "#/$defs/kind"
+          },
+          "session_id": {
+            "$ref": "#/$defs/session_id"
+          },
+          "rid": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/rid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "handle": {
+            "description": "null: the run has no handle (no project_* tools until it has one).",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/handle"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "enum": [
+              "live",
+              "gone",
+              "forked"
+            ]
+          },
+          "old_session_id": {
+            "$ref": "#/$defs/session_id"
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        }
+      },
+      "errors": {
+        "gone": "The member left or the project was deleted: the device clears the meta pointer and the snapshot.",
+        "forbidden": "The caller is not the member's running device."
+      },
+      "examples": [
+        {
+          "title": "new member's first session id",
+          "params": {
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_222222222222",
+            "kind": "codex",
+            "session_id": "0199aa10-2b3c-7d4e-8f50-6a7b8c9d0e1f",
+            "rid": "c3d4e5f6a7b8",
+            "handle": "00112233445566778899aabbccddeeff",
+            "state": "live"
+          },
+          "result": {
+            "ok": true
+          }
+        },
+        {
+          "title": "fork follows the run",
+          "params": {
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_111111111111",
+            "kind": "claude",
+            "session_id": "4a5b6c7d-8e9f-4a0b-8c1d-2e3f4a5b6c7d",
+            "rid": "a1b2c3d4e5f6",
+            "handle": "0123456789abcdef0123456789abcdef",
+            "state": "forked",
+            "old_session_id": "3f2a9c1e-5b7d-4e8f-9a01-23456789abcd"
+          },
+          "result": {
+            "ok": true
+          }
+        },
+        {
+          "title": "session deleted",
+          "params": {
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_333333333333",
+            "kind": "gemini",
+            "session_id": "deleted-session-01",
+            "rid": null,
+            "handle": null,
+            "state": "gone"
+          },
+          "result": {
+            "ok": true
+          }
+        },
+        {
+          "title": "member was removed meanwhile",
+          "params": {
+            "project_id": "p_0a1b2c3d4e5f",
+            "member_id": "m_333333333333",
+            "kind": "gemini",
+            "session_id": "deleted-session-01",
+            "rid": "d4e5f6a7b8c9",
+            "handle": null,
+            "state": "live"
+          },
+          "result": {
+            "error": "这个成员已经不在项目里",
+            "code": "gone"
+          }
+        }
+      ]
+    },
+    "project_local": {
+      "direction": "device->gateway",
+      "transport": "hub_call",
+      "description": "The local console's proxy (§4.1): ProjectService.call(op, args, via=\"local\"). `op` and `args` / results are the console HTTP shapes of §4.1 (S1); only the envelope is frozen here. Errors from the service come back in-band as {error, code}.",
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "op",
+          "args"
+        ],
+        "properties": {
+          "op": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,39}$"
+          },
+          "args": {
+            "type": "object"
+          }
+        }
+      },
+      "result": {
+        "type": "object"
+      },
+      "errors_open": true,
+      "errors": {
+        "no_gateway": "Made by the local console, never by the gateway: no gateway, or it lacks projects/1.",
+        "locked": "This device is locked: it may read projects (list, get, messages, search, docs, doc_get, doc_revs, doc_view, mentions) but not change them or send (status 423), like device_admin."
+      },
+      "examples": [
+        {
+          "title": "list projects",
+          "params": {
+            "op": "list",
+            "args": {}
+          },
+          "result": {
+            "projects": [
+              {
+                "id": "p_0a1b2c3d4e5f",
+                "name": "星图",
+                "description": "",
+                "state": "active",
+                "members": 3,
+                "unread": 0,
+                "mentions": 0,
+                "updated_at": 1765180800.0
+              }
+            ]
+          }
+        },
+        {
+          "title": "no gateway",
+          "params": {
+            "op": "list",
+            "args": {}
+          },
+          "result": {
+            "error": "项目需要连接云端",
+            "code": "no_gateway"
+          }
+        }
+      ]
+    }
+  }
+}

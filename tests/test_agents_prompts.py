@@ -50,7 +50,8 @@ def test_variables_defaults_and_placeholders():
 def test_builtins_and_default_render(store):
     doc = store.load()
     ids = [f["id"] for f in doc["fragments"]]
-    assert ids == ["identity", "workdir", "communicate", "team", "nexus_mcp", "devices_cli", "gateway", "project"]
+    assert ids == ["identity", "workdir", "communicate", "team", "nexus_mcp", "devices_cli", "gateway", "project_team",
+                   "project"]
     assert all(f["builtin"] and not f["modified"] for f in doc["fragments"])
     assert {p["id"] for p in doc["presets"]} == {"default", "minimal"}
     out = store.render("default", CTX)
@@ -219,3 +220,15 @@ def test_a_stored_document_gets_the_new_builtin_back_in_place(tmp_path):
     doc = P.normalize({"fragments": [dict(f) for f in old]})
     ids = [f["id"] for f in doc["fragments"]]
     assert ids.index("devices_cli") == ids.index("nexus_mcp") + 1
+
+
+
+def test_a_project_prefixed_variable_follows_project_outside_a_project():
+    # expand() reads $project_root as $project + "_root" (longest known prefix): outside a project the fragment
+    # is skipped (reason empty, shown in the editor) rather than rendered with a stray "_root"
+    assert P.expand("在 $project_root", {"project": "星图"})[0] == "在 星图_root"
+    assert P.uses_project("构建产物放在 $project_root") and not P.uses_project("$$project_root")
+    doc = {"presets": [{"id": "default", "order": ["mine"], "enabled": {}}],
+           "fragments": [{"id": "mine", "title": "我的", "scope": "all", "kinds": [], "text": "构建产物放在 $project_root"}]}
+    rendered = P.render_doc(doc, "default", {"kind": "codex"})
+    assert rendered["text"] == "" and {"id": "mine", "title": "我的", "reason": "empty"} in rendered["skipped"]

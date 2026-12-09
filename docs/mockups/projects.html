@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>项目 · Agent Nexus</title>
+<script src="../../agent_nexus/static/ui/appearance.js"></script>
+<link rel="stylesheet" href="../../agent_nexus/static/ui/tokens.css">
+<link rel="stylesheet" href="../../agent_nexus/static/ui/ui.css">
+<link rel="stylesheet" href="../../agent_nexus/static/ui/project.css">
+<link rel="stylesheet" href="../../agent_nexus/static/ui/style-pure.css">
+<link rel="stylesheet" href="../../agent_nexus/static/ui/style-mica.css">
+<link rel="stylesheet" href="../../agent_nexus/static/ui/style-adwaita.css">
+<script type="module" src="mock.js"></script>
+</head>
+<!-- The real shell + router with the 项目 page (ui/project-page.js, docs/projects.md §12) on the in-memory gateway of
+     project-fake-api.js. Serve the repository root (uv run python -m http.server 8765) and open
+     http://127.0.0.1:8765/docs/mockups/projects.html. Routes: #/projects, #/projects/<id>?tab=chat|docs|settings&doc=…,
+     #/chat (another page: leaving and coming back keeps the long poll). Query flags (besides mock.js's ?theme= / ?style=):
+     ?state=empty        no projects yet (the first-run state)
+     ?state=chat         星图 with members, receipts, a folded long answer, a doc change, a stopped forward (default)
+     ?state=docs         星图's 文档 tab with the design document open
+     ?state=settings     星图's 设置 tab
+     ?state=ask-member   @后端 waits for the owner's answer (等你回答, 去回答)
+     ?state=paused       paused by the storm guard, a message held, 恢复 offers to deliver it
+     ?state=no-gateway   the local console is not on a gateway (503 no_gateway)
+     ?menu=mention       type "@" into the composer once loaded (the member menu)
+     ?local=0            the cloud console's nav (连接器 under 更多) instead of the local one (插件 under 更多)
+     Members answer: a message to @前端 / @后端 is taken after a second and a reply arrives a few seconds later. -->
+<body>
+<script type="module">
+import { renderShell, createRouter, el, mount, icon, appearanceButton } from "../../agent_nexus/static/ui/ui.js";
+import { projectsPage, watchProjectMentions } from "../../agent_nexus/static/ui/project-page.js";
+import { createFakeProjects, createFakeAgents } from "./project-fake-api.js";
+
+const q = new URLSearchParams(location.search);
+const state = q.get("state") || "chat";
+const local = q.get("local") !== "0";
+try { localStorage.removeItem(local ? "anx-projects:local" : `anx-projects:cloud:${location.origin}`); } catch { /* private mode */ }
+if (!location.hash || location.hash === "#/") {
+  const start = { empty: "#/projects", "no-gateway": "#/projects", docs: "#/projects/p-star?doc=homepage", settings: "#/projects/p-star?tab=settings" }[state] || "#/projects/p-star";
+  history.replaceState(null, "", start);
+}
+const projects = createFakeProjects({ state });
+const api = createFakeAgents();
+
+const nav = local ? [
+  { path: "/", label: "概览", icon: "layout-dashboard", primary: true },
+  { path: "/chat", label: "对话", icon: "message-square", primary: true },
+  { path: "/projects", label: "项目", icon: "folders", primary: true },
+  { path: "/plugins", label: "插件", icon: "puzzle" },
+  { path: "/devices", label: "设备", icon: "monitor", primary: true },
+  { path: "/agent", label: "Agent", icon: "bot" },
+  { path: "/connectors", label: "连接器", icon: "plug" },
+  { path: "/inbox", label: "收件箱", icon: "inbox", badge: 3, primary: true },
+  { section: "其他" },
+  { path: "/settings", label: "设置", icon: "settings" },
+] : [
+  { path: "/", label: "概览", icon: "layout-dashboard", primary: true },
+  { path: "/chat", label: "对话", icon: "message-square", primary: true },
+  { path: "/projects", label: "项目", icon: "folders", primary: true },
+  { path: "/devices", label: "设备", icon: "monitor", primary: true },
+  { path: "/agent", label: "Agent", icon: "bot" },
+  { path: "/connectors", label: "连接器", icon: "plug" },
+  { path: "/plugins", label: "插件", icon: "puzzle" },
+  { path: "/inbox", label: "收件箱", icon: "inbox", badge: 3, primary: true },
+  { section: "其他" },
+  { path: "/settings", label: "设置", icon: "settings" },
+];
+const shell = renderShell(document.body, {
+  sub: local ? "本机" : "云端控制台", nav,
+  status: state === "no-gateway" ? { state: "offline", label: "未加入网关" } : { state: "online", label: local ? "已连接 hub.example.com" : "网关在线 · v0.9.0" },
+});
+shell.setActions(appearanceButton());
+
+let cleanup = [];
+function context(title, { wide = true } = {}) {
+  for (const fn of cleanup) fn();
+  cleanup = [];
+  shell.setTitle(title, [{ label: local ? "本机" : "云端控制台", href: "#/" }]);
+  shell.page.classList.toggle("wide", wide);
+  mount(shell.page);
+  window.scrollTo(0, 0);
+  return { page: shell.page, shell, every() {}, onLeave(fn) { cleanup.push(fn); } };
+}
+function placeholder(title) {
+  return () => {
+    const ctx = context(title);
+    mount(ctx.page, el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, title),
+      el("p", {}, "（演示页面：切回“项目”时，群聊和长轮询都还在。）"))));
+  };
+}
+
+const router = createRouter({
+  "/": placeholder("概览"),
+  "/projects/:id?": (route) => { window.page = projectsPage(context("项目"), route, { api, projects, local }); },
+  "/chat": placeholder("对话"), "/plugins": placeholder("插件"), "/devices": placeholder("设备"), "/agent": placeholder("Agent"),
+  "/connectors": placeholder("连接器"), "/inbox": placeholder("收件箱"), "/settings": placeholder("设置"),
+}, { fallback: "/projects" });
+router.start();
+const mentions = watchProjectMentions({ shell, projects });
+mentions();
+setInterval(() => { if (!document.hidden) mentions(); }, 8000);
+
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  if (q.get("menu") !== "mention") return;
+  for (let i = 0; i < 40 && !document.querySelector(".proj-input:not([disabled])"); i++) await later(100);
+  const input = document.querySelector(".proj-input");
+  if (!input) return;
+  input.focus();
+  input.value = "@";
+  input.setSelectionRange(1, 1);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+})();
+</script>
+</body>
+</html>

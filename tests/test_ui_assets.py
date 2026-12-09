@@ -243,6 +243,42 @@ def test_api_admin_tab_assets(which, monkeypatch, tmp_path):
         assert f'"{op}"' in script, op
 
 
+PROJECT_UI = {"project-page.js": "text/javascript", "project-model.js": "text/javascript",
+              "project-wire.js": "text/javascript", "project.css": "text/css"}
+
+
+@pytest.mark.parametrize("which", ["gateway", "local"])
+def test_project_page_assets_are_served(which, monkeypatch, tmp_path):
+    """The 项目 page (docs/projects.md §12) loads from /ui/ in both consoles; both pages link its stylesheet."""
+    client = gateway_client(monkeypatch, tmp_path) if which == "gateway" else local_client(tmp_path)
+    with client:
+        for name, media_type in PROJECT_UI.items():
+            response = client.get(f"/ui/{name}")
+            assert response.status_code == 200, name
+            assert response.headers["content-type"].startswith(media_type), name
+    static = UI_DIR.parent
+    for page in ("console.html", "index.html"):
+        text = (static / page).read_text(encoding="utf-8")
+        assert text.index("/ui/ui.css") < text.index("/ui/project.css") < text.index("/ui/style-pure.css"), page
+
+
+def test_project_page_imports_resolve_and_both_consoles_route_it():
+    import re
+    static = UI_DIR.parent
+    for name in PROJECT_UI:
+        if not name.endswith(".js"):
+            continue
+        text = (UI_DIR / name).read_text(encoding="utf-8")
+        for target in re.findall(r'from "(\.\/[^"]+|/ui/[^"]+)"', text):
+            assert (UI_DIR / target.rsplit("/", 1)[-1]).is_file(), (name, target)
+    for app, local in ((static / "local" / "app.js", "true"), (static / "console" / "app.js", "false")):
+        text = app.read_text(encoding="utf-8")
+        assert '"/projects/:id?"' in text and "projectsPage(" in text and f"local: {local} }})" in text, app
+        assert text.index('path: "/chat"') < text.index('path: "/projects"'), app
+    wire = (UI_DIR / "project-wire.js").read_text(encoding="utf-8")
+    assert 'projectApi(base = "/api/projects")' in wire and "/view" in wire
+
+
 def test_chat_layout_v3_assets():
     """对话 page layout: no card, a light head line, the settings as chips in the composer (and the mockup drives them)."""
     from pathlib import Path

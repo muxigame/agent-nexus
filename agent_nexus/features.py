@@ -42,9 +42,13 @@ AGENT_FEATURES: tuple[str, ...] = ("device-contract/1", "mcp-alias/1", "hub_call
 #: ``mcp_device/1`` (gateway): ``<mcp path>/device`` serves the same MCP as ``/mcp`` to a joined device with its own
 #: credential (``Authorization: Bearer <device token>`` + ``X-ANX-Device``), which the device's 本机 MCP forwards to
 #: (docs/design.md "本机 MCP"). Whether the owner allows it right now is ``device_mcp`` in the ready ``anx``.
+#: ``projects/1`` (gateway): projects (docs/projects.md): ``/api/projects``, ``hub_call project_local`` for the local
+#: console and ``project_take/ack/bind`` for member devices. Only a gateway with its mailbox on has them (members
+#: are recognized by their workspace handles), so :func:`gateway_anx` leaves it out with ``projects=False``.
 GATEWAY_FEATURES: tuple[str, ...] = ("hub_call/1", "mcp-alias/1", "mail/1", "ask/1", "inbox/1", "wake/1", "invites/1",
                                      "plugin_repo/1", "remote/1", "p2p/1", "links/1", "agents/1", "files/2",
-                                     "mcp_device/1")
+                                     "mcp_device/1", "projects/1")
+PROJECTS = "projects/1"
 MCP_DEVICE = "mcp_device/1"
 REMOTE = "remote/1"
 #: ``p2p/1``: muxi-p2p signaling under /p2p, the reflector, hub_call p2p_config / remote_ticket.
@@ -84,8 +88,12 @@ AGENTS = "agents/1"
 #: ``agent_mail/1`` (device): its agent chat takes the owner's mail to a run's address as a new turn of that run
 #: (the ``agent_mail_notice`` reverse RPC, ``hub_call agent_mail_take``; docs/agent-chat.md §10).
 AGENT_MAIL = "agent_mail/1"
+#: ``agent_project/1`` (device): its agent chat hosts project members (docs/projects.md §4.2): the gateway's
+#: ``agent_project_join/leave/notice`` and ``agent_run_open`` with ``project``; announced only with ``agents.remote``.
+AGENT_PROJECT = "agent_project/1"
 AGENT_OPTIONAL_FEATURES: tuple[str, ...] = (PLUGIN_REPO, TERM, TERM_PIPELINED, "remote-hub/1", "desktop/1", "desktop/2",
-                                                "desktop/3", FILES, RELAY, AGENTS, FILES2, FXJOB, RELAY2, AGENT_MAIL)
+                                                "desktop/3", FILES, RELAY, AGENTS, FILES2, FXJOB, RELAY2, AGENT_MAIL,
+                                                AGENT_PROJECT)
 ASK = "ask/1"
 INBOX = "inbox/1"
 WAKE = "wake/1"
@@ -116,8 +124,15 @@ def agent_anx(extra: tuple[str, ...] | list[str] = ()) -> dict:
             "features": list(AGENT_FEATURES) + [f for f in extra if f in AGENT_OPTIONAL_FEATURES]}
 
 
-def gateway_anx(display_name: str, *, mcp_path: str = "/mcp", device_mcp: bool = True) -> dict:
+def gateway_features(*, projects: bool = True) -> list[str]:
+    """What this gateway announces: :data:`GATEWAY_FEATURES`, without ``projects/1`` when it has no projects
+    service (its mailbox is off)."""
+    return [feature for feature in GATEWAY_FEATURES if projects or feature != PROJECTS]
+
+
+def gateway_anx(display_name: str, *, mcp_path: str = "/mcp", device_mcp: bool = True, projects: bool = True) -> dict:
     """The gateway's ``ready.params.anx``. ``mcp_path``: where its MCP is (the device MCP is ``<mcp_path>/device``);
-    ``device_mcp``: whether the owner currently lets devices use it (older devices ignore both keys)."""
-    return {"version": __version__, "features": list(GATEWAY_FEATURES), "display_name": display_name,
+    ``device_mcp``: whether the owner currently lets devices use it (older devices ignore both keys);
+    ``projects``: whether it runs the projects service (``projects/1``)."""
+    return {"version": __version__, "features": gateway_features(projects=projects), "display_name": display_name,
             "mcp_path": mcp_path, "device_mcp": bool(device_mcp)}
