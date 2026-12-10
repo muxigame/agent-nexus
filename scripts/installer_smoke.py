@@ -196,18 +196,80 @@ def tail(path: Path, lines: int = 40) -> str:
         return ""
 
 
+def where_installed(local: Path) -> str:
+    """What a silent install left, for a failure message: the uninstall registrations and the usual folders."""
+    found = []
+    try:
+        import winreg
+        for hive, name in ((winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")):
+            base = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+            try:
+                with winreg.OpenKey(hive, base) as key:
+                    for index in range(winreg.QueryInfoKey(key)[0]):
+                        sub = winreg.EnumKey(key, index)
+                        with winreg.OpenKey(key, sub) as entry:
+                            try:
+                                display = winreg.QueryValueEx(entry, "DisplayName")[0]
+                            except OSError:
+                                continue
+                            if "Agent Nexus" in str(display):
+                                values = {}
+                                for value in ("InstallLocation", "UninstallString"):
+                                    try:
+                                        values[value] = winreg.QueryValueEx(entry, value)[0]
+                                    except OSError:
+                                        pass
+                                found.append(f"{name}\\{sub}: {values}")
+            except OSError:
+                pass
+    except ImportError:
+        pass
+    candidates = [local / "Agent Nexus", local / "Programs" / "Agent Nexus",
+                  Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Agent Nexus",
+                  Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "AgentNexus", local / "AgentNexus"]
+    found += [f"{path} exists" for path in candidates if path.exists()]
+    return "found: " + ("; ".join(found) if found else "nothing")
+
+
+def installed_dir(local: Path) -> Path | None:
+    """The per-user install folder: the uninstall registration's (HKCU, where a per-user NSIS install writes it;
+    MultiUser picks the folder), else the usual per-user folders."""
+    try:
+        import winreg
+        key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as uninstall:
+            for index in range(winreg.QueryInfoKey(uninstall)[0]):
+                with winreg.OpenKey(uninstall, winreg.EnumKey(uninstall, index)) as entry:
+                    try:
+                        if "Agent Nexus" not in str(winreg.QueryValueEx(entry, "DisplayName")[0]):
+                            continue
+                        command = str(winreg.QueryValueEx(entry, "UninstallString")[0]).strip()
+                    except OSError:
+                        continue
+                    uninstaller = Path(command.split('"')[1] if command.startswith('"') else command.split(" /")[0])
+                    if (uninstaller.parent / "agent-nexus.exe").is_file():
+                        return uninstaller.parent
+    except (ImportError, OSError):
+        pass
+    for folder in (local / "Agent Nexus", local / "Programs" / "Agent Nexus"):
+        if (folder / "agent-nexus.exe").is_file():
+            return folder
+    return None
+
+
 def windows(setup: Path, timeout: float) -> dict:
     local = Path(os.environ["LOCALAPPDATA"])
     root = Path(os.environ.get("ANX_DATA_HOME") or local) / "AgentNexus"
-    install = local / "Agent Nexus"
     report: dict = {"setup": str(setup)}
     started = time.monotonic()
     result = subprocess.run([str(setup), "/S", "/CurrentUser"], timeout=900, check=False)
     report["install_s"] = round(time.monotonic() - started, 1)
     if result.returncode != 0:
         raise SmokeError(f"the installer exited with {result.returncode}")
-    if not (install / "agent-nexus.exe").is_file():
-        raise SmokeError(f"no {install / 'agent-nexus.exe'} after the silent install")
+    install = installed_dir(local)
+    if install is None or not (install / "agent-nexus.exe").is_file():
+        raise SmokeError(f"no per-user agent-nexus.exe after the silent install; {where_installed(local)}")
+    report["install"] = str(install)
     current = root / "runtime" / "current"
     if not current.is_file():
         raise SmokeError(f"--prepare-runtime left no {current}")
