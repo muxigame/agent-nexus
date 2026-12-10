@@ -162,6 +162,30 @@ jobs:
           node-version: "22"
       - run: node --test tests/*.cjs
 
+  # The Android app's Java and manifest (android/), without the Python runtime payload: the
+  # release workflow's android job builds the real APK (scripts/build_android.py), which needs
+  # the release keystore and a long cross build. Here only the icon build_android.py would copy
+  # is provided; assets/ and jniLibs/ stay empty, so the debug APK it makes does not run.
+  android-java:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+      - name: Android SDK platform
+        run: yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+      - name: Compile the app (no runtime payload)
+        run: |
+          set -eu
+          mkdir -p android/app/src/main/res/drawable
+          cp desktop/src-tauri/icons/128x128.png android/app/src/main/res/drawable/ic_launcher.png
+          gradle --no-daemon -p android :app:assembleDebug
+
   desktop-check:
     runs-on: windows-latest
     defaults:
