@@ -79,8 +79,9 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-; Unpack the runtime and build its Python environments now, from the bundled interpreter and
-; package cache, so the first start after an install or update needs no preparation (9.7).
+; Unpack the frozen runtime (runtime\<tag>\core\anx.exe and the frozen builtins: no Python environment is
+; built and nothing is downloaded) and run its core's self-check, so the first start after an install or update
+; needs no preparation (9.7).
 !macro NSIS_HOOK_POSTINSTALL
   ${If} $MultiUser.InstallMode == "AllUsers"
     DetailPrint "正在设置 Agent Nexus 系统服务（迁移数据、准备运行环境），请稍候..."
@@ -93,15 +94,16 @@ FunctionEnd
     ; starts the service itself on success, and even after most failures; this covers the rest).
     !insertmacro ANX_START_SYSTEM
   ${Else}
-    DetailPrint "正在准备运行环境（释放文件并安装 Python 依赖），请稍候..."
+    DetailPrint "正在解压运行组件，请稍候..."
     nsExec::ExecToLog '"$INSTDIR\agent-nexus.exe" --prepare-runtime'
     Pop $0
     ${If} $0 != 0
-      DetailPrint "运行环境未能全部准备好（$0），首次打开 Agent Nexus 时会自动补全。"
+      DetailPrint "运行组件未能全部解压好（$0），首次打开 Agent Nexus 时会自动补全。"
     ${EndIf}
   ${EndIf}
-  ; anx for the owner's own terminals: $INSTDIR\bin (anx.exe only) appended to this install scope's PATH
-  ; (cli_path.rs; also refreshes the copy after an update). Terminals opened from now on find it.
+  ; anx for the owner's own terminals: $INSTDIR\bin (the native forwarder anx.exe, its anx.root and the Git Bash
+  ; anx) appended to this install scope's PATH (cli_path.rs; also refreshes the copy after an update). Terminals
+  ; opened from now on find it.
   nsExec::ExecToLog '"$INSTDIR\agent-nexus.exe" --install-cli'
   Pop $0
   SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
@@ -160,6 +162,7 @@ FunctionEnd
     Delete "$INSTDIR\bin\anx.exe.new"
     Delete "$INSTDIR\bin\anx"
     Delete "$INSTDIR\bin\anx.cmd"
+    Delete "$INSTDIR\bin\anx.root"
     RMDir "$INSTDIR\bin"
     ; the per-user copy of the P2P agent (the stable path its firewall rule names; firewall.rs)
     ${If} $MultiUser.InstallMode != "AllUsers"

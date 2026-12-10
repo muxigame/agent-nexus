@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import signal
 import socket
 import sys
@@ -328,11 +329,14 @@ async def test_ctrl_c_through_the_deb_launcher_stops_the_command(network, tmp_pa
     b = network.links["pc-b"]
     marker = b.home / "after-launcher-sigint"
     root = tmp_path / "deb-root"
-    python = root / ".venv" / "bin" / "python"
-    python.parent.mkdir(parents=True)
-    python.write_text(f"#!/bin/sh\nexec '{sys.executable}' \"$@\"\n", encoding="utf-8")
-    python.chmod(0o755)
-    launcher = Path(__file__).resolve().parents[1] / "packaging" / "ubuntu" / "ubuntu_launcher.py"
+    root.mkdir()
+    program = tmp_path / "lib"  # /usr/lib/agent-nexus: the launcher next to the frozen core it execs
+    core = program / "core" / "anx"
+    core.parent.mkdir(parents=True)
+    core.write_text(f"#!/bin/sh\nexec '{sys.executable}' -m agent_nexus.cli \"$@\"\n", encoding="utf-8")
+    core.chmod(0o755)
+    launcher = program / "ubuntu_launcher.py"
+    shutil.copy2(Path(__file__).resolve().parents[1] / "packaging" / "ubuntu" / "ubuntu_launcher.py", launcher)
     env = {**os.environ, **network.env, "ANX_ROOT": str(root), "ANX_SYSTEM_ROOT": str(tmp_path / "no-system")}
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(launcher), "anx", "exec", "pc-b", "--", f"echo started; sleep 5; touch {marker}",

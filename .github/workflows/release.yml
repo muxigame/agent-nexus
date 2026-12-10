@@ -65,12 +65,20 @@ jobs:
       - run: uv sync --frozen
       - name: P2P tunnel tools (muxi-p2p-agent + MsQuic) for remote terminal and desktop
         run: uv run --no-project python scripts/build_p2p_tools.py --rid win-x64 --out build/p2p
-      - name: Runtime archive (bundled Python and packages)
+      # The frozen program (docs/design.md §9.5.1): nothing on a user's machine builds a Python environment.
+      # PyInstaller's bootloader is compiled here from the pinned sdist (fewer antivirus false positives than
+      # the prebuilt one); no UPX, onedir only, a version resource on every exe.
+      - name: Freeze the core and the Python builtins (bootloader from source)
+        timeout-minutes: 45
+        run: uv run --no-project python scripts/freeze.py --out build/frozen --bootloader-from-source
+      - name: Frozen smoke test (system PATH only)
+        run: |
+          set -eu
+          py="$(uv python find "$PYTHON_VERSION")"
+          PATH="/c/Windows/System32:/c/Windows:/c/Windows/System32/Wbem" "$py" scripts/frozen_smoke.py build/frozen
+      - name: Desktop exe, anx forwarder and signed NSIS installer
         env:
           ANX_P2P_TOOLS: build/p2p
-        run: uv run python scripts/build_release.py runtime --out artifacts
-      - name: Desktop exe and signed NSIS installer
-        env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
@@ -79,7 +87,13 @@ jobs:
             echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set; a release needs a signed updater artifact"
             exit 1
           fi
-          uv run python scripts/build_desktop.py --out artifacts --runtime artifacts/agent-nexus-runtime.zip
+          # --forwarder build (the default on Windows): cargo builds desktop/anx-forwarder into the runtime
+          uv run python scripts/build_desktop.py --out artifacts --frozen build/frozen
+      - name: Defender scan (fails on any detection)
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          ./scripts/defender_scan.ps1 build/frozen artifacts/agent-nexus.exe "artifacts/agent-nexus_${version}_x64-setup.exe"
       - name: Verify desktop artifacts
         run: uv run python scripts/verify_client_artifacts.py --out artifacts --desktop-only --require-signature
       - name: Collect
@@ -95,7 +109,8 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # One build per architecture: the runtime carries native CPython, packages and muxi-p2p-agent.
+  # One build per architecture: the frozen runtime (native core, builtins, uv and muxi-p2p-agent) is in the
+  # app bundle and runs from there; every Mach-O in it is signed with the app's identity.
   # Developer ID signing and notarization run when the APPLE_* secrets exist (Tauri reads them);
   # without them the app is signed with the self-signed certificate when MACOS_SELFSIGN_P12 and
   # MACOS_SELFSIGN_PASSWORD exist (scripts/macos_selfsign.py, once; build_desktop.py imports it into a
@@ -139,12 +154,19 @@ jobs:
       - run: uv sync --frozen
       - name: P2P tunnel tools (muxi-p2p-agent, MsQuic and OpenSSL built from pinned sources)
         run: uv run --no-project python scripts/build_p2p_tools.py --rid "${{ matrix.rid }}" --out build/p2p
-      - name: Runtime archive (bundled Python and packages)
-        env:
-          ANX_P2P_TOOLS: build/p2p
-        run: uv run python scripts/build_release.py runtime --out artifacts
+      # The frozen program, native to this architecture; the app runs it in place from
+      # Contents/Resources/runtime (build_desktop.py signs every Mach-O in it inside-out first).
+      - name: Freeze the core and the Python builtins
+        timeout-minutes: 45
+        run: uv run --no-project python scripts/freeze.py --out build/frozen
+      - name: Frozen smoke test (system PATH only)
+        run: |
+          set -eu
+          py="$(uv python find "$PYTHON_VERSION")"
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin" "$py" scripts/frozen_smoke.py build/frozen --require-git
       - name: App, disk image and signed updater bundle
         env:
+          ANX_P2P_TOOLS: build/p2p
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -171,7 +193,7 @@ jobs:
               echo "::warning::no MACOS_SELFSIGN_P12: the app is signed ad hoc and loses its Screen Recording / Accessibility grants on update"
             fi
           fi
-          uv run python scripts/build_desktop.py --out artifacts --runtime artifacts/agent-nexus-runtime.zip
+          uv run python scripts/build_desktop.py --out artifacts --frozen build/frozen
       - name: Collect
         run: |
           set -eu
@@ -310,9 +332,12 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # The Ubuntu package is the frozen program (scripts/build_ubuntu.py, docs/design.md §9.5.2), frozen here on 22.04:
+  # a onedir runs on its build's glibc or newer, and 22.04 is the oldest Ubuntu the package supports.
   linux:
     needs: version-gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -329,13 +354,33 @@ jobs:
         run: uv run python scripts/build_release.py gateway --out dist
       - name: P2P tunnel tools (muxi-p2p-agent + libmsquic) for remote terminal and desktop
         run: uv run --no-project python scripts/build_p2p_tools.py --rid linux-x64 --out build/p2p
+      - name: Freeze the core and the Python builtins (Linux)
+        timeout-minutes: 45
+        run: uv run --no-project python scripts/freeze.py --out build/frozen
+      - name: Frozen smoke test (container, no network, system PATH only)
+        run: |
+          docker run --rm --network none -v "$PWD:/repo" -v "$RUNNER_TEMP:/scratch" -e TMPDIR=/scratch \
+            -e PATH=/usr/sbin:/usr/bin:/sbin:/bin python:3.12-bookworm \
+            /usr/local/bin/python3 /repo/scripts/frozen_smoke.py /repo/build/frozen --require-git
       - name: Public Ubuntu package
         env:
           ANX_P2P_TOOLS: build/p2p
         run: |
           set -eu
-          uv run python scripts/build_ubuntu.py --uv "$(command -v uv)" --out build/ubuntu
+          uv run python scripts/build_ubuntu.py --uv "$(command -v uv)" --frozen build/frozen --out build/ubuntu
+          uv run python scripts/verify_ubuntu.py build/ubuntu
           cp build/ubuntu/agent-nexus_*_amd64.deb dist/
+      - name: Ubuntu package installs and runs in clean containers (22.04, 24.04)
+        run: |
+          set -eu
+          for image in ubuntu:22.04 ubuntu:24.04; do
+            echo "--- $image"
+            docker run --rm -v "$PWD:/repo:ro" "$image" bash -euo pipefail -c '
+              apt-get update -qq
+              ANX_NO_SYSTEM_SETUP=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                /repo/dist/agent-nexus_*_amd64.deb >/dev/null
+              python3 /repo/scripts/installer_smoke.py ubuntu'
+          done
       - name: Ubuntu package starts with no network
         run: bash scripts/ubuntu_offline_smoke.sh dist/agent-nexus_*_amd64.deb
       - name: Ubuntu package on a server without a desktop (join, systemd service)

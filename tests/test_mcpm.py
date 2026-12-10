@@ -86,6 +86,34 @@ def test_portable_client_prefers_bundled_uv(tmp_path):
     assert resolve_executable("uv", {"PATH": ""}, tmp_path) == str(bundled)
 
 
+def test_a_frozen_program_uses_its_own_uv_and_a_stale_plugin_venv_is_rebuilt(tmp_path, monkeypatch):
+    from agent_nexus import paths, supervisor
+    name = "uv.exe" if sys.platform == "win32" else "uv"
+    program = tmp_path / "runtime" / "tag"
+    (program / "tools").mkdir(parents=True)
+    (program / "tools" / name).write_bytes(b"shipped uv")
+    monkeypatch.setattr(paths, "is_frozen", lambda: True)
+    monkeypatch.setattr(paths, "program_dir", lambda: program)
+    root = tmp_path / "root"
+    root.mkdir()
+    assert resolve_executable("uv", {"PATH": ""}, root) == str(program / "tools" / name)
+    # a uv an older layout left in the root is not used (the desktop shell removes it)
+    (root / "tools").mkdir()
+    (root / "tools" / name).write_bytes(b"old root uv")
+    assert resolve_executable("uv", {"PATH": ""}, root) == str(program / "tools" / name)
+    # a plugin's .venv naming a Python that an update pruned: removed so uv builds it again
+    plugin = tmp_path / "plugin"
+    (plugin / ".venv").mkdir(parents=True)
+    (plugin / ".venv" / "pyvenv.cfg").write_text(f"home = {tmp_path / 'gone' / 'bin'}\nversion = 3.12.1\n")
+    assert supervisor.stale_venv(plugin) == plugin / ".venv"
+    assert "removed" in supervisor.repair_stale_venv(plugin)
+    assert not (plugin / ".venv").exists()
+    assert supervisor.repair_stale_venv(plugin) is None
+    (plugin / ".venv").mkdir()
+    (plugin / ".venv" / "pyvenv.cfg").write_text(f"home = {tmp_path}\n")
+    assert supervisor.stale_venv(plugin) is None  # its Python is still there
+
+
 def test_save_override_validates_and_persists(tmp_path):
     write(tmp_path / "a" / MANIFEST_NAME, {"command": ["x"], "port": 9100})
     cfg = load_manager_config(tmp_path)

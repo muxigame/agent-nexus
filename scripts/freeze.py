@@ -9,12 +9,12 @@ Layout written to ``--out`` (default ``build/frozen/<platform-arch>``), the same
     builtins/<name>/mcp-service.json                rewritten: ["{dir}/bin/anx-<name>(.exe)", <the module's arguments>]
     builtins/<name>/...                             the builtin's other files (favicon, README), never its source
 
-A builtin is Python when its manifest runs ``uv run [options] python -m <module> ...`` (scripts/offline_runtime.py
-finds the same set). Each is frozen with its own ``uv run --project <builtin>``: the core and device resolve
+A builtin is Python when its manifest runs ``uv run [options] python -m <module> ...`` (:func:`uv_projects`). Each is frozen with its own ``uv run --project <builtin>``: the core and device resolve
 different versions, so they cannot share one ``_internal``. The source manifest is left alone, so a development
 checkout and Android keep ``uv run``.
 
     python scripts/freeze.py [--out build/frozen/<platform-arch>] [--only core|builtins] [--sign-identity ID]
+                             [--bootloader-from-source]
     python scripts/frozen_smoke.py <out>              # what CI's frozen-smoke job runs on the result
 
 PyInstaller comes from the ``freeze`` dependency group (pinned in pyproject.toml; a builtin uses its own locked
@@ -37,7 +37,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 
-import offline_runtime  # noqa: E402
 from frozen_smoke import FORBIDDEN, FreezeError, check_tree, smoke  # noqa: E402,F401
 import version as versioning  # noqa: E402
 
@@ -55,14 +54,47 @@ SKIP = {"src", "tests", ".venv", "__pycache__", ".pytest_cache", "pyproject.toml
 
 # -- manifests ------------------------------------------------------------------------------------------------
 
+#: Flags of `uv run` that also select what its sync installs.
+VALUE_FLAGS = {"--extra", "--group", "--only-group", "--no-group"}
+SWITCH_FLAGS = {"--no-dev", "--all-extras", "--all-groups", "--no-default-groups"}
+
+
+def sync_flags(command: list[str]) -> list[str] | None:
+    """The install selection of a `uv run ...` service command, or None if it is not one."""
+    if len(command) < 2 or Path(command[0]).stem != "uv" or command[1] != "run":
+        return None
+    flags, rest = [], list(command[2:])
+    while rest and rest[0].startswith("--"):
+        flag = rest.pop(0)
+        if flag in VALUE_FLAGS and rest:
+            flags += [flag, rest.pop(0)]
+        elif flag in SWITCH_FLAGS:
+            flags.append(flag)
+        elif flag in {"--python", "--project", "--directory", "--with", "--package"} and rest:
+            rest.pop(0)
+    return flags
+
+
+def uv_projects(repo: Path = REPO) -> list[tuple[str, Path, list[str]]]:
+    """(name, project dir, sync flags) of each builtin whose manifest runs ``uv run`` in a locked project."""
+    found = []
+    for spec in sorted((repo / "builtins").glob(f"*/{MANIFEST}")):
+        service = json.loads(spec.read_text(encoding="utf-8-sig"))
+        flags = sync_flags(list(service.get("command", [])))
+        project = (spec.parent / service.get("cwd", ".")).resolve()
+        if flags is not None and (project / "pyproject.toml").is_file() and (project / "uv.lock").is_file():
+            found.append((spec.parent.name, project, flags))
+    return found
+
+
 def python_module(command: list[str]) -> tuple[str, list[str]] | None:
     """``uv run [options] python -m <module> <args...>`` -> (module, args); None for any other command."""
-    if offline_runtime.sync_flags(list(command)) is None:
+    if sync_flags(list(command)) is None:
         return None
     rest = list(command[2:])
     while rest and rest[0].startswith("-"):
         flag = rest.pop(0)
-        if "=" not in flag and rest and (flag in offline_runtime.VALUE_FLAGS or flag in
+        if "=" not in flag and rest and (flag in VALUE_FLAGS or flag in
                                          {"--python", "-p", "--project", "--directory", "--with", "--package"}):
             rest.pop(0)
     if len(rest) >= 3 and Path(rest[0]).stem in ("python", "python3") and rest[1] == "-m":
@@ -76,7 +108,7 @@ def exe_name(name: str) -> str:
 
 def frozen_manifest(service: dict, name: str) -> dict | None:
     """The shipped manifest of a frozen builtin: its command runs ``{dir}/bin/anx-<name>`` with the module's own
-    arguments (registry.py substitutes ``{dir}``; supervisor.bundled_launch leaves a non-uv command alone)."""
+    arguments (registry.py substitutes ``{dir}``; it starts directly, not through ``uv run``)."""
     found = python_module(list(service.get("command") or []))
     if found is None:
         return None
@@ -92,9 +124,7 @@ def frozen_manifest(service: dict, name: str) -> dict | None:
 def python_builtins(repo: Path = REPO) -> list[tuple[str, Path, list[str], str]]:
     """(name, project, extra uv flags, module) for each builtin that runs a Python module through uv."""
     found = []
-    for label, project, flags in offline_runtime.projects(repo):
-        if label == "agent-nexus":
-            continue
+    for label, project, flags in uv_projects(repo):
         service = json.loads((repo / "builtins" / label / MANIFEST).read_text(encoding="utf-8-sig"))
         module = python_module(list(service.get("command") or []))
         if module is None:
@@ -148,8 +178,8 @@ def _pyinstaller(uv: str, project: Path, flags: list[str], spec: Path, dist: Pat
     subprocess.run(command, cwd=project, env=env, check=True)
 
 
-def freeze_core(out: Path, uv: str, scratch: Path, version: str) -> Path:
-    env = dict(os.environ)
+def freeze_core(out: Path, uv: str, scratch: Path, version: str, env: dict[str, str] | None = None) -> Path:
+    env = dict(os.environ if env is None else env)
     if WINDOWS:
         version_file = scratch / "anx-version.txt"
         version_file.write_text(version_file_text(version, "Agent Nexus", "anx"), encoding="utf-8")
@@ -190,7 +220,7 @@ def render_spec(name: str, project: Path, module: str, entry: Path, version_file
 
 
 def freeze_builtin(name: str, project: Path, flags: list[str], module: str, out: Path, uv: str, scratch: Path,
-                   version: str) -> Path:
+                   version: str, env: dict[str, str] | None = None) -> Path:
     source = REPO / "builtins" / name
     target = out / "builtins" / name
     remove(target)
@@ -202,7 +232,7 @@ def freeze_builtin(name: str, project: Path, flags: list[str], module: str, out:
         version_file.write_text(version_file_text(version, f"Agent Nexus {name}", exe_name(name)), encoding="utf-8")
     spec = scratch / f"{name}.spec"
     spec.write_text(render_spec(name, project, module, entry, version_file), encoding="utf-8")
-    _pyinstaller(uv, project, flags, spec, target, scratch / f"work-{name}", dict(os.environ))
+    _pyinstaller(uv, project, flags, spec, target, scratch / f"work-{name}", dict(os.environ if env is None else env))
     for item in sorted(source.iterdir()):
         if item.name in SKIP or item.name.startswith(".") or item.name == MANIFEST:
             continue
@@ -229,15 +259,40 @@ def _is_macho(path: Path) -> bool:
     return magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xcf")
 
 
-def sign_macos(tree: Path, identity: str) -> int:
-    """Sign every Mach-O inside-out (deepest first, the programs last), hardened runtime, our entitlements: a
-    notarized app may hold no unsigned or ad-hoc code, and a library signed after its loader breaks the loader."""
+def sign_macos(tree: Path, identity: str, hardened: bool = True) -> int:
+    """Sign every Mach-O under ``tree`` inside-out (deepest first, the programs last): a notarized app may hold no
+    unsigned or ad-hoc code, and a library signed after its loader breaks the loader. The macOS app carries the
+    frozen runtime in ``Contents/Resources/runtime`` (build_desktop.py), so this runs on that whole folder (the
+    tools too) before Tauri seals the bundle.
+
+    ``hardened``: the hardened runtime with our entitlements, for a Developer ID (notarization requires it). Off
+    for ad hoc and the self-signed certificate: library validation under the hardened runtime wants a Team ID,
+    which neither has, so ``_internal``'s libraries would be refused at load time."""
     machos = [p for p in tree.rglob("*") if p.is_file() and not p.is_symlink() and _is_macho(p)]
     machos.sort(key=lambda p: (-len(p.relative_to(tree).parts), str(p)))
+    options = ["--options", "runtime", "--entitlements", str(ENTITLEMENTS)] if hardened else []
+    timestamp = ["--timestamp"] if identity != "-" else []
     for path in machos:
-        subprocess.run(["codesign", "--force", "--timestamp", "--options", "runtime", "--entitlements",
-                        str(ENTITLEMENTS), "--sign", identity, str(path)], check=True)
+        subprocess.run(["codesign", "--force", *timestamp, *options, "--sign", identity, str(path)], check=True)
     return len(machos)
+
+
+def sign_windows(files: list[Path]) -> list[Path]:
+    """The Authenticode signing hook for every Windows program we ship (the frozen ``anx.exe`` and builtin exes,
+    the forwarder, before they are zipped into the runtime). Empty on purpose: there is no code-signing
+    certificate yet. To sign later (SignPath or a certificate in the release environment), sign each file here
+    in place and return the signed ones; build_desktop.py calls it for the forwarder, freeze.py for the frozen
+    trees, so everything inside the installer is covered. Until then antivirus false positives are kept down by
+    a bootloader built from source (``--bootloader-from-source``), no UPX, onedir only and a full version resource
+    on every exe, and CI scans the frozen tree with Windows Defender."""
+    return []
+
+
+def bootloader_env(env: dict[str, str]) -> dict[str, str]:
+    """``env`` for a PyInstaller whose bootloader is compiled on this machine (from the pinned sdist) instead of the
+    prebuilt one in the wheel: the prebuilt bootloaders are shared with plenty of malware and trip antivirus
+    heuristics. Needs a C compiler (MSVC on Windows runners)."""
+    return {**env, "UV_NO_BINARY_PACKAGE": "pyinstaller", "PYINSTALLER_COMPILE_BOOTLOADER": "1"}
 
 
 def platform_tag() -> str:
@@ -251,7 +306,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=REPO / "build" / "frozen" / platform_tag())
     parser.add_argument("--uv", default=shutil.which("uv") or "uv")
     parser.add_argument("--only", choices=["core", "builtins"])
-    parser.add_argument("--sign-identity", help="macOS: codesign identity for every Mach-O (hardened runtime)")
+    parser.add_argument("--sign-identity", help="macOS: codesign identity for every Mach-O (build_desktop.py signs the "
+                                                "whole bundled runtime again before Tauri seals the app)")
+    parser.add_argument("--hardened", action="store_true", help="macOS: with --sign-identity, the hardened runtime "
+                                                                "(a Developer ID; never for ad hoc or self-signed)")
+    parser.add_argument("--bootloader-from-source", action="store_true",
+                        help="compile PyInstaller's bootloader here instead of using the prebuilt one (Windows "
+                             "release and CI builds: fewer antivirus false positives)")
     parser.add_argument("--smoke", type=Path, metavar="TREE", help="only run scripts/frozen_smoke.py on a frozen tree")
     args = parser.parse_args(argv)
     try:
@@ -261,14 +322,17 @@ def main(argv: list[str] | None = None) -> int:
         out = args.out.resolve()
         out.mkdir(parents=True, exist_ok=True)
         version = versioning.read_version(REPO)
+        env = bootloader_env(dict(os.environ)) if args.bootloader_from_source else dict(os.environ)
         with tempfile.TemporaryDirectory(prefix="anx-freeze-") as scratch:
             if args.only in (None, "core"):
-                freeze_core(out, args.uv, Path(scratch), version)
+                freeze_core(out, args.uv, Path(scratch), version, env)
             if args.only in (None, "builtins"):
                 for name, project, flags, module in python_builtins():
-                    freeze_builtin(name, project, flags, module, out, args.uv, Path(scratch), version)
+                    freeze_builtin(name, project, flags, module, out, args.uv, Path(scratch), version, env)
         if args.sign_identity and sys.platform == "darwin":
-            print(f"signed {sign_macos(out, args.sign_identity)} Mach-O files")
+            print(f"signed {sign_macos(out, args.sign_identity, args.hardened)} Mach-O files")
+        if WINDOWS:
+            sign_windows(sorted(out.rglob("*.exe")))
         print(json.dumps({"out": str(out), "version": version, "sizes": check_tree(out)}, indent=1))
     except (FreezeError, subprocess.CalledProcessError) as exc:
         print(f"freeze: {exc}", file=sys.stderr)

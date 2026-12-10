@@ -131,6 +131,12 @@ def smoke(out: Path, timeout: float = 120, require_git: bool = False) -> dict:
         for label in ("cold", "warm"):
             _serve_once(anx, out, root, port, work, label, report, timeout, probe_device=label == "cold",
                         require_git=require_git)
+    # a frozen builtin keeps its state under the root (builtins/device settings.state_root), never in its own folder:
+    # that is the installed program (read-only /usr/lib/agent-nexus, the sealed macOS .app)
+    written = sorted(str(path.relative_to(out)) for path in (out / "builtins").glob("*/*")
+                     if path.name in ("logs", "plugin-data", "runtime") and path.is_dir())
+    if written:
+        raise FreezeError(f"a frozen builtin wrote into the program: {written}")
     report["sizes"] = check_tree(out)
     return report
 

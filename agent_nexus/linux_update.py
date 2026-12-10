@@ -13,7 +13,10 @@ restarts the service; the task then runs ``sc start`` in case the installer did 
 * apply: download the ``.deb`` to ``~/.cache/agent-nexus``, check its SHA-256, install it with
   ``pkexec apt-get install`` (the system's own password dialog), then restart: the systemd
   user service when that is how it runs, else the desktop app. Without a desktop session
-  (no pkexec agent) the result carries the command to run instead.
+  (no pkexec agent) the result carries the command to run instead. The system service (the
+  core as root) runs apt in a transient unit of its own (``systemd-run --unit=agent-nexus-update
+  --collect``): the package's prerm stops agent-nexus.service on an upgrade, which must not stop
+  apt with it. Only an installed package is updated (``dpkg-query``, :func:`package_installed`).
 
 Android (the app sets ``ANX_ANDROID_APP``): check finds the newest ``.apk`` the same way; apply
 downloads it to ``<root>/.anx/updates`` (the app's private storage), checks its SHA-256 and
@@ -32,6 +35,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -42,7 +47,15 @@ from . import paths
 from .desktop import UPDATE_FILE
 
 PACKAGE = "agent-nexus"
-LAUNCHER = Path("/usr/lib/agent-nexus/ubuntu_launcher.py")
+#: The private edition's package (scripts/build_ubuntu.py); either one is "the installed package".
+PACKAGES = (PACKAGE, "agent-nexus-private")
+#: Where the package installs the program (scripts/build_ubuntu.py LIB): the launcher and the frozen core.
+PROGRAM = Path("/usr/lib/agent-nexus")
+LAUNCHER = PROGRAM / "ubuntu_launcher.py"
+CORE = PROGRAM / "core" / "anx"
+#: The transient unit apt runs in when the core is the system service: prerm stops agent-nexus.service on an
+#: upgrade, and with it everything in its cgroup; apt must not be in there.
+UPDATE_UNIT = "agent-nexus-update"
 
 
 class UpdateError(RuntimeError):
@@ -81,7 +94,22 @@ def supported() -> bool:
         return bool(os.environ.get("ANX_ANDROID_APP"))
     if WINDOWS:
         return windows_system()
-    return sys.platform.startswith("linux") and LAUNCHER.is_file() and shutil.which("dpkg-query") is not None
+    return sys.platform.startswith("linux") and LAUNCHER.is_file() and package_installed()
+
+
+def package_installed() -> bool:
+    """dpkg has the Ubuntu package (public or private edition) installed: a copy of the program elsewhere, or a
+    package removed but not purged, is not updated through apt."""
+    if shutil.which("dpkg-query") is None:
+        return False
+    try:
+        result = subprocess.run(["dpkg-query", "-W", "-f", "${Package} ${db:Status-Abbrev}\n", *PACKAGES],
+                                capture_output=True, text=True, timeout=20, env=paths.clean_env())
+    except (OSError, subprocess.SubprocessError):
+        return False
+    # dpkg-query exits 1 when one of the names is unknown; the other's line is still printed
+    return any(line.split()[1:2] == ["ii"] for line in result.stdout.splitlines() if line.split()[:1] in
+               ([name] for name in PACKAGES))
 
 
 def _gateway(root: Path) -> str | None:
@@ -196,16 +224,19 @@ def _restart() -> str:
     if hasattr(os, "geteuid") and os.geteuid() == 0 and SYSTEM_UNIT_FILE.is_file() \
             and os.environ.get("ANX_ROOT", "").rstrip("/") == "/var/lib/agent-nexus":
         return "system"
-    active = subprocess.run(["systemctl", "--user", "is-active", "agent-nexus.service"],
-                            capture_output=True, text=True, env=paths.clean_env()).stdout.strip() == "active"
+    active = _user_unit_active()
     if active:
         command = "sleep 2; systemctl --user restart agent-nexus.service"
     else:
-        command = ("sleep 2; pkill -f /usr/lib/agent-nexus/ubuntu_launcher.py; sleep 3; "
-                   "nohup agent-nexus >/dev/null 2>&1 &")
+        command = "sleep 2; " + _desktop_restart_command()
     subprocess.Popen(["setsid", "sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, env=paths.clean_env())
     return "service" if active else "desktop"
+
+
+def _systemd() -> bool:
+    """systemd runs this machine (the system service's world) and systemd-run is there."""
+    return Path("/run/systemd/system").is_dir() and shutil.which("systemd-run") is not None
 
 
 def _privileged(unattended: bool) -> list[str] | None:
@@ -242,14 +273,80 @@ def apply(root: Path, *, unattended: bool = False) -> dict:
     prefix = _privileged(unattended)
     if prefix is None:
         return {"installed": False, "manual": manual, "path": str(package)}
+    # apt's output goes to a log file, never through pipes only this core reads: prerm stops the system service
+    # and this user's cores on the upgrade (the program they run is replaced in place), and dpkg would die of
+    # SIGPIPE half-way once the core is gone.
+    log: Path | None = Path(root) / paths.STATE_DIR_NAME / "logs" / APT_LOG
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("", encoding="utf-8")  # this account's file, which apt (root) appends to
+    except OSError:
+        log = None
+    if _systemd():
+        # apt in a system unit of its own (as root: directly, or through sudo / pkexec), outside this core's
+        # cgroup, so it outlives the core; --wait reports apt's exit status.
+        output = [f"--property=StandardOutput=append:{log}", f"--property=StandardError=append:{log}"] if log else []
+        command = ["systemd-run", f"--unit={UPDATE_UNIT}", "--collect", "--wait", "--quiet", *output,
+                   "--setenv=DEBIAN_FRONTEND=noninteractive", *command]
+    restart = None
+    if prefix != [] and not _user_unit_active():
+        # this user's desktop core is stopped by prerm, before this call returns: a watcher outside it restarts
+        # the desktop once the new version is configured (a user unit is started again by postinst)
+        restart = _schedule_desktop_restart(str(data.get("version") or ""))
     # apt and dpkg's maintainer scripts must not load a frozen manager's bundled libraries
-    result = subprocess.run([*prefix, *command], capture_output=True, text=True, env=paths.clean_env())
+    if log is not None and not _systemd():
+        with log.open("a", encoding="utf-8") as handle:
+            result = subprocess.run([*prefix, *command], stdin=subprocess.DEVNULL, stdout=handle,
+                                    stderr=subprocess.STDOUT, text=True, env=paths.clean_env())
+    else:
+        result = subprocess.run([*prefix, *command], capture_output=True, text=True, env=paths.clean_env())
     if result.returncode in (126, 127):  # the password dialog was dismissed / not authorized
         return {"installed": False, "cancelled": True, "manual": manual, "path": str(package)}
     if result.returncode != 0:
-        raise UpdateError(f"安装失败：{(result.stderr or result.stdout).strip()[-300:]}")
+        detail = result.stderr or result.stdout or ""
+        if log is not None:
+            try:
+                detail = log.read_text(encoding="utf-8", errors="replace") or detail
+            except OSError:
+                pass
+        raise UpdateError(f"安装失败：{detail.strip()[-300:]}")
     _write(Path(root), {"available": False, "version": data.get("version"), "checked_at": data.get("checked_at")})
-    return {"installed": True, "version": data.get("version"), "restart": _restart()}
+    return {"installed": True, "version": data.get("version"), "restart": restart or _restart()}
+
+
+#: apt's output during an in-app update (``<root>/.anx/logs``).
+APT_LOG = "apt-update.log"
+
+
+def _user_unit_active() -> bool:
+    return subprocess.run(["systemctl", "--user", "is-active", "agent-nexus.service"], capture_output=True,
+                          text=True, env=paths.clean_env()).stdout.strip() == "active"
+
+
+def _desktop_restart_command() -> str:
+    """Stop the desktop launcher (python3 ubuntu_launcher.py) and this root's frozen core (core/anx --root R serve),
+    which a desktop started without the user unit; then the new launcher starts the new core."""
+    root = os.environ.get("ANX_ROOT")
+    core = (f"pkill -f {shlex.quote(f'^{re.escape(str(CORE))} --root {re.escape(root)} serve')}; "
+            if root else "")
+    return (f"pkill -f {shlex.quote(re.escape(str(LAUNCHER)))}; {core}sleep 3; "
+            "nohup agent-nexus >/dev/null 2>&1 &")
+
+
+def _schedule_desktop_restart(version: str) -> str:
+    """Before apt runs: a detached watcher (its own session, not a child the core waits for) that restarts the
+    desktop once dpkg reports ``version`` installed and configured (``ii``), and gives up after 30 minutes (a failed
+    or cancelled install restarts nothing)."""
+    if version:
+        query = "dpkg-query -W -f=" + shlex.quote("${db:Status-Abbrev} ${Version}\\n") + " " + " ".join(PACKAGES)
+        installed = shlex.quote(f"^ii +{re.escape(version)}$")
+        command = (f"i=0; while [ $i -lt 900 ]; do if {query} 2>/dev/null | grep -Eq {installed}; then "
+                   f"{_desktop_restart_command()} exit 0; fi; sleep 2; i=$((i+1)); done")
+    else:
+        command = "true"
+    subprocess.Popen(["setsid", "sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, env=paths.clean_env())
+    return "desktop"
 
 
 #: The Windows service the all-users installer stops and (re)starts (desktop/src-tauri/src/system.rs).

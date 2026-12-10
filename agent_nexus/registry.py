@@ -145,8 +145,18 @@ class ServiceSpec:
     def resolved_cwd(self) -> Path:
         return (self.dir / self.cwd).resolve()
 
-    def extra_log_files(self) -> list[Path]:
-        return [(self.dir / p).resolve() for p in self.logs]
+    def extra_log_files(self, root: Path | None = None) -> list[Path]:
+        """The manifest's ``logs``, relative to the plugin's folder; for a frozen program builtin (its folder is the
+        installed program, read-only) relative to ``<root>/plugin-data/<name>``, where it keeps its state
+        (builtins/device settings.state_root)."""
+        base = self.dir
+        if root is not None and paths.is_frozen():
+            try:
+                Path(self.dir).resolve().relative_to(paths.program_dir().resolve())
+                base = Path(root) / "plugin-data" / self.name
+            except (ValueError, OSError):
+                pass
+        return [(base / p).resolve() for p in self.logs]
 
     def icon_file(self) -> tuple[Path | None, str]:
         """The icon to show, or ``None`` and why (empty when there simply is none)."""

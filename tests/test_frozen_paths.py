@@ -200,6 +200,9 @@ def test_frozen_uv_folders_are_stable(frozen, monkeypatch, tmp_path):
     for name in ("UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR"):
         monkeypatch.setenv(name, "unset")
         monkeypatch.delenv(name)
+    # the Python and cache an older layout left in the root are not used (the desktop shell removes them)
+    (root / "tools" / "python").mkdir(parents=True)
+    (root / "tools" / "uv-cache").mkdir(parents=True)
     logs.use_bundled_runtime(root)
     assert paths.os.environ["UV_PYTHON_INSTALL_DIR"] == str(root / ".anx" / "uv-python")
     assert paths.os.environ["UV_CACHE_DIR"] == str(root / ".anx" / "uv-cache")

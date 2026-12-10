@@ -177,7 +177,60 @@ def test_frozen_anx_shim_runs_the_program(frozen, tmp_path):
 
 
 @posix
-def test_owner_script_prefers_a_frozen_runtime(tmp_path):
+def test_frozen_windows_shim_copies_the_runtime_forwarder(frozen, tmp_path):
+    """With the runtime's native forwarder (bin/anx.exe): a copy of it, anx.root naming the root and this core, and
+    the Git Bash shim; no anx.cmd."""
+    from agent_nexus.agents import anx_shim
+    forwarder = frozen.parent.parent / "bin" / "anx.exe"
+    forwarder.parent.mkdir()
+    forwarder.write_bytes(b"MZforwarder")
+    root = tmp_path / "root"
+    root.mkdir()
+    folder = Path(anx_shim.write(tmp_path / "win", root, windows=True))
+    assert sorted(os.listdir(folder)) == ["anx", "anx.exe", "anx.root"]
+    assert (folder / "anx.exe").read_bytes() == b"MZforwarder"
+    assert (folder / "anx.root").read_bytes() == f"{root}\r\n{frozen}\r\n".encode()
+    assert anx_shim.root_file("C:\\Data\\AgentNexus\\") == "C:\\Data\\AgentNexus\r\n"
+
+
+@posix
+def test_owner_script_runs_the_bundled_core_while_it_exists(tmp_path):
+    """macOS: the app runs its frozen core in place (Contents/Resources/runtime); the script execs it, and only
+    explains once the app is gone."""
+    root = tmp_path / "AgentNexus"
+    bundled = tmp_path / "Agent Nexus.app" / "Contents" / "Resources" / "runtime" / "core" / "anx"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_text('#!/bin/sh\necho "bundled $*"\n')
+    bundled.chmod(0o755)
+    script = root / "bin" / "anx"
+    script.parent.mkdir(parents=True)
+    script.write_text(anx_shim_owner(root, bundled))
+    script.chmod(0o755)
+    done = subprocess.run([str(script), "devices"], capture_output=True, text=True)
+    assert done.stdout.strip() == f"bundled --root {root} devices"
+    bundled.unlink()
+    missing = subprocess.run([str(script), "devices"], capture_output=True, text=True)
+    assert missing.returncode == 127
+
+
+def anx_shim_owner(root, program):
+    from agent_nexus.agents import anx_shim
+    return anx_shim.owner_script(root, program)
+
+
+def test_bundled_program_only_for_a_core_outside_a_versioned_runtime(frozen, monkeypatch, tmp_path):
+    from agent_nexus import owner_cli
+    assert owner_cli.bundled_program() is None  # unpacked into <root>/runtime/<tag>: not the bundle
+    app = tmp_path / "Agent Nexus.app" / "Contents" / "Resources" / "runtime" / "core" / "anx"
+    (app.parent / "_internal").mkdir(parents=True)
+    app.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(sys, "executable", str(app))
+    monkeypatch.setattr(sys, "_MEIPASS", str(app.parent / "_internal"))
+    assert owner_cli.bundled_program() == app
+
+
+@posix
+def test_owner_script_never_runs_a_runtime_unpacked_into_the_root(tmp_path):
     from agent_nexus import owner_cli
     root = tmp_path / "AgentNexus"
     script = owner_cli.write_script(root)
@@ -188,7 +241,7 @@ def test_owner_script_prefers_a_frozen_runtime(tmp_path):
     core.chmod(0o755)
     (root / "runtime" / "current").write_text(tag)
     done = subprocess.run([str(script), "devices"], capture_output=True, text=True)
-    assert done.stdout.strip() == f"frozen --root {root} devices"
+    assert done.returncode == 127 and done.stdout == ""
 
 
 def test_ping_reports_version_and_frozen():
@@ -198,3 +251,38 @@ def test_ping_reports_version_and_frozen():
                           builtins=True)
     info = web.manager_info(SimpleNamespace(cfg=cfg))
     assert info["anx"] == __version__ and info["frozen"] is False
+
+
+def test_a_frozen_builtins_folder_never_changes_hands(frozen, tmp_path):
+    """Run as another account, a plugin gets its data and secrets; a frozen builtin's own folder (the installed
+    program: /usr/lib/agent-nexus on Ubuntu) is not chowned, a user-installed plugin's logs folder still is."""
+    from agent_nexus.supervisor import plugin_writable
+    root = tmp_path / "data"
+    builtin = paths.builtins_dir() / "device"
+    assert plugin_writable(root, "device", builtin) == [root / "plugin-data/device", root / "secrets/device"]
+    mine = root / "plugins" / "mine"
+    assert plugin_writable(root, "mine", mine) == [root / "plugin-data/mine", mine / "logs", root / "secrets/mine"]
+
+
+def test_from_source_a_builtin_keeps_its_logs_folder(tmp_path):
+    from agent_nexus.supervisor import plugin_writable
+    builtin = paths.builtins_dir() / "device"
+    assert builtin / "logs" in plugin_writable(tmp_path, "device", builtin)
+
+
+def test_a_frozen_builtins_logs_are_under_plugin_data(frozen, tmp_path):
+    """The console's log sources of a frozen program builtin (device's ``logs/audit.jsonl``) point where it writes
+    them, ``<root>/plugin-data/<name>``; a user plugin's stay in its own folder, and from source nothing changes."""
+    from agent_nexus.registry import ServiceSpec
+    root = tmp_path / "data"
+    builtin = ServiceSpec(name="device", dir=paths.builtins_dir() / "device", command=["x"], logs=["logs/audit.jsonl"])
+    assert builtin.extra_log_files(root) == [(root / "plugin-data/device/logs/audit.jsonl").resolve()]
+    mine = ServiceSpec(name="mine", dir=root / "plugins" / "mine", command=["x"], logs=["logs/a.log"])
+    assert mine.extra_log_files(root) == [(root / "plugins/mine/logs/a.log").resolve()]
+    assert builtin.extra_log_files() == [(paths.builtins_dir() / "device/logs/audit.jsonl").resolve()]
+
+
+def test_from_source_a_builtins_logs_stay_in_its_folder(tmp_path):
+    from agent_nexus.registry import ServiceSpec
+    builtin = ServiceSpec(name="device", dir=paths.builtins_dir() / "device", command=["x"], logs=["logs/audit.jsonl"])
+    assert builtin.extra_log_files(tmp_path) == [(paths.builtins_dir() / "device/logs/audit.jsonl").resolve()]
