@@ -402,6 +402,14 @@ def extract_runtime(runtime, directory):
     return directory
 
 
+def _framework_of(path):
+    """The ``*.framework`` folder ``path`` is in (or is), if any."""
+    for folder in (path, *path.parents):
+        if folder.suffix == ".framework":
+            return folder
+    return None
+
+
 def flatten_links(directory):
     """Replace every symlink under ``directory`` by a copy of what it names (a file, or a folder's tree), so Tauri's
     resource copy, which walks without following links and copies each entry as a file, gets plain files: a link
@@ -410,7 +418,7 @@ def flatten_links(directory):
     directory = Path(directory).resolve()
     count = 0
     while True:
-        links = sorted((path for path in directory.rglob("*") if path.is_symlink()), key=lambda p: len(p.parts))
+        links = sorted((path for path in directory.rglob("*") if path.is_symlink()), key=lambda p: (_framework_of(p.parent.resolve()) is not None, len(p.parts)))
         if not links:
             return count
         for link in links:
@@ -419,6 +427,14 @@ def flatten_links(directory):
             target = link.resolve()
             if not target.exists() or not target.is_relative_to(directory):
                 raise ValueError(f"{link}: a link outside the runtime or to nothing ({os.readlink(link)})")
+            framework = _framework_of(link.parent.resolve())
+            if framework is not None and target.is_relative_to(framework):
+                # A framework's own shortcuts (Name, Resources, Versions/Current): copied, the framework's top
+                # would hold a second binary and codesign refuses it ("bundle format is ambiguous"). Nothing
+                # loads through them -- the binary's install name is Versions/<v>/Name -- so they go.
+                link.unlink()
+                count += 1
+                continue
             if target.is_dir() and link.parent.resolve().is_relative_to(target):
                 raise ValueError(f"{link}: a link to a folder that holds it ({os.readlink(link)})")
             link.unlink()

@@ -853,3 +853,24 @@ def test_the_macos_runtime_resources_hold_no_symlinks(tmp_path):
     os.symlink("..", runtime / "core/_internal/pkg/loop")
     with pytest.raises(ValueError, match="holds it"):
         desktop.flatten_links(runtime)
+
+
+@unittest.skipIf(sys.platform == "win32", "POSIX symlinks")
+def test_a_frameworks_shortcut_links_are_dropped_not_copied(tmp_path):
+    """PyInstaller's Python.framework: a copied top-level ``Python`` makes codesign refuse the framework
+    ("bundle format is ambiguous"); the outside link to the binary still becomes a copy."""
+    internal = tmp_path / "runtime/core/_internal"
+    version = internal / "Python.framework/Versions/3.12"
+    (version / "Resources").mkdir(parents=True)
+    (version / "Python").write_bytes(b"python")
+    (version / "Resources/Info.plist").write_text("plist")
+    framework = internal / "Python.framework"
+    os.symlink("3.12", framework / "Versions/Current")
+    os.symlink("Versions/Current/Python", framework / "Python")
+    os.symlink("Versions/Current/Resources", framework / "Resources")
+    os.symlink("Python.framework/Python", internal / "Python")
+    assert desktop.flatten_links(tmp_path / "runtime") == 4
+    assert not [path for path in tmp_path.rglob("*") if path.is_symlink()]
+    assert (internal / "Python").read_bytes() == b"python"
+    assert sorted(path.name for path in framework.iterdir()) == ["Versions"]
+    assert sorted(path.name for path in (framework / "Versions").iterdir()) == ["3.12"]
