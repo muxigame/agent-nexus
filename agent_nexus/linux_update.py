@@ -327,9 +327,9 @@ def _desktop_restart_command() -> str:
     """Stop the desktop launcher (python3 ubuntu_launcher.py) and this root's frozen core (core/anx --root R serve),
     which a desktop started without the user unit; then the new launcher starts the new core."""
     root = os.environ.get("ANX_ROOT")
-    core = (f"pkill -f {shlex.quote(f'^{re.escape(str(CORE))} --root {re.escape(root)} serve')}; "
+    core = (f"pkill -f {shlex.quote(f'^{re.escape(CORE.as_posix())} --root {re.escape(root)} serve')}; "
             if root else "")
-    return (f"pkill -f {shlex.quote(re.escape(str(LAUNCHER)))}; {core}sleep 3; "
+    return (f"pkill -f {shlex.quote(re.escape(LAUNCHER.as_posix()))}; {core}sleep 3; "
             "nohup agent-nexus >/dev/null 2>&1 &")
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -193,8 +194,9 @@ def test_prepare_keeps_an_existing_config_and_installs_a_private_enrollment(laun
     launcher.prepare()
     assert (launcher.ROOT / "agent-nexus.json").read_text() == "{\"mine\": 1}"
     assert (launcher.ROOT / ".private/enrollment.json").read_text() == "{}"
-    assert (launcher.ROOT / ".private").stat().st_mode & 0o777 == 0o700
-    assert (launcher.ROOT / ".private/enrollment.json").stat().st_mode & 0o777 == 0o600
+    if os.name == "posix":  # Windows has no POSIX modes
+        assert (launcher.ROOT / ".private").stat().st_mode & 0o777 == 0o700
+        assert (launcher.ROOT / ".private/enrollment.json").stat().st_mode & 0o777 == 0o600
 
 
 def old_copy(root):

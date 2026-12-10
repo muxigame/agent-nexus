@@ -221,7 +221,7 @@ def anx_shim_owner(root, program):
 def test_bundled_program_only_for_a_core_outside_a_versioned_runtime(frozen, monkeypatch, tmp_path):
     from agent_nexus import owner_cli
     assert owner_cli.bundled_program() is None  # unpacked into <root>/runtime/<tag>: not the bundle
-    app = tmp_path / "Agent Nexus.app" / "Contents" / "Resources" / "runtime" / "core" / "anx"
+    app = tmp_path / "Agent Nexus.app" / "Contents" / "Resources" / "runtime" / "core" / ("anx.exe" if sys.platform == "win32" else "anx")
     (app.parent / "_internal").mkdir(parents=True)
     app.write_text("#!/bin/sh\n")
     monkeypatch.setattr(sys, "executable", str(app))
