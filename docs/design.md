@@ -135,7 +135,7 @@ agent-nexus/
 ├─ deploy/gateway/             # 参数化：install.sh upgrade.py agent-nexus-gateway.service.in nginx.example.conf README.md
 ├─ templates/plugin-python/    # mcpkit plugin new 的模板，带 .github/workflows/ci.yml
 ├─ scripts/  version.py build_release.py build_desktop.py build_ubuntu.py make_latest_json.py scrub_check.py
-│            cutover/{preflight.ps1,stop-legacy.ps1,anx-cutover.ps1,rollback-guard.ps1}
+│            cutover/{README.md,gateway-cutover.sh,gateway-rollback.sh,lib.sh}   # 只有网关切换；§12 的 Windows 步骤按文中手工执行
 ├─ tests/   （原有 17 个测试文件）+ compat/ mail/ wake/ plugins/ connectors/ migrate/
 ├─ docs/    design.md（本文）device-contract.md plugin-authoring.md connectors.md mailbox.md migration.md release.md compat-clients.md
 └─ .github/workflows/  ci.yml release.yml deploy-gateway.yml plugin-ci.yml（可复用）
@@ -1234,13 +1234,13 @@ for job in due(state=queued, next_at<=now):
 - 旧版设备（没有 `toast_actions/1`）退回为不带按钮的普通 `notify`。
 
 **移动端网页收件箱（PWA）**：
-- 网关在 `https://<hub-domain>/inbox/` 提供适合手机的收件箱（线程列表、线程视图、回复、问题卡片作答），静态资源在 `agent_nexus/gateway/web/`。
+- 网关在 `https://<hub-domain>/inbox/` 提供适合手机的收件箱（线程列表、线程视图、回复、问题卡片作答），页面是 `agent_nexus/static/pwa.html` 加 `ui/inbox.js`，由 `inbox_web.py` 提供（见下面的“模块”）。
 - 登录**复用网关现有的 OAuth 登录**（与 ChatGPT/Claude 连接器授权同一个授权服务器和 owner 口令）：网页走 authorization code + PKCE，拿到的会话保存在 HttpOnly、Secure、SameSite=Strict 的 cookie 里，后端按 owner 身份校验。不新增账户体系。
 - 提供 `manifest.webmanifest` 和 service worker（只缓存静态外壳，不缓存邮件内容），可以“添加到主屏幕”。0.2 不做 Web Push，手机端靠打开 PWA 查看；以后可以加。
 - **不做**企业微信或电子邮件桥接。
 
 **M6 实现备注**（与正文的差异以此为准，后续里程碑可再调整）：
-- 模块：`agent_nexus/mailbox.py`（库表逻辑，迁移 2 在 `store.py`）、`mail_tools.py`（工具）、`mail_notice.py`（`MailNoticeMiddleware`）、`inbox.py`（收件箱操作，`hub_call mail_local` 与 `/api/inbox/*` 共用）、`inbox_web.py`（网关 API 与 PWA）、`toast.py`（设备侧 toast 接口与测试替身）。网页静态资源与本机控制台共用 `agent_nexus/static/`（`inbox.js`、`pwa.html`、`manifest.webmanifest`、`sw.js`），而不是 `agent_nexus/gateway/web/`（`gateway.py` 是模块，不能同名建包）。
+- 模块：`agent_nexus/mailbox.py`（库表逻辑，迁移 2 在 `store.py`）、`mail_tools.py`（工具）、`mail_notice.py`（`MailNoticeMiddleware`）、`inbox.py`（收件箱操作，`hub_call mail_local` 与 `/api/inbox/*` 共用）、`inbox_web.py`（网关 API 与 PWA）、`toast.py`（设备侧 toast 接口与测试替身）。网页静态资源与本机控制台共用 `agent_nexus/static/`（`ui/inbox.js`、`pwa.html`、`manifest.webmanifest`、`sw.js`），而不是 `agent_nexus/gateway/web/`（`gateway.py` 是模块，不能同名建包）。
 - 唤醒属于 M7：M6 中 `mail_send` 的 `deliveries[].action` 对 agent 收件人一律是 `noticed_on_next_call`，对 `me` 是 `inbox`；`wake` 参数已接受但不起作用；`mail_who` 的 `wakeable` 为 false。`wake_jobs` 表与未读升级（§8.11 的 1、2、3 级）随 M7 加入；撤回时取消 wake job 的步骤留有 TODO。
 - 未读提醒对直出设备工具：代理结果带有原始 wire 形态（`_raw_mcp_result`），中间件追加提醒时清除它，否则修改不生效。未知工具（`NotFoundError`）同样返回 `Unknown tool: '<name>'` 的错误结果并附提醒。
 - `ask_user` 必须带可识别的身份（workspace_id 或有状态会话），否则报错——答案要以邮件寄回。同一提问者的问题共用一个线程。device 插件的 `request_user_input` 经 manager 的 `/api/asks`（`hub_call ask_create/ask_get`）以地址 `device-ask@<agent_id>` 提问；`ANX_MANAGER_URL` 由 supervisor 注入；网关不可用时退回 chatx。
@@ -1277,7 +1277,7 @@ for job in due(state=queued, next_at<=now):
 
   不写 `version`，让 v2 回退到 Cargo.toml 的版本。
 - **应用图标「精修枢纽」**（蓝底 `#2563EB`，中心空心环 = 网关，三个实心节点 = 设备）。矢量源在 `desktop/src-tauri/icons/source/`：`icon.svg` 用于 ≥48 px，`icon-small.svg` 用于 16–32 px（满版底板、中心实心、线和节点加粗，小尺寸不糊）。`node desktop/src-tauri/icons/source/render.cjs` 用 Playwright chromium 按目标像素直接栅格化（不缩放），一次生成并覆盖：`icons/32x32.png`（小版）、`128x128.png`、`256x256.png`、`icon.png`（512）、`icon.iconset/`（macOS 十个固定档，16/32 档用小版、512@2x 是真 1024；macOS 构建时 `build_desktop.py` 直接 `iconutil` 打成 icns，不再 `sips` 缩放）、`icon.ico`（32/16/24/48/64/128/256 七个 PNG 条目，16–32 用小版；**32 必须排第一**，见下）、`agent_nexus/static/icon.png`（128：pystray 托盘底图、`/favicon.png`、收件箱 PWA、Ubuntu 包的 hicolor 图标）和 `agent_nexus/static/console/favicon.svg`（标签页图标，小版矢量）。Android 启动图标由 `build_android.py` 从 `128x128.png` 拷贝。Tauri 托盘底图是 `default_window_icon()`（Windows 取 `icon.ico` 的**第一条**——tauri-codegen 只解码 `entries()[0]`，tao 把这一张同时当标题栏/任务栏/Alt-Tab 图标，所以排 32 而不是 16；其他平台取 bundle 列表第一张 png），状态点和更新角标在运行时叠加（`bootstrap.rs` 的 `status_icon`、`tray.py` 的 `compose`），不需要单独的状态图。控制台页内的品牌标（`ui.js` 的 `logoSVG()`、`console.py` 的 `LOGO_SVG`）用同一图形，但底色跟随主题 `--accent`；它们的 viewBox 是 256，样式表里改几何（如 mica 的 `.brand-mark rect { rx }`）要按 256 用户单位写。
-- Cargo.toml 新增：`tauri-plugin-updater = "2"`、`tauri-plugin-process = "2"`、`tauri-plugin-autostart = "2"`、`tauri-plugin-deep-link = "2"`（`agentnexus://`，§11.5）。插件注册顺序：`single_instance` 必须第一个（bootstrap.rs:415），然后是 `deep_link`、`autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--autostart"]))`、`updater`、`process`。所有调用都在 Rust 侧完成，不给 `http://127.0.0.1` 这个远程源开放 capability，保持 desktop.py:5-6 的边界。
+- Cargo.toml 新增：`tauri-plugin-updater = "2"`、`tauri-plugin-autostart = "2"`、`tauri-plugin-deep-link = "2"`（`agentnexus://`，§11.5）。插件注册顺序：`single_instance` 必须第一个（bootstrap.rs:415），然后是 `deep_link`、`autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--autostart"]))`、`updater`。重启走核心 Tauri 的 `app.restart()`（updates.rs），不需要 `tauri-plugin-process`。所有调用都在 Rust 侧完成，不给 `http://127.0.0.1` 这个远程源开放 capability，保持 desktop.py:5-6 的边界。
 
 ### 9.2 进程控制统一用“argv 动词 + 单实例转发”
 
@@ -1301,7 +1301,7 @@ for job in due(state=queued, next_at<=now):
 
 ### 9.3 干净停止（更新、卸载、切换都用同一个流程）
 
-`--shutdown-manager` 以及 `scripts/cutover/stop-legacy.ps1` 共用以下步骤（评审 gap：停止顺序）：
+`--shutdown-manager` 以及切换时的手工停止（§12，原计划的 `stop-legacy.ps1` 没有做成脚本）共用以下步骤（评审 gap：停止顺序）：
 1. `POST /api/manager/shutdown`（web.py:155-160），lifecycle 会写入 `requested:true`（lifecycle.py:111），bootstrap 的 watchdog 看到后不会再拉起 manager（bootstrap.rs:44-48、319）。
 2. 等待 state 文件变为 `exited`，并等 manager pid 消失，最多 20 秒。supervisor 的 `shutdown()` 会停掉所有自己拥有的服务（supervisor.py:403-430）。
 3. **核实残留**：服务是用 `CREATE_BREAKAWAY_FROM_JOB` 启动的（supervisor.py:236），manager 退出不会带走它们。所以要枚举 `ExecutablePath` 或 `CommandLine` 位于 `<root>` 下（`.venv`、`runtime/`、`plugins/`、`builtins/`、`tools/`）的进程，并检查 manager 端口和插件端口（默认 8399-8408，有偏移时按偏移后的端口）是否还被占用。
@@ -1378,15 +1378,15 @@ for job in due(state=queued, next_at<=now):
 
 ### 9.8 打开窗口：没有多余的加载页，也没有空白页
 
-运行环境（`runtime/<tag>/` 和其中每个 `.venv`）由安装程序准备好（§9.7 的 `--prepare-runtime`，为所有用户安装时是 `--setup-system`），正常打开不应该再看到“正在准备 Python 环境 / 正在安装所需依赖”。实现（`bootstrap.rs` 的 `StartupView`、`startup_detail`、`log_stage`、`installed_runtime`、`spawn_manager`，页面 `desktop/dist/index.html`）：
+运行环境（`runtime/<tag>/` 和其中每个 `.venv`）由安装程序准备好（§9.7 的 `--prepare-runtime`，为所有用户安装时是 `--setup-system`），正常打开不应该再看到“正在准备 Python 环境 / 正在安装所需依赖”。实现（`bootstrap.rs` 的 `StartupView`、`log_stage`、`installed_runtime`、`spawn_manager`，页面 `desktop/dist/index.html`）：
 
 - **窗口等知道显示什么再打开**。用户打开应用（双击、开始菜单、托盘“打开”、`agentnexus://` 链接）时不再先开启动页：bootstrap 第一步只读配置、ping 一次核心（Linux、macOS 上端口拒绝连接几毫秒就失败；Windows 会重发 SYN、直到连接超时才放弃，所以 ping 的连接超时只给 150 毫秒，本机回环上真正在监听的端口不到 1 毫秒就连上）。核心已经在应答（为所有用户安装时的服务；仅为我安装时窗口进程重启过、核心还在）就直接打开控制台，中间不闪启动页；释放运行环境（新版本第一次启动可能要好几秒）、设自启、刷新 PATH 都在打开之后、另一个线程里做，这次启动随即结束——期间核心退出了，看门狗照常重启它（以前这几步做完之前看门狗调 bootstrap 会因为“正在启动”直接返回，窗口停在已经没人应答的控制台）；这几步出错记进 `startup.log`。核心没有应答时立刻打开启动页（从第一帧起就是带动画的加载视图，见下一条；以前要等释放运行环境、设自启、第二次 ping、启动核心之后才开窗口，用户点了好几秒没反应）；启动失败（包括 ping 之前的配置错误）也打开它显示错误。登录自启（`--autostart`）照旧只有托盘、不开窗口；自启正在拉起核心时用户点开，启动页立即打开。
 - **启动页默认是加载视图，不是空白页**：从第一帧起显示应用图标（蓝色圆角方块、白色枢纽环和三个节点，SVG 内联在页面里）、“Agent Nexus”和一行状态（“正在启动”加三个依次闪烁的点）。图标的动画：中心环轻微收缩再弹回（网关发出），三个节点依次放大并向外扩一圈涟漪（设备逐个连上），方块外缘一圈光晕随之扩散，周期 2.4 秒；`prefers-reduced-motion` 时全部静止，图标就是静态图标。跟随系统浅色 / 深色，不加载任何外部资源。以前的“安静视图”前 1.5 秒什么都不显示，看起来像窗口卡住了。窗口在页面加载出来之前先刷成页面的背景色（`console_window.rs` 的 `STARTUP_BACKGROUND`，按系统主题取浅色 `#f5f7fb` 或深色 `#0d1117`，和 `index.html` 的 `--bg` 一致，有单元测试核对），WebView 初始化的那几十毫秒也不是白屏、深色模式下不闪白。核心通常几秒内应答，期间不出现步骤列表、日志，应答后同一个窗口直接导航到控制台。
-  - **没有用独立的透明启动窗口**（`transparent: true` + `decorations: false` 的无边框小窗，核心起来后再开主窗口）：Windows 上 WebView2 的透明需要窗口和 WebView 两层都透明，部分显卡 / 远程桌面下会出现黑底或残影，无边框窗口没有系统阴影、不能拖动、点击会穿透透明区域；macOS 透明 WebView 要开 `macOSPrivateApi`；还要多管一个窗口的生命周期（托盘“打开”、链接、关闭和重开都要在两个窗口之间切换）。同一个窗口里的加载视图在三个平台上表现一致，切到完整视图时也能原地过渡。
-- **完整视图从加载视图变过来**：页面切到完整视图时，图标和名字从屏幕中央滑到左上角的标题位置（FLIP：记下切换前的位置，切换后用 Web Animations 从旧位置过渡到新位置，图标同时从 112 缩到 56 像素），步骤卡片随后从下方淡入；不支持 Web Animations 的旧 WebKitGTK 和减少动态效果时直接切换。标题下的一行换成“这次启动比平时慢……”，出错时是红色的“没能启动，原因见下方日志”，图标停止动画并变灰。完整视图（五个步骤、已等待秒数、启动日志尾部）只给慢的或异常的路径：正在释放运行环境（只在 `runtime/<tag>` 还没有 `.anx-runtime-complete` 时才报这一步）、`uv` 正在建环境或装依赖、出错、或者超过 15 秒还没应答（用于诊断，为所有用户安装时提示服务可能正在准备运行环境）。payload 多一个 `detail`；Ubuntu 启动器不发这个字段，页面对它用同一条规则（第 1、3 步、出错或超过 15 秒）。
+  - **没有用独立的透明启动窗口**（`transparent: true` + `decorations: false` 的无边框小窗，核心起来后再开主窗口）：Windows 上 WebView2 的透明需要窗口和 WebView 两层都透明，部分显卡 / 远程桌面下会出现黑底或残影，无边框窗口没有系统阴影、不能拖动、点击会穿透透明区域；macOS 透明 WebView 要开 `macOSPrivateApi`；还要多管一个窗口的生命周期（托盘“打开”、链接、关闭和重开都要在两个窗口之间切换）。同一个窗口里的加载视图在三个平台上表现一致，出错时也在同一页原地显示。
+- **启动页只有加载视图，没有步骤页**：不论快慢都只显示图标、名字和一行状态（payload 的 `message`，例如“正在准备运行环境”“正在安装所需依赖”），以前慢启动或超过 15 秒时切到的“完整视图”（五个步骤、已等待秒数、程序目录、日志尾部）已删除——它在 Ubuntu 上每次启动都会出现（启动器等待时总报第 3 步），在 macOS 上慢启动时也出现过。真正失败（`error`）时图标停止动画并变灰，状态行换成一句简短的“没能启动”和恢复提示，启动日志（`logs`）折叠在 `<details>` 里，需要时展开看。payload 只需要 `message`、`error`、`logs`；页面对旧字段（`stage`、`elapsed`、`root`、`detail`）一律忽略，桌面壳（`bootstrap.rs` 的 `progress`）和 Ubuntu 启动器（`ubuntu_launcher.py` 的 `progress`）都只发这三个。失败时简短原因取 `message`，若只是通用的“启动失败”则取日志第一行。
 - **正常启动不做依赖同步，也不多启动一次 Python**。`.anx-env-ready` 里是这个运行环境自己的 tag（目录名；目录名被占用改用 `<tag>-r2` 时也认）且 `.venv` 的解释器在，就直接 `python -m agent_nexus.cli ... serve` 启动核心，不再先跑一次 `import agent_nexus.cli, mcpkit, pystray, uvicorn` 检查（一次完整的 Python 启动，这台 Linux 上热缓存约 1 秒、冷启动约 2 秒，Windows 上通常更久）。没有这个标记（开发目录、安装程序没准备完）才做导入检查；检查也不过才 `uv run --frozen`（版本化运行环境装锁文件里的版本，开发目录不加 `--frozen`），并在 `startup.log` 记一行“没有可用的 Python 环境，uv 现在建立”——日志里出现 `Creating virtual environment ... Installed N packages` 就说明安装程序那一步没完成或环境被丢弃了。兜底的 `uv run` 在版本化运行环境或带离线缓存时也带 `--no-dev --compile-bytecode`（§9.7）。信任标记启动的核心在应答前就退出时，再走一次导入检查重启；检查也不过就删掉标记（之后的启动重新检查，下次 `--prepare-runtime` 会重建环境）。两种安装方式都一样：仅为我安装时是窗口启动核心，为所有用户安装时是服务的 `start_core`（服务等核心应答时也看子进程：没有信任标记的核心退出了就不再空等 120 秒）。
 - **内置插件也不每次同步依赖**（`agent_nexus/supervisor.py` 的 `bundled_launch`，`paths.env_prepared`）。内置插件的命令是 `uv run python -m src.server`，以前每次启动 uv 都要检查一遍环境是否和锁文件一致（Linux 上约 0.1 秒，Windows 上更久），开发依赖组和安装时的选择不一致时还会当场重装。现在核心所在的版本化运行环境有 `.anx-env-ready`（和桌面端 `env_prepared` 同一条规则：有 `.anx-runtime-complete`，标记里是这个目录自己的 tag，或目录是 `<tag>-r2`…；开发目录、Ubuntu 包、便携客户端都没有）时，这个运行环境 `builtins/` 下的插件直接用自己 `.venv` 里的解释器启动（命令的 `uv run` 选项只有 `--frozen`、`--no-dev`、`--offline`、`--python` 这类准备好的环境已经满足的才这样做；带 `--with`、`--extra`、`--group` 等的（用户改过的命令）照旧 `uv run`，否则那些包会被悄悄丢掉；复用 `accounts.direct_command`，即切换执行账户时用的同一个改写；照 `uv run` 的样子设 `VIRTUAL_ENV`、把 `.venv/bin`（Windows 是 `Scripts`）放到 `PATH` 前面），插件日志里的启动行就是 `.../builtins/device/.venv/bin/python -m src.server ...`。插件的 `.venv` 不在（被删、安装时没建成）就照旧 `uv run`，由它建环境；只要核心带随包的 uv 缓存（`tools/uv-cache`，含 Ubuntu 包和便携客户端），这个 `uv run` 就在命令里加 `--no-dev`（命令自己带了 `--dev`、`--group` 等组选项时不加），和缓存的内容一致。不用环境变量 `UV_NO_DEV`：插件会把自己的环境原样传给它替代理执行的命令（device 的 `exec_command`），用户在自己项目里跑的 `uv sync` / `uv run pytest` 会因此悄悄丢掉那个项目的开发依赖组。不在 `builtins/` 下的插件（插件库安装的、链接的）命令不变。不给兜底的 `uv run` 设 `UV_COMPILE_BYTECODE`：它每次启动都要再核对一遍编译结果（实测每次多约 0.07 秒），而安装时已经编译过。
-- **核心一应答就切到控制台**：等待时每 200 毫秒 ping 一次（以前 1 秒；Windows 上一次被拒绝的 ping 再加最多 150 毫秒连接超时，所以实际约每 350 毫秒一次，以前约 1.5 秒），启动页按时钟约每秒更新一次、阶段变了立即更新（不按轮询次数数，Windows 上不会变成每 3 秒多一次）。第 3 步“正在安装所需依赖”只在确实由 `uv` 建环境时才报：用准备好的环境启动的核心自己的输出里出现 Installing / Downloading（比如装插件）不会把正常启动切到完整视图。
+- **核心一应答就切到控制台**：等待时每 200 毫秒 ping 一次（以前 1 秒；Windows 上一次被拒绝的 ping 再加最多 150 毫秒连接超时，所以实际约每 350 毫秒一次，以前约 1.5 秒），启动页按时钟约每秒更新一次、阶段变了立即更新（不按轮询次数数，Windows 上不会变成每 3 秒多一次）。状态“正在安装所需依赖”只在确实由 `uv` 建环境时才显示：用准备好的环境启动的核心自己的输出里出现 Installing / Downloading（比如装插件）不会改变状态行。
 - **已释放的运行环境原样复用**。`install_runtime` 先找本版本已完整（有 `.anx-runtime-complete`）、不在 `.untrusted` 里的目录，`current` 指向的那个优先，找不到才往第一个空闲的名字里解包。以前它按 `<tag>`、`<tag>-r2`… 的顺序取第一个完整的或能放进去的：同版本修复安装时 `<tag>` 不可信、这个版本去了 `<tag>-r2`；核心应答后 `prune_runtimes` 删掉空闲的 `<tag>` 并把它从列表去掉；下一次启动（服务重启、重启电脑、开窗口）`<tag>` 空着又可信，就把整个运行环境重新解到 `<tag>`、`current` 指过去，而新目录里没有 `.anx-env-ready` 也没有 `.venv`，`uv` 重新建环境（启动日志里的 `Creating virtual environment ... Installed 90 packages`）。
 
 节省的时间：已在运行时不再显示启动页（以前要先建一个 WebView 加载启动页、再导航到控制台）；冷启动少一次 Python 启动（约 1–2 秒）；发现核心应答平均早约 0.4 秒（Linux、macOS），Windows 上从约 1.5 秒一次变成约 0.35 秒一次，平均早约 0.6 秒，开窗口前的两次 ping 也从约 1 秒变成约 0.3 秒；修复安装后的启动不再重新解包、重建环境（以前每次服务重启都要几十秒到几分钟）；正常启动不出现任何多阶段加载页，只有几秒的带动画加载视图，没有空白页。
@@ -1573,7 +1573,7 @@ wecom、unity 等插件只在 windows 上跑；ones、jubian-go、payment 在两
 1. 保险库自检：对照 README 清单，逐个比较 38 个副本与原件的 sha256（`anx secrets restore --vault … --verify-against <root>`，只读）。
 2. **离开云主机的备份**（嫁接自 C）：在云主机上打包 `/etc/mcpmanager`、`/opt/mcpmanager/current`，以及 `/var/lib/mcpmanager`（`oauth.sqlite3` 用 `sqlite3 .backup` 导出），scp 到本机 `WorkSpace/mcp/backups/<date>/`。这个目录和保险库一样，不进任何仓库。
 3. 盘点现状：通过 `workspace_list` 和 `mcplist` 记录三台设备的平台（**remote-2 是 Windows 还是 Ubuntu，在这一步确认**）、根目录、启动方式、运行中的插件和 `mcp-manager.json` 的 sha256；记录云端 release 的 sha；用 ChatGPT 和 Claude 各跑一次 `set_workspace → exec_command`，作为基线。
-4. **并发 agent 预检**（`scripts/cutover/preflight.ps1`，评审 gap）：
+4. **并发 agent 预检**（手工执行；原计划的 `preflight.ps1` 没有做成脚本，评审 gap）：
    - 列出命令行或 cwd 位于 `WorkSpace/mcp` 下的 claude、codex、python 进程（不包括 manager 自己和它管理的服务）。
    - 检查两个 worktree 的 `git status`。
    - 检查 `WorkSpace/mcp` 下 10 分钟内被修改过的文件（排除 logs 和 sqlite）。
@@ -1612,7 +1612,7 @@ wecom、unity 等插件只在 windows 上跑；ones、jubian-go、payment 在两
 
 ### 12.6 阶段 4：本机 pc-main（就地迁移）
 
-1. 跑一遍预检，然后执行 `scripts/cutover/stop-legacy.ps1`，即 §9.3 的完整停止流程：requested 关闭 → 核实端口 8399-8408 已释放、没有残留的 breakaway 进程 → 必要时 taskkill。同时卸载阶段 2 的试运行版。
+1. 跑一遍预检，然后手工执行 §9.3 的完整停止流程（原计划的 `stop-legacy.ps1` 没有做成脚本）：requested 关闭 → 核实端口 8399-8408 已释放、没有残留的 breakaway 进程 → 必要时 taskkill。同时卸载阶段 2 的试运行版。
 2. `anx migrate --in-place --from WorkSpace/mcp --apply`：在同一个根目录里生成 `agent-nexus.json`，`mcp-manager.json` 不动；业务插件用 link 模式指向 `mcp-manager/builtins/<x>`；device 用新 runtime 里的版本；复制 `watchers.sqlite3`；jubian 的明文密码转存到 secrets。
 3. 启动 Agent Nexus。它会以 `pc-main` 的身份连接正式网关，wechat 也启用（空配置）。
 4. 验证：所有插件都是 running；`device_list` 中这台设备的 features 齐全；企业微信 `get_messages`，并给文件传输助手发一条消息；G3：claude、codex、gpt 唤醒各做一次端到端测试；注销后重新登录，只出现托盘、不弹窗口；`/api/ping` 返回两个键。
@@ -1622,12 +1622,12 @@ wecom、unity 等插件只在 windows 上跑；ones、jubian-go、payment 在两
 ### 12.7 阶段 5：remote-1、remote-2（远程，一次一台，间隔 24 小时）
 
 1. 前提：G2 结论适用于目标版本；这台设备的 Phase 0 盘点已经完成。私有插件在切换后由控制台设备列表的“安装到此设备”从 pc-main 中转安装（决策 D4，§6.11），远程设备不需要 GitHub 凭据；中转之前，旧插件目录照旧以 link 模式运行。
-2. 通过网关，用该设备上 legacy 的 `exec_command` 投放切换包：setup.exe（来自公开 Release，核对 SHA256SUMS）、`anx-cutover.ps1`、`rollback-guard.ps1`。
+2. 通过网关，用该设备上 legacy 的 `exec_command` 投放切换包：setup.exe（来自公开 Release，核对 SHA256SUMS）、切换脚本和回滚守护脚本（计划中的 `anx-cutover.ps1`、`rollback-guard.ps1` 不在仓库里，执行这一阶段时按下面的步骤现写）。
 3. **注册两个一次性计划任务**（嫁接自 B 和 C；用计划任务是因为切换过程会杀掉执行它的 exec 会话）：
    - `anx-cutover`（T+30 秒）：
      1. 静默安装 `setup.exe /S`。
      2. 执行 `anx migrate --from "%LOCALAPPDATA%\Roc\MCPManager\client" --apply`。私有版设备会带上 `cloud` 段和 `secrets/cloud/enrolled-agent`，`enrollment.py:20-21` 保证不会重新入网，**agent_id 和 token 都会保留**。
-     3. 对旧 manager 执行 `stop-legacy.ps1`。
+     3. 对旧 manager 执行 §9.3 的停止流程。
      4. 启动 `agent-nexus.exe --autostart`。
      5. 在 180 秒内轮询本机 `/api/cloud`，直到状态为 `connected`，并且收到带 features 的 ready（成功时写入 `.anx/connected.ok`）。
      6. 超时就**自动回滚**：执行 `--shutdown-manager`、`--set-autostart=off`，然后重新启动旧的 `mcpm-desktop.exe`。
@@ -2109,7 +2109,7 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **给控制台的状态**：`vnc_mac.permissions()` = `{"screen": bool|None, "accessibility": bool|None, "flat": bool}`（`flat` 见上面的纯色提示）。
   - 设备块（`agent.LocalGateway.device_descriptor`，仅 darwin）多一个 `desktop_permissions`，随目录每 30 秒刷新；网关的设备列表（`devices.console_describe`）把它规范成 `desktop_mac_permissions`（两个布尔值，其余为 None，外加 `flat` 布尔；不是 Mac 为 None）。查看端/设备页据此在连接前就显示“需要屏幕录制权限”/“只能查看”。
   - 本机接口 `GET /api/desktop/permissions` → `{"supported": true, "screen", "accessibility", "desktop_app"}`（非 macOS：`{"supported": false}`）；`POST {"action": "request" | "request_screen" | "request_accessibility" | "open_screen" | "open_accessibility"}` → `{"supported": true, "via": "app"|"core"|"pane"|"none", ...当前状态}`（`none`：没有 App 且要的权限都已授予，无需请求，仍是 200）；缺权限却什么都没能请求时 409。按钮触发的请求不受“每版本一次”限制。
-- **桌面 App（`desktop/src-tauri/src/macos.rs`）**：`extern "C"` 声明 CoreGraphics / ApplicationServices / CoreFoundation（不加 crate），FFI 只在 `cfg(target_os = "macos")` 下编译，其余平台每个操作都答 `{"supported": false}`。操作 `status`、`request`（缺哪个请求哪个）、`request_screen`、`request_accessibility`、`open_screen`、`open_accessibility`（`open x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture` / `?Privacy_Accessibility`）。两个入口：argv 动词 `--mac-permissions=<op>`（verbs.rs，one-shot；第一实例只做这件事就退出）；控制台页面的 Tauri 命令 `macos_permissions`，放行方式与 `window_shell` 完全一样——build.rs 的 ACL 清单多一个命令（生成 `allow-macos-permissions`），运行时只给当前回环控制台源加这项能力（`window_shell::allow_console`，启动页没有），命令里再查一遍窗口和当前控制台地址；页面里是 `window.__ANX_DESKTOP__.permissions(op)`（`bridge_script`）。
+- **桌面 App（`desktop/src-tauri/src/macos.rs`）**：`extern "C"` 声明 CoreGraphics / ApplicationServices / CoreFoundation（不加 crate），FFI 只在 `cfg(target_os = "macos")` 下编译，其余平台每个操作都答 `{"supported": false}`。操作 `status`、`request`（缺哪个请求哪个）、`request_screen`、`request_accessibility`、`open_screen`、`open_accessibility`（`open x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture` / `?Privacy_Accessibility`）。唯一入口：argv 动词 `--mac-permissions=<op>`（verbs.rs，one-shot；第一实例只做这件事就退出）。控制台的「授予权限」按钮走 HTTP：`POST /api/desktop/permissions`（web.py）→ `vnc_mac` → `desktop.run_verb(--mac-permissions=...)`；没有对应的 Tauri 命令，`window.__ANX_DESKTOP__` 也不带 `permissions()`。
 - **包**：`desktop/src-tauri/Info.plist`（Tauri 自动并入 App 的 Info.plist）只提供 `NSScreenCaptureUsageDescription`，说明包为什么要录屏；macOS 的屏幕录制和辅助功能授权弹窗用的是系统固定文字，不显示它。不放 `NSAppleEventsUsageDescription`：那是 Apple Events 自动化用的，这里没有任何东西发 Apple Events（输入走 `CGEventPost`，受辅助功能管，辅助功能没有对应的说明键）。`macos.rs` 按 CFDictionary.h 的真实布局声明 `CFDictionaryKeyCallBacks`/`CFDictionaryValueCallBacks`（version 加 5/4 个回调指针），只传系统表的地址。`scripts/build_desktop.py`：没有 Developer ID（`APPLE_SIGNING_IDENTITY`）时给 Tauri 加 `bundle.macOS.signingIdentity = "-"`，由 Tauri 在打 dmg 和更新包**之前**对整个 .app 做 ad-hoc 签名（标识就是 bundle identifier `io.github.muxigame.agentnexus`，并封住 Info.plist）；事后再对 .app 签名到不了已经打好的 dmg 和更新包，所以不用计划里那条事后 `codesign --deep` 命令。构建结束用 `codesign --verify --deep --strict` 和 `codesign --display` 检查签名有效且标识正确（`check_mac_signature`）。核心用的 CPython 不在 .app 里（它在可执行文件内嵌的运行时压缩包里，首次启动才解开），由 App 作为负责进程承担 TCC 身份。ad-hoc 签名的指定要求（designated requirement）就是这次构建的代码哈希：每次更新授权都失效（已在实机上验证：更新后 tccd 记 `Failed to match existing code requirement for subject io.github.muxigame.agentnexus`）；查看端的指引里写了“用 − 删掉再 + 加回，然后重启 App”。
 - **自签名证书让授权跨更新保留**：没有 Apple Developer ID 时，`scripts/build_desktop.py` 按顺序选签名方式（`mac_signing_mode`）：有 `APPLE_SIGNING_IDENTITY` → Developer ID（Tauri 签名并公证）；有 `MACOS_SELFSIGN_P12` 和 `MACOS_SELFSIGN_PASSWORD` → 项目自签名证书；都没有 → ad-hoc（只设了其中一个是配置错误，直接报错，不悄悄退回 ad-hoc）。自签名时 `selfsign_keychain` 把 .p12 导入一个临时钥匙串（随机密码、`set-key-partition-list` 允许 codesign 无弹窗使用、临时加到用户钥匙串搜索列表最前），用 `security find-identity -p codesigning`（不加 `-v`：自签名证书不受信任，不在“有效”列表里，但 codesign 照样能用）取出证书的 SHA-1，交给 Tauri 的 `bundle.macOS.signingIdentity`，并设 `hardenedRuntime: false`（不公证，加固运行时没有好处；它的库校验还要求 Team ID，自签名证书没有）。Tauri 构建结束后恢复搜索列表、删除钥匙串和解出的 .p12；这对 secrets 不进入 cargo/Tauri 的环境变量，出错信息只写 `security` 的动作名，不带参数（参数里有密码）。签出的 App 指定要求是 `identifier "io.github.muxigame.agentnexus" and certificate leaf = H"<证书 SHA-1>"`，每次构建都一样，所以 TCC 的旧条目在更新后仍然匹配。`check_mac_signature(identity=...)` 在构建末尾核对指定要求正好是这一串并打印到日志（不是秘密）。App 里唯一的 Mach-O 是可执行文件本身（核心的 CPython 在内嵌的运行时压缩包里，首次启动才解开，不在签名范围内）；tccd 的日志显示主体就是 App 包（负责进程），所以只需要 App 的签名稳定。仍未公证：首次打开照旧要“仍要打开”。从 ad-hoc 版本升级到第一个自签名版本时指定要求变了一次，授权还要再删掉重加一次，之后不再需要。
 - **一次性准备（仓库所有者，代码之外）**：

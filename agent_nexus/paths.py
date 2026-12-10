@@ -62,11 +62,6 @@ def write_path(root: Path) -> Path:
     return Path(root) / CONFIG_NAME
 
 
-def is_legacy_only(root: Path) -> bool:
-    root = Path(root)
-    return not (root / CONFIG_NAME).is_file() and (root / LEGACY_CONFIG_NAME).is_file()
-
-
 def read_config(root: Path) -> dict[str, Any]:
     """The configuration object, ``{}`` when the root has none."""
     path = config_path(root)

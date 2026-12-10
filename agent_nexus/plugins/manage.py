@@ -409,10 +409,6 @@ class Jobs:
         return inst.uninstall(name, purge=purge)
 
 
-def config_root_has(root: Path) -> bool:
-    return paths.config_path(root).is_file()
-
-
 # -- where the owner's plugin folders probably are ----------------------------------------
 
 def suggestions(root: Path) -> list[dict[str, str]]:

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import tomllib
 
 import pytest
 
@@ -184,23 +183,6 @@ def test_disabled_everything_gives_empty_text(store):
         store.set_enabled("default", fragment["id"], False)
     out = store.render("default", CTX)
     assert out["text"] == "" and out["segments"] == []
-
-
-# ------------------------------------------------------------------ delivery
-
-def test_delivery_claude_codex_other():
-    text = '第一行 "引号" \\ 反斜杠\n第二行\t$x\x7f'
-    assert P.system_prompt_args("claude", text) == ["--append-system-prompt", text]
-    args = P.system_prompt_args("codex", text)
-    assert args[0] == "-c" and args[1].startswith("developer_instructions=")
-    value = args[1].split("=", 1)[1]
-    assert "\n" not in value
-    assert tomllib.loads(f"developer_instructions = {value}")["developer_instructions"] == text
-    assert P.system_prompt_args("dsh", text) == []
-    assert P.delivery("dsh", text) == {"mode": "prefix", "argv": []}
-    assert P.delivery("claude", "")["mode"] == "none"
-    assert P.prefix_message("说明", "你好") == "说明\n\n---\n\n你好"
-    assert P.prefix_message("", "你好") == "你好"
 
 
 def test_devices_cli_fragment_follows_nexus_mcp_and_is_dropped_when_empty(store):

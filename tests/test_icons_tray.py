@@ -10,7 +10,7 @@ from agent_nexus.supervisor import Supervisor
 from agent_nexus.web import build_app
 
 pystray = pytest.importorskip("pystray")
-from agent_nexus.tray import ICON_PATH, Tray, badge, overall_tone, summary  # noqa: E402
+from agent_nexus.tray import ICON_PATH, Tray, compose, overall_tone, summary  # noqa: E402
 
 
 def service(root, name, **manifest):
@@ -97,8 +97,8 @@ def test_tray_rollup_tooltip_and_badge():
     assert len(summary([snap("x" * 40, "crashed"), snap("y" * 40, "crashed")])) <= 63
 
     base = Image.open(ICON_PATH).convert("RGBA").resize((64, 64))
-    assert badge(base, "bad").getpixel((49, 49))[:3] == (239, 68, 68)
-    assert badge(base, None).tobytes() == base.tobytes()
+    assert compose(base, True, False, "bad").getpixel((49, 49))[:3] == (239, 68, 68)
+    assert compose(base, True, False, None).getpixel((49, 49))[:3] == (34, 197, 94)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="building a pystray icon needs a desktop backend")

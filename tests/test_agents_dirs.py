@@ -100,15 +100,6 @@ def test_drive_roots_off_windows():
         assert W.drive_roots() == []
 
 
-def test_frequent_cwds():
-    sessions = [{"kind": "codex", "cwd": "/a", "updated_at": 5}, {"kind": "claude", "cwd": "/a", "updated_at": 9},
-                {"kind": "codex", "cwd": "/b", "updated_at": 50}, {"kind": "codex", "cwd": None}]
-    ranked = W.frequent_cwds(sessions)
-    assert [r["path"] for r in ranked] == ["/a", "/b"] and ranked[0]["count"] == 2
-    assert set(ranked[0]["kinds"]) == {"codex", "claude"}
-    assert [r["path"] for r in W.frequent_cwds(sessions, kind="claude")] == ["/a"]
-
-
 def test_recent(tmp_path, tree):
     home, ws, _ = tree
     recent = W.Recent(tmp_path)

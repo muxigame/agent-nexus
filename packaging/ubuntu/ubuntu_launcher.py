@@ -1500,8 +1500,7 @@ def create_desktop_application():
             if not self.connected and self.startup_payload is not None:
                 self.apply_progress(self.startup_payload)
             elif self.fell_back and (view.get_uri() or "").startswith(STARTUP_BASE):
-                payload = json.dumps({"message": "正在重新连接 Agent Nexus 核心服务…", "stage": 4, "logs": "",
-                                      "error": False, "elapsed": 0, "detail": False, "root": str(ROOT)})
+                payload = json.dumps({"message": "正在重新连接 Agent Nexus 核心服务…", "logs": "", "error": False})
                 view.run_javascript("window.updateStartup && window.updateStartup(%s);" % payload, None, None, None)
 
         def start_bootstrap(self):
@@ -1519,9 +1518,8 @@ def create_desktop_application():
             self.starting = False
             return False
 
-        def progress(self, message, stage=0, logs="", error=False, elapsed=0):
-            payload = json.dumps({"message": message, "stage": stage, "logs": logs, "error": error,
-                                  "elapsed": elapsed, "root": str(ROOT)})
+        def progress(self, message, logs="", error=False):
+            payload = json.dumps({"message": message, "logs": logs, "error": error})
             # Queue application state, never a bound method of a disposable view.
             GLib.idle_add(self.apply_progress, payload)
 
@@ -1539,7 +1537,7 @@ def create_desktop_application():
             try:
                 if system_mode():
                     return self.attach_system(started)
-                self.progress("正在准备本机程序…", 1)
+                self.progress("正在准备本机程序…")
                 prepare()
                 info = None
                 try:
@@ -1567,10 +1565,10 @@ def create_desktop_application():
                     state = subprocess.run(["systemctl", "--user", "is-active", UNIT], capture_output=True, text=True).stdout.strip()
                     if state in ("failed", "inactive"):
                         raise RuntimeError("启动进程已退出。\n" + logs)
-                    self.progress("正在准备 Python、安装依赖和启动服务…", 3, logs, elapsed=int(time.monotonic() - started))
+                    self.progress("正在准备 Python、安装依赖和启动服务…", logs)
                     time.sleep(1)
             except Exception as exc:
-                self.progress("启动失败", logs=str(exc), error=True, elapsed=int(time.monotonic() - started))
+                self.progress("启动失败", logs=str(exc), error=True)
             finally:
                 self.start_lock.release()
 
@@ -1595,7 +1593,7 @@ def create_desktop_application():
                 if state in ("failed", "inactive") and waited > 20:
                     raise RuntimeError("核心服务 %s 没有运行（%s）。在终端执行：sudo systemctl restart %s"
                                        % (UNIT, state, UNIT))
-                self.progress("正在连接核心服务（系统服务 %s）…" % UNIT, 3, elapsed=waited)
+                self.progress("正在连接核心服务（系统服务 %s）…" % UNIT)
                 time.sleep(1)
 
         def ready(self):

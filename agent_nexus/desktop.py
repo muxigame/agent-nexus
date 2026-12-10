@@ -26,9 +26,8 @@ LEGACY_EXE_NAME = "mcpm-desktop.exe"
 #: Where `cargo build --release` puts it, relative to the manager package.
 RELATIVE_EXE = Path("desktop/src-tauri/target/release") / EXE_NAME
 LEGACY_RELATIVE_EXE = Path("desktop/src-tauri/target/release") / LEGACY_EXE_NAME
-#: ``ANX_DESKTOP_APP``, else the legacy ``MCPM_DESKTOP_APP``.
+#: ``ANX_DESKTOP_APP``, else the legacy ``MCPM_DESKTOP_APP`` (``env.get`` falls back to it).
 ENV_OVERRIDE = "ANX_DESKTOP_APP"
-LEGACY_ENV_OVERRIDE = "MCPM_DESKTOP_APP"
 
 
 def desktop_app() -> Path | None:
@@ -83,7 +82,6 @@ def open_console(url: str) -> str:
 
 #: Written by the shell after every update check.
 UPDATE_FILE = Path(".anx") / "desktop-update.json"
-UPDATE_MODES = ("notify", "off")
 #: ``HKCU\...\Run`` value the shell writes for login autostart.
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "Agent Nexus"

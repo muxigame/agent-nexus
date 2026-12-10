@@ -124,17 +124,8 @@ impl StartupView {
     }
 }
 
-/// Seconds after which a start that is still not answering shows its full progress view (steps, log
-/// tail) even when nothing looks wrong: for a diagnosis, not as a loading screen.
+/// Seconds after which a start that is still not answering says so in its status line (system mode).
 const SLOW_START_S: u64 = 15;
-
-/// Whether the startup page shows its full view (steps, elapsed time, log tail) instead of the loading
-/// view (the animated app icon, the name and one "正在启动" line): only the slow or abnormal path -- the runtime being unpacked (stage 1), Python
-/// dependencies being installed (`building`, stage 3), an error, or a start slower than
-/// [`SLOW_START_S`]. A normal start from the environment the installer prepared shows none of it.
-fn startup_detail(stage: usize, error: bool, elapsed: u64, building: bool) -> bool {
-    error || building || stage == 1 || stage == 3 || elapsed >= SLOW_START_S
-}
 
 /// How a start uses the runtime's Python environment.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -544,8 +535,9 @@ fn extract_into(dir: &Path, keep_config: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Flat extraction (`--bootstrap-only <dir>`): the runtime and its initial
+/// Flat extraction (the layout of 0.2.x installs, test-only now): the runtime and its initial
 /// configuration straight into `root`, an existing configuration kept.
+#[cfg(test)]
 fn extract_runtime(root: &Path) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(PAYLOAD)).map_err(|e| e.to_string())?;
     let version = format!("{}-{}", PAYLOAD.len(), archive.by_name("SHA256.json").map_err(|e| e.to_string())?.crc32());
@@ -971,14 +963,11 @@ fn tail(log: &Path) -> String {
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
-/// One startup-page update (`building`: a Python environment is being built). The page shows it in
-/// its loading or full view ([`startup_detail`]); the window opens with it only once this start is
-/// known not to answer at once ([`StartupView`]).
-fn progress(app: &AppHandle, stage: usize, message: &str, root: Option<&Path>, logs: &str, error: bool, elapsed: u64,
-            building: bool) {
-    let payload = json!({"stage":stage,"message":message,"root":root.map(|p|p.display().to_string()),
-        "logs":logs,"error":error,"elapsed":elapsed,"detail":startup_detail(stage, error, elapsed, building)});
-    console_window::startup_payload(app, payload);
+/// One startup-page update: the status line, the log tail (shown, folded, only on an error) and whether
+/// the start failed. The page is the loading view only (docs/design.md §9.9); the window opens with it
+/// only once this start is known not to answer at once ([`StartupView`]).
+fn progress(app: &AppHandle, message: &str, logs: &str, error: bool) {
+    console_window::startup_payload(app, json!({"message": message, "logs": logs, "error": error}));
     if app.state::<StartupState>().view.lock().unwrap().progress(error) { console_window::open(app, Target::Startup); }
 }
 
@@ -986,9 +975,9 @@ fn progress(app: &AppHandle, stage: usize, message: &str, root: Option<&Path>, l
 /// and a window the owner asked for opens on it now, on its animated loading view from the first frame
 /// (never a blank page; the window is painted the page's background before it loads), not only after
 /// the runtime is unpacked, autostart set up and the core spawned.
-fn probed(app: &AppHandle, root: &Path) {
+fn probed(app: &AppHandle) {
     app.state::<StartupState>().view.lock().unwrap().probed = true;
-    progress(app, 0, "正在启动 Agent Nexus…", Some(root), "", false, 0, false);
+    progress(app, "正在启动 Agent Nexus…", "", false);
 }
 
 /// How often a starting core is pinged: it is shown the moment it answers, not up to a second later.
@@ -1004,7 +993,7 @@ fn update_due(last: &mut Option<Instant>, changed: bool) -> bool {
     due
 }
 
-/// The startup stage the log tail shows (`building`: uv is building the environment). Only a uv
+/// The startup stage the log tail shows, which picks the status line (`building`: uv is building the environment). Only a uv
 /// build reports stage 3 (installing): a prepared or checked environment runs the core without uv, so
 /// "Installing"/"Downloading" in its own output (a plugin being installed) is not a dependency sync.
 fn log_stage(logs: &str, building: bool) -> usize {
@@ -1016,13 +1005,13 @@ fn log_stage(logs: &str, building: bool) -> usize {
 /// The installed root's runtime (unpacked when needed), autostart, and the active-root record: the
 /// project the core runs from and whether it is a versioned runtime. `show`: report the unpacking on
 /// the startup page (not when the console already shows a core that answered).
-fn prepare_root(app: &AppHandle, root: &Path, started: Instant, show: bool) -> Result<(PathBuf, bool), String> {
+fn prepare_root(app: &AppHandle, root: &Path, show: bool) -> Result<(PathBuf, bool), String> {
     record_active_root(root);
     let (project, versioned) = match source_project(root) {
         Some(project) => (project, false),
         None => {
             if show && !runtime_installed(root) {
-                progress(app, 1, "正在释放随程序携带的运行环境…", Some(root), "", false, started.elapsed().as_secs(), false);
+                progress(app, "正在释放随程序携带的运行环境…", "", false);
             }
             (install_runtime(root)?, true)
         }
@@ -1044,7 +1033,7 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
     thread::spawn(move || {
         let started = Instant::now();
         let result: Result<(), String> = (|| {
-            progress(&app, 0, "正在查找配置…", None, "", false, 0, false);
+            progress(&app, "正在查找配置…", "", false);
             let root = resolve_root()?;
             fs::create_dir_all(&root).map_err(|e| format!("无法创建数据目录 {}：{e}", root.display()))?;
             *app.state::<StartupState>().root.lock().unwrap() = Some(root.clone());
@@ -1057,7 +1046,7 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
                 target = Some(url);
             }
             let answered = target.as_ref().and_then(ping);
-            if answered.is_none() { probed(&app, &root); }
+            if answered.is_none() { probed(&app); }
             if crate::system::system_mode() {
                 // Installed for all users: the core is the Windows service; this window only shows it.
                 let target = target.expect("system mode always has a target");
@@ -1072,7 +1061,7 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
                     }
                     let message = if waited >= SLOW_START_S { "正在等待 Agent Nexus 核心服务（服务可能正在准备运行环境）…" }
                         else { "正在连接 Agent Nexus 核心服务…" };
-                    if update_due(&mut last, false) { progress(&app, 4, message, Some(&root), "", false, waited, false); }
+                    if update_due(&mut last, false) { progress(&app, message, "", false); }
                     thread::sleep(POLL);
                 }
             }
@@ -1082,13 +1071,13 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
                 // restarted by the watchdog (it would find `starting` still set and do nothing).
                 ready(&app, target, info);
                 let app = app.clone();
-                thread::spawn(move || match prepare_root(&app, &root, started, false) {
+                thread::spawn(move || match prepare_root(&app, &root, false) {
                     Ok((_, versioned)) => if versioned { crate::cli_path::refresh(); },  // anx on PATH (cli_path.rs)
                     Err(error) => note_startup_log(&root, &format!("after the console opened: {error}")),
                 });
                 return Ok(());
             }
-            let (project, versioned) = prepare_root(&app, &root, started, true)?;
+            let (project, versioned) = prepare_root(&app, &root, true)?;
             // A first start has its configuration only now (install_runtime copies the bundled one).
             let target = match target { Some(target) => target, None => {
                 let url = override_url.unwrap_or(configured_url(&root)?);
@@ -1129,7 +1118,7 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
                     _ if building => "正在准备 Python 运行环境…", _ => "正在启动 Agent Nexus…",
                 };
                 if update_due(&mut last, stage != shown) {
-                    progress(&app, stage, message, Some(&root), &logs, false, started.elapsed().as_secs(), building);
+                    progress(&app, message, &logs, false);
                     shown = stage;
                 }
                 if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
@@ -1149,8 +1138,7 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
             }
         })();
         if let Err(error) = result {
-            let root = app.state::<StartupState>().root.lock().unwrap().clone();
-            progress(&app, 0, "启动失败", root.as_deref(), &error, true, started.elapsed().as_secs(), false);
+            progress(&app, "启动失败", &error, true);
         }
         app.state::<StartupState>().starting.store(false, Ordering::SeqCst);
     });
@@ -1286,8 +1274,8 @@ fn ready(app: &AppHandle, target: &Url, info: Value) {
                     if !restart_allowed(&app) {
                         note_startup_log(&root, &format!("manager ended again ({why}); stopped restarting after {RESTART_LIMIT} restarts in 10 minutes"));
                         console_window::open(&app, Target::Startup);
-                        progress(&app, 0, "Agent Nexus 反复意外退出，已停止自动重启", Some(&root),
-                                 &format!("{why}\n详见 .anx/logs/anx.log 和 anx-faults.log"), true, 0, false);
+                        progress(&app, "Agent Nexus 反复意外退出，已停止自动重启",
+                                 &format!("{why}\n详见 .anx/logs/anx.log 和 anx-faults.log"), true);
                         app.state::<StartupState>().monitoring.store(false, Ordering::SeqCst);
                         app.state::<StartupState>().connected.store(false, Ordering::SeqCst);
                         return;
@@ -1447,10 +1435,6 @@ pub fn run() {
         crate::system::remove();
         std::process::exit(0);
     }
-    if args.iter().any(|value| value == "--stop-service") {
-        crate::system::stop_service();
-        std::process::exit(0);
-    }
     if args.iter().any(|value| value == "--prepare-runtime") {
         if let Some(root) = verbs::parse(&args).root {
             let root = if root.is_absolute() { root } else { env::current_dir().map(|cwd| cwd.join(&root)).unwrap_or(root) };
@@ -1461,10 +1445,6 @@ pub fn run() {
             Err(error) => { say(&format!("运行环境未能全部准备好，首次打开时会自动补全：{error}")); 1 }
         };
         std::process::exit(code);
-    }
-    if let Some(index) = args.iter().position(|value| value == "--bootstrap-only") {
-        let result = args.get(index + 1).ok_or_else(|| "missing output directory".to_string()).and_then(|path| extract_runtime(Path::new(path)));
-        if result.is_err() { std::process::exit(1); } return;
     }
     let parsed = verbs::parse(&args);
     if let Some(root) = &parsed.root {
@@ -1524,12 +1504,11 @@ pub fn run() {
         .on_menu_event(|app, event| crate::app_menu::on_event(app, event.id().as_ref()));
     let app = builder.manage(StartupState::default()).manage(ConsoleWindowState::with_chrome(crate::window_shell::chrome()))
         .manage(crate::window_shell::ConsoleAcl::default())
-        .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell, crate::macos::macos_permissions])
+        .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell])
         .plugin(tauri_plugin_single_instance::init(|app, args, _| launch(app, &args, false)))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
         .setup(move |app| {
             let args = env::args().collect::<Vec<_>>();
             if verbs::parse(&args).one_shot() { launch(app.handle(), &args, true); return Ok(()); }
@@ -1845,21 +1824,9 @@ mod tests {
     }
 
     #[test]
-    fn only_the_slow_or_abnormal_start_shows_the_full_progress_view() {
-        assert!(!startup_detail(2, false, 3, false), "a prepared environment starting normally");
-        assert!(!startup_detail(4, false, 8, false));
-        assert!(startup_detail(1, false, 0, false), "the runtime is being unpacked");
-        assert!(startup_detail(3, false, 0, false), "dependencies are being installed");
-        assert!(startup_detail(2, false, 0, true), "uv builds the environment");
-        assert!(startup_detail(0, true, 0, false), "an error");
-        assert!(startup_detail(4, false, SLOW_START_S, false), "a start slower than usual");
-    }
-
-    #[test]
     fn only_a_uv_build_reports_installing_dependencies() {
         let plugin = "Installing plugin wecom...\nDownloading wheel";
         assert_eq!(log_stage(plugin, false), 2, "a prepared core's own output is not a dependency sync");
-        assert!(!startup_detail(log_stage(plugin, false), false, 3, false));
         assert_eq!(log_stage("Installed 90 packages in 4s", true), 3);
         assert_eq!(log_stage("Installed 90 packages\nagent-nexus console: http://127.0.0.1:1", true), 4);
         assert_eq!(log_stage("", true), 2);

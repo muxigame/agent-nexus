@@ -662,7 +662,7 @@ class WindowsInput:
 
 class X11Input:
     def __init__(self, screen: Screen):
-        from Xlib import X, XK, display  # python-xlib
+        from Xlib import X, display  # python-xlib
         from Xlib.ext import xtest
 
         self.X, self.xtest = X, xtest

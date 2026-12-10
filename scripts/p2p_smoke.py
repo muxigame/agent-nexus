@@ -47,8 +47,6 @@ async def main_async() -> int:
     gw_server, gw_task = await _serve(app, gw_sock)
     enrollment = app.state.enrollment
 
-    names = {}
-
     async def configured(root, status=None, hub=None):
         data = json.loads((root / "agent-nexus.json").read_text(encoding="utf-8"))
         cloud = data.get("cloud") or {}
@@ -189,7 +187,7 @@ async def browser_check(port: int, beta_id: str, out: Path | None) -> None:
             await page.wait_for_timeout(1500)
             await page.screenshot(path=str(out / "p2p-terminal.png"))
         await page.click('button[data-action="exit"]')
-        await page.wait_for_function("location.hash === '#/devices'", timeout=5000) if False else await page.wait_for_selector(f'[data-device="{beta_id}"]', timeout=10000)
+        await page.wait_for_selector(f'[data-device="{beta_id}"]', timeout=10000)
         assert (await page.evaluate("location.hash")) == "#/devices"
         await page.evaluate("location.hash = '#/connectors'")
         await page.wait_for_selector("text=添加连接器", timeout=10000)

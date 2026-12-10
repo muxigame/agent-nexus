@@ -624,7 +624,6 @@ def migrate_legacy_root(environ: Mapping[str, str] | None = None, *, stream=None
 
 # -- gateway (section 4.3) -------------------------------------------------------------------
 
-GATEWAY_FILES = {"cloud.json": "gateway.json", "server.env": "gateway.env"}
 OLD_STATE, NEW_STATE = "/var/lib/mcpmanager", "/var/lib/agent-nexus"
 
 

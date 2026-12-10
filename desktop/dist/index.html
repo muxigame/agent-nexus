@@ -1,39 +1,32 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Nexus</title>
-<!-- Shown only while the core does not answer yet (bootstrap.rs StartupView; docs/design.md §9.8). From the first frame
-     it is the loading view: the app icon (hub ring = gateway, three nodes = devices) with its nodes lighting up in
-     turn, the name and one status line -- never a blank page. The full view (steps, elapsed time, log tail) is for the
-     slow or abnormal path only: runtime being unpacked, dependencies being installed, an error, or a start slower than
-     15 s (payload.detail, bootstrap.rs startup_detail; a sender without it, the Ubuntu launcher, gets the same rule
-     here); the icon and name glide to its header (FLIP) and the panel rises in under them. Self-contained (no network,
-     no fonts): the page is in the installer and also opens before anything else is unpacked. The window behind it is
-     painted --bg before the page loads (console_window.rs STARTUP_BACKGROUND; keep the two in step). -->
+<!-- Shown only while the core does not answer yet (bootstrap.rs StartupView; docs/design.md §9.8-9.9). It is the
+     loading view only: the app icon (hub ring = gateway, three nodes = devices) with its nodes lighting up in turn, the
+     name and one status line -- never a blank page, and no step list. A start that failed turns the status line into
+     "没能启动", shows the short reason under it and keeps the log folded (#error). updateStartup takes
+     {message, logs, error}; any other field (stage, elapsed, root, detail from older senders) is ignored.
+     Self-contained (no network, no fonts): the page is in the installer and also opens before anything else is
+     unpacked; the Ubuntu launcher ships the same file as startup.html. The window behind it is painted --bg before the
+     page loads (console_window.rs STARTUP_BACKGROUND; keep the two in step). -->
 <style>
-:root{color-scheme:light dark;--bg:#f5f7fb;--panel:#fff;--ink:#1d2330;--muted:#657187;--line:#dce3ee;--accent:#2563eb;--halo:rgba(37,99,235,.28);--glow:rgba(37,99,235,.075);--bad:#dc2626;--ok:#16a34a}
-@media(prefers-color-scheme:dark){:root{--bg:#0d1117;--panel:#161b22;--ink:#e6edf3;--muted:#9aa4b2;--line:#2a3341;--accent:#79b8ff;--halo:rgba(96,150,255,.34);--glow:rgba(59,130,246,.16);--bad:#f87171;--ok:#4ade80}}
+:root{color-scheme:light dark;--bg:#f5f7fb;--panel:#fff;--ink:#1d2330;--muted:#657187;--line:#dce3ee;--halo:rgba(37,99,235,.28);--glow:rgba(37,99,235,.075);--bad:#dc2626}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1117;--panel:#161b22;--ink:#e6edf3;--muted:#9aa4b2;--line:#2a3341;--halo:rgba(96,150,255,.34);--glow:rgba(59,130,246,.16);--bad:#f87171}}
 *{box-sizing:border-box}html,body{height:100%}
 body{margin:0;font:15px/1.65 system-ui,-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;background:var(--bg);color:var(--ink);overflow:hidden;-webkit-user-select:none;user-select:none}
-body.detail{overflow:auto}
-/* the soft light behind the icon; it fades when the page turns into the full view */
-body:before{content:"";position:fixed;left:50%;top:44%;width:560px;height:560px;margin:-280px 0 0 -280px;border-radius:50%;background:radial-gradient(closest-side,var(--glow),transparent);pointer-events:none;transition:opacity .5s}
-body.detail:before{opacity:0}
+body.failed{overflow:auto}
+/* the soft light behind the icon */
+body:before{content:"";position:fixed;left:50%;top:44%;width:560px;height:560px;margin:-280px 0 0 -280px;border-radius:50%;background:radial-gradient(closest-side,var(--glow),transparent);pointer-events:none}
 #stage{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 24px 7vh}
-body.detail #stage{justify-content:flex-start;padding:40px 36px}
-main{width:100%;max-width:850px}
+main{width:100%;max-width:640px}
 #brand{display:flex;flex-direction:column;align-items:center;text-align:center;gap:22px}
-body.detail #brand{flex-direction:row;text-align:left;gap:18px}
 #mark{position:relative;width:112px;height:112px;flex:none;border-radius:23.4%;box-shadow:0 14px 34px -12px rgba(37,99,235,.55),0 2px 6px rgba(15,23,42,.12);animation:enter .42s cubic-bezier(.2,.8,.2,1) both}
-body.detail #mark{width:56px;height:56px;box-shadow:0 8px 18px -8px rgba(37,99,235,.55)}
 #mark svg{display:block;width:100%;height:100%;border-radius:inherit}
 /* a ring breathing out of the tile once per cycle, as the hub sends */
 #mark:after{content:"";position:absolute;inset:0;border-radius:inherit;box-shadow:0 0 0 0 var(--halo);animation:halo 2.4s cubic-bezier(.3,.6,.3,1) infinite}
 #name{font-size:24px;font-weight:650;letter-spacing:.01em;line-height:1.25;margin:0}
-body.detail #name{font-size:24px}
 #status{margin:6px 0 0;color:var(--muted);font-size:13.5px;min-height:1.65em;transition:color .3s}
-body.detail #status{font-size:14px}
-body.failed #status{color:var(--bad);font-weight:600}
+body.failed #status{color:var(--bad);font-weight:600}body.failed .dots{display:none}
 .dots{display:inline-flex;gap:3px;margin-left:5px;vertical-align:middle}.dots i{width:3px;height:3px;border-radius:50%;background:currentColor;opacity:.25;animation:dot 1.2s ease-in-out infinite}.dots i+i{animation-delay:.2s}.dots i+i+i{animation-delay:.4s}
-body.detail .dots{display:none}
 /* icon motion: hub pulse, then the three nodes light up in turn with a ripple (gateway reaching its devices) */
 .hub,.node,.ripple{transform-box:fill-box;transform-origin:center}
 .hub{animation:hub 2.4s cubic-bezier(.4,0,.2,1) infinite}
@@ -48,16 +41,11 @@ body.failed #mark svg{filter:saturate(.25) brightness(.95)}body.failed #mark{box
 @keyframes node{0%,100%{transform:scale(1)}12%{transform:scale(1.16)}30%{transform:scale(1)}}
 @keyframes ripple{0%{opacity:.75;transform:scale(1)}40%{opacity:0;transform:scale(1.75)}100%{opacity:0;transform:scale(1.75)}}
 @keyframes dot{0%,60%,100%{opacity:.25}30%{opacity:1}}
-/* the full view */
-#full{display:none;margin-top:26px}body.detail #full{display:block}
-.card{padding:24px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
-.steps{display:flex;gap:10px;flex-wrap:wrap;list-style:none;padding:0;margin:0 0 18px}.steps li{padding:5px 11px;border-radius:999px;background:var(--bg);color:var(--muted);font-size:13.5px;transition:background .3s,color .3s}.steps .active{background:var(--accent);color:#fff}.steps .done{color:var(--ok)}
-@media(prefers-color-scheme:dark){.steps .active{color:#0d1117}}
-#message{font-size:18px;font-weight:600}#elapsed,#root{font-size:13px;color:var(--muted);overflow-wrap:anywhere;-webkit-user-select:text;user-select:text}
-.bar{height:4px;background:var(--line);overflow:hidden;border-radius:4px;margin:14px 0}.bar:after{content:"";display:block;width:30%;height:100%;border-radius:4px;background:var(--accent);animation:travel 1.6s cubic-bezier(.4,0,.2,1) infinite}@keyframes travel{from{transform:translateX(-100%)}to{transform:translateX(340%)}}
-body.failed .bar:after{animation:none;background:var(--bad);width:100%}body.failed #message{color:var(--bad)}
-pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 Consolas,"SF Mono",Menlo,monospace;padding:14px;max-height:260px;overflow:auto;-webkit-user-select:text;user-select:text}
-details{margin-top:18px}summary{cursor:pointer}.note{color:var(--muted);font-size:13px}
+/* a start that failed: the short reason, the log folded under it */
+#error{display:none;margin-top:22px;text-align:center}body.failed #error{display:block}
+#reason{margin:0;font-size:14px;overflow-wrap:anywhere;-webkit-user-select:text;user-select:text}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 Consolas,"SF Mono",Menlo,monospace;padding:14px;margin:10px 0 0;text-align:left;max-height:260px;overflow:auto;-webkit-user-select:text;user-select:text}
+details{margin-top:14px}summary{cursor:pointer;color:var(--muted);font-size:13px}.note{color:var(--muted);font-size:13px;margin:14px 0 0}
 /* the window bar (docs/design.md §9.9): the Tauri window has no native title bar, so this page has a drag strip and
    the window buttons too (macOS: the strip only, beside the traffic lights) -- only when the shell's bridge
    (window.__ANX_DESKTOP__) is there; a browser, and the Ubuntu window with its GTK header bar, see nothing */
@@ -71,7 +59,7 @@ details{margin-top:18px}summary{cursor:pointer}.note{color:var(--muted);font-siz
 .linux #winbar button:hover,.linux #winbar #w-close:hover{background:rgba(127,127,127,.28);color:var(--ink)}
 .linux #winbar svg{width:8px;height:8px;shape-rendering:geometricPrecision}.linux #winbar svg *{stroke-width:1.7px}
 .macos #winbar button{display:none}
-@media(prefers-reduced-motion:reduce){#mark,.hub,.node,.ripple,#mark:after,.dots i{animation:none!important}.dots i{opacity:.6}.ripple{display:none}.bar:after{animation:none;width:100%}}
+@media(prefers-reduced-motion:reduce){#mark,.hub,.node,.ripple,#mark:after,.dots i{animation:none!important}.dots i{opacity:.6}.ripple{display:none}}
 </style></head><body>
 <div id="winbar"><button id="w-min" type="button" aria-label="最小化" title="最小化"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M0 5.5h10" stroke="currentColor" fill="none"/></svg></button><button id="w-max" type="button" aria-label="最大化" title="最大化"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><rect x=".5" y=".5" width="9" height="9" rx="1" stroke="currentColor" fill="none"/></svg></button><button id="w-close" type="button" aria-label="关闭" title="关闭（Agent Nexus 继续在托盘运行）"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9" stroke="currentColor" fill="none"/></svg></button></div>
 <div id="stage"><main>
@@ -88,26 +76,10 @@ details{margin-top:18px}summary{cursor:pointer}.note{color:var(--muted);font-siz
 </g></svg></div>
 <div id="head"><h1 id="name">Agent Nexus</h1><p id="status" role="status" aria-live="polite"><span id="status-text">正在启动</span><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span></p></div>
 </div>
-<div id="full"><div class="card"><ol class="steps"><li>查找配置</li><li>释放程序</li><li>准备环境</li><li>安装依赖</li><li>启动服务</li></ol><div id="message">正在启动…</div><div class="bar"></div><div id="elapsed">已等待 0 秒</div><div id="root"></div><details id="detail"><summary>查看启动日志与失败原因</summary><pre id="logs">等待启动信息…</pre></details><p id="recovery" class="note" hidden>修正上面的错误后，双击 exe 或从托盘右键“打开 / 重试启动”。</p></div>
-<p class="note">关闭窗口会留在后台和托盘。托盘右键可打开控制台、管理服务，或退出并停止全部受管服务。</p></div>
+<div id="error"><p id="reason"></p><details id="detail"><summary>查看启动日志</summary><pre id="logs"></pre></details><p class="note">修正后双击程序或从托盘右键“打开 / 重试启动”。关闭窗口会留在后台和托盘。</p></div>
 </main></div><script>
 (function(){
 var $=function(s){return document.querySelector(s);};
-var reduced=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
-// Loading view -> full view: the icon and name keep their place on screen and glide to the header (FLIP), the
-// panel rises in under them. Without the Web Animations API (an old WebKitGTK) the views just switch.
-function morph(detail){
-  var body=document.body;if(body.classList.contains('detail')===detail)return;
-  var moving=[$('#mark'),$('#head')],before=moving.map(function(el){return el.getBoundingClientRect();});
-  body.classList.toggle('detail',detail);
-  if(reduced||!moving[0].animate)return;
-  var ease='cubic-bezier(.2,.8,.2,1)';
-  moving.forEach(function(el,i){var a=before[i],b=el.getBoundingClientRect();if(!b.width)return;
-    var scale=i?'':' scale('+(a.width/b.width)+')';  // the text block only moves: its lines change with the view
-    el.animate([{transformOrigin:'0 0',transform:'translate('+(a.left-b.left)+'px,'+(a.top-b.top)+'px)'+scale},
-      {transformOrigin:'0 0',transform:'none'}],{duration:560,easing:ease});});
-  if(detail)$('#full').animate([{opacity:0,transform:'translateY(18px)'},{opacity:1,transform:'none'}],{duration:460,delay:140,easing:ease,fill:'backwards'});
-}
 // The window bar: the whole top strip drags the window (double-click maximises), the buttons act on it. The Ubuntu
 // launcher's window has a native GTK header bar (platform linux-gtk): no strip there.
 (function(){
@@ -123,16 +95,16 @@ function morph(detail){
     max.title=max.ariaLabel=m?'向下还原':'最大化';});
   call('state');
 })();
+// {message, logs, error}: the status line while starting; on error "没能启动", the reason (the message, or the
+// first line of the log when the message is only the generic "启动失败") and the folded log.
 window.updateStartup=function(state){
-  var full=!!(state.error||('detail' in state?state.detail:(state.stage===1||state.stage===3||state.elapsed>=15)));
-  morph(full);document.body.classList.toggle('failed',!!state.error);
-  var line=state.error?'没能启动，原因见下方日志':full?'这次启动比平时慢（需要补全运行环境或依赖），实际进度与日志显示在下面'
-    :(state.message||'正在启动').replace(/ ?Agent Nexus/,'').replace(/[….]+$/,'');  // the dots after it are animated
-  $('#status-text').textContent=line;
-  $('#message').textContent=state.message;$('#elapsed').textContent='已等待 '+state.elapsed+' 秒';$('#root').textContent=state.root?'程序目录：'+state.root:'';
-  if(state.logs){$('#logs').textContent=state.logs;$('#logs').scrollTop=1000000;}
-  $('#recovery').hidden=!state.error;if(state.error)$('#detail').open=true;
-  document.querySelectorAll('.steps li').forEach(function(item,index){item.className=!state.error?(index===state.stage?'active':index<state.stage?'done':''):'';});
+  state=state||{};var error=!!state.error,logs=String(state.logs||''),message=String(state.message||'');
+  document.body.classList.toggle('failed',error);
+  $('#status-text').textContent=error?'没能启动':(message||'正在启动').replace(/ ?Agent Nexus ?/,'').replace(/[….]+$/,'');  // the dots after it are animated
+  var first=logs.split('\n').filter(function(l){return l.trim();})[0]||'';
+  $('#reason').textContent=!error?'':message&&message!=='启动失败'?message:(first||'启动过程意外结束。');
+  $('#logs').textContent=logs;$('#detail').hidden=!error||!logs;
 };
+$('#detail').addEventListener('toggle',function(){$('#logs').scrollTop=1e6;});  // the end of the log is where it failed
 })();
 </script></body></html>
