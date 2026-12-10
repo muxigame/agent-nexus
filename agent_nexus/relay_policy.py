@@ -228,9 +228,6 @@ class RelayPolicy:
                 "relay_load": load}
 
 
-REPORT_KEYS = ("mode", "nat", "memory_mb", "streams", "members")
-
-
 def clean_report(value: Any) -> dict | None:
     """``links_report``'s ``relay`` object from a relay/2 device."""
     if not isinstance(value, dict):

@@ -145,8 +145,18 @@ class ServiceSpec:
     def resolved_cwd(self) -> Path:
         return (self.dir / self.cwd).resolve()
 
-    def extra_log_files(self) -> list[Path]:
-        return [(self.dir / p).resolve() for p in self.logs]
+    def extra_log_files(self, root: Path | None = None) -> list[Path]:
+        """The manifest's ``logs``, relative to the plugin's folder; for a frozen program builtin (its folder is the
+        installed program, read-only) relative to ``<root>/plugin-data/<name>``, where it keeps its state
+        (builtins/device settings.state_root)."""
+        base = self.dir
+        if root is not None and paths.is_frozen():
+            try:
+                Path(self.dir).resolve().relative_to(paths.program_dir().resolve())
+                base = Path(root) / "plugin-data" / self.name
+            except (ValueError, OSError):
+                pass
+        return [(base / p).resolve() for p in self.logs]
 
     def icon_file(self) -> tuple[Path | None, str]:
         """The icon to show, or ``None`` and why (empty when there simply is none)."""
@@ -281,9 +291,7 @@ def _check_port(value: Any) -> int:
 
 def discover(cfg: ManagerConfig) -> dict[str, ServiceSpec]:
     found: dict[str, tuple[dict[str, Any], Path, str]] = {}
-    bundled = Path(__file__).parent / "builtins"
-    if not bundled.is_dir():
-        bundled = Path(__file__).parent.parent / "builtins"
+    bundled = paths.builtins_dir()
     bases = ([bundled] if cfg.builtins else []) + [(cfg.root / rel).resolve() for rel in cfg.scan]
     seen: set[Path] = set()
     # Installed plugins (plugins/<name>/<current version>) and link-mode ones

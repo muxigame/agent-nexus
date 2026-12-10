@@ -55,7 +55,6 @@ OPEN_TIMEOUT_S = 60.0
 RETELL_AFTER_S = 120.0
 NOTICE_RETRY_S = (30.0, 120.0, 600.0, 1800.0)
 WAITING_MIN_INTERVAL_S = 5.0
-FINAL_TEXT_MAX_BYTES = 16 * 1024
 #: The dispatcher wakes at least this often (retells, lease expiry).
 SCAN_S = 5.0
 #: Housekeeping (expired deliveries, stale turns, memory requests) at most this often.

@@ -1,14 +1,19 @@
 //! `anx` in the owner's own terminals on Windows (docs/design.md section 9.7).
 //!
 //! * `--install-cli` (the installer, after `--prepare-runtime` / `--setup-system`, and after every update):
-//!   copies the current runtime's `anx.exe` (uv's launcher, which names that runtime's python by absolute path)
-//!   into `<install dir>\bin` together with an extensionless sh `anx` for Git Bash, and appends that folder to
-//!   the PATH of the install scope (HKCU for 仅为我安装, HKLM for 为所有用户安装). Nothing else goes in the
-//!   folder, so no `python.exe` or other tool is shadowed; the entry is appended, never prepended.
+//!   copies the current runtime's forwarder (`runtime\<tag>\bin\anx.exe`, desktop/anx-forwarder: a small native
+//!   program, not the frozen core, which does not start without its `_internal` folder) into `<install dir>\bin`
+//!   with `anx.root` (the data root it serves) and an extensionless sh `anx` for Git Bash, and appends that folder
+//!   to the PATH of the install scope (HKCU for 仅为我安装, HKLM for 为所有用户安装). The forwarder reads
+//!   `runtime\current` on every run and starts `runtime\<tag>\core\anx.exe --root <root>`, so an update never
+//!   leaves it naming a pruned runtime. Nothing else goes in the folder, so no other tool is shadowed; the entry
+//!   is appended, never prepended.
 //! * `--remove-cli` (the uninstaller, not on an update): removes exactly the PATH entry it added.
 //! * every start, once the core answers (the window per user, the service for all users): [`refresh`]
-//!   copies the launcher again when the installer set it up, and finishes the PATH entry when the installer
-//!   could not (`CliPathPending`: the runtime was not ready yet). A PATH entry the user removed stays removed.
+//!   copies the forwarder again when it changed and the installer set it up (an older install's `anx.exe` was
+//!   uv's launcher naming a runtime's python, `anx.cmd` a batch file: both are replaced), and finishes the PATH
+//!   entry when the installer could not (`CliPathPending`: the runtime was not ready yet). A PATH entry the user
+//!   removed stays removed.
 //!
 //! PATH is edited here and not in NSIS: NSIS strings are about 1024 characters, a longer PATH would be cut.
 //! The value keeps its type (REG_EXPAND_SZ) and its `%VAR%` references.
@@ -39,14 +44,21 @@ pub fn path_without(entry: &str, path: &str) -> Option<String> {
     Some(parts.into_iter().filter(|part| !same_entry(part, entry)).collect::<Vec<_>>().join(";"))
 }
 
-/// `anx.cmd` (a runtime without uv's launcher): it reads `runtime\current` each time it runs, so an update that
-/// switches the runtime (and prunes the old one) never leaves it naming a python that is gone. `%` in the root is
-/// doubled (a batch file would expand it); the python's exit code is anx's.
-pub fn cmd_shim(root: &str) -> String {
-    let root = root.trim_end_matches(['\\', '/']).replace('%', "%%");
-    format!("@echo off\r\nsetlocal\r\nset \"ANX_RT=\"\r\nset /p ANX_RT=<\"{root}\\runtime\\current\"\r\n\
-             \"{root}\\runtime\\%ANX_RT%\\.venv\\Scripts\\python.exe\" -P -m agent_nexus.cli --root \"{root}\" %*\r\n\
-             exit /b %ERRORLEVEL%\r\n")
+/// The forwarder inside a runtime (scripts/build_release.py `FORWARDER`).
+pub const FORWARDER: &str = r"bin\anx.exe";
+/// Beside the forwarder: the data root it serves (desktop/anx-forwarder reads it).
+pub const ROOT_FILE: &str = "anx.root";
+
+/// `anx.root`'s text: the root, one line.
+pub fn root_file(root: &str) -> String { format!("{}\r\n", root.trim_end_matches(['\\', '/'])) }
+
+/// The runtime `runtime\current` names under `root` (a tag with a path in it is refused).
+pub fn current_runtime(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let base = root.join("runtime");
+    let tag = std::fs::read_to_string(base.join("current")).map_err(|e| format!("runtime/current: {e}"))?;
+    let tag = tag.trim();
+    if tag.is_empty() || tag.contains(['/', '\\', ':']) || tag.contains("..") { return Err("bad runtime/current".into()); }
+    Ok(base.join(tag))
 }
 
 #[cfg(target_os = "windows")]
@@ -107,34 +119,37 @@ mod windows {
         let _ = fs::rename(&path, &aside);
     }
 
-    fn copy_launcher(root: &Path, bin: &Path) -> Result<bool, String> {
-        let base = root.join("runtime");
-        let tag = fs::read_to_string(base.join("current")).map_err(|e| format!("runtime/current: {e}"))?;
-        let tag = tag.trim();
-        if tag.is_empty() || tag.contains(['/', '\\']) || tag.contains("..") { return Err("bad runtime/current".into()); }
-        let launcher = base.join(tag).join(r".venv\Scripts\anx.exe");
+    /// `anx.exe` (the current runtime's forwarder), `anx.root` and the Git Bash `anx` in `bin`; what an older
+    /// install left there (uv's launcher as `anx.exe`, `anx.cmd`) is replaced. A running `anx.exe` cannot be
+    /// overwritten, but it can be renamed aside.
+    fn place_forwarder(root: &Path, bin: &Path) -> Result<(), String> {
+        let forwarder = super::current_runtime(root)?.join(super::FORWARDER);
         fs::create_dir_all(bin).map_err(|e| e.to_string())?;
         let old = bin.join("anx.exe.old");
         let _ = fs::remove_file(&old);
-        if launcher.is_file() {
+        if !forwarder.is_file() {
+            // a runtime without the forwarder: an older anx.exe here would name a runtime that is pruned later
+            retire(bin, "anx.exe");
+            let _ = fs::remove_file(bin.join("anx"));
+            let _ = fs::remove_file(bin.join("anx.cmd"));
+            return Err(format!("{} is missing", forwarder.display()));
+        }
+        let target = bin.join("anx.exe");
+        let fresh = fs::read(&forwarder).map_err(|e| e.to_string())?;
+        if fs::read(&target).ok().as_deref() != Some(fresh.as_slice()) {
             let staged = bin.join("anx.exe.new");
-            fs::copy(&launcher, &staged).map_err(|e| e.to_string())?;
-            let target = bin.join("anx.exe");
-            // a running anx.exe cannot be overwritten, but it can be renamed
+            fs::write(&staged, &fresh).map_err(|e| e.to_string())?;
             if target.exists() { let _ = fs::rename(&target, &old); }
             fs::rename(&staged, &target).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&old);
-            let _ = fs::remove_file(bin.join("anx.cmd"));
-            fs::write(bin.join("anx"), GIT_BASH_SHIM).map_err(|e| e.to_string())?;
-            return Ok(true);
         }
-        // a runtime without uv's launcher: a .cmd with the runtime's python (as the per-run shim does). An older
-        // anx.exe would win over it (PATHEXT puts .EXE first) and names a runtime that is pruned later: it goes,
-        // with the sh `anx` that starts it.
-        fs::write(bin.join("anx.cmd"), super::cmd_shim(&root.display().to_string())).map_err(|e| e.to_string())?;
-        retire(bin, "anx.exe");
-        let _ = fs::remove_file(bin.join("anx"));
-        Ok(false)
+        let text = super::root_file(&root.display().to_string());
+        if fs::read_to_string(bin.join(super::ROOT_FILE)).ok().as_deref() != Some(text.as_str()) {
+            fs::write(bin.join(super::ROOT_FILE), text).map_err(|e| e.to_string())?;
+        }
+        let _ = fs::remove_file(bin.join("anx.cmd"));
+        fs::write(bin.join("anx"), GIT_BASH_SHIM).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn install() -> Result<String, String> {
@@ -155,7 +170,7 @@ mod windows {
         }
         let Ok(entry) = owner.get_value::<String, _>("CliPath") else { return; };
         let (Ok(root), Ok(bin)) = (crate::bootstrap::resolve_root(), bin_dir()) else { return; };
-        if super::same_entry(&entry, &bin.display().to_string()) { let _ = copy_launcher(&root, &bin); return; }
+        if super::same_entry(&entry, &bin.display().to_string()) { let _ = place_forwarder(&root, &bin); return; }
         // The install folder moved (仅为我安装 <-> 为所有用户安装, another folder) while the record kept the old
         // one: every refresh was skipped and the shims kept naming a pruned runtime. Follow the folder that runs
         // now when the installer put shims there: the old entry goes from PATH when we had added it, the new one
@@ -175,7 +190,7 @@ mod windows {
     fn add() -> Result<String, String> {
         let root = crate::bootstrap::resolve_root()?;
         let bin = bin_dir()?;
-        let launcher = copy_launcher(&root, &bin)?;
+        place_forwarder(&root, &bin)?;
         let entry = bin.display().to_string();
         let (hive, sub) = scope();
         let key = hive.open_subkey_with_flags(sub, KEY_READ | KEY_SET_VALUE).map_err(|e| format!("PATH: {e}"))?;
@@ -189,7 +204,7 @@ mod windows {
             // only an entry we added is ever removed again (one the user had stays)
             if added { let _ = owner.set_value("CliPathAdded", &1u32); }
         }
-        Ok(format!("{} ({})", entry, if launcher { "anx.exe" } else { "anx.cmd" }))
+        Ok(format!("{entry} (anx.exe)"))
     }
 
     pub fn remove() {
@@ -208,7 +223,7 @@ mod windows {
         let _ = owner.delete_value("CliPathAdded");
         let _ = owner.delete_value("CliPathPending");
         if let Ok(bin) = bin_dir() {
-            for name in ["anx.exe", "anx.exe.old", "anx.exe.new", "anx", "anx.cmd"] { let _ = fs::remove_file(bin.join(name)); }
+            for name in ["anx.exe", "anx.exe.old", "anx.exe.new", "anx", "anx.cmd", super::ROOT_FILE] { let _ = fs::remove_file(bin.join(name)); }
             let _ = fs::remove_dir(&bin);
         }
     }
@@ -263,11 +278,18 @@ mod tests {
     }
 
     #[test]
-    fn cmd_shim_resolves_the_runtime_when_it_runs() {
-        let text = cmd_shim(r"C:\ProgramData\Agent%Nexus\");
-        assert!(text.contains(r#"set /p ANX_RT=<"C:\ProgramData\Agent%%Nexus\runtime\current""#), "{text}");
-        assert!(text.contains(r#""C:\ProgramData\Agent%%Nexus\runtime\%ANX_RT%\.venv\Scripts\python.exe" -P -m agent_nexus.cli --root "C:\ProgramData\Agent%%Nexus" %*"#), "{text}");
-        assert!(!text.contains("0.8."), "no runtime tag is pinned: {text}");
-        assert!(text.ends_with("exit /b %ERRORLEVEL%\r\n"));
+    fn the_forwarder_serves_the_root_and_follows_runtime_current() {
+        assert_eq!(root_file(r"C:\ProgramData\Agent%Nexus\"), "C:\\ProgramData\\Agent%Nexus\r\n");
+        let root = std::env::temp_dir().join(format!("anx-cli-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("runtime")).unwrap();
+        assert!(current_runtime(&root).is_err());
+        std::fs::write(root.join("runtime/current"), "0.9.0-abcd1234\n").unwrap();
+        assert_eq!(current_runtime(&root).unwrap(), root.join("runtime").join("0.9.0-abcd1234"));
+        for bad in ["..", "../x", "a\\b", "C:x", ""] {
+            std::fs::write(root.join("runtime/current"), bad).unwrap();
+            assert!(current_runtime(&root).is_err(), "{bad:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

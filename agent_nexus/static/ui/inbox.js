@@ -2,7 +2,7 @@
 //   import { mountInbox } from "/ui/inbox.js";
 //   const inbox = mountInbox(target, { base: "/api/inbox", threadId, onUnread(unread, openAsks), onOpen(threadId) });
 //   inbox.refresh();
-// Same API as static/inbox.js (the legacy pages keep using that one). Everything user-supplied is text.
+// The cloud console, the PWA (/inbox/) and the local console all mount it. Everything user-supplied is text.
 // 归档与删除 (design §8.12): me's threads can be archived (toast with 撤销), deleted (confirm) and the archive
 // cleared (清空已归档, top right of the 已归档 view); shown only when the gateway's /threads reports `archive`.
 

@@ -173,13 +173,6 @@ class HiddenTools(Middleware):
         return [tool for tool in tools if tool.name not in self.names]
 
 
-class HideLegacyTools(HiddenTools):
-    """``legacy_tools = "hidden"``: drop the old names from tools/list only; calls still work."""
-
-    def __init__(self):
-        super().__init__(LEGACY_TOOL_NAMES)
-
-
 GENERIC_OUTPUT_SCHEMA = {"additionalProperties": True, "type": "object"}
 
 

@@ -84,6 +84,15 @@ def use_bundled_runtime(root: Path) -> None:
     environment, so a machine with a slow or no connection never downloads.
     An explicit setting from the user always wins.
     """
+    from . import paths
+    if paths.is_frozen():
+        # A frozen build ships no Python or cache; only user-installed plugins still use uv. Stable folders under
+        # the root's state, not a versioned runtime's tools: a plugin's .venv names its Python by path, and an
+        # update prunes old runtimes. Never the root's tools/python or tools/uv-cache: those are what the layouts
+        # before the frozen one left, and the desktop shell removes them (bootstrap.rs retire_legacy_tools).
+        os.environ.setdefault("UV_PYTHON_INSTALL_DIR", str(root / paths.STATE_DIR_NAME / "uv-python"))
+        os.environ.setdefault("UV_CACHE_DIR", str(root / paths.STATE_DIR_NAME / "uv-cache"))
+        return
     python = root / "tools" / "python"
     cache = root / "tools" / "uv-cache"
     if python.is_dir():

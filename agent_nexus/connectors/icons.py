@@ -54,7 +54,6 @@ USER_AGENT = "agent-nexus-gateway (connector icon)"
 FINDER_VERSION = 2
 #: API-only domains (no website, no favicon) and the product site whose icon they use.
 SITE_HOMES = {"githubcopilot.com": "https://github.com", "aliyuncs.com": "https://www.aliyun.com"}
-SOURCES = ("upload", "server", "site")
 
 
 class IconError(Exception):

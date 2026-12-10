@@ -458,14 +458,11 @@ def test_glob_templates(home, tmp_path):
     assert S._expand("../etc/*", home, {}) is None
 
 
-def test_grouped_and_recent_cwds(home):
+def test_grouped(home):
     items = S.discover(None, home, env={})
     groups = S.grouped(items)
     assert [g["kind"] for g in groups] == ["claude", "codex", "dsh", "gemini"]
     assert groups[0]["label"] == "Claude Code" and groups[0]["count"] == 2
-    cwds = S.recent_cwds(items)
-    proj = next(c for c in cwds if c["path"] == "/home/u/proj")
-    assert set(proj["kinds"]) >= {"claude", "codex", "dsh", "gemini"} and proj["count"] >= 4
     assert all("files" not in S.public(s) for s in items)
 
 
@@ -570,16 +567,16 @@ def test_sessions_without_usage_get_no_usage_event(home):
 def test_codex_context_reads_the_rollout_tail(home, monkeypatch):
     path = S.codex_rollout(home, {}, CODEX_1)
     assert path is not None and path.name.endswith(f"{CODEX_1}.jsonl")
-    assert S.codex_context(home, {}, CODEX_1) == {"used": 110, "limit": None, "model": "gpt-5-codex",
-                                                  "turn": {"input": 100, "output": 10}}
+    assert S.codex_context_file(path) == {"used": 110, "limit": None, "model": "gpt-5-codex",
+                                          "turn": {"input": 100, "output": 10}}
     with path.open("a") as handle:
         handle.write("x" * 300 + "\n")
         handle.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
             "last_token_usage": {"input_tokens": 9000, "cached_input_tokens": 8000, "output_tokens": 100},
             "model_context_window": 258400}}}) + "\n")
     monkeypatch.setattr(S, "ROLLOUT_TAIL_BYTES", 400)  # only the tail: the turn_context is out of reach
-    assert S.codex_context(home, {}, CODEX_1) == {"used": 9100, "limit": 258400, "model": None,
-                                                  "turn": {"input": 9000, "output": 100, "cached": 8000}}
+    assert S.codex_context_file(path) == {"used": 9100, "limit": 258400, "model": None,
+                                          "turn": {"input": 9000, "output": 100, "cached": 8000}}
     # CODEX_HOME moves the rollouts; bad or unknown ids find nothing
     moved = home.parent / "codex-home"
     shutil.move(str(home / ".codex"), str(moved))
@@ -587,7 +584,7 @@ def test_codex_context_reads_the_rollout_tail(home, monkeypatch):
     assert S.codex_rollout(home, {"CODEX_HOME": str(moved)}, CODEX_1) is not None
     assert S.codex_rollout(home, {"CODEX_HOME": str(moved)}, "../../etc") is None
     assert S.codex_rollout(home, {"CODEX_HOME": str(moved)}, "*") is None
-    assert S.codex_context(home, {"CODEX_HOME": str(moved)}, "019a0000-0000-7000-8000-000000000000") is None
+    assert S.codex_rollout(home, {"CODEX_HOME": str(moved)}, "019a0000-0000-7000-8000-000000000000") is None
 
 
 def test_context_window_table():

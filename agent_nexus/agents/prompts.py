@@ -15,9 +15,9 @@ The store is ``<root>/.anx/agents/prompts.json``::
 * :func:`expand` substitutes ``$name`` / ``${name}`` (``$$`` is a literal ``$``). For ``$name`` the longest known
   variable name that starts the identifier wins (``$device_id`` is not ``$device`` + ``_id``; ``$work`` is unknown,
   not a cut-off ``$workdir``). Unknown variables are kept as written and reported.
-* :func:`system_prompt_args` / :func:`prefix_message` deliver the rendered text to a CLI (§6): Claude
-  ``--append-system-prompt``, Codex ``-c developer_instructions=<TOML string>``, anything else as a prefix of the first
-  message. (``adapters.py`` carries the same rules for live runs; these helpers are the reference and serve previews.)
+* Delivery of the rendered text to a CLI (§6) lives with the runs, not here: each kind's ``system_prompt_args``
+  template in ``registry.py`` (Claude ``--append-system-prompt``, Codex ``-c developer_instructions=...``), and
+  ``adapters._with_prefix`` prefixes it to the first message of any CLI without such an option.
 
 Every public method returns plain dicts; :meth:`Prompts.handlers` wraps the three RPC ops so they never raise.
 """
@@ -320,61 +320,6 @@ def expand(text: str, values: Mapping[str, str]) -> tuple[str, list[str]]:
             out.append(values[hit] + bare[len(hit):])
     out.append((text or "")[last:])
     return "".join(out), unknown
-
-
-# --------------------------------------------------------------------------------------------- delivery
-
-def toml_string(text: str) -> str:
-    """``text`` as a TOML basic string (double quotes, escapes, one line -- safe for a ``.cmd`` argument's newlines)."""
-    out = ['"']
-    for ch in text:
-        code = ord(ch)
-        if ch == '"':
-            out.append('\\"')
-        elif ch == "\\":
-            out.append("\\\\")
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif ch == "\t":
-            out.append("\\t")
-        elif ch == "\b":
-            out.append("\\b")
-        elif ch == "\f":
-            out.append("\\f")
-        elif code < 0x20 or code == 0x7F:
-            out.append(f"\\u{code:04X}")
-        else:
-            out.append(ch)
-    out.append('"')
-    return "".join(out)
-
-
-def system_prompt_args(kind: str, text: str) -> list[str]:
-    """Arguments that carry the system prompt to ``kind``'s CLI; ``[]`` when it goes in the first message instead."""
-    if not text:
-        return []
-    if kind == "claude":
-        return ["--append-system-prompt", text]
-    if kind == "codex":
-        return ["-c", f"developer_instructions={toml_string(text)}"]
-    return []
-
-
-def prefix_message(text: str, prompt: str) -> str:
-    """The first message of a CLI without a system-prompt option: the instructions, a rule, then the user's words."""
-    if not text:
-        return prompt
-    return f"{text}\n\n---\n\n{prompt}"
-
-
-def delivery(kind: str, text: str) -> dict:
-    """``{"mode": "argv"|"prefix"|"none", "argv": [...]}`` -- how ``text`` reaches ``kind``'s CLI."""
-    if not text:
-        return {"mode": "none", "argv": []}
-    argv = system_prompt_args(kind, text)
-    return {"mode": "argv" if argv else "prefix", "argv": argv}
 
 
 # --------------------------------------------------------------------------------------------- normalizing

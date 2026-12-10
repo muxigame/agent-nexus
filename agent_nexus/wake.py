@@ -56,15 +56,12 @@ CHAT_ITEM_CHARS = 8000
 CHAT_PROMPT_CHARS = 30000
 #: States holding the address's single active slot (the unique index).
 ACTIVE_STATES = ("queued", "waiting_device", "probing", "dispatched", "running")
-#: Jobs that hand the session a run: further mail merges into them until their report.
-RUNNING_STATES = ("dispatched", "running")
 #: Adapters that start a process and report its exit; the others are done once acknowledged.
 PROCESS_ADAPTERS = ("claude", "codex")
 ADAPTER_BY_KIND = {"claude": "claude", "codex": "codex", "gpt": "companion"}
 #: Retry delays after a refused or unacknowledged wake (§8.7): 10 s ... capped at 1 h.
 BACKOFF_S = (10, 30, 120, 600, 1800, 3600)
 WAKE_RPC_TIMEOUT_S = 30.0
-FINAL_STATES = ("acked", "done", "failed", "unsupported", "skipped_active", "skipped", "expired")
 
 PROMPT = ("[agent-nexus] 你（{address}）有 {n} 封新邮件，最新一封来自 {sender}：「{subject}」。\n"
           "你的 workspace_id 是 {handle}（已续期）。请调用 mail_inbox(workspace_id=\"{handle}\") 阅读并处理，\n"

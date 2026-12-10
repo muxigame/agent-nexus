@@ -57,15 +57,15 @@ sudo apt install ./agent-nexus-private_<version>_amd64.deb   # <version> = agent
 agent-nexus
 ```
 
-也可以在应用菜单打开「Agent Nexus」。GTK/WebKit 桌面窗口显示启动阶段和日志；关闭窗口时释放控制台视图及其 WebKit 渲染进程，AppIndicator 托盘和后台服务继续运行。从托盘打开会重建窗口，保留页面设置和普通窗口尺寸，不重复启动后台或刷新计时器；最小化时暂停页面轮询和日志订阅。右键可以管理服务或「退出管理器并停止所有服务」。Ubuntu GNOME 使用系统的 AppIndicator 扩展。实际 manager 使用独立的 Python 3.12 环境，首次启动需联网下载依赖，不修改系统 Python。后台由当前用户的 `agent-nexus.service` 管理，停止时清理该实例拥有的进程。该服务不会默认启用开机或登录自启动。
+也可以在应用菜单打开「Agent Nexus」。GTK/WebKit 桌面窗口显示启动阶段和日志；关闭窗口时释放控制台视图及其 WebKit 渲染进程，AppIndicator 托盘和后台服务继续运行。从托盘打开会重建窗口，保留页面设置和普通窗口尺寸，不重复启动后台或刷新计时器；最小化时暂停页面轮询和日志订阅。右键可以管理服务或「退出管理器并停止所有服务」。Ubuntu GNOME 使用系统的 AppIndicator 扩展。核心和内置插件是安装在 `/usr/lib/agent-nexus` 的冻结程序（`/usr/bin/anx` 就是它），不需要联网下载依赖，也不在数据目录里复制程序或建 Python 环境；窗口和托盘用系统的 `python3-gi`。从旧版升级时，第一次启动按固定清单删掉旧版复制进数据目录的程序（`agent_nexus/`、`.venv`、`builtins/`、`tools/uv` 等），配置、`secrets/`、`plugins/`、`plugin-data/`、`.anx/` 不动（docs/design.md §9.5.2）。后台由当前用户的 `agent-nexus.service` 管理，停止时清理该实例拥有的进程。该服务不会默认启用开机或登录自启动。
 
-配置、凭据和数据默认保存在 `$XDG_DATA_HOME/agent-nexus/`（即 `~/.local/share/agent-nexus/`）；启动日志在该目录的 `.anx/logs/startup.log`。`ANX_ROOT`（旧名 `MCPM_ROOT`）可指定另一个实例的数据目录。旧版的 `~/.local/share/roc-mcp-manager/client/` 不会被改动，复制迁移由 `anx migrate` 完成。无图形环境可以解压便携包并执行 `./start.sh --serve`；图形方式需要安装上面 `.deb` 所列的 GTK/WebKit/AppIndicator 依赖。
+配置、凭据和数据默认保存在 `$XDG_DATA_HOME/agent-nexus/`（即 `~/.local/share/agent-nexus/`）；启动日志在该目录的 `.anx/logs/startup.log`。`ANX_ROOT`（旧名 `MCPM_ROOT`）可指定另一个实例的数据目录。旧版的 `~/.local/share/roc-mcp-manager/client/` 不会被改动，复制迁移由 `anx migrate` 完成。无图形环境可以执行 `agent-nexus --serve`；图形方式需要安装上面 `.deb` 所列的 GTK/WebKit/AppIndicator 依赖。
 
 旧版 mcp-manager 0.1.3 曾在真实 Ubuntu 22.04 GNOME 桌面完成安装、窗口渲染、隐藏后后台存活、恢复窗口、托盘退出及公网命令／补丁验收。Debian 数据归档使用 GNU tar 格式并显式包含全部父目录；发布检查拒绝 PAX 扩展头，避免旧版 dpkg 在长文件名处安装失败。
 
 Linux Workspace 提供命令、续接会话、文件补丁、图片、计划和 watcher 工具；Windows UIA、鼠标键盘、Windows OCR 等桌面控制工具仅在 Windows 上暴露。企业微信内置 MCP 仍限定 Windows，其他 MCP 可按需要启用或接入。所有接入继续使用同一个云端 `/mcp`，通过 `set_workspace` 选择电脑和实例。
 
-构建：`make ubuntu LINUX_UV=<Linux x86_64 uv 路径>`；私用版增加 `make ubuntu-cloud LINUX_UV=<路径> ENROLLMENT_FILE=<私密接入配置>`。发布包中携带 Linux ELF 的 `tools/uv`，不会混入 Windows exe。私用版包按私用分发文件保存。
+构建：先在 Ubuntu 22.04（包支持的最旧 glibc）上 `make freeze`，再 `make ubuntu LINUX_UV=<Linux x86_64 uv 路径> LINUX_FROZEN_DIR=<冻结目录>`；私用版增加 `make ubuntu-cloud LINUX_UV=<路径> LINUX_FROZEN_DIR=<冻结目录> ENROLLMENT_FILE=<私密接入配置>`。包里是 Linux ELF 的冻结核心和 `tools/uv`（只给用户自装的 Python 插件用），不会混入 Windows exe。私用版包按私用分发文件保存。
 
 ## 云架构
 
@@ -191,7 +191,7 @@ make distributions # 仅构建 wheel、普通桌面程序及 client/server 源�
 make verify      # 构建 distributions 并检查清单、数据排除、异地解压后的入口
 ```
 
-ZIP 内有 `SHA256.json` 文件清单；Python wheel 位于 `artifacts/python/`，安装 wheel 时也需安装同目录的 mcpkit wheel。这些 ZIP 是包含内置源码的可运行发行包，不是内嵌 Python/Node 的免依赖单文件程序。
+ZIP 内有 `SHA256.json` 文件清单；Python wheel 位于 `artifacts/python/`，安装 wheel 时也需安装同目录的 mcpkit wheel。Windows / macOS 的 runtime 和 client ZIP 是冻结版（`make freeze` 先用 PyInstaller 在本机生成 `build/frozen/local`，见 docs/design.md §9.5.1）：只有冻结的核心和内置插件、uv（只给用户自装的 Python 插件用）和工具，没有源码、Python 环境和 `uv sync`；Ubuntu 包也是冻结版（§9.5.2）；server ZIP 仍是源码包。
 
 默认 `make` 的四个主要制品为 `artifacts/agent-nexus.exe`、`artifacts/agent-nexus-private.exe`、`artifacts/ubuntu/agent-nexus_<version>_amd64.deb`、`artifacts/ubuntu/agent-nexus-private_<version>_amd64.deb`（`<version>` 取自唯一版本源 `agent_nexus/__init__.py`，见 `make version-check`；私用版只在本地构建，从不进入公开 CI）。同一次构建还生成两份 runtime ZIP、两份 Ubuntu 便携 tar.xz、两份 Python wheel，以及 `agent-nexus-client.zip` 和 `agent-nexus-server.zip`，共 12 个文件。最后检查所有产品的当前源码、文件清单、归档权限、EXE 内嵌 runtime 和凭据边界，结果写入 `client-artifacts.json`。
 
@@ -201,7 +201,7 @@ ZIP 内有 `SHA256.json` 文件清单；Python wheel 位于 `artifacts/python/`�
 
 ## 启动
 
-Windows 上直接运行桌面程序 `agent-nexus.exe`。exe 内含 client 源码、内置 MCP 和 uv，可以单独复制到新电脑。没有现有配置时，自动释放到 `%LOCALAPPDATA%\AgentNexus`（旧版的 `%LOCALAPPDATA%\Roc\MCPManager\client` 保持原样，作为回滚目标），首次联网下载 Python 3.12 和依赖，显示实际准备阶段、耗时与启动日志。失败会显示原因，可从托盘重试；日志位于配置根目录的 `.anx/logs/startup.log`。新配置默认仅启动本机 device 插件，云端连接需要配置该实例自己的接入凭据。
+Windows 上直接运行桌面程序 `agent-nexus.exe`。exe 内含冻结的核心、内置 MCP 和 uv，可以单独复制到新电脑。没有现有配置时，自动释放到 `%LOCALAPPDATA%\AgentNexus\runtime\<版本>`（旧版的 `%LOCALAPPDATA%\Roc\MCPManager\client` 保持原样，作为回滚目标），不下载 Python，也不安装依赖；显示启动阶段、耗时与启动日志。macOS 的 .app 直接从包内运行冻结的核心，数据目录里只有配置和数据。失败会显示原因，可从托盘重试；日志位于配置根目录的 `.anx/logs/startup.log`。新配置默认仅启动本机 device 插件，云端连接需要配置该实例自己的接入凭据。
 
 已有配置时沿用配置根目录，检查管理器的 `/api/ping`；管理器没有运行时在后台直接启动 `anx serve --tray`，自动启动全部 `autostart` 服务。管理器已经运行时不会重复启动。Windows 关闭窗口会释放控制台 WebView，后台管理器、受管服务和托盘继续运行；再次打开时重建窗口，恢复标签、窗口尺寸和未保存的端口输入。托盘「退出管理器并停止所有服务」才退出管理器与全部受管服务。
 
@@ -469,7 +469,7 @@ EOF
   | 255 | 协议或内部错误 |
 
   远程命令自己用 250–255 退出时与这些码重合；需要区分时看标准错误里 anx 的提示。
-- **哪里有 `anx`**：Agent Nexus 对话里启动的 CLI（Claude Code、Codex……）自动有：每次对话的临时目录里有一个只放 `anx` 的 `.bin`，放在 PATH 最前面，并设置 `ANX_CONSOLE_URL` 指向本机客户端（docs/agent-chat.md §5）。Codex 只有“完全访问”模式能用（其他模式的沙箱不允许连回环地址），只读模式和 API 模型不提示。自己的终端里直接用 `anx`：Windows 安装时把 `<安装目录>\bin`（里面只有 anx 的启动器：`anx.exe`，以及给 Git Bash 用的同名 sh 脚本 `anx`；运行环境缺少 `anx.exe` 时改用 `anx.cmd`；不会遮住 python 等其他命令）加到 PATH 末尾，新开的终端生效（为所有用户安装时，`anx devices/exec/wait/kill/cp` 以外的命令要在管理员终端里运行；安装时运行环境没准备好的话，之后打开 Agent Nexus 时补上）；macOS 在本机控制台“设置 → 终端里的 anx”点“添加”（链接到你自己的 `~/.local/bin/anx`，或已在 PATH 上的 `~/bin`；`~/.local/bin` 不在 PATH 上时在 `~/.zprofile` 或 `~/.bash_profile` 里加一段带标记的 PATH 设置；不写 `/usr/local/bin` 这类所有账户共用的位置）；Ubuntu 装好即有 `/usr/bin/anx`（等同 `agent-nexus anx`，设备命令不需要 sudo）。Windows 和 Ubuntu 卸载时一并移除；macOS 没有卸载程序，删除应用前先在控制台点“移除”（会连 PATH 设置一起去掉），否则手动删除 `~/.local/bin/anx`（之后运行它也会提示怎么删）。开发检出用 `uv run anx exec …`；Android 不提供。客户端地址默认取 `ANX_CONSOLE_URL`，否则是根目录配置的 `manager.port`（默认 8399），也可以用 `--console http://127.0.0.1:<端口>` 指定。
+- **哪里有 `anx`**：Agent Nexus 对话里启动的 CLI（Claude Code、Codex……）自动有：每次对话的临时目录里有一个只放 `anx` 的 `.bin`，放在 PATH 最前面，并设置 `ANX_CONSOLE_URL` 指向本机客户端（docs/agent-chat.md §5）。Codex 只有“完全访问”模式能用（其他模式的沙箱不允许连回环地址），只读模式和 API 模型不提示。自己的终端里直接用 `anx`：Windows 安装时把 `<安装目录>\bin`（里面只有 anx 的启动器：`anx.exe`，以及给 Git Bash 用的同名 sh 脚本 `anx`；运行环境缺少 `anx.exe` 时改用 `anx.cmd`；不会遮住 python 等其他命令）加到 PATH 末尾，新开的终端生效（为所有用户安装时，`anx devices/exec/wait/kill/cp` 以外的命令要在管理员终端里运行；安装时运行环境没准备好的话，之后打开 Agent Nexus 时补上）；macOS 在本机控制台“设置 → 终端里的 anx”点“添加”（链接到你自己的 `~/.local/bin/anx`，或已在 PATH 上的 `~/bin`；`~/.local/bin` 不在 PATH 上时在 `~/.zprofile` 或 `~/.bash_profile` 里加一段带标记的 PATH 设置；不写 `/usr/local/bin` 这类所有账户共用的位置）；Ubuntu 装好即有 `/usr/bin/anx`（冻结核心本身；系统服务模式下修改数据的命令用 `sudo anx` 或 `agent-nexus anx`，设备命令不需要 sudo）。Windows 和 Ubuntu 卸载时一并移除；macOS 没有卸载程序，删除应用前先在控制台点“移除”（会连 PATH 设置一起去掉），否则手动删除 `~/.local/bin/anx`（之后运行它也会提示怎么删）。开发检出用 `uv run anx exec …`；Android 不提供。客户端地址默认取 `ANX_CONSOLE_URL`，否则是根目录配置的 `manager.port`（默认 8399），也可以用 `--console http://127.0.0.1:<端口>` 指定。
 
 ## 行为约定
 

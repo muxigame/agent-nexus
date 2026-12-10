@@ -90,16 +90,14 @@ pub fn console_pattern(url: &Url) -> Option<String> {
     Some(format!("http://{host}:{port}/*"))
 }
 
-/// Let the console at `url` (and only it) call [`window_shell`] -- and macos.rs `macos_permissions`, under the same
-/// checks -- in the console window. The startup page gets only the window command.
+/// Let the console at `url` (and only it) call [`window_shell`] in the console window. The startup page gets only the window command.
 pub fn allow_console(app: &AppHandle, url: &Url) {
     let Some(pattern) = console_pattern(url) else { return; };
     let state = app.state::<ConsoleAcl>();
     let mut added = state.0.lock().unwrap();
     if added.contains(&pattern) { return; }
     let identifier = format!("local-console-{}", pattern.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>());
-    let capability = CapabilityBuilder::new(identifier).remote(pattern.clone()).local(false).window(LABEL).permission(PERMISSION)
-        .permission(crate::macos::PERMISSION);
+    let capability = CapabilityBuilder::new(identifier).remote(pattern.clone()).local(false).window(LABEL).permission(PERMISSION);
     match app.add_capability(capability) {
         Ok(()) => { added.insert(pattern); }
         Err(error) => eprintln!("无法为控制台授予窗口操作：{error}"),
@@ -136,15 +134,9 @@ pub fn bridge_script(install: &str) -> String {
     if (!ipc || typeof ipc.invoke !== "function") return Promise.reject(new Error("no ipc"));
     return ipc.invoke("{COMMAND}", {{ action: String(action), value: typeof value === "number" ? value : null }});
   }};
-  // macOS: the remote desktop's 屏幕录制 / 辅助功能 permissions (macos.rs); {{"supported": false}} elsewhere
-  info.permissions = function (op) {{
-    var ipc = window.__TAURI_INTERNALS__;
-    if (!ipc || typeof ipc.invoke !== "function") return Promise.reject(new Error("no ipc"));
-    return ipc.invoke("{MAC_COMMAND}", {{ op: String(op) }});
-  }};
   Object.defineProperty(window, "__ANX_DESKTOP__", {{ value: Object.freeze(info), writable: false, configurable: false }});
 {FALLBACK_BAR}
-}})();"#, FALLBACK_BAR = FALLBACK_BAR, MAC_COMMAND = crate::macos::COMMAND)
+}})();"#, FALLBACK_BAR = FALLBACK_BAR)
 }
 
 /// A page of the console's origin that has no bar of its own (an error the core answered with instead of the
@@ -351,7 +343,7 @@ mod tests {
     fn the_bridge_is_defined_only_for_the_startup_page_and_the_loopback_console() {
         let script = bridge_script("user");
         assert!(script.contains(r#"ipc.invoke("window_shell""#));
-        assert!(script.contains(r#"ipc.invoke("macos_permissions", { op: String(op) })"#));
+        assert!(!script.contains("info.permissions"), "the console asks for macOS permissions over HTTP");
         assert!(script.contains("window.top !== window"));
         assert!(script.contains(r#"l.hostname === "127.0.0.1" || l.hostname === "localhost""#));
         assert!(script.contains(r#"l.protocol === "tauri:" || l.hostname === "tauri.localhost""#));

@@ -46,11 +46,11 @@ def test_only_the_startup_page_has_a_static_capability_and_it_grants_only_the_wi
     assert capability.get("local", True) is True and "remote" not in capability
     # the app's commands need a capability at all (an ACL manifest), and the console's is added for its origin only
     build = (TAURI / "build.rs").read_text(encoding="utf-8")
-    assert 'AppManifest::new().commands(&["window_shell", "macos_permissions"])' in build
+    assert 'AppManifest::new().commands(&["window_shell"])' in build
     shell = (TAURI / "src" / "window_shell.rs").read_text(encoding="utf-8")
     assert '.remote(pattern.clone()).local(false).window(LABEL).permission(PERMISSION)' in shell
-    # the console (not the startup page) may also ask for the remote desktop's macOS permissions (macos.rs)
-    assert '.permission(crate::macos::PERMISSION);' in shell
+    # the console asks for the remote desktop's macOS permissions over HTTP (POST /api/desktop/permissions), not IPC
+    assert 'macos' not in build and 'crate::macos::PERMISSION' not in shell
     assert 'format!("http://{host}:{port}/*")' in shell
 
 

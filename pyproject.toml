@@ -9,7 +9,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "starlette>=0.37.0",
-    "uvicorn>=0.30.0",
+    "uvicorn>=0.35.0",
     "psutil>=5.9.0",
     "pystray>=0.19.5",
     "pillow>=10.0.0",
@@ -50,6 +50,11 @@ dev = [
     "httpx>=0.28.1",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23",
+]
+# scripts/freeze.py: the frozen client (PyInstaller onedir). Never installed by default or shipped.
+freeze = [
+    "pyinstaller==6.22.3",
+    "pyinstaller-hooks-contrib==2026.9",
 ]
 
 [build-system]

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +37,10 @@ def launcher(tmp_path, monkeypatch):
 
     module._active = "inactive"
     module.calls = calls
+    module._real_prepare = module.prepare
+    module.CORE = tmp_path / "lib/core/anx"  # the installed program (a stand-in; subprocess is faked)
+    module.CORE.parent.mkdir(parents=True)
+    module.CORE.write_text("#!/bin/sh\n")
     monkeypatch.setattr(module.subprocess, "run", run)
     monkeypatch.setattr(module.subprocess, "call", lambda command, **kwargs: calls.append(list(command)) or 0)
     monkeypatch.setattr(module, "prepare", lambda: calls.append(["prepare"]))
@@ -66,11 +72,12 @@ def test_display_with_gi_opens_the_desktop(launcher, monkeypatch):
     assert ["desktop"] in launcher.calls
 
 
-def test_anx_and_join_run_the_bundled_cli(launcher, capsys):
+def test_anx_and_join_run_the_frozen_core(launcher, capsys):
     assert launcher.main(["anx", "status", "--json"]) == 0
     command = launcher.calls[-1]
-    assert Path(command[0]).parts[-2:] == ("tools", "uv") and command[1] == "run" and "--offline" not in command[:2]
-    assert command[-4:] == ["--root", str(launcher.ROOT), "status", "--json"]
+    # the installed program itself (core/anx beside the launcher): no uv, no python, no environment
+    assert command == [str(launcher.CORE), "--root", str(launcher.ROOT), "status", "--json"]
+    assert Path(command[0]).parts[-2:] == ("core", "anx")
     assert launcher.main(["join", "anx1.CODE", "--agent-id", "box"]) == 0
     assert launcher.calls[-2][-4:] == ["join", "anx1.CODE", "--agent-id", "box"]
     assert "agent-nexus service enable" in capsys.readouterr().out  # not running yet: next step
@@ -122,28 +129,153 @@ def test_package_recommends_rather_than_depends_on_the_desktop():
         assert desktop not in depends and desktop in recommends
 
 
-def test_usr_bin_anx_is_agent_nexus_anx(launcher, monkeypatch):
-    """/usr/bin/anx runs `agent-nexus anx "$@"`: device commands as the caller, without sudo."""
+def test_usr_bin_anx_is_the_frozen_core_and_device_commands_need_no_sudo(launcher, monkeypatch):
+    """/usr/bin/anx links to the frozen core; `agent-nexus anx exec ...` runs it as the caller, without sudo."""
     text = BUILD.read_text(encoding="utf-8")
-    assert '''entries["usr/bin/anx"] = (f'#!/bin/sh\\nexec /{LIB}{LAUNCHER} anx "$@"\\n'.encode(), 0o755)''' in text
+    assert '''entries["usr/bin/anx"] = (f"../lib/agent-nexus/{CORE}".encode(), SYMLINK)''' in text
     seen = []
     monkeypatch.setattr(launcher, "device_cli", lambda rest: seen.append(rest) or 0)
     assert launcher.main(["anx", "exec", "nas", "--", "uname", "-a"]) == 0
     assert seen == [["exec", "nas", "--", "uname", "-a"]]
 
 
-def test_presync_installs_without_dev_groups_and_compiles_bytecode(launcher):
-    root = launcher.ROOT
-    (root / "tools/uv-cache").mkdir(parents=True)
-    (root / "pyproject.toml").write_text("[project]\nname='x'\n")
-    (root / "uv.lock").write_text("")
-    device = root / "builtins/device"
-    device.mkdir(parents=True)
-    (device / "pyproject.toml").write_text("[project]\nname='device'\n")
-    (device / "uv.lock").write_text("")
-    (device / "mcp-service.json").write_text('{"command": ["uv", "run", "python", "-m", "src.server"]}')
-    launcher.presync()
-    syncs = [call for call in launcher.calls if call[1:2] == ["sync"]]
-    assert len(syncs) == 2
-    for call in syncs:
-        assert "--compile-bytecode" in call and call.count("--no-dev") == 1, call
+def test_device_cli_execs_the_core_as_the_caller(launcher, monkeypatch):
+    seen = []
+    monkeypatch.setattr(launcher.os, "execve", lambda path, argv, env: seen.append((path, argv, env)))
+    launcher.device_cli(["exec", "nas", "--", "true"])
+    path, argv, env = seen[0]
+    assert path == str(launcher.CORE) and argv == [path, "--root", str(launcher.ROOT), "exec", "nas", "--", "true"]
+    assert "ANX_ROOT" not in env
+
+
+def test_a_missing_program_is_explained(launcher, monkeypatch, capsys):
+    monkeypatch.setattr(launcher, "CORE", launcher.ROOT / "nowhere" / "anx")
+    assert launcher.main(["anx", "status"]) == 1
+    assert "重新安装" in capsys.readouterr().err
+
+
+@pytest.fixture()
+def program(tmp_path, monkeypatch, launcher):
+    """The package's program folder beside the launcher: a frozen core stand-in and the first configuration."""
+    here = tmp_path / "program"
+    (here / "core").mkdir(parents=True)
+    (here / "core/anx").write_text("#!/bin/sh\n")
+    (here / "default-config.json").write_text('{"cloud": {"enabled": false}}\n')
+    (here / "VERSION").write_text("9.9.9\n")
+    for name, value in (("HERE", here), ("CORE", here / "core/anx"), ("TOOLS", here / "tools"),
+                        ("DEFAULT_CONFIG", here / "default-config.json"), ("VERSION_FILE", here / "VERSION")):
+        monkeypatch.setattr(launcher, name, value)
+    monkeypatch.setattr(launcher, "prepare", launcher._real_prepare)
+    return here
+
+
+def test_serve_execs_the_frozen_core_with_the_root(launcher, program, monkeypatch):
+    monkeypatch.setattr(launcher, "core_running", lambda root: False)
+    monkeypatch.delenv("ANX_LOG_STDIO", raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")  # serve changes the environment it execs with: restored after
+    monkeypatch.setenv("ANX_ROOT", str(launcher.ROOT))
+    monkeypatch.chdir(program)
+    seen = []
+    monkeypatch.setattr(launcher.os, "execv", lambda path, argv: seen.append((path, argv)))
+    launcher.serve()
+    assert seen == [(str(program / "core/anx"), [str(program / "core/anx"), "--root", str(launcher.ROOT), "serve"])]
+    assert launcher.os.environ["ANX_ROOT"] == str(launcher.ROOT)
+    assert launcher.os.environ["PATH"].split(launcher.os.pathsep)[0] == str(program / "tools")
+    # the first configuration came from the package; nothing else was copied into the root
+    assert json.loads((launcher.ROOT / "agent-nexus.json").read_text()) == {"cloud": {"enabled": False}}
+    assert sorted(path.name for path in launcher.ROOT.iterdir()) == ["agent-nexus.json"]
+
+
+def test_prepare_keeps_an_existing_config_and_installs_a_private_enrollment(launcher, program):
+    launcher.ROOT.mkdir(parents=True)
+    (launcher.ROOT / "agent-nexus.json").write_text("{\"mine\": 1}")
+    (program / ".private").mkdir()
+    (program / ".private/enrollment.json").write_text("{}")
+    launcher.prepare()
+    assert (launcher.ROOT / "agent-nexus.json").read_text() == "{\"mine\": 1}"
+    assert (launcher.ROOT / ".private/enrollment.json").read_text() == "{}"
+    if os.name == "posix":  # Windows has no POSIX modes
+        assert (launcher.ROOT / ".private").stat().st_mode & 0o777 == 0o700
+        assert (launcher.ROOT / ".private/enrollment.json").stat().st_mode & 0o777 == 0o600
+
+
+def old_copy(root):
+    """A root an earlier package version copied its program into (ubuntu_launcher.prepare before the frozen one)."""
+    files = {"agent_nexus/cli.py": "x", "mcpm/cli.py": "x", ".venv/bin/python": "x", "builtins/device/src/server.py": "x",
+             "builtins/device/logs/watchers.sqlite3": "watchers", "tools/uv": "x", "tools/python/bin/python3": "x",
+             "tools/uv-cache/x": "x", "tools/muxi-p2p-agent": "x", "pyproject.toml": "x", "uv.lock": "x",
+             ".installed-version": "x", "README.md": "readme", "config/client.example.json": "{}",
+             "third_party/muxi-p2p/signaling/pyproject.toml": "x", "anx.sh": "x",
+             # the user's: kept
+             "agent-nexus.json": "{}", "secrets/cloud/device-token": "t", "plugins/mine/mcp-service.json": "{}",
+             "plugins/mine/.venv/pyvenv.cfg": "x", "plugin-data/device/state.json": "{}", ".anx/logs/manager.log": "l",
+             "wheels/x.whl": "w", "notes.txt": "mine"}
+    for name, data in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(data)
+    listed = [name for name in files if not name.startswith((".venv/", "tools/python/", "tools/uv-cache/",
+                                                             "secrets/", "plugins/", "plugin-data/", ".anx/",
+                                                             "wheels/", "notes", "builtins/device/logs"))]
+    listed += ["secrets/cloud/device-token", "../outside.txt", "/etc/passwd", "plugins/mine/mcp-service.json"]
+    (root / "SHA256.json").write_text(json.dumps({name: "0" for name in listed}))
+
+
+def test_the_first_frozen_start_removes_the_old_program_copy_only(launcher, tmp_path):
+    root = tmp_path / "old-root"
+    old_copy(root)
+    (tmp_path / "outside.txt").write_text("not ours")
+    removed = launcher.retire_flat_copy(root, running=False)
+    assert "agent_nexus" in removed and ".venv" in removed and "tools/uv-cache" in removed
+    left = sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+    assert left == [".anx/logs/manager.log", "agent-nexus.json", "notes.txt", "plugin-data/device/logs/watchers.sqlite3",
+                    "plugin-data/device/state.json", "plugins/mine/.venv/pyvenv.cfg",
+                    "plugins/mine/mcp-service.json", "secrets/cloud/device-token", "wheels/x.whl"]
+    assert not (root / "tools").exists() and not (root / "config").exists() and not (root / "third_party").exists()
+    assert (tmp_path / "outside.txt").read_text() == "not ours"
+    assert launcher.retire_flat_copy(root, running=False) == []  # done once
+
+
+def test_the_old_copy_stays_while_its_core_runs_and_never_through_a_link(launcher, tmp_path):
+    root = tmp_path / "old-root"
+    old_copy(root)
+    assert launcher.retire_flat_copy(root, running=True) == []
+    assert (root / ".venv/bin/python").is_file()
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "agent_nexus").mkdir(parents=True)
+    (elsewhere / "agent_nexus/keep.py").write_text("keep")
+    (root / "config").rename(tmp_path / "config-moved")
+    (root / "config").symlink_to(elsewhere)
+    manifest = json.loads((root / "SHA256.json").read_text())
+    manifest["config/agent_nexus/keep.py"] = "0"
+    (root / "SHA256.json").write_text(json.dumps(manifest))
+    launcher.retire_flat_copy(root, running=False)
+    assert (elsewhere / "agent_nexus/keep.py").read_text() == "keep"
+
+
+def test_a_checkout_or_an_unmarked_root_is_never_taken_for_an_old_copy(launcher, tmp_path):
+    root = tmp_path / "checkout"
+    old_copy(root)
+    (root / ".installed-version").unlink()
+    assert launcher.retire_flat_copy(root, running=False) == []  # agent_nexus/cli.py alone is no marker
+    (root / ".installed-version").write_text("x")
+    (root / ".git").mkdir()
+    assert launcher.retire_flat_copy(root, running=False) == []  # a git checkout: never
+    assert (root / "agent_nexus/cli.py").is_file() and (root / ".venv/bin/python").is_file()
+
+
+def test_old_builtin_state_is_set_aside_when_the_frozen_plugin_already_wrote_its_own(launcher, tmp_path):
+    root = tmp_path / "old-root"
+    old_copy(root)
+    (root / "plugin-data/device/logs").mkdir(parents=True)
+    (root / "plugin-data/device/logs/watchers.sqlite3").write_text("new")
+    launcher.retire_flat_copy(root, running=False)
+    assert (root / "plugin-data/device/logs/watchers.sqlite3").read_text() == "new"
+    aside = list((root / "plugin-data/device").glob("logs.migrated-*"))
+    assert len(aside) == 1 and (aside[0] / "watchers.sqlite3").read_text() == "watchers"
+    assert not (root / "builtins").exists()
+
+
+def test_an_old_core_is_stale(launcher, program):
+    assert launcher.stale_core({"anx": "9.9.9", "frozen": False})
+    assert launcher.stale_core({"anx": "9.9.8", "frozen": True})
+    assert not launcher.stale_core({"anx": "9.9.9", "frozen": True})

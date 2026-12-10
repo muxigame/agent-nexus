@@ -70,7 +70,6 @@ MAX_DRAFTS = 200
 MAX_WAIT_S = 25
 MESSAGES_PAGE = 200
 MEMORY_REQUEST_RETRY_S = 24 * 3600
-VIEW_PREVIEW_BYTES = 200 * 1024
 
 MEMBER_NAME = re.compile(r"[\w.-]{1,32}")
 RESERVED_NAMES = frozenset(("all", "所有人", "owner", "主人"))

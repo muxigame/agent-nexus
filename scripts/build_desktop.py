@@ -1,4 +1,12 @@
-"""Build either Windows desktop edition with an explicit runtime and Cargo output.
+"""Build the desktop app (Windows installer, macOS app) around the frozen runtime (docs/design.md §9.5.1).
+
+The runtime is scripts/freeze.py's output packaged by scripts/build_release.py (``--frozen``): no Python
+environment is built on the user's machine, ever. On Windows it is embedded in ``agent-nexus.exe`` and unpacked to
+``<root>\\runtime\\<tag>`` by the installer (``--prepare-runtime``: unpack, then ``core\\anx.exe self-check``),
+together with the native ``anx.exe`` forwarder (desktop/anx-forwarder, ``--forwarder build``) that
+``--install-cli`` puts on PATH. On macOS it is *not* unpacked anywhere: the app carries it as bundle resources
+(``Contents/Resources/runtime``), every Mach-O in it signed inside-out before Tauri seals the bundle
+(:func:`mac_runtime_resources`), and the exe embeds only the runtime's manifest (:func:`manifest_payload`).
 
 The public edition is a Tauri NSIS installer (design section 9.1):
 ``cargo tauri build --bundles nsis`` (Tauri CLI 2, ``cargo install tauri-cli
@@ -39,8 +47,8 @@ import sys
 import uuid
 import zipfile
 
-from build_release import (DESKTOP_EXE, PRIVATE_DESKTOP_EXE, ROOT, artifact_name, build as build_release,
-                           load_enrollment, offline_default, private_entries)
+from build_release import (DEFAULT_CONFIG, DESKTOP_EXE, PRIVATE_DESKTOP_EXE, ROOT, artifact_name,
+                           build as build_release, load_enrollment, private_entries)
 
 #: Cargo binary (Tauri ``mainBinaryName``) of desktop/src-tauri.
 CARGO_BIN = "agent-nexus"
@@ -103,10 +111,10 @@ def mac_signing(env, identity=None):
     runtime buys nothing, and its library validation wants a Team ID a self-signed certificate does
     not have. Otherwise ad hoc (``signingIdentity: "-"``).
 
-    The bundle's only Mach-O is the executable: the core's CPython is the runtime archive inside it,
-    unpacked at the first start, and macOS attributes the core's capture and input to this app, its
-    responsible process (tccd names the app bundle as the subject), so the app's signature is the one
-    the grants hang on. A self-signed certificate makes the designated requirement
+    Besides the executable the bundle carries the frozen runtime in ``Contents/Resources/runtime``, its Mach-Os
+    signed beforehand with the same identity (:func:`mac_runtime_resources`), and the core runs from there as a
+    child of this app; macOS attributes the core's capture and input to this app, its responsible process
+    (tccd names the app bundle as the subject), so the app's signature is the one the grants hang on. A self-signed certificate makes the designated requirement
     ``identifier "<id>" and certificate leaf = H"<sha1>"``, the same for every build; an ad hoc
     signature's requirement is this build's code hash, so an update loses the grants."""
     mode = mac_signing_mode(env)
@@ -330,8 +338,142 @@ def collect_installer(binary_dir, out, version, signed):
     return published
 
 
-def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", target_dir=None, offline=False,
-          installer=True, signing_key_dir=None):
+#: The Windows forwarder crate (``anx.exe`` in ``<install dir>\bin``).
+FORWARDER_DIR = Path("desktop/anx-forwarder")
+
+
+def build_forwarder(cargo, target):
+    """``cargo build --release`` of desktop/anx-forwarder; its ``anx.exe``, passed through the signing hook."""
+    target = Path(target) / "forwarder"
+    subprocess.run([str(cargo), "build", "--release", "--locked", "--manifest-path",
+                    str(ROOT / FORWARDER_DIR / "Cargo.toml"), "--target-dir", str(target)], cwd=ROOT, check=True)
+    triple = os.environ.get("CARGO_BUILD_TARGET")
+    exe = (target / triple if triple else target) / "release" / "anx.exe"
+    if not exe.is_file():
+        raise RuntimeError(f"the forwarder build produced no {exe}")
+    sign_windows([exe])
+    return exe
+
+
+def sign_windows(files):
+    """Authenticode hook (scripts/freeze.py ``sign_windows``): empty until there is a certificate."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from freeze import sign_windows as hook
+    return hook([Path(f) for f in files])
+
+
+#: Members of the runtime the macOS app's executable embeds (the rest is in its bundle resources).
+MANIFEST_MEMBERS = ("SHA256.json", DEFAULT_CONFIG)
+
+
+def manifest_payload(runtime, destination):
+    """The zip the macOS app's executable embeds: the runtime's manifest and default configuration only (bootstrap.rs
+    computes the runtime tag from it and finds no core in it, so it runs the bundle's runtime in place)."""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(runtime) as source, zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as target:
+        for name in MANIFEST_MEMBERS:
+            target.writestr(name, source.read(name))
+    return destination
+
+
+def extract_runtime(runtime, directory):
+    """Unpack ``runtime`` into ``directory`` keeping Unix modes and symlinks (as bootstrap.rs ``extract_into``)."""
+    directory = Path(directory)
+    if directory.exists():
+        shutil.rmtree(directory)
+    directory.mkdir(parents=True)
+    with zipfile.ZipFile(runtime) as archive:
+        for info in archive.infolist():
+            path = directory / info.filename
+            if not path.resolve().is_relative_to(directory.resolve()):
+                raise ValueError(f"{info.filename}: outside the runtime")
+            if info.is_dir():
+                path.mkdir(parents=True, exist_ok=True)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            mode = info.external_attr >> 16
+            if mode & 0o170000 == 0o120000:
+                path.symlink_to(archive.read(info).decode())
+                continue
+            path.write_bytes(archive.read(info))
+            if mode & 0o777:
+                path.chmod(mode & 0o777)
+    return directory
+
+
+def _framework_of(path):
+    """The ``*.framework`` folder ``path`` is in (or is), if any."""
+    for folder in (path, *path.parents):
+        if folder.suffix == ".framework":
+            return folder
+    return None
+
+
+def flatten_links(directory):
+    """Replace every symlink under ``directory`` by a copy of what it names (a file, or a folder's tree), so Tauri's
+    resource copy, which walks without following links and copies each entry as a file, gets plain files: a link
+    to a folder would fail the bundle step, a link to a file would become a copy anyway (decided here instead, and
+    signed with the rest). A link leading outside ``directory``, or nowhere, is refused. Returns how many."""
+    directory = Path(directory).resolve()
+    count = 0
+    while True:
+        links = sorted((path for path in directory.rglob("*") if path.is_symlink()), key=lambda p: (_framework_of(p.parent.resolve()) is not None, len(p.parts)))
+        if not links:
+            return count
+        for link in links:
+            if not link.is_symlink():
+                continue  # inside a folder copied for an earlier link
+            target = link.resolve()
+            if not target.exists() or not target.is_relative_to(directory):
+                raise ValueError(f"{link}: a link outside the runtime or to nothing ({os.readlink(link)})")
+            framework = _framework_of(link.parent.resolve())
+            if framework is not None and target.is_relative_to(framework):
+                # A framework's own shortcuts (Name, Resources, Versions/Current): copied, the framework's top
+                # would hold a second binary and codesign refuses it ("bundle format is ambiguous"). Nothing
+                # loads through them -- the binary's install name is Versions/<v>/Name -- so they go.
+                link.unlink()
+                count += 1
+                continue
+            if target.is_dir() and link.parent.resolve().is_relative_to(target):
+                raise ValueError(f"{link}: a link to a folder that holds it ({os.readlink(link)})")
+            link.unlink()
+            if target.is_dir():
+                shutil.copytree(target, link, symlinks=True)
+            else:
+                shutil.copy2(target, link)
+            count += 1
+
+
+def mac_runtime_resources(runtime, target, identity, hardened, sign=None):
+    """The macOS app's ``Contents/Resources/runtime``: ``runtime`` unpacked under ``target``, every Mach-O signed
+    with ``identity`` inside-out (the app's own identity: ``-`` ad hoc, the self-signed SHA-1 or the Developer ID,
+    the latter ``hardened``) before Tauri copies it into the bundle and seals the bundle. Returns the folder."""
+    directory = extract_runtime(runtime, Path(target) / "mac-runtime" / "runtime")
+    flattened = flatten_links(directory)
+    if flattened:
+        print(f"replaced {flattened} symlinks in the bundled runtime by copies (Tauri copies resources as files)",
+              flush=True)
+    if sign is None:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from freeze import sign_macos as sign
+    count = sign(directory, identity, hardened)
+    print(f"signed {count} Mach-O files in the bundled runtime", flush=True)
+    return directory
+
+
+def check_mac_bundle_runtime(app):
+    """The built .app runs its frozen core from its own resources."""
+    core = Path(app) / "Contents" / "Resources" / "runtime" / "core" / "anx"
+    if not core.is_file() or not os.access(core, os.X_OK):
+        raise RuntimeError(f"{app} does not carry the frozen core ({core})")
+    return core
+
+
+def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", target_dir=None,
+          installer=True, signing_key_dir=None, frozen=None, forwarder=None):
+    """``forwarder``: Windows' anx.exe for the runtime -- a path, ``"build"`` (desktop/anx-forwarder, built here)
+    or None (none: anx is not put on PATH)."""
     out = Path(out).resolve()
     private = enrollment_file is not None
     if private and runtime is not None:
@@ -342,8 +484,12 @@ def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", targe
         load_enrollment(enrollment_file)
         from mcpkit.config import protect
         protect(archive_dir)
+    target = Path(target_dir).resolve() if target_dir else ROOT / TAURI_DIR / ("target-portable" if private else "target")
     if runtime is None:
-        build_release("runtime", archive_dir, enrollment_file=enrollment_file, uv=uv, offline=offline)
+        if forwarder == "build":
+            forwarder = build_forwarder(cargo, target)
+        build_release("runtime", archive_dir, enrollment_file=enrollment_file, uv=uv, frozen=frozen,
+                      forwarder=forwarder)
         runtime = archive_dir / artifact_name("runtime")
     runtime = Path(runtime).resolve()
     with zipfile.ZipFile(runtime) as archive:
@@ -353,10 +499,11 @@ def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", targe
             raise ValueError("Runtime credential boundary does not match the requested desktop edition")
         if any(archive.read(name) != data for name, data in expected.items()):
             raise ValueError("Private runtime does not match the selected enrollment profile")
-    target = Path(target_dir).resolve() if target_dir else ROOT / TAURI_DIR / ("target-portable" if private else "target")
-    # build.rs reads ANX_RUNTIME_ARCHIVE (MCPM_RUNTIME_ARCHIVE is the legacy name).
-    env = dict(os.environ, ANX_RUNTIME_ARCHIVE=str(runtime), MCPM_RUNTIME_ARCHIVE=str(runtime), CARGO_TARGET_DIR=str(target))
     bundle = installer and not private
+    # The macOS app embeds only the runtime's manifest; the runtime itself goes into its bundle resources.
+    embedded = manifest_payload(runtime, target / "mac-runtime" / "manifest.zip") if MACOS and bundle else runtime
+    # build.rs reads ANX_RUNTIME_ARCHIVE (MCPM_RUNTIME_ARCHIVE is the legacy name).
+    env = dict(os.environ, ANX_RUNTIME_ARCHIVE=str(embedded), MCPM_RUNTIME_ARCHIVE=str(embedded), CARGO_TARGET_DIR=str(target))
     signed = False
     mac_identity = None
     # Cargo and Tauri never need the self-signed pair (a temporary keychain holds it while Tauri signs).
@@ -374,6 +521,7 @@ def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", targe
             command += ["--target", env["CARGO_BUILD_TARGET"]]
         overrides = {}
         keychain = contextlib.nullcontext()
+        mode = None
         if MACOS:
             target.mkdir(parents=True, exist_ok=True)
             icons = json.loads((ROOT / TAURI_DIR / "tauri.conf.json").read_text(encoding="utf-8"))["bundle"]["icon"]
@@ -393,6 +541,11 @@ def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", targe
             if signing:
                 # merged into tauri.conf.json's bundle.macOS (minimumSystemVersion stays)
                 overrides["macOS"] = signing
+            if MACOS:
+                identity = {"developer-id": env.get("APPLE_SIGNING_IDENTITY"), "self-signed": mac_identity}.get(mode, "-")
+                resources = mac_runtime_resources(runtime, target, identity, hardened=mode == "developer-id")
+                # a map: the folder's contents go to Contents/Resources/runtime/ (tree, modes and all)
+                overrides["resources"] = {str(resources) + "/": "runtime/"}
             if overrides:
                 command += ["--config", json.dumps({"bundle": overrides})]
             command += ["--", "--locked", "--target-dir", str(target)]
@@ -406,7 +559,7 @@ def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", targe
     source = binary_dir / "release" / (CARGO_BIN if MACOS else f"{CARGO_BIN}.exe")
     binary = source.read_bytes()
     magic = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe") if MACOS else (b"MZ",)
-    if not binary.startswith(magic) or runtime.read_bytes() not in binary:
+    if not binary.startswith(magic) or Path(embedded).read_bytes() not in binary:
         raise RuntimeError("The built desktop executable does not embed this build's runtime")
     if MACOS:
         destination = out / (CARGO_BIN + ("-private" if private else ""))
@@ -416,6 +569,7 @@ def build(out, enrollment_file=None, runtime=None, uv="uv", cargo="cargo", targe
             apps = sorted((binary_dir / "release" / "bundle" / "macos").glob("*.app"))
             if len(apps) != 1:
                 raise RuntimeError(f"Expected exactly one .app in {binary_dir / 'release' / 'bundle' / 'macos'}, found {len(apps)}")
+            print("frozen core:", check_mac_bundle_runtime(apps[0]), flush=True)
             print("signature:", check_mac_signature(apps[0], identity=mac_identity), flush=True)
             for path in collect_macos(binary_dir, out, desktop_version(), mac_arch(triple), signed):
                 print("artifact:", path, flush=True)
@@ -437,11 +591,15 @@ if __name__ == "__main__":
     parser.add_argument("--uv", default="uv")
     parser.add_argument("--cargo", default="cargo")
     parser.add_argument("--target-dir", type=Path)
-    parser.add_argument("--online", action="store_true", help="generated runtime skips the bundled Python and packages")
+    parser.add_argument("--frozen", type=Path, help="scripts/freeze.py output for the generated runtime "
+                                                    "(default: ANX_FROZEN, else build/frozen/<platform-arch>)")
+    parser.add_argument("--forwarder", default="build" if sys.platform == "win32" else None,
+                        help="Windows: the anx.exe forwarder for the generated runtime, or 'build' (the default there: "
+                             "cargo build of desktop/anx-forwarder)")
     parser.add_argument("--no-installer", action="store_true", help="public edition: raw exe only (cargo build), no NSIS/dmg bundle")
     parser.add_argument("--signing-key-dir", type=Path,
                         help=f"folder with {SIGNING_KEY_FILE} and {SIGNING_PASSWORD_FILE}; loaded into the build environment only")
     args = parser.parse_args()
     build(args.out, args.enrollment_file, args.runtime, args.uv, args.cargo, args.target_dir,
-          offline=offline_default("runtime") and not args.online, installer=not args.no_installer,
-          signing_key_dir=args.signing_key_dir)
+          installer=not args.no_installer, signing_key_dir=args.signing_key_dir, frozen=args.frozen,
+          forwarder=args.forwarder)

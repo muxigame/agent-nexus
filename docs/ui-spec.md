@@ -375,7 +375,7 @@
 | GET | `/api/inbox/addresses` | `?include_ended=1` | `{"addresses":[{"address","address_display","name","name_source":"explicit\|auto\|anon","title","kind","agent_id","device_display","workdir","presence","last_seen_s_ago","unread",…}]}` |
 | PUT | `/api/inbox/addresses/{address}` | `{"wake_permission":"bypass","wake_policy":…,"resume_id":…}` | `{"address":…}` |
 
-前端共用一个 ES 模块 `/ui/inbox.js`（由今天的 `static/inbox.js` 改写为基于 `ui.js` 的 `mountInbox(target, {api, base})`），云端控制台、PWA、本机控制台都挂它；PWA 仍在 `/inbox/`（manifest、service worker 作用域不变）。
+前端共用一个 ES 模块 `/ui/inbox.js`（由原来的 `static/inbox.js` 改写为基于 `ui.js` 的 `mountInbox(target, {api, base})`；旧文件和它的 `/inbox.js`、`/inbox/inbox.js` 路由已删除），云端控制台、PWA、本机控制台都挂它；PWA 仍在 `/inbox/`（manifest、service worker 作用域不变）。
 
 ### 3.6 设置 `#/settings`
 

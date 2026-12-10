@@ -18,6 +18,8 @@ _spec.loader.exec_module(_version)
 
 VERSION = _version.read_version(ROOT)
 PRIVATE_PACKAGE = "agent-nexus-private"
+#: The launcher's files in the program folder, outside its SHA256.json.
+LAUNCHER_FILES = ("ubuntu_launcher.py", "agent-nexus", "startup.html")
 
 
 def packages(base, version=VERSION):
@@ -46,24 +48,36 @@ def verify_package(package):
         directory_names = {item.name.rstrip("/") for item in data if item.isdir()}
         for item in data:
             assert not Path(item.name).is_absolute() and ".." not in Path(item.name).parts
-            if item.isfile():
+            if item.isfile() or item.issym():
                 assert all(parent.as_posix() in directory_names for parent in Path(item.name).parents if parent.as_posix() != "."), item.name
         files = {item.name: data.extractfile(item).read() for item in data if item.isfile()}
+        links = {item.name: item.linkname for item in data if item.issym()}
         for path, payload in files.items():
             assert hashlib.md5(payload).hexdigest() == sums[path]
             assert not any(part in {".venv", "__pycache__", "secrets", "logs"} for part in Path(path).parts)
-        prefix = "usr/lib/agent-nexus/runtime/"
+        # The frozen program (scripts/build_ubuntu.py): its manifest covers the program folder but the launcher.
+        prefix = "usr/lib/agent-nexus/"
+        launcher = {prefix + name for name in LAUNCHER_FILES}
+        program = {path for path in [*files, *links] if path.startswith(prefix) and path not in launcher}
         manifest = json.loads(files[prefix + "SHA256.json"])
+        assert set(manifest) == {path[len(prefix):] for path in program} - {"SHA256.json"}, "manifest file set"
         for path, digest in manifest.items():
-            assert hashlib.sha256(files[prefix + path]).hexdigest() == digest
-        uv = files[prefix + "tools/uv"]
-        assert uv[:4] == b"\x7fELF" and uv[18:20] == b"\x3e\x00"
-        assert not any(path.endswith("uv.exe") or path.endswith(("agent-nexus.exe", "mcpm-desktop.exe")) for path in files)
+            payload = files.get(prefix + path)
+            payload = b"symlink:" + links[prefix + path].encode() if payload is None else payload
+            assert hashlib.sha256(payload).hexdigest() == digest, path
+        for program_file in ("core/anx", "tools/uv"):
+            binary = files[prefix + program_file]
+            assert binary[:4] == b"\x7fELF" and binary[18:20] == b"\x3e\x00", program_file
+        assert links["usr/bin/anx"] == "../lib/agent-nexus/core/anx"
+        assert not any(path.startswith(prefix + "runtime/") for path in files), "the source runtime is gone"
+        assert not any(path.endswith(".exe") for path in files)
+        assert not any(Path(path).name in ("pyvenv.cfg", "uv.lock", "agent-nexus.json") for path in program)
+        assert files[prefix + "VERSION"] == VERSION.encode() + b"\n"
         private = package.name.startswith(PRIVATE_PACKAGE + "_")
         assert (prefix + ".private/enrollment.json" in files) == private
-        assert not json.loads(files[prefix + "agent-nexus.json"])["cloud"]["enabled"]
+        assert not json.loads(files[prefix + "default-config.json"])["cloud"]["enabled"]
         compile(files["usr/lib/agent-nexus/ubuntu_launcher.py"], "ubuntu_launcher.py", "exec")
-    print(package.name + ": Debian structure, hashes, Linux runtime and credential boundary passed")
+    print(package.name + ": Debian structure, hashes, the frozen Linux program and credential boundary passed")
 
 
 def main(argv=None):

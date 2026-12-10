@@ -18,7 +18,8 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from starlette.routing import Route
 
-from . import __version__, desktop, logs
+from . import __version__, desktop, features, logs
+from . import paths as anx_paths
 from .registry import ICON_TYPES, OBSERVE_EDITABLE_FIELDS, RegistryError, save_override
 from .supervisor import Supervisor, SupervisorError
 from .ui_assets import static_dir_route, ui_route, vendor_route
@@ -120,6 +121,7 @@ def manager_info(sup: Supervisor) -> dict[str, Any]:
         "url": sup.cfg.base_url,
         "platform": sys.platform,
         "pid": os.getpid(),
+        "frozen": anx_paths.is_frozen(),
         "builtins": sup.cfg.builtins,
         "tray_visible": bool(getattr(sup, "tray_visible", False)),
         # The core is the system service (Ubuntu root / Windows LocalSystem): it starts with the
@@ -298,7 +300,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     hub.on_attach.append(report_lock)
 
     # -- 本机 MCP (local_mcp.py) and the agent-nexus entry in the CLIs' own config (agents/mcp_link.py) --
-    from .local_mcp import LocalMcp, settings_of as mcp_settings_of
+    from .local_mcp import LocalMcp
     from .agents import mcp_link as mcp_link_mod
     local_mcp = LocalMcp(sup.cfg, cloud_status, hub, lock)
 
@@ -1103,10 +1105,6 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     # -- file transfer with another device: P2P first, else the gateway relays ---------------
     from . import file_transfer
-    #: device id -> monotonic time of its last failed punch: skip P2P for a while, so that
-    #: browsing folders does not wait for a 20-second punch on every click
-    files_p2p_failed: dict[str, float] = {}
-    FILES_P2P_RETRY_S = 120.0
 
     async def files_link(device_id: str, route: str = "") -> tuple[tuple | None, str]:
         """((path, route, ticket) or None, route label): the shared route selection (direct, or a
@@ -1129,7 +1127,6 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         transfer on it fails at once. Forgetting it makes the next attempt punch anew.
         """
         import time as _time
-        files_p2p_failed[device_id] = _time.monotonic()
         direct_failed[device_id] = _time.monotonic()
         connector = p2p_state["connector"]
         if connector is not None:
@@ -1391,7 +1388,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         elif name == "set_address":
             args.update(address=params["address"], fields=body)
         args["op"] = name
-        return await gateway_call("mail_local", args, "inbox/1")
+        return await gateway_call("mail_local", args, features.INBOX)
 
     # projects (docs/projects.md §4.1, §11): the same routes as the cloud console's, through hub_call project_local
     # ({op, args}); without a gateway that has projects/1 every route answers {"code": "no_gateway"} (the page then
@@ -1407,7 +1404,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     async def asks_status(_request: Request) -> JSONResponse:
         """Whether the device plugin's request_user_input can go through the gateway."""
-        return JSONResponse({"available": hub.available and "ask/1" in hub.features})
+        return JSONResponse({"available": hub.available and features.ASK in hub.features})
 
     async def asks_create(request: Request) -> JSONResponse:
         body = await json_body(request)
@@ -1415,7 +1412,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
         allowed = {"question", "title", "kind", "options", "allow_custom", "recommended", "context"}
         return await gateway_call("ask_create", {**{k: v for k, v in body.items() if k in allowed},
-                                                 "origin": "request_user_input"}, "ask/1")
+                                                 "origin": "request_user_input"}, features.ASK)
 
     async def agents_presence(request: Request) -> JSONResponse:
         """``anx hook claude|codex``: a session's id and prompt time (design §8.3 source 1).
@@ -1439,7 +1436,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         return await gateway_call("presence_report", args, "wake/1")
 
     async def asks_get(request: Request) -> JSONResponse:
-        return await gateway_call("ask_get", {"ask_id": request.path_params["ask_id"]}, "ask/1")
+        return await gateway_call("ask_get", {"ask_id": request.path_params["ask_id"]}, features.ASK)
 
     async def toast_answer(request: Request):
         """A toast button: a signed link that answers the question (via: toast)."""
@@ -1451,7 +1448,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if not ask_id or not toast_mod.verify(secret, ask_id, choice, request.query_params.get("sig", "")):
             message = "这个回答链接无效；请在收件箱里作答。"
         else:
-            response = await gateway_call("ask_answer", {"ask_id": ask_id, "choice": choice, "via": "toast"}, "ask/1")
+            response = await gateway_call("ask_answer", {"ask_id": ask_id, "choice": choice, "via": "toast"}, features.ASK)
             data = json.loads(response.body)
             if response.status_code != 200:
                 message = f"没有记录回答：{data.get('error', '')}"
@@ -1464,8 +1461,6 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 f'<p>{html_mod.escape(message)}</p><p><a href="/#/inbox">打开收件箱</a></p></html>')
         return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
-    async def inbox_js(request: Request) -> FileResponse:
-        return FileResponse(STATIC_DIR / "inbox.js", media_type="text/javascript", headers={"Cache-Control": "no-store"})
     async def index(request: Request) -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
@@ -2267,7 +2262,6 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/devices/{device_id}", delete_device, methods=["DELETE"]),
         Route("/api/invites", invites_api, methods=["GET", "POST"]),
         Route("/api/invites/{invite_id}", invites_api, methods=["DELETE"]),
-        Route("/inbox.js", inbox_js),
         ui_route(),  # the shared design system (docs/ui-spec.md)
         static_dir_route("local", STATIC_DIR / "local"),  # the local console's pages
         Route("/toast/answer", toast_answer),

@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import paths
 from .hooks import claude_home, codex_home
 
 CLAUDE_EVENTS = ("SessionStart", "UserPromptSubmit")
@@ -56,10 +57,16 @@ class Plan:
 
 
 def anx_argv(root: Path | None = None) -> list[str]:
-    """How a hook runs this anx: the absolute executable (PATH inside a hook is unreliable on Windows)."""
+    """How a hook runs this anx: the absolute executable (PATH inside a hook is unreliable on Windows).
+
+    The installed shim on PATH comes first: it outlives an update, while the program itself (the frozen
+    ``runtime/<tag>/core/anx``) is pruned with its runtime. Its stem stays ``anx``, which is how _is_ours knows
+    the entry."""
     found = shutil.which("anx")
     if found:
         argv = [str(Path(found).resolve())]
+    elif paths.is_frozen():
+        argv = paths.self_argv()
     else:
         script = Path(sys.argv[0]) if sys.argv and sys.argv[0] else None
         if script is not None and script.stem.lower() == "anx" and script.exists():

@@ -206,9 +206,6 @@ export function deliveryStateText(row) {
   return reason ? `${state} · ${reason}` : state;
 }
 
-/** Why a delivery did not go out, in words (null for no reason). */
-export function reasonText(reason) { return reason ? REASON_TEXT[reason] || reason : null; }
-
 /**
  * A message's receipt line: {text, tone, pending, undelivered} from its deliveries {taken, queued, held, skipped,
  * total}: 「已送达 1/2 · 排队 1」; null when the message went to nobody.

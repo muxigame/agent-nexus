@@ -206,8 +206,18 @@ def from_service(service: Service) -> Config:
         control=ControlConf(**settings.control.model_dump()),
         audit_log=settings.audit_log,
         audit_enabled=settings.audit_enabled,
-        project_root=str(service.config.dir),
+        project_root=str(state_root(service)),
     )
+
+
+def state_root(service: Service) -> Path:
+    """Where the relative ``logs/...`` and ``runtime/...`` paths live: the plugin's folder from source; frozen, the
+    root's ``plugin-data/<name>``. A frozen plugin's folder is the installed program (/usr/lib/agent-nexus on
+    Ubuntu, inside the .app on macOS, a versioned runtime on Windows): read-only, sealed, or replaced by the next
+    update, so nothing it keeps may live there."""
+    if getattr(sys, "frozen", False):
+        return Path(service.config.root) / "plugin-data" / service.config.name
+    return Path(service.config.dir)
 
 
 def public_config(config: Config, service: Service | None = None) -> dict[str, Any]:

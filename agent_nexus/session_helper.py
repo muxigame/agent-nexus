@@ -31,7 +31,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__
+from . import __version__, paths
 
 log = logging.getLogger("agent_nexus.session")
 
@@ -127,17 +127,25 @@ def session_environment(active: dict) -> dict | None:
     return best
 
 
+def helper_argv(python: Path | None = None) -> list[str]:
+    """The helper's command line: the frozen ``anx session-helper`` (a console program; CREATE_NO_WINDOW keeps it
+    hidden), else ``python -m agent_nexus.session_helper`` (pythonw on Windows when there is one). The desktop
+    shell finds running helpers by either form (system.rs)."""
+    if paths.is_frozen():
+        return [str(paths.anx_exe()), "session-helper"]
+    python = python or Path(sys.executable)
+    if WINDOWS:
+        windowless = python.with_name("pythonw.exe")
+        python = windowless if windowless.exists() else python
+    return [str(python), "-m", "agent_nexus.session_helper"]
+
+
 def _launch_windows(root: Path, active: dict) -> bool:
     from . import winsession
-    python = Path(sys.executable)
-    windowless = python.with_name("pythonw.exe")
-    project = Path(__file__).resolve().parent.parent
     try:
-        env = winsession.environment(active["uid"])
+        env = paths.clean_env(winsession.environment(active["uid"]))
         env.update(ANX_ROOT=str(root), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
-        winsession.spawn(active["uid"], [str(windowless if windowless.exists() else python), "-m",
-                                         "agent_nexus.session_helper"], project, env,
-                         flags=winsession.CREATE_NO_WINDOW)
+        winsession.spawn(active["uid"], helper_argv(), paths.app_dir(), env, flags=winsession.CREATE_NO_WINDOW)
     except OSError as exc:
         log.warning("could not start the session helper in session %s: %s", active["uid"], exc)
         return False
@@ -151,7 +159,9 @@ def launch_helper(root: Path, active: dict) -> bool:
         return _launch_windows(root, active)
     import pwd
     env = session_environment(active)
-    python = Path(root) / ".venv/bin/python"
+    # From source the helper runs from the root's own venv (the Ubuntu package's program copy); frozen, the
+    # program itself is the helper.
+    python = paths.anx_exe() if paths.is_frozen() else Path(root) / ".venv/bin/python"
     if env is None or not python.exists():
         return False
     try:
@@ -163,7 +173,7 @@ def launch_helper(root: Path, active: dict) -> bool:
     env.update(HOME=entry.pw_dir, USER=entry.pw_name, LOGNAME=entry.pw_name, SHELL=entry.pw_shell or "/bin/sh",
                PATH="/usr/local/bin:/usr/bin:/bin", ANX_ROOT=str(root), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
     try:
-        subprocess.Popen([str(python), "-m", "agent_nexus.session_helper"], cwd=str(root), env=env,
+        subprocess.Popen(helper_argv(python), cwd=str(root), env=env,
                          user=entry.pw_uid, group=entry.pw_gid, extra_groups=groups,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True, close_fds=True)

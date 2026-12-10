@@ -32,7 +32,6 @@ from typing import Any, Iterator
 WHOLE_FILE_BYTES = 4 * 1024 * 1024
 HEAD_TAIL_BYTES = 1024 * 1024
 MAX_HOOK_TITLE_CHARS = 200
-ACTIVE_EVENTS = ("prompt", "UserPromptSubmit", "SessionStart", "turn")
 
 
 def claude_home() -> Path:

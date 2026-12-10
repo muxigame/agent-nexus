@@ -41,20 +41,25 @@ pub(crate) const UNTRUSTED_LIST: &str = ".untrusted";
 /// Other names for this runtime when `<tag>` itself is untrusted or cannot be cleared (a repair
 /// install while something still runs from the old copy of the same version): `<tag>-r2`...
 const RUNTIME_DIR_TRIES: usize = 5;
-/// Written by `--prepare-runtime` once every Python environment of a runtime is built.
-const ENV_READY_MARKER: &str = ".anx-env-ready";
-const PYTHON_VERSION: &str = "3.12";
 const PRIVATE_ENROLLMENT: &str = ".private/enrollment.json";
-/// The bundled uv inside a runtime (scripts/build_release.py names it per platform).
+/// The frozen core of a runtime (docs/design.md §9.5.1; scripts/freeze.py, scripts/build_release.py): a PyInstaller
+/// onedir, `core/anx(.exe)` beside `core/_internal`. Nothing on the user's machine builds a Python environment.
 #[cfg(target_os = "windows")]
-pub(crate) const UV_BIN: &str = "tools/uv.exe";
+pub(crate) const CORE_EXE: &str = "core/anx.exe";
 #[cfg(not(target_os = "windows"))]
-pub(crate) const UV_BIN: &str = "tools/uv";
-/// The interpreter of a project's `.venv`.
+pub(crate) const CORE_EXE: &str = "core/anx";
+/// uv inside a source project (a development checkout started by a debug build): `tools/uv(.exe)`, else PATH.
 #[cfg(target_os = "windows")]
-const VENV_PYTHON: &str = ".venv/Scripts/python.exe";
+const UV_BIN: &str = "tools/uv.exe";
 #[cfg(not(target_os = "windows"))]
-const VENV_PYTHON: &str = ".venv/bin/python";
+const UV_BIN: &str = "tools/uv";
+/// A runtime's first configuration for a new root (scripts/build_release.py); runtimes before the frozen layout
+/// shipped it as `agent-nexus.json`, which made the runtime folder look like a root.
+const DEFAULT_CONFIGS: [&str; 2] = ["default-config.json", "agent-nexus.json"];
+/// macOS: the frozen runtime the app carries, relative to `Contents/MacOS/<exe>` (build_desktop.py puts it in the
+/// bundle's resources; it is run in place, never copied into the data root, and an update replaces the whole app).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const BUNDLED_RUNTIME: &str = "../Resources/runtime";
 #[cfg(target_os = "windows")]
 const PATH_SEPARATOR: &str = ";";
 #[cfg(not(target_os = "windows"))]
@@ -124,40 +129,38 @@ impl StartupView {
     }
 }
 
-/// Seconds after which a start that is still not answering shows its full progress view (steps, log
-/// tail) even when nothing looks wrong: for a diagnosis, not as a loading screen.
+/// Seconds after which a start that is still not answering says so in its status line (system mode).
 const SLOW_START_S: u64 = 15;
 
-/// Whether the startup page shows its full view (steps, elapsed time, log tail) instead of the loading
-/// view (the animated app icon, the name and one "正在启动" line): only the slow or abnormal path -- the runtime being unpacked (stage 1), Python
-/// dependencies being installed (`building`, stage 3), an error, or a start slower than
-/// [`SLOW_START_S`]. A normal start from the environment the installer prepared shows none of it.
-fn startup_detail(stage: usize, error: bool, elapsed: u64, building: bool) -> bool {
-    error || building || stage == 1 || stage == 3 || elapsed >= SLOW_START_S
+/// Where the program a root runs comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Program {
+    /// Frozen trees (`core/`, `builtins/`, `tools/`) in `dir`, started as `core/anx(.exe) --root <root> serve`.
+    Frozen { dir: PathBuf, kind: Layout },
+    /// A source project (a development checkout, or a portable client from before the frozen layout): `uv run`.
+    Source(PathBuf),
 }
 
-/// How a start uses the runtime's Python environment.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum CoreEnv {
-    /// Built by `--prepare-runtime` for this very runtime (`.anx-env-ready` names it): its
-    /// interpreter runs the core directly, without the import check (one Python start saved).
-    Prepared,
-    /// The `.venv` passed the import check.
-    Checked,
-    /// No usable `.venv`: `uv run` builds it first (the slow path, shown in full).
-    Build,
+pub(crate) enum Layout {
+    /// `<root>/runtime/<tag>/`, unpacked from the embedded runtime (Windows; the private single-file edition).
+    Versioned,
+    /// The runtime inside the macOS app bundle, run in place.
+    Bundled,
+    /// A portable client folder that is its own root (`agent-nexus-client/` beside the exe).
+    Portable,
 }
 
-/// The `.venv` of a versioned runtime that `--prepare-runtime` finished: `.anx-env-ready` holds the
-/// runtime's own tag (its folder name `runtime/<version>-<hash8>`, or `<tag>-r2`... when that name was
-/// taken) and the interpreter is there.
-fn env_prepared(project: &Path) -> bool {
-    let Some(name) = project.file_name().and_then(|name| name.to_str()) else { return false; };
-    let Ok(text) = fs::read_to_string(project.join(ENV_READY_MARKER)) else { return false; };
-    let tag = text.trim();
-    let ours = !tag.is_empty() && (name == tag || name.strip_prefix(tag).is_some_and(|rest| rest.starts_with("-r")));
-    ours && project.join(VENV_PYTHON).is_file()
+impl Program {
+    /// The folder the core is started from, and the one whose `tools` go first on its PATH.
+    fn dir(&self) -> &Path { match self { Program::Frozen { dir, .. } => dir, Program::Source(dir) => dir } }
+    /// An installed program (autostart, `anx` on PATH), not a development checkout or a portable folder.
+    fn installed(&self) -> bool { matches!(self, Program::Frozen { kind: Layout::Versioned | Layout::Bundled, .. }) }
+    fn versioned(&self) -> bool { matches!(self, Program::Frozen { kind: Layout::Versioned, .. }) }
 }
+
+/// A frozen runtime folder is usable: its core program is there.
+fn core_ready(dir: &Path) -> bool { dir.join(CORE_EXE).is_file() }
 
 /// A manager that stopped answering is resurrected only when its process is
 /// really gone and nobody asked it to exit. The manager records both facts in
@@ -416,28 +419,23 @@ pub(crate) fn start_core(root: &Path, stopping: &dyn Fn() -> bool) -> Result<Chi
     let log = root.join(STARTUP_LOG);
     rotate_startup_log(&log)?;
     note_startup_log(root, "service: starting the core");
-    let project = match source_project(root) { Some(project) => project, None => install_runtime(root)? };
-    note_startup_log(root, &format!("service: runtime {}", project.display()));
+    let program = locate(root)?;
+    note_startup_log(root, &format!("service: runtime {}", program.dir().display()));
     if stopping() { return Err(STOPPING.into()); }
-    let uv = ensure_uv(&project)?;
-    if stopping() { return Err(STOPPING.into()); }
-    let (mut child, mut env) = spawn_manager(root, &project, &uv, &log, true, true)?;
-    note_startup_log(root, &format!("service: core started (pid {}, {env:?} environment)", child.id()));
+    let mut child = spawn_manager(root, &program, &log, true)?;
+    note_startup_log(root, &format!("service: core started (pid {})", child.id()));
     let started = Instant::now();
     if let Ok(url) = configured_url(root) {
         while started.elapsed() < Duration::from_secs(120) && !stopping() {
             if ping(&url).is_some() {
-                prune_runtimes(root);
+                if program.versioned() { prune_runtimes(root); }
+                retire_legacy_layout(root, &program);
                 // anx on PATH goes by `current`: not while that is a file someone else may still rewrite.
                 if !untrusted_entries(&root.join(RUNTIME_DIR)).iter().any(|n| n == "current") { crate::cli_path::refresh(); }
                 break;
             }
-            if let Ok(Some(exit)) = child.try_wait() {
-                // The prepared interpreter ended before answering: once more through the import check.
-                if env != CoreEnv::Prepared { break; }  // the service notes the exit and restarts it
-                note_startup_log(root, &format!("service: core ended before answering ({exit}); checking its environment"));
-                (child, env) = respawn_checked(root, &project, &uv, &log, true)?;
-            }
+            // ended before answering: the service notes the exit and restarts it
+            if let Ok(Some(_)) = child.try_wait() { break; }
             thread::sleep(Duration::from_millis(250));
         }
     }
@@ -544,23 +542,120 @@ fn extract_into(dir: &Path, keep_config: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Flat extraction (`--bootstrap-only <dir>`): the runtime and its initial
-/// configuration straight into `root`, an existing configuration kept.
-fn extract_runtime(root: &Path) -> Result<(), String> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(PAYLOAD)).map_err(|e| e.to_string())?;
-    let version = format!("{}-{}", PAYLOAD.len(), archive.by_name("SHA256.json").map_err(|e| e.to_string())?.crc32());
-    if fs::read_to_string(root.join(".bundled-version")).ok().as_deref() == Some(&version)
-        && root.join(UV_BIN).is_file() && root.join("agent_nexus/cli.py").is_file() { return Ok(()); }
-    extract_into(root, has_config(root))?;
-    fs::write(root.join(".bundled-version"), version).map_err(|e| e.to_string())
-}
-
-/// A development checkout or portable client package that runs from the root
-/// itself. A root that only holds an earlier flat extraction (`.bundled-version`)
-/// moves to the versioned layout.
+/// A development checkout (or a portable client from before the frozen layout) that runs from the root itself,
+/// started with uv. A root that only holds an earlier flat extraction (`.bundled-version`) moves to the frozen
+/// layout. A release build ignores a source project once it carries a frozen runtime of its own: only a debug
+/// build, or one without a frozen core, starts project source.
 fn source_project(root: &Path) -> Option<PathBuf> {
     if root.join(".bundled-version").is_file() { return None; }
-    project(root).ok()
+    let project = project(root).ok()?;
+    if cfg!(debug_assertions) || !payload_has_core() { Some(project) } else { None }
+}
+
+/// The embedded runtime holds a frozen core (a test stub or a real build; the macOS app's payload is only the
+/// manifest, its runtime is in the bundle).
+fn payload_has_core() -> bool {
+    zip::ZipArchive::new(Cursor::new(PAYLOAD)).map(|mut archive| archive.by_name(CORE_EXE).is_ok()).unwrap_or(false)
+        || bundled_runtime().is_some()
+}
+
+/// For shutdown.rs: the macOS bundle's runtime, whose processes belong to this install.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn bundled_program_dir() -> Option<PathBuf> { bundled_runtime() }
+
+/// The runtime in the macOS app bundle (`Contents/Resources/runtime`), when this exe is in one and it has a core.
+fn bundled_runtime() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    { env::current_exe().ok().and_then(|exe| bundled_runtime_of(&exe)) }
+    #[cfg(not(target_os = "macos"))]
+    { None }
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn bundled_runtime_of(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?.join(BUNDLED_RUNTIME);
+    let dir = dir.canonicalize().unwrap_or(dir);
+    core_ready(&dir).then_some(dir)
+}
+
+/// A portable client folder that is its own root (`core/anx` in it, beside its configuration).
+fn portable_program(root: &Path) -> Option<PathBuf> {
+    (has_config(root) && core_ready(root)).then(|| root.to_path_buf())
+}
+
+/// The program `root` runs: a development checkout, a portable folder, the macOS bundle's runtime, else the
+/// embedded runtime unpacked to `runtime/<tag>` ([`install_runtime`]).
+fn locate(root: &Path) -> Result<Program, String> {
+    if let Some(project) = source_project(root) { return Ok(Program::Source(project)); }
+    if let Some(dir) = portable_program(root) { return Ok(Program::Frozen { dir, kind: Layout::Portable }); }
+    if let Some(dir) = bundled_runtime() {
+        install_config(root, &dir)?;
+        return Ok(Program::Frozen { dir, kind: Layout::Bundled });
+    }
+    Ok(Program::Frozen { dir: install_runtime(root)?, kind: Layout::Versioned })
+}
+
+/// Whether `root` runs an installed program (not a development checkout or portable folder), without unpacking
+/// anything.
+fn installed_layout(root: &Path) -> bool { source_project(root).is_none() && portable_program(root).is_none() }
+
+/// A new root gets the runtime's bundled configuration (never replacing the user's).
+fn install_config(root: &Path, runtime: &Path) -> Result<(), String> {
+    if has_config(root) { return Ok(()); }
+    let Some(bundled) = DEFAULT_CONFIGS.iter().map(|name| runtime.join(name)).find(|path| path.is_file()) else { return Ok(()); };
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    fs::copy(&bundled, root.join(CONFIG_NAMES[0])).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Program files the layouts before the frozen one left in a root, removed once the frozen core answered. An
+/// explicit list: configuration, `secrets`, `plugins`, `plugin-data`, `.anx` and everything else stay. The
+/// 0.2 flat layout's uv, CPython and package cache in the root's `tools` (`tools\p2p`, the firewall's stable
+/// folder, stays); the macOS app runs its runtime from the bundle, so the runtimes once unpacked into
+/// `runtime/` go too (Windows prunes old tags through [`prune_runtimes`], keeping `previous` for a rollback).
+const LEGACY_ROOT_ITEMS: [&str; 5] = ["tools/python", "tools/uv-cache", "tools/uv", "tools/uv.exe", ".anx-env-ready"];
+
+fn retire_legacy_layout(root: &Path, program: &Program) {
+    retire_legacy_tools(root, program);
+    if matches!(program, Program::Frozen { kind: Layout::Bundled, .. }) { retire_unpacked_runtimes(root); }
+}
+
+/// The [`LEGACY_ROOT_ITEMS`] part of [`retire_legacy_layout`]. Also run before the core starts ([`spawn_manager`]):
+/// the frozen core never uses the root's `tools` (agent_nexus/logs.py, supervisor.resolve_executable), and with no
+/// core or plugin running yet nothing holds them (a locked `python.exe` would survive a later removal while its
+/// `Lib` went, and break the plugins whose `.venv` names it). No rollback needs them: an older version's runtime
+/// carries its own tools, and its `ensure_uv` puts the root's uv back.
+fn retire_legacy_tools(root: &Path, program: &Program) {
+    // From source nothing was unpacked; a portable folder is its own root and ships its own tools/uv.
+    if matches!(program, Program::Source(_) | Program::Frozen { kind: Layout::Portable, .. }) { return; }
+    // A system root's `tools` is locked down and may list entries that are not ours to judge (system.rs).
+    let tools_untrusted = !untrusted_entries(&root.join("tools")).is_empty();
+    for item in LEGACY_ROOT_ITEMS {
+        if tools_untrusted && item.starts_with("tools/") { continue; }
+        let path = root.join(item);
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue; };
+        let removed = if meta.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        match removed {
+            Ok(()) => note_startup_log(root, &format!("removed {item} (the layout before the frozen runtime)")),
+            Err(error) => note_startup_log(root, &format!("could not remove {item}: {error}")),
+        }
+    }
+}
+
+/// macOS: `runtime/` held the unpacked runtimes (each with its `.venv`) before the app ran its own bundle. Only
+/// what that layout wrote: complete or staging runtime folders, and the `current` / `previous` pointers.
+fn retire_unpacked_runtimes(root: &Path) {
+    let base = root.join(RUNTIME_DIR);
+    let Ok(entries) = fs::read_dir(&base) else { return; };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        let runtime_dir = path.is_dir() && (path.join(COMPLETE_MARKER).is_file() || name.ends_with(".tmp")
+            || name.split('-').next().is_some_and(|v| v.split('.').count() == 3 && v.split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))));
+        let pointer = path.is_file() && matches!(name.as_str(), "current" | "previous" | UNTRUSTED_LIST);
+        let removed = if runtime_dir { fs::remove_dir_all(&path).is_ok() } else if pointer { fs::remove_file(&path).is_ok() } else { false };
+        if removed { note_startup_log(root, &format!("removed runtime/{name} (the app now runs its runtime from its bundle)")); }
+    }
+    let _ = fs::remove_dir(&base);  // only when empty
 }
 
 /// The untrusted entries of `dir` ([`UNTRUSTED_LIST`]; plain names only: nothing with a path in it).
@@ -606,11 +701,11 @@ fn place_runtime(tag: &str, dir: &Path, staging: &Path) -> Result<bool, String> 
 /// The complete, trusted directory this runtime already has, if any: the one `current` names when it
 /// is one of [`runtime_dir_names`], else the first complete one. Reused before anything is placed, so
 /// a runtime that went to `<tag>-r2` (its `<tag>` was untrusted) stays there once [`prune_runtimes`]
-/// has removed that untrusted `<tag>`: unpacking it into `<tag>` again would leave its prepared
-/// `.venv` behind and make `uv` build a new one on the next start.
+/// has removed that untrusted `<tag>`: no second copy of the same version is unpacked.
 fn installed_runtime(base: &Path, tag: &str, untrusted: &[String]) -> Option<String> {
     let names = runtime_dir_names(tag);
-    let complete = |name: &String| !untrusted.contains(name) && base.join(name).join(COMPLETE_MARKER).is_file();
+    let complete = |name: &String| !untrusted.contains(name) && base.join(name).join(COMPLETE_MARKER).is_file()
+        && core_ready(&base.join(name));
     let current = fs::read_to_string(base.join("current")).ok().map(|t| t.trim().to_string());
     current.filter(|name| names.contains(name) && complete(name)).or_else(|| names.into_iter().find(|name| complete(name)))
 }
@@ -644,10 +739,7 @@ fn install_runtime(root: &Path) -> Result<PathBuf, String> {
     }
     let (name, dir) = placed.ok_or_else(|| format!("{} 里的旧运行环境正被占用，无法释放新的运行环境；请关闭正在使用它的程序后重试",
                                                    base.display()))?;
-    if !has_config(root) {
-        let bundled = dir.join(CONFIG_NAMES[0]);
-        if bundled.is_file() { fs::copy(&bundled, root.join(CONFIG_NAMES[0])).map_err(|e| e.to_string())?; }
-    }
+    install_config(root, &dir)?;
     // A listed pointer was held open by someone when the folder was taken over: what it says is not
     // ours, and it is replaced by a new file (renamed over it) the moment that is possible.
     let listed = |pointer: &str| untrusted.iter().any(|n| n == pointer);
@@ -708,9 +800,19 @@ fn prune_runtimes(root: &Path) {
     let base = root.join(RUNTIME_DIR);
     let untrusted = untrusted_entries(&base);
     if untrusted.iter().any(|n| n == "current") { return; }
-    let keep: Vec<String> = ["current", "previous"].iter()
-        .filter_map(|name| fs::read_to_string(base.join(name)).ok()).map(|t| t.trim().to_string())
-        .filter(|name| !untrusted.contains(name)).collect();
+    let mut keep: Vec<String> = Vec::new();
+    for pointer in ["current", "previous"] {
+        let Ok(text) = fs::read_to_string(base.join(pointer)) else { continue; };
+        let name = text.trim().to_string();
+        if untrusted.contains(&name) { continue; }
+        // A `previous` from the layout before the frozen one (a `.venv` runtime, no core) is no rollback this app
+        // could start: it goes now rather than one update later, and so does the pointer.
+        if pointer == "previous" && !name.is_empty() && base.join(&name).is_dir() && !core_ready(&base.join(&name)) {
+            if fs::remove_file(base.join(pointer)).is_ok() { note_startup_log(root, &format!("runtime/{name} is not a frozen runtime: not kept as previous")); }
+            continue;
+        }
+        keep.push(name);
+    }
     let Ok(entries) = fs::read_dir(&base) else { return; };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -722,90 +824,6 @@ fn prune_runtimes(root: &Path) {
     if left != untrusted { let _ = write_untrusted(&base, &left); }
 }
 
-fn ensure_uv(root: &Path) -> Result<PathBuf, String> {
-    let executable = root.join(UV_BIN);
-    if !executable.is_file() {
-        fs::create_dir_all(root.join("tools")).map_err(|e| e.to_string())?;
-        let mut archive = zip::ZipArchive::new(Cursor::new(PAYLOAD)).map_err(|e| e.to_string())?;
-        let mut entry = archive.by_name(UV_BIN).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut fs::File::create(&executable).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(executable)
-}
-
-/// Point uv at the Python and package cache an offline package carries in
-/// `tools` (runtime layout) so it never goes online for them. True when the
-/// cache is there, i.e. uv may run with `UV_OFFLINE`.
-fn bundled_uv_env(command: &mut Command, tools: &Path) -> bool {
-    if tools.join("python").is_dir() {
-        command.env("UV_PYTHON_INSTALL_DIR", tools.join("python")).env("UV_PYTHON_PREFERENCE", "managed");
-    }
-    let cache = tools.join("uv-cache");
-    if cache.is_dir() { command.env("UV_CACHE_DIR", &cache); }
-    cache.is_dir()
-}
-
-/// The install selection of a `uv run ...` service command (flags that also
-/// choose what `uv sync` installs), or None when it is not `uv run`. Same rule
-/// as `sync_flags` in scripts/offline_runtime.py, which fills the cache.
-fn sync_flags(command: &[String]) -> Option<Vec<String>> {
-    let program = Path::new(command.first()?).file_stem()?.to_str()?;
-    if program != "uv" || command.get(1).map(String::as_str) != Some("run") { return None; }
-    let mut flags = Vec::new();
-    let mut rest = command[2..].iter().peekable();
-    while let Some(flag) = rest.next_if(|value| value.starts_with("--")) {
-        match flag.as_str() {
-            "--extra" | "--group" | "--only-group" | "--no-group" => {
-                if let Some(value) = rest.next() { flags.push(flag.clone()); flags.push(value.clone()); }
-            }
-            "--no-dev" | "--all-extras" | "--all-groups" | "--no-default-groups" => flags.push(flag.clone()),
-            "--python" | "--project" | "--directory" | "--with" | "--package" => { rest.next(); }
-            _ => {}
-        }
-    }
-    Some(flags)
-}
-
-/// What a shipped runtime's sync adds to a service's own selection: no development groups (the
-/// bundled cache holds none: scripts/offline_runtime.py `no_dev`) and the bytecode compiled at install,
-/// so the first start after an install or update does not compile every module on import (on Linux
-/// the core then answers in 1.7 s instead of 4.4 s, the device plugin in 2.4 s instead of 5.2 s).
-fn shipped_sync(flags: &[String]) -> Vec<String> {
-    let mut all = flags.to_vec();
-    if !all.iter().any(|flag| flag == "--no-dev") { all.push("--no-dev".into()); }
-    all.push("--compile-bytecode".into());
-    all
-}
-
-/// (label, project, sync flags) of every Python environment a runtime needs:
-/// the manager itself, then each builtin plugin that starts with `uv run`.
-fn runtime_projects(dir: &Path) -> Vec<(String, PathBuf, Vec<String>)> {
-    let mut found = vec![("agent-nexus".to_string(), dir.to_path_buf(), Vec::new())];
-    let mut specs: Vec<PathBuf> = fs::read_dir(dir.join("builtins")).map(|entries| entries.flatten()
-        .map(|entry| entry.path().join("mcp-service.json")).filter(|path| path.is_file()).collect())
-        .unwrap_or_default();
-    specs.sort();
-    for spec in specs {
-        let Ok(text) = fs::read_to_string(&spec) else { continue; };
-        let Ok(service) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else { continue; };
-        let command: Vec<String> = service.get("command").and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(|item| item.as_str().map(String::from)).collect()).unwrap_or_default();
-        let Some(flags) = sync_flags(&command) else { continue; };
-        let Some(base) = spec.parent() else { continue; };
-        let project = base.join(service.get("cwd").and_then(Value::as_str).unwrap_or("."));
-        if project.join("pyproject.toml").is_file() && project.join("uv.lock").is_file() {
-            let label = base.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
-            found.push((label, project, flags));
-        }
-    }
-    found
-}
-
 fn say(line: &str) {
     // The installer shows this in its details list (nsExec::ExecToLog). Without a
     // console the handle is invalid and the write is simply dropped.
@@ -814,46 +832,39 @@ fn say(line: &str) {
     let _ = out.flush();
 }
 
-/// `--prepare-runtime`, run by the installer after it copied the files (section
-/// 9.7): unpack the embedded runtime and build every Python environment now, from
-/// the bundled interpreter and package cache, so opening Agent Nexus after an
-/// install or update starts at once. Startup still repairs anything left over.
+/// `--prepare-runtime`, run by the installer after it copied the files (section 9.7): unpack the embedded frozen
+/// runtime and run its core's `self-check` (imports every part it needs, prints one JSON line), so a broken
+/// unpack shows in the installer, not at the first start. Nothing is built or downloaded: no Python environment,
+/// no `uv sync`. Startup unpacks whatever this left undone.
 fn prepare_runtime() -> Result<(), String> {
     let root = shutdown_root()?;
     fs::create_dir_all(&root).map_err(|e| format!("无法创建数据目录 {}：{e}", root.display()))?;
-    if source_project(&root).is_some() {
-        say(&format!("{} 是开发目录，不需要准备运行环境", root.display()));
+    if let Some(project) = source_project(&root) {
+        say(&format!("{} 是开发目录，不需要准备运行环境", project.display()));
         return Ok(());
     }
-    say(&format!("正在释放运行环境到 {}…", root.join(RUNTIME_DIR).display()));
-    let dir = install_runtime(&root)?;
-    let tag = runtime_tag()?;
-    if fs::read_to_string(dir.join(ENV_READY_MARKER)).ok().as_deref() == Some(tag.as_str()) {
-        say("运行环境已就绪");
-        return Ok(());
+    if bundled_runtime().is_none() && portable_program(&root).is_none() {
+        say(&format!("正在解压运行组件到 {}…", root.join(RUNTIME_DIR).display()));
     }
-    let uv = ensure_uv(&dir)?;
-    let tools = dir.join("tools");
-    for (label, project, flags) in runtime_projects(&dir) {
-        say(&format!("正在安装 {label} 的 Python 依赖…"));
-        let mut command = Command::new(&uv);
-        command.args(["sync", "--frozen", "--python", PYTHON_VERSION, "--project"]).arg(&project).args(shipped_sync(&flags))
-            .current_dir(&project).env_remove("VIRTUAL_ENV").env_remove("UV_PROJECT_ENVIRONMENT")
-            .stdin(Stdio::null());
-        if bundled_uv_env(&mut command, &tools) { command.env("UV_OFFLINE", "1"); }
-        quiet(&mut command);
-        let output = command.output().map_err(|e| format!("无法运行 uv：{e}"))?;
-        if !output.status.success() {
-            let detail = String::from_utf8_lossy(&output.stderr);
-            let last: Vec<&str> = detail.lines().rev().take(12).collect();
-            return Err(format!("{label} 的依赖安装失败（{}）：\n{}", output.status,
-                               last.into_iter().rev().collect::<Vec<_>>().join("\n")));
-        }
-    }
-    fs::write(dir.join(ENV_READY_MARKER), &tag).map_err(|e| e.to_string())?;
-    note_startup_log(&root, &format!("runtime {tag} prepared by the installer"));
-    say("运行环境已就绪");
+    let program = locate(&root)?;
+    let output = self_check(program.dir())?;
+    note_startup_log(&root, &format!("runtime {} checked by the installer: {output}", program.dir().display()));
+    say("运行组件已就绪");
     Ok(())
+}
+
+/// `core/anx self-check` of a frozen runtime: Ok with its JSON line, Err with the reason.
+fn self_check(dir: &Path) -> Result<String, String> {
+    let core = dir.join(CORE_EXE);
+    let mut command = Command::new(&core);
+    command.arg("self-check").current_dir(dir).stdin(Stdio::null());
+    quiet(&mut command);
+    let output = command.output().map_err(|e| format!("无法运行 {}：{e}", core.display()))?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() { return Ok(text); }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    let last: Vec<&str> = detail.lines().rev().take(12).collect();
+    Err(format!("运行组件自检失败（{}）：{text}\n{}", output.status, last.into_iter().rev().collect::<Vec<_>>().join("\n")))
 }
 
 pub(crate) fn quiet(command: &mut Command) {
@@ -869,51 +880,44 @@ fn project(root: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "找不到 client 程序文件；请使用重新构建的完整 exe 或 client 包".into())
 }
 
-/// Module and console script of the runtime in `project`: agent-nexus, or a
-/// legacy mcpm runtime found in a development root.
-fn entry_point(project: &Path) -> (&'static str, &'static str) {
-    if project.join("agent_nexus/cli.py").is_file() || !project.join("mcpm/cli.py").is_file() { ("agent_nexus.cli", "anx") }
-    else { ("mcpm.cli", "mcpm") }
+/// The core's command: the frozen `core/anx(.exe)`, or for a source project (development only) `uv run`.
+fn core_command(program: &Program) -> Command {
+    match program {
+        Program::Frozen { dir, .. } => Command::new(dir.join(CORE_EXE)),
+        Program::Source(project) => {
+            let bundled = project.join(UV_BIN);
+            let mut command = Command::new(if bundled.is_file() { bundled } else { PathBuf::from("uv") });
+            // a legacy mcpm checkout keeps its own console script
+            let script = if project.join("agent_nexus/cli.py").is_file() || !project.join("mcpm/cli.py").is_file() { "anx" } else { "mcpm" };
+            command.arg("run").arg("--project").arg(project).arg(script);
+            command
+        }
+    }
 }
 
-/// Start the core from `project`. A start never syncs dependencies when the environment is usable:
-/// with `trust` and an environment `--prepare-runtime` built for this runtime ([`env_prepared`]) its
-/// interpreter starts at once; otherwise one Python start checks that the `.venv` imports the core
-/// (0.5-2 s), and only a missing or broken one goes through `uv run` (which builds it: the "Creating
-/// virtual environment ... Installed N packages" of a start the installer did not prepare).
-fn spawn_manager(root: &Path, project: &Path, uv: &Path, log: &Path, service: bool, trust: bool)
-    -> Result<(Child, CoreEnv), String> {
-    let project = project.to_path_buf();
-    let (module, script) = entry_point(&project);
-    let python = project.join(VENV_PYTHON);
-    let env = if trust && env_prepared(&project) { CoreEnv::Prepared } else {
-        let mut check = Command::new(&python);
-        check.args(["-c", &format!("import {module}, mcpkit, pystray, uvicorn")]).current_dir(&project)
-            .env("ANX_ROOT", root).env("MCPM_ROOT", root);
-        quiet(&mut check);
-        let usable = python.is_file() && check.output().map(|result| result.status.success()).unwrap_or(false);
-        if usable { CoreEnv::Checked } else { CoreEnv::Build }
-    };
-    let mut command = if env != CoreEnv::Build {
-        let mut value = Command::new(python);
-        value.args(["-m", module]);
-        value
-    } else {
-        note_startup_log(root, &format!("{} has no usable Python environment; uv builds it now", project.display()));
-        let mut value = Command::new(uv);
-        value.arg("run").args(fallback_run_flags(root, &project));
-        value.arg("--project").arg(&project).arg(script);
-        value
-    };
+/// Start the core: `core/anx(.exe) --root <root> serve [--tray]` from the frozen runtime, on one path (no import
+/// check, no environment to build). Output goes to the startup log.
+fn spawn_manager(root: &Path, program: &Program, log: &Path, service: bool) -> Result<Child, String> {
+    let mut command = manager_command(root, program, service)?;
+    retire_legacy_tools(root, program);
+    let output = OpenOptions::new().create(true).append(true).open(log).map_err(|e| e.to_string())?;
+    command
+        .stdin(Stdio::null()).stdout(Stdio::from(output.try_clone().map_err(|e| e.to_string())?)).stderr(Stdio::from(output));
+    command.spawn().map_err(|e| format!("无法启动运行环境：{e}"))
+}
+
+/// [`spawn_manager`]'s command, without its output redirection.
+fn manager_command(root: &Path, program: &Program, service: bool) -> Result<Command, String> {
+    let mut command = core_command(program);
+    if let Program::Frozen { dir, .. } = program {
+        if !core_ready(dir) { return Err(format!("运行组件不完整：缺少 {}；请重新安装 Agent Nexus", dir.join(CORE_EXE).display())); }
+    }
     command.arg("--root").arg(root).arg("serve");
     // macOS: the shell's own tray stands in for the manager's (pystray updates its menu from a
     // worker thread, which AppKit kills with a main-thread assertion), with the status dot.
     if !service && !cfg!(target_os = "macos") { command.arg("--tray"); }
-    let output = OpenOptions::new().create(true).append(true).open(log).map_err(|e| e.to_string())?;
-    // An offline package ships its Python and package cache; uv must not go online for them.
-    // They live in the runtime (versioned layout) or the root (portable layout): [`runtime_tools`].
-    let tools = runtime_tools(root, &project);
-    bundled_uv_env(&mut command, &tools);
+    // The runtime's tools (uv for user-installed plugins, rg, the P2P agent) first on the core's PATH.
+    let tools = program.dir().join("tools");
     // Both spellings: a legacy runtime only reads MCPM_*; agent-nexus prefers ANX_*.
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     command.current_dir(root).env("ANX_ROOT", root).env("MCPM_ROOT", root).env("PYTHONUNBUFFERED", "1").env("PYTHONUTF8", "1")
@@ -924,45 +928,8 @@ fn spawn_manager(root: &Path, project: &Path, uv: &Path, log: &Path, service: bo
     } else {
         command.env("ANX_DESKTOP_APP", &exe).env("MCPM_DESKTOP_APP", &exe);
     }
-    command
-        .stdin(Stdio::null()).stdout(Stdio::from(output.try_clone().map_err(|e| e.to_string())?)).stderr(Stdio::from(output));
     quiet(&mut command);
-    command.spawn().map(|child| (child, env)).map_err(|e| format!("无法启动运行环境：{e}"))
-}
-
-/// The flags of the `uv run` that builds the core's environment when no usable one is there. A
-/// versioned runtime installs exactly its lock as --prepare-runtime does (no dev groups, bytecode
-/// compiled while it builds), and so does a package that ships the offline cache; a development
-/// checkout may still re-lock and keeps its dev groups.
-fn fallback_run_flags(root: &Path, project: &Path) -> Vec<String> {
-    let mut flags = vec!["--python".to_string(), PYTHON_VERSION.to_string()];
-    let versioned = project.join(COMPLETE_MARKER).is_file();
-    if versioned { flags.push("--frozen".into()); }
-    if versioned || shipped_cache(root, project) { flags.extend(shipped_sync(&[])); }
-    flags
-}
-
-/// The `tools` folder (bundled CPython, uv cache) a core started from `project` uses: the runtime's
-/// own (versioned layout) or the root's (portable layout), the latter only while nothing in it is
-/// untrusted (system.rs `secure_runtime_dirs`).
-fn runtime_tools(root: &Path, project: &Path) -> PathBuf {
-    let fallback = root.join("tools");
-    if project.join("tools").is_dir() || !untrusted_entries(&fallback).is_empty() { project.join("tools") } else { fallback }
-}
-
-/// Whether the core started from `project` comes with the offline package cache, i.e. is a shipped
-/// package whose cache only holds the no-dev selection.
-fn shipped_cache(root: &Path, project: &Path) -> bool {
-    runtime_tools(root, project).join("uv-cache").is_dir()
-}
-
-/// The prepared interpreter ended before the core answered: start it once more through the import
-/// check. When that check fails too, `.anx-env-ready` is dropped, so later starts check again and the
-/// next `--prepare-runtime` rebuilds the environment instead of trusting it.
-fn respawn_checked(root: &Path, project: &Path, uv: &Path, log: &Path, service: bool) -> Result<(Child, CoreEnv), String> {
-    let (child, env) = spawn_manager(root, project, uv, log, service, false)?;
-    if env == CoreEnv::Build { let _ = fs::remove_file(project.join(ENV_READY_MARKER)); }
-    Ok((child, env))
+    Ok(command)
 }
 
 fn tail(log: &Path) -> String {
@@ -971,14 +938,11 @@ fn tail(log: &Path) -> String {
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
-/// One startup-page update (`building`: a Python environment is being built). The page shows it in
-/// its loading or full view ([`startup_detail`]); the window opens with it only once this start is
-/// known not to answer at once ([`StartupView`]).
-fn progress(app: &AppHandle, stage: usize, message: &str, root: Option<&Path>, logs: &str, error: bool, elapsed: u64,
-            building: bool) {
-    let payload = json!({"stage":stage,"message":message,"root":root.map(|p|p.display().to_string()),
-        "logs":logs,"error":error,"elapsed":elapsed,"detail":startup_detail(stage, error, elapsed, building)});
-    console_window::startup_payload(app, payload);
+/// One startup-page update: the status line, the log tail (shown, folded, only on an error) and whether
+/// the start failed. The page is the loading view only (docs/design.md §9.9); the window opens with it
+/// only once this start is known not to answer at once ([`StartupView`]).
+fn progress(app: &AppHandle, message: &str, logs: &str, error: bool) {
+    console_window::startup_payload(app, json!({"message": message, "logs": logs, "error": error}));
     if app.state::<StartupState>().view.lock().unwrap().progress(error) { console_window::open(app, Target::Startup); }
 }
 
@@ -986,9 +950,9 @@ fn progress(app: &AppHandle, stage: usize, message: &str, root: Option<&Path>, l
 /// and a window the owner asked for opens on it now, on its animated loading view from the first frame
 /// (never a blank page; the window is painted the page's background before it loads), not only after
 /// the runtime is unpacked, autostart set up and the core spawned.
-fn probed(app: &AppHandle, root: &Path) {
+fn probed(app: &AppHandle) {
     app.state::<StartupState>().view.lock().unwrap().probed = true;
-    progress(app, 0, "正在启动 Agent Nexus…", Some(root), "", false, 0, false);
+    progress(app, "正在启动 Agent Nexus…", "", false);
 }
 
 /// How often a starting core is pinged: it is shown the moment it answers, not up to a second later.
@@ -1004,37 +968,60 @@ fn update_due(last: &mut Option<Instant>, changed: bool) -> bool {
     due
 }
 
-/// The startup stage the log tail shows (`building`: uv is building the environment). Only a uv
-/// build reports stage 3 (installing): a prepared or checked environment runs the core without uv, so
-/// "Installing"/"Downloading" in its own output (a plugin being installed) is not a dependency sync.
-fn log_stage(logs: &str, building: bool) -> usize {
-    if logs.contains("started (pid") || logs.contains("agent-nexus console:") || logs.contains("mcpm console:") { 4 }
-    else if building && ["Installing", "Installed", "Building", "Downloading"].iter().any(|word| logs.contains(word)) { 3 }
-    else { 2 }
+/// The startup stage the log tail shows, which picks the status line. There is no dependency stage: the frozen core
+/// installs nothing, so "Installing"/"Downloading" in its output (a plugin being installed) is not one.
+fn log_stage(logs: &str) -> usize {
+    if logs.contains("started (pid") || logs.contains("agent-nexus console:") || logs.contains("mcpm console:") { 4 } else { 2 }
 }
 
-/// The installed root's runtime (unpacked when needed), autostart, and the active-root record: the
-/// project the core runs from and whether it is a versioned runtime. `show`: report the unpacking on
-/// the startup page (not when the console already shows a core that answered).
-fn prepare_root(app: &AppHandle, root: &Path, started: Instant, show: bool) -> Result<(PathBuf, bool), String> {
+/// A core that answers but is not this app's version (an older one still running after an update, a newer one
+/// a different install started), or one that runs from source (`frozen` missing or false: the runtime of a
+/// layout before the frozen one, still serving after the update): Some(what it is). /api/ping says its version
+/// under "anx" (older cores: "mcpm"). A development checkout, and a core that does not say its version, are
+/// taken as they are.
+fn version_skew(info: &Value, installed: bool) -> Option<String> {
+    if !installed { return None; }
+    let running = info.get("anx").and_then(Value::as_str)
+        .or_else(|| info.get("mcpm").and_then(Value::as_str))?;
+    if running != env!("CARGO_PKG_VERSION") { return Some(running.to_string()); }
+    let frozen = info.get("frozen").and_then(Value::as_bool).unwrap_or(false);
+    (!frozen).then(|| format!("{running} (from source)"))
+}
+
+/// Stop a core of another version (see [`version_skew`]) so this app starts its own: the clean stop the updater
+/// uses (shutdown.rs), with the time a busy core needs.
+fn stop_stale_core(root: &Path, running: &str) {
+    note_startup_log(root, &format!("the core answering is version {running}, this app is {}; restarting it", env!("CARGO_PKG_VERSION")));
+    let code = crate::shutdown::run(root, Duration::from_secs(25));
+    if code != 0 { note_startup_log(root, &format!("the old core did not stop cleanly ({code})")); }
+}
+
+/// The installed root's runtime (unpacked when needed), autostart, and the active-root record: the program
+/// the core runs from. `show`: report the unpacking on the startup page (not when the console already shows a
+/// core that answered).
+fn prepare_root(app: &AppHandle, root: &Path, show: bool) -> Result<Program, String> {
     record_active_root(root);
-    let (project, versioned) = match source_project(root) {
-        Some(project) => (project, false),
-        None => {
-            if show && !runtime_installed(root) {
-                progress(app, 1, "正在释放随程序携带的运行环境…", Some(root), "", false, started.elapsed().as_secs(), false);
-            }
-            (install_runtime(root)?, true)
-        }
-    };
+    if show && source_project(root).is_none() && portable_program(root).is_none() && bundled_runtime().is_none()
+        && !runtime_installed(root) {
+        progress(app, "正在解压随程序携带的运行组件…", "", false);
+    }
+    let program = locate(root)?;
     // Autostart is set up for installed roots; a development checkout or a
     // portable client folder is left alone.
-    if versioned {
+    if program.installed() {
         if let Err(error) = autostart::on_start(&autostart::exe(), root) {
             note_startup_log(root, &format!("autostart could not be set up: {error}"));
         }
     }
-    Ok((project, versioned))
+    Ok(program)
+}
+
+/// Once the core answered: old runtimes and the files of the layouts before the frozen one go, `anx` on PATH is
+/// brought up to date (cli_path.rs).
+fn after_answer(root: &Path, program: &Program) {
+    if program.versioned() { prune_runtimes(root); }
+    retire_legacy_layout(root, program);
+    if program.installed() { crate::cli_path::refresh(); }
 }
 
 fn bootstrap(app: AppHandle, override_url: Option<Url>) {
@@ -1044,7 +1031,7 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
     thread::spawn(move || {
         let started = Instant::now();
         let result: Result<(), String> = (|| {
-            progress(&app, 0, "正在查找配置…", None, "", false, 0, false);
+            progress(&app, "正在查找配置…", "", false);
             let root = resolve_root()?;
             fs::create_dir_all(&root).map_err(|e| format!("无法创建数据目录 {}：{e}", root.display()))?;
             *app.state::<StartupState>().root.lock().unwrap() = Some(root.clone());
@@ -1057,7 +1044,7 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
                 target = Some(url);
             }
             let answered = target.as_ref().and_then(ping);
-            if answered.is_none() { probed(&app, &root); }
+            if answered.is_none() { probed(&app); }
             if crate::system::system_mode() {
                 // Installed for all users: the core is the Windows service; this window only shows it.
                 let target = target.expect("system mode always has a target");
@@ -1072,8 +1059,18 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
                     }
                     let message = if waited >= SLOW_START_S { "正在等待 Agent Nexus 核心服务（服务可能正在准备运行环境）…" }
                         else { "正在连接 Agent Nexus 核心服务…" };
-                    if update_due(&mut last, false) { progress(&app, 4, message, Some(&root), "", false, waited, false); }
+                    if update_due(&mut last, false) { progress(&app, message, "", false); }
                     thread::sleep(POLL);
+                }
+            }
+            let mut answered = answered;
+            if let (Some(_), Some(info)) = (&target, &answered) {
+                // An older core still answering after an update (or another version's) is replaced by this
+                // app's own: the console would otherwise show the old version until the next restart.
+                if let Some(running) = version_skew(info, installed_layout(&root)) {
+                    stop_stale_core(&root, &running);
+                    answered = None;
+                    probed(&app);
                 }
             }
             if let (Some(target), Some(info)) = (&target, answered) {
@@ -1082,13 +1079,14 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
                 // restarted by the watchdog (it would find `starting` still set and do nothing).
                 ready(&app, target, info);
                 let app = app.clone();
-                thread::spawn(move || match prepare_root(&app, &root, started, false) {
-                    Ok((_, versioned)) => if versioned { crate::cli_path::refresh(); },  // anx on PATH (cli_path.rs)
+                // The core answering is this version's (version_skew), so the migration and pruning run here too.
+                thread::spawn(move || match prepare_root(&app, &root, false) {
+                    Ok(program) => after_answer(&root, &program),
                     Err(error) => note_startup_log(&root, &format!("after the console opened: {error}")),
                 });
                 return Ok(());
             }
-            let (project, versioned) = prepare_root(&app, &root, started, true)?;
+            let program = prepare_root(&app, &root, true)?;
             // A first start has its configuration only now (install_runtime copies the bundled one).
             let target = match target { Some(target) => target, None => {
                 let url = override_url.unwrap_or(configured_url(&root)?);
@@ -1097,17 +1095,16 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
             } };
             if let Some(info) = ping(&target) {
                 ready(&app, &target, info);
-                if versioned { thread::spawn(crate::cli_path::refresh); }
+                if program.installed() { thread::spawn(crate::cli_path::refresh); }
                 return Ok(());
             }
-            let uv = ensure_uv(&project)?;
             let log = root.join(STARTUP_LOG);
             // The previous runs' output is the only record of how they ended.
             rotate_startup_log(&log)?;
             let state = app.state::<StartupState>();
             let mut process_slot = state.bootstrap_pid.lock().unwrap();
             if app.state::<StartupState>().quit.load(Ordering::SeqCst) { return Ok(()); }
-            let (mut child, mut env) = spawn_manager(&root, &project, &uv, &log, false, true)?;
+            let mut child = spawn_manager(&root, &program, &log, false)?;
             *process_slot = Some(child.id());
             drop(process_slot);
             let (mut last, mut shown) = (None, usize::MAX);
@@ -1118,30 +1115,18 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
                 if let Some(info) = ping(&target) {
                     ready(&app, &target, info);
                     *app.state::<StartupState>().bootstrap_pid.lock().unwrap() = None;
-                    if versioned { prune_runtimes(&root); thread::spawn(crate::cli_path::refresh); }
+                    let (root, program) = (root.clone(), program.clone());
+                    thread::spawn(move || after_answer(&root, &program));
                     return Ok(());
                 }
                 let logs = tail(&log);
-                let building = env == CoreEnv::Build;
-                let stage = log_stage(&logs, building);
-                let message = match stage {
-                    4 => "正在启动 MCP 服务和控制台…", 3 => "正在安装所需依赖…",
-                    _ if building => "正在准备 Python 运行环境…", _ => "正在启动 Agent Nexus…",
-                };
+                let stage = log_stage(&logs);
+                let message = if stage == 4 { "正在启动 MCP 服务和控制台…" } else { "正在启动 Agent Nexus…" };
                 if update_due(&mut last, stage != shown) {
-                    progress(&app, stage, message, Some(&root), &logs, false, started.elapsed().as_secs(), building);
+                    progress(&app, message, &logs, false);
                     shown = stage;
                 }
                 if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
-                    if env == CoreEnv::Prepared {
-                        // The prepared interpreter ended before answering: once more through the import check.
-                        note_startup_log(&root, &format!("core ended before answering ({exit}); checking its environment"));
-                        let mut process_slot = state.bootstrap_pid.lock().unwrap();
-                        if app.state::<StartupState>().quit.load(Ordering::SeqCst) { return Ok(()); }
-                        (child, env) = respawn_checked(&root, &project, &uv, &log, false)?;
-                        *process_slot = Some(child.id());
-                        continue;
-                    }
                     *app.state::<StartupState>().bootstrap_pid.lock().unwrap() = None;
                     return Err(format!("启动进程已退出（{exit}）。请查看下方启动日志。\n{logs}"));
                 }
@@ -1149,8 +1134,7 @@ fn bootstrap(app: AppHandle, override_url: Option<Url>) {
             }
         })();
         if let Err(error) = result {
-            let root = app.state::<StartupState>().root.lock().unwrap().clone();
-            progress(&app, 0, "启动失败", root.as_deref(), &error, true, started.elapsed().as_secs(), false);
+            progress(&app, "启动失败", &error, true);
         }
         app.state::<StartupState>().starting.store(false, Ordering::SeqCst);
     });
@@ -1286,8 +1270,8 @@ fn ready(app: &AppHandle, target: &Url, info: Value) {
                     if !restart_allowed(&app) {
                         note_startup_log(&root, &format!("manager ended again ({why}); stopped restarting after {RESTART_LIMIT} restarts in 10 minutes"));
                         console_window::open(&app, Target::Startup);
-                        progress(&app, 0, "Agent Nexus 反复意外退出，已停止自动重启", Some(&root),
-                                 &format!("{why}\n详见 .anx/logs/anx.log 和 anx-faults.log"), true, 0, false);
+                        progress(&app, "Agent Nexus 反复意外退出，已停止自动重启",
+                                 &format!("{why}\n详见 .anx/logs/anx.log 和 anx-faults.log"), true);
                         app.state::<StartupState>().monitoring.store(false, Ordering::SeqCst);
                         app.state::<StartupState>().connected.store(false, Ordering::SeqCst);
                         return;
@@ -1447,10 +1431,6 @@ pub fn run() {
         crate::system::remove();
         std::process::exit(0);
     }
-    if args.iter().any(|value| value == "--stop-service") {
-        crate::system::stop_service();
-        std::process::exit(0);
-    }
     if args.iter().any(|value| value == "--prepare-runtime") {
         if let Some(root) = verbs::parse(&args).root {
             let root = if root.is_absolute() { root } else { env::current_dir().map(|cwd| cwd.join(&root)).unwrap_or(root) };
@@ -1461,10 +1441,6 @@ pub fn run() {
             Err(error) => { say(&format!("运行环境未能全部准备好，首次打开时会自动补全：{error}")); 1 }
         };
         std::process::exit(code);
-    }
-    if let Some(index) = args.iter().position(|value| value == "--bootstrap-only") {
-        let result = args.get(index + 1).ok_or_else(|| "missing output directory".to_string()).and_then(|path| extract_runtime(Path::new(path)));
-        if result.is_err() { std::process::exit(1); } return;
     }
     let parsed = verbs::parse(&args);
     if let Some(root) = &parsed.root {
@@ -1524,12 +1500,11 @@ pub fn run() {
         .on_menu_event(|app, event| crate::app_menu::on_event(app, event.id().as_ref()));
     let app = builder.manage(StartupState::default()).manage(ConsoleWindowState::with_chrome(crate::window_shell::chrome()))
         .manage(crate::window_shell::ConsoleAcl::default())
-        .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell, crate::macos::macos_permissions])
+        .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell])
         .plugin(tauri_plugin_single_instance::init(|app, args, _| launch(app, &args, false)))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
         .setup(move |app| {
             let args = env::args().collect::<Vec<_>>();
             if verbs::parse(&args).one_shot() { launch(app.handle(), &args, true); return Ok(()); }
@@ -1653,20 +1628,25 @@ mod tests {
         assert!(matches!(manager_fate(&missing), ManagerFate::Died(_)));
     }
     #[test]
-    fn standalone_runtime_is_complete_and_preserves_connection_config() {
+    fn a_new_root_gets_the_default_configuration_and_a_user_one_is_kept() {
         let root = env::temp_dir().join(format!("anx-bootstrap-{}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
-        // A legacy-only root: the bundled agent-nexus.json must not shadow it.
+        let _ = fs::remove_dir_all(&root);
+        let runtime = root.join("rt");
+        extract_into(&runtime, false).unwrap();
+        assert!(core_ready(&runtime), "the embedded runtime is the frozen layout");
+        assert!(!runtime.join("agent_nexus").exists() && !runtime.join("pyproject.toml").exists(), "no source");
+        // A legacy-only root: the bundled configuration must not shadow it.
         fs::write(root.join("mcp-manager.json"), b"{\"cloud\":{\"enabled\":true}}").unwrap();
-        extract_runtime(&root).unwrap();
-        assert!(root.join(UV_BIN).is_file());
-        assert!(root.join("builtins/device/src/server.py").is_file());
-        assert!(root.join("agent_nexus/cli.py").is_file());
-        assert!(root.join("mcpm/cli.py").is_file());
+        fs::write(runtime.join(DEFAULT_CONFIGS[0]), b"{}").unwrap();
+        install_config(&root, &runtime).unwrap();
         assert!(!root.join("agent-nexus.json").exists());
         assert!(config(&root).unwrap()["cloud"]["enabled"].as_bool().unwrap());
+        let fresh = root.join("fresh");
+        install_config(&fresh, &runtime).unwrap();
+        assert_eq!(fs::read_to_string(fresh.join("agent-nexus.json")).unwrap(), "{}");
         fs::remove_dir_all(root).unwrap();
     }
+
     #[test]
     fn runtime_is_versioned_and_pruned_to_current_and_previous() {
         let root = env::temp_dir().join(format!("anx-versioned-{}", std::process::id()));
@@ -1681,16 +1661,27 @@ mod tests {
         let tag = runtime_tag().unwrap();
         assert_eq!(dir, root.join("runtime").join(&tag));
         assert!(tag.starts_with(env!("CARGO_PKG_VERSION")));
-        assert!(dir.join("agent_nexus/cli.py").is_file() && dir.join(UV_BIN).is_file());
-        assert!(!root.join("agent_nexus").exists(), "the root holds only configuration and data");
+        assert!(core_ready(&dir) && dir.join(COMPLETE_MARKER).is_file());
+        assert!(!root.join("core").exists(), "the root holds only configuration and data");
+        assert_eq!(locate(&root).unwrap(), Program::Frozen { dir: dir.clone(), kind: Layout::Versioned });
         assert_eq!(fs::read_to_string(root.join("runtime/current")).unwrap(), tag);
         assert_eq!(fs::read_to_string(root.join("runtime/previous")).unwrap(), "0.1.9-old");
         assert_eq!(configured_url(&root).unwrap().port(), Some(8555));
         // Idempotent: a second start reuses the complete directory.
         assert_eq!(install_runtime(&root).unwrap(), dir);
+        // A frozen previous is kept for a rollback.
+        fs::create_dir_all(root.join("runtime/0.1.9-old/core")).unwrap();
+        fs::write(root.join("runtime/0.1.9-old").join(CORE_EXE), "").unwrap();
         prune_runtimes(&root);
         assert!(dir.is_dir() && root.join("runtime/0.1.9-old").is_dir());
         assert!(!root.join("runtime/0.1.8-older").exists());
+        // A previous from the layout before the frozen one (a .venv, no core) is not kept, nor its pointer.
+        fs::remove_dir_all(root.join("runtime/0.1.9-old/core")).unwrap();
+        fs::create_dir_all(root.join("runtime/0.1.9-old/.venv")).unwrap();
+        prune_runtimes(&root);
+        assert!(dir.is_dir() && !root.join("runtime/0.1.9-old").exists());
+        assert!(!root.join("runtime/previous").exists());
+        assert_eq!(fs::read_to_string(root.join("runtime/current")).unwrap(), tag);
         fs::remove_dir_all(&root).unwrap();
         // A fresh root gets the bundled configuration.
         install_runtime(&root).unwrap();
@@ -1714,7 +1705,7 @@ mod tests {
         assert_eq!(untrusted_entries(&base), vec![tag.clone(), "0.1.9-old".to_string()], "no paths in the list");
         let dir = install_runtime(&root).unwrap();
         assert_eq!(dir, base.join(format!("{tag}-r2")));
-        assert!(dir.join("agent_nexus/cli.py").is_file());
+        assert!(core_ready(&dir));
         assert_eq!(fs::read_to_string(base.join("current")).unwrap(), format!("{tag}-r2"));
         assert!(!base.join("previous").exists(), "an untrusted runtime never becomes previous");
         assert_eq!(install_runtime(&root).unwrap(), dir);
@@ -1722,14 +1713,16 @@ mod tests {
         prune_runtimes(&root);
         assert!(dir.is_dir() && !base.join(&tag).exists() && !base.join("0.1.9-old").exists());
         assert!(!base.join(UNTRUSTED_LIST).exists());
-        // The next start keeps using `<tag>-r2` (and its prepared `.venv`): `<tag>` is free and
-        // trusted now, but unpacking the runtime there again would make uv build a new environment.
-        fs::write(dir.join(ENV_READY_MARKER), format!("{tag}-r2")).unwrap();
+        // The next start keeps using `<tag>-r2`: `<tag>` is free and trusted now, but a second copy of the
+        // same version is not unpacked.
         assert!(runtime_installed(&root));
         assert_eq!(install_runtime(&root).unwrap(), dir);
         assert!(!base.join(&tag).exists(), "nothing unpacked again");
         assert_eq!(fs::read_to_string(base.join("current")).unwrap(), format!("{tag}-r2"));
-        assert!(dir.join(ENV_READY_MARKER).is_file());
+        // A runtime folder whose core is gone is not complete: unpacked again.
+        fs::rename(dir.join(CORE_EXE), dir.join("core/moved")).unwrap();
+        assert!(!runtime_installed(&root));
+        fs::rename(dir.join("core/moved"), dir.join(CORE_EXE)).unwrap();
         // `current` itself was held open at the takeover (listed): what it says is ignored, nothing is
         // pruned by it, and it is replaced by a new file (not written through) once that works.
         fs::write(base.join("current"), "0.1.9-planted").unwrap();
@@ -1748,59 +1741,101 @@ mod tests {
     }
 
     #[test]
-    fn sync_flags_follow_the_service_command() {
-        let command = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
-        assert_eq!(sync_flags(&command(&["uv", "run", "python", "-m", "src.server"])), Some(vec![]));
-        assert_eq!(sync_flags(&command(&["C:/tools/uv.exe", "run", "--extra", "gpu", "--no-dev", "--python", "3.12", "x"])),
-                   Some(command(&["--extra", "gpu", "--no-dev"])));
-        assert_eq!(sync_flags(&command(&["node", "server.js"])), None);
-        assert_eq!(sync_flags(&command(&["uv"])), None);
+    fn the_core_is_the_frozen_program_started_on_one_path() {
+        let root = env::temp_dir().join(format!("anx-spawn-{}", std::process::id()));
+        let dir = root.join("runtime").join("0.9.0-abcd1234");
+        let program = Program::Frozen { dir: dir.clone(), kind: Layout::Versioned };
+        let missing = manager_command(&root, &program, false).unwrap_err();
+        assert!(missing.contains(CORE_EXE), "{missing}");
+        fs::create_dir_all(dir.join("core")).unwrap();
+        fs::write(dir.join(CORE_EXE), "").unwrap();
+        let command = manager_command(&root, &program, true).unwrap();
+        assert_eq!(command.get_program(), dir.join(CORE_EXE).as_os_str());
+        let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        assert_eq!(args, ["--root", &root.display().to_string(), "serve"], "the service: no tray, no uv, no python");
+        let path = command.get_envs().find(|(key, _)| *key == "PATH").and_then(|(_, value)| value).unwrap();
+        assert!(path.to_string_lossy().starts_with(&dir.join("tools").display().to_string()));
+        let windowed: Vec<String> = manager_command(&root, &program, false).unwrap().get_args()
+            .map(|a| a.to_string_lossy().to_string()).collect();
+        assert_eq!(windowed.last().map(String::as_str), Some(if cfg!(target_os = "macos") { "serve" } else { "--tray" }));
+        // a development checkout still starts from source, through uv
+        let source: Vec<String> = core_command(&Program::Source(root.clone())).get_args()
+            .map(|a| a.to_string_lossy().to_string()).collect();
+        assert_eq!(source, ["run", "--project", &root.display().to_string(), "anx"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn shipped_syncs_skip_dev_groups_and_compile_bytecode() {
-        let command = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
-        assert_eq!(shipped_sync(&[]), command(&["--no-dev", "--compile-bytecode"]));
-        assert_eq!(shipped_sync(&command(&["--extra", "gpu", "--no-dev"])),
-                   command(&["--extra", "gpu", "--no-dev", "--compile-bytecode"]), "--no-dev is never given twice");
-        let root = env::temp_dir().join(format!("anx-shipped-{}", std::process::id()));
+    fn a_portable_folder_and_the_mac_bundle_run_in_place() {
+        let base = env::temp_dir().join(format!("anx-layouts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // a portable client: its own root, the frozen core inside it, nothing unpacked
+        let portable = base.join("agent-nexus-client");
+        fs::create_dir_all(portable.join("core")).unwrap();
+        fs::write(portable.join(CORE_EXE), "").unwrap();
+        assert_eq!(portable_program(&portable), None, "not a root without its configuration");
+        fs::write(portable.join("agent-nexus.json"), "{}").unwrap();
+        assert_eq!(locate(&portable).unwrap(), Program::Frozen { dir: portable.clone(), kind: Layout::Portable });
+        assert!(!portable.join(RUNTIME_DIR).exists() && !installed_layout(&portable));
+        // the macOS app: Contents/MacOS/agent-nexus beside Contents/Resources/runtime
+        let contents = base.join("Agent Nexus.app/Contents");
+        let exe = contents.join("MacOS/agent-nexus");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        assert_eq!(bundled_runtime_of(&exe), None);
+        fs::create_dir_all(contents.join("Resources/runtime/core")).unwrap();
+        fs::write(contents.join("Resources/runtime").join(CORE_EXE), "").unwrap();
+        assert_eq!(bundled_runtime_of(&exe), Some(contents.join("Resources/runtime").canonicalize().unwrap()));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn only_the_old_layouts_program_files_are_removed() {
+        let root = env::temp_dir().join(format!("anx-retire-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let project = root.join("runtime/0.1.0-abcdef12");
-        fs::create_dir_all(project.join("tools")).unwrap();
-        assert!(!shipped_cache(&root, &project), "no offline cache: a development-style sync");
-        fs::create_dir_all(project.join("tools/uv-cache")).unwrap();
-        assert!(shipped_cache(&root, &project));
-        assert_eq!(runtime_tools(&root, &root), root.join("tools"), "the portable layout uses the root's tools");
-        let python = ["--python", PYTHON_VERSION];
-        assert_eq!(fallback_run_flags(&root, &project), command(&[&python[..], &["--no-dev", "--compile-bytecode"]].concat()),
-                   "the portable layout's offline cache: no dev groups");
-        fs::write(project.join(COMPLETE_MARKER), "").unwrap();
-        assert_eq!(fallback_run_flags(&root, &project),
-                   command(&[&python[..], &["--frozen", "--no-dev", "--compile-bytecode"]].concat()));
-        let checkout = root.join("checkout");
-        fs::create_dir_all(&checkout).unwrap();
-        assert_eq!(fallback_run_flags(&checkout, &checkout), command(&python), "a development checkout keeps its dev groups");
-        fs::remove_dir_all(&root).unwrap();
+        for dir in ["tools/python/bin", "tools/uv-cache/wheels", "tools/p2p", "plugins/x/.venv", "plugin-data/x", "secrets",
+                    ".anx/uv-python", "runtime/0.8.47-aaaa1111/.venv", "runtime/0.8.46-bbbb2222", "runtime/0.9.0-cccc.tmp",
+                    "runtime/notes"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in ["tools/uv", "tools/rg", "tools/p2p/muxi-p2p-agent", "agent-nexus.json", "secrets/token",
+                     "runtime/current", "runtime/previous", "runtime/0.8.47-aaaa1111/.anx-runtime-complete", "runtime/keep.txt"] {
+            fs::write(root.join(file), "x").unwrap();
+        }
+        let source = Program::Source(root.clone());
+        retire_legacy_layout(&root, &source);
+        assert!(root.join("tools/python").is_dir(), "a development checkout is left alone");
+        let portable = Program::Frozen { dir: root.clone(), kind: Layout::Portable };
+        retire_legacy_layout(&root, &portable);
+        assert!(root.join("tools/uv").is_file(), "a portable folder keeps the uv it ships");
+        let windows = Program::Frozen { dir: root.join("runtime/0.9.0"), kind: Layout::Versioned };
+        retire_legacy_layout(&root, &windows);
+        for gone in ["tools/python", "tools/uv-cache", "tools/uv"] { assert!(!root.join(gone).exists(), "{gone}"); }
+        for kept in ["tools/rg", "tools/p2p/muxi-p2p-agent", "agent-nexus.json", "secrets/token", "plugins/x/.venv",
+                     "plugin-data/x", ".anx/uv-python", "runtime/current", "runtime/0.8.46-bbbb2222"] {
+            assert!(root.join(kept).exists(), "{kept} is kept");
+        }
+        // macOS, running from the bundle: the runtimes once unpacked into the root go too, nothing else there
+        let mac = Program::Frozen { dir: root.join("bundle"), kind: Layout::Bundled };
+        retire_legacy_layout(&root, &mac);
+        for gone in ["runtime/0.8.47-aaaa1111", "runtime/0.8.46-bbbb2222", "runtime/0.9.0-cccc.tmp", "runtime/current", "runtime/previous"] {
+            assert!(!root.join(gone).exists(), "{gone}");
+        }
+        assert!(root.join("runtime/notes").is_dir() && root.join("runtime/keep.txt").is_file(), "not ours: kept");
+        assert!(root.join("agent-nexus.json").is_file() && root.join("secrets/token").is_file());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn runtime_projects_are_the_manager_and_uv_run_builtins() {
-        let dir = env::temp_dir().join(format!("anx-projects-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        for (name, command, locked) in [("device", r#"["uv","run","python","-m","src.server"]"#, true),
-                                        ("node", r#"["node","index.js"]"#, true),
-                                        ("unlocked", r#"["uv","run","x"]"#, false)] {
-            let base = dir.join("builtins").join(name);
-            fs::create_dir_all(&base).unwrap();
-            fs::write(base.join("mcp-service.json"), format!("\u{feff}{{\"command\": {command}}}")).unwrap();
-            fs::write(base.join("pyproject.toml"), "").unwrap();
-            if locked { fs::write(base.join("uv.lock"), "").unwrap(); }
-        }
-        let found = runtime_projects(&dir);
-        let labels: Vec<&str> = found.iter().map(|(label, _, _)| label.as_str()).collect();
-        assert_eq!(labels, ["agent-nexus", "device"]);
-        assert_eq!(found[1].1, dir.join("builtins/device").join("."));
-        fs::remove_dir_all(&dir).unwrap();
+    fn an_installed_app_replaces_a_core_of_another_version() {
+        let this = env!("CARGO_PKG_VERSION");
+        assert_eq!(version_skew(&json!({"anx": this, "mcpm": this, "frozen": true}), true), None);
+        assert_eq!(version_skew(&json!({"anx": "0.0.1", "mcpm": "0.0.1", "frozen": true}), true), Some("0.0.1".into()));
+        assert_eq!(version_skew(&json!({"mcpm": "0.0.1"}), true), Some("0.0.1".into()), "an older core says mcpm only");
+        assert_eq!(version_skew(&json!({"anx": this, "frozen": false}), true), Some(format!("{this} (from source)")),
+            "the same version running from an old source runtime");
+        assert_eq!(version_skew(&json!({"anx": this}), true), Some(format!("{this} (from source)")), "no frozen key: source");
+        assert_eq!(version_skew(&json!({"anx": "0.0.1", "frozen": true}), false), None, "a development checkout");
+        assert_eq!(version_skew(&json!({"pid": 1}), true), None, "a core that does not say");
     }
 
     #[test]
@@ -1845,24 +1880,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_slow_or_abnormal_start_shows_the_full_progress_view() {
-        assert!(!startup_detail(2, false, 3, false), "a prepared environment starting normally");
-        assert!(!startup_detail(4, false, 8, false));
-        assert!(startup_detail(1, false, 0, false), "the runtime is being unpacked");
-        assert!(startup_detail(3, false, 0, false), "dependencies are being installed");
-        assert!(startup_detail(2, false, 0, true), "uv builds the environment");
-        assert!(startup_detail(0, true, 0, false), "an error");
-        assert!(startup_detail(4, false, SLOW_START_S, false), "a start slower than usual");
-    }
-
-    #[test]
-    fn only_a_uv_build_reports_installing_dependencies() {
+    fn the_frozen_core_reports_no_dependency_stage() {
         let plugin = "Installing plugin wecom...\nDownloading wheel";
-        assert_eq!(log_stage(plugin, false), 2, "a prepared core's own output is not a dependency sync");
-        assert!(!startup_detail(log_stage(plugin, false), false, 3, false));
-        assert_eq!(log_stage("Installed 90 packages in 4s", true), 3);
-        assert_eq!(log_stage("Installed 90 packages\nagent-nexus console: http://127.0.0.1:1", true), 4);
-        assert_eq!(log_stage("", true), 2);
+        assert_eq!(log_stage(plugin), 2, "the core's own output is not a dependency sync");
+        assert_eq!(log_stage("agent-nexus console: http://127.0.0.1:1"), 4);
+        assert_eq!(log_stage(""), 2);
     }
 
     #[test]
@@ -1873,26 +1895,6 @@ mod tests {
         assert!(update_due(&mut last, true), "a new stage is shown at once");
         last = Instant::now().checked_sub(PAGE_UPDATE);
         assert!(update_due(&mut last, false));
-    }
-
-    #[test]
-    fn only_an_environment_prepared_for_this_runtime_skips_the_check() {
-        let dir = env::temp_dir().join(format!("anx-prepared-{}", std::process::id())).join("0.8.37-0011aabb");
-        fs::create_dir_all(dir.join(VENV_PYTHON).parent().unwrap()).unwrap();
-        assert!(!env_prepared(&dir), "no marker");
-        fs::write(dir.join(ENV_READY_MARKER), "0.8.36-99887766").unwrap();
-        fs::write(dir.join(VENV_PYTHON), "").unwrap();
-        assert!(!env_prepared(&dir), "a marker of another runtime");
-        fs::write(dir.join(ENV_READY_MARKER), "0.8.37-0011aabb").unwrap();
-        assert!(env_prepared(&dir));
-        let again = dir.with_file_name("0.8.37-0011aabb-r2");  // the tag's own name was taken
-        fs::create_dir_all(again.join(VENV_PYTHON).parent().unwrap()).unwrap();
-        fs::write(again.join(VENV_PYTHON), "").unwrap();
-        fs::write(again.join(ENV_READY_MARKER), "0.8.37-0011aabb\n").unwrap();
-        assert!(env_prepared(&again));
-        fs::remove_file(dir.join(VENV_PYTHON)).unwrap();
-        assert!(!env_prepared(&dir), "the interpreter is gone");
-        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]

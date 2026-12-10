@@ -19,6 +19,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import pytest
+
 
 SOURCE = Path(os.environ.get("ANX_BUILD_TEST_ROOT") or os.environ.get("MCPM_BUILD_TEST_ROOT") or Path(__file__).resolve().parents[1])
 
@@ -78,6 +80,10 @@ class BuildPipelineTests(unittest.TestCase):
         self.stack.enter_context(patch.dict(os.environ, {"ANX_ENROLLMENT_ENDPOINT": "wss://hub.example.test"}))
         os.environ.pop("MCPM_ENROLLMENT_ENDPOINT", None)
         self.old = self.write("artifacts/agent-nexus.exe", b"MZold-default-executable")
+        # scripts/freeze.py's output stands in as a stub tree (the frozen layout, programs that are not real).
+        self.frozen = release.stub_frozen(self.root / "build/frozen/stub", windows=True)
+        self.stack.enter_context(patch.dict(os.environ, {"ANX_FROZEN": str(self.frozen), "ANX_FORWARDER": "",
+                                                         "ANX_P2P_TOOLS": ""}))
         for module in (release, desktop, ubuntu, wheels):
             self.stack.enter_context(patch.object(module, "ROOT", self.root))
         self.protected = []
@@ -101,12 +107,13 @@ class BuildPipelineTests(unittest.TestCase):
         release.build("client", self.out, uv=self.uv)
         files = self.zip_files(self.out / "agent-nexus-client.zip")
         self.assertEqual(files["agent-nexus.exe"], executable.read_bytes())
-        self.assertIn("mcpm/cli.py", files)  # the compatibility shim ships until 1.0
-        self.assertIn("agent-nexus.json", files)
-        self.assertIn(b" anx --root ", files["anx.ps1"])
-        # The shipped .venv and offline cache hold no dev groups: the scripts must not re-sync them in.
-        self.assertIn(b"run --frozen --no-dev --project", files["anx.ps1"])
-        self.assertIn(b"run --frozen --no-dev --project", files["anx.sh"])
+        # The frozen program: no source, no project to sync, no launcher scripts that would run uv.
+        self.assertEqual(files["core/anx.exe"], (self.frozen / "core/anx.exe").read_bytes())
+        self.assertIn("builtins/device/bin/anx-device.exe", files)
+        for name in ("mcpm/cli.py", "agent_nexus/agent.py", "pyproject.toml", "uv.lock", "anx.ps1", "anx.sh",
+                     "default-config.json"):
+            self.assertNotIn(name, files)
+        self.assertIn("agent-nexus.json", files)  # the portable folder is its own root
         self.assertEqual(files["tools/uv.exe"], self.uv.read_bytes())
         self.assertEqual(self.old.read_bytes(), b"MZold-default-executable")
         self.assertFalse((self.root / "artifacts/agent-nexus-client.zip").exists())
@@ -257,8 +264,17 @@ class BuildPipelineTests(unittest.TestCase):
         def tauri_build(command, *, cwd, env, check):
             seen.update(command=command, env=env, inside_during_build=seen["inside"])
             target = Path(command[command.index("--target-dir") + 1])
-            (target / "release/bundle/macos/Agent Nexus.app").mkdir(parents=True, exist_ok=True)
+            app = target / "release/bundle/macos/Agent Nexus.app"
+            core = app / "Contents/Resources/runtime/core/anx"
+            core.parent.mkdir(parents=True, exist_ok=True)
+            core.write_bytes(b"core")
+            core.chmod(0o755)
+            seen["embedded"] = self.zip_files(env["ANX_RUNTIME_ARCHIVE"])
             (target / "release/agent-nexus").write_bytes(b"\xcf\xfa\xed\xfe" + Path(env["ANX_RUNTIME_ARCHIVE"]).read_bytes())
+
+        def resources(runtime, target, identity, hardened):
+            seen["resources"] = (identity, hardened, self.zip_files(runtime))
+            return Path(target) / "mac-runtime/runtime"
 
         def check(app, identity=None):
             seen["checked"] = identity
@@ -271,13 +287,23 @@ class BuildPipelineTests(unittest.TestCase):
                 patch.object(desktop, "selfsign_keychain", keychain), \
                 patch.object(desktop, "check_mac_signature", check), \
                 patch.object(desktop, "collect_macos", lambda *args: []), \
+                patch.object(desktop, "mac_runtime_resources", resources), \
                 patch.object(desktop.subprocess, "run", side_effect=tauri_build):
             desktop.build(self.out, uv=self.uv)
+        # The runtime goes into the bundle's resources, signed with the app's identity, not hardened (self-signed);
+        # the executable embeds only its manifest and default configuration.
+        identity, hardened, runtime = seen["resources"]
+        self.assertEqual((identity, hardened), (sha1, False))
+        self.assertIn("core/anx.exe", runtime)
+        self.assertEqual(set(seen["embedded"]), set(desktop.MANIFEST_MEMBERS))
+        self.assertEqual(seen["embedded"]["SHA256.json"], runtime["SHA256.json"])
         self.assertTrue(seen["inside_during_build"])  # the keychain lives exactly as long as the Tauri build
         self.assertFalse(seen["inside"])
         self.assertEqual(seen["keychain_env"]["MACOS_SELFSIGN_PASSWORD"], secret)
         config = json.loads(seen["command"][seen["command"].index("--config") + 1])
         self.assertEqual(config["bundle"]["macOS"], {"signingIdentity": sha1, "hardenedRuntime": False})
+        self.assertEqual(config["bundle"]["resources"], {str(Path(seen["command"][seen["command"].index("--target-dir") + 1])
+                                                             / "mac-runtime/runtime") + "/": "runtime/"})
         self.assertNotIn("MACOS_SELFSIGN_P12", seen["env"])
         self.assertNotIn("MACOS_SELFSIGN_PASSWORD", seen["env"])
         self.assertEqual(seen["checked"], sha1)
@@ -374,22 +400,62 @@ class BuildPipelineTests(unittest.TestCase):
         self.assertEqual(previous[0].read_bytes(), b"MZold")
         self.assertFalse(list(self.out.glob("*.build-*")))
 
-    def test_ubuntu_packages_do_not_need_windows_uv_and_keep_credentials_separate(self):
+    def linux_frozen(self):
+        """scripts/freeze.py's output on Linux, as a stub: an ELF-looking core, a symlinked library."""
+        frozen = release.stub_frozen(self.root / "build/frozen/linux", windows=False)
+        elf = b"\x7fELF\x02\x01" + b"\x00" * 12 + b"\x3e\x00"
+        (frozen / "core/anx").write_bytes(elf + b"core")
+        (frozen / "core/_internal/libx.so.1.2").write_bytes(elf + b"lib")
+        os.symlink("libx.so.1.2", frozen / "core/_internal/libx.so.1")
+        return frozen
+
+    def test_ubuntu_package_is_the_frozen_program(self):
         linux_uv = self.write("tools/linux uv", b"\x7fELF" + b"\x00" * 14 + b"\x3e\x00" + b"fixture")
-        with patch.object(release.shutil, "which", side_effect=AssertionError("Windows uv must not be requested")):
-            ubuntu.build(linux_uv, self.out)
-            ubuntu.build(linux_uv, self.out, self.profile)
+        frozen = self.linux_frozen()
+        for name in ("postrm",):
+            self.write("packaging/ubuntu/" + name, b"#!/bin/sh\nexit 0\n")
+        self.write("builtins/mcpkit/uv.lock", b"lock")  # mcpkit ships as source for user plugins, never synced
+        with patch.object(release.shutil, "which", side_effect=lambda name: None):
+            ubuntu.build(linux_uv, self.out, frozen=frozen)
+            ubuntu.build(linux_uv, self.out, self.profile, frozen=frozen)
+        self.assertEqual(release.TARGET, "win32")  # the Linux layout only while the package is built
         for name, private in (("agent-nexus", False), ("agent-nexus-private", True)):
             with tarfile.open(self.out / f"{name}_{ubuntu.VERSION}_linux-amd64.tar.xz") as archive:
                 files = {item.name: archive.extractfile(item).read() for item in archive if item.isfile()}
-            self.assertEqual("runtime/.private/enrollment.json" in files, private)
+                links = {item.name: item.linkname for item in archive if item.issym()}
+                modes = {item.name: item.mode for item in archive if item.isfile()}
+            self.assertEqual(".private/enrollment.json" in files, private)
             if private:
-                self.assertEqual(files["runtime/.private/enrollment.json"], self.profile.read_bytes())
+                self.assertEqual(files[".private/enrollment.json"], self.profile.read_bytes())
             else:
                 self.assertFalse(any(self.key.encode() in data for data in files.values()))
-            self.assertEqual(files["runtime/tools/uv"], linux_uv.read_bytes())
-            self.assertNotIn("runtime/tools/uv.exe", files)
+            # the frozen program, nothing to copy or build: no source, no runtime/, no environment
+            self.assertEqual(files["core/anx"], (frozen / "core/anx").read_bytes())
+            self.assertEqual(modes["core/anx"], 0o755)
+            self.assertEqual(links["core/_internal/libx.so.1"], "libx.so.1.2")
+            self.assertIn("builtins/device/bin/anx-device", files)
+            self.assertIn("builtins/mcpkit/README.md", files)
+            self.assertNotIn("builtins/mcpkit/uv.lock", files)
+            self.assertEqual(files["tools/uv"], linux_uv.read_bytes())
+            self.assertNotIn("tools/uv.exe", files)
+            self.assertFalse(any(path.startswith(("runtime/", "agent_nexus/", "mcpm/")) for path in files))
+            self.assertFalse(any(Path(path).name in ("pyproject.toml", "uv.lock", "agent-nexus.json", "anx.sh")
+                                 for path in files if not path.startswith("builtins/mcpkit/")))
+            config = json.loads(files["default-config.json"])
+            self.assertFalse(config["cloud"]["enabled"])
+            self.assertEqual(config["services"]["device"]["settings"]["bash_path"], "/bin/bash")
+            self.assertEqual(files["VERSION"], ubuntu.VERSION.encode() + b"\n")
+            manifest = json.loads(files["SHA256.json"])
+            self.assertIn("core/_internal/libx.so.1", manifest)
+            self.assertNotIn("ubuntu_launcher.py", manifest)
             self.assertEqual(files["ubuntu_launcher.py"], (self.root / "packaging/ubuntu/ubuntu_launcher.py").read_bytes())
+        with open(self.out / f"agent-nexus_{ubuntu.VERSION}_amd64.deb", "rb") as handle:
+            deb = handle.read()
+        data = deb[deb.index(b"data.tar.xz/"):]
+        with tarfile.open(fileobj=io.BytesIO(data[60:60 + int(data[48:58])])) as archive:
+            members = {item.name: item for item in archive}
+        self.assertEqual(members["usr/bin/anx"].linkname, "../lib/agent-nexus/core/anx")
+        self.assertTrue(members["usr/lib/agent-nexus/core/anx"].isfile())
         self.assertNotIn(self.key, self.output.getvalue())
         # scripts/verify_ubuntu.py finds both packages by the source version and accepts them
         verify = load_script("verify_ubuntu")
@@ -399,6 +465,16 @@ class BuildPipelineTests(unittest.TestCase):
         self.assertEqual(verify.main([str(self.out)]), 0)
         self.assertEqual(verify.main([str(self.root / "empty")]), 1)
 
+    def test_ubuntu_package_refuses_a_tree_that_is_not_frozen_for_linux(self):
+        linux_uv = self.write("tools/linux uv", b"\x7fELF" + b"\x00" * 14 + b"\x3e\x00" + b"fixture")
+        with patch.object(release.shutil, "which", side_effect=lambda name: None):
+            with self.assertRaisesRegex(ValueError, "not a Linux x86_64 program"):
+                ubuntu.build(linux_uv, self.out, frozen=release.stub_frozen(self.root / "stub-linux", windows=False))
+            with self.assertRaisesRegex(FileNotFoundError, "freeze the client first"):
+                ubuntu.build(linux_uv, self.out, frozen=self.frozen)  # the Windows tree has no core/anx
+            with self.assertRaisesRegex(ValueError, "--uv must be a Linux"):
+                ubuntu.build(self.uv, self.out, frozen=self.linux_frozen())
+        self.assertFalse(list(self.out.glob("*.deb")) if self.out.exists() else [])
 
     def test_runtime_builds_without_optional_business_plugins(self):
         import shutil
@@ -445,6 +521,46 @@ class BuildPipelineTests(unittest.TestCase):
         # a public build needs neither the profile nor the endpoint
         release.build("runtime", self.out / "public", uv=self.uv)
 
+    def test_the_runtime_is_the_frozen_tree_and_refuses_an_environment_or_unfrozen_python(self):
+        release.build("runtime", self.out, uv=self.uv)
+        files = self.zip_files(self.out / "agent-nexus-runtime.zip")
+        self.assertIn("core/anx.exe", files)
+        self.assertIn("builtins/mcpkit/README.md", files)  # mcpkit: the plugins' path dependency, as source
+        self.assertEqual(json.loads(files["default-config.json"])["cloud"]["enabled"], False)
+        self.assertNotIn("agent-nexus.json", files)  # the runtime folder must never look like a root
+        self.assertEqual(set(json.loads(files["SHA256.json"])), set(files) - {"SHA256.json"})
+        for bad in ("core/_internal/pyvenv.cfg", "builtins/device/.venv/x", "core/agent-nexus.json"):
+            with self.subTest(bad=bad):
+                path = self.write(str((self.frozen / bad).relative_to(self.root)), b"x")
+                with self.assertRaisesRegex(ValueError, "must not be in a frozen runtime"):
+                    release.build("runtime", self.out / "bad", uv=self.uv)
+                path.unlink()
+        # a Python builtin that was not frozen cannot ship as source
+        self.write("builtins/ones-mcp/mcp-service.json", json.dumps({"command": ["uv", "run", "x"]}).encode())
+        with self.assertRaisesRegex(FileNotFoundError, "ones-mcp runs Python"):
+            release.build("runtime", self.out / "unfrozen", uv=self.uv)
+        shutil.rmtree(self.frozen / "core")
+        with self.assertRaisesRegex(FileNotFoundError, "freeze the client first"):
+            release.build("runtime", self.out / "nocore", uv=self.uv)
+        self.assertFalse((self.out / "nocore/agent-nexus-runtime.zip").exists())
+
+    def test_the_forwarder_is_built_with_cargo_and_shipped_in_the_runtime(self):
+        calls = []
+
+        def cargo(command, *, cwd, check, **kwargs):
+            calls.append(command)
+            target = Path(command[command.index("--target-dir") + 1])
+            (target / "release").mkdir(parents=True, exist_ok=True)
+            (target / "release/anx.exe").write_bytes(b"MZforwarder")
+
+        with patch.dict(os.environ, {"CARGO_BUILD_TARGET": ""}), patch.object(desktop.subprocess, "run", side_effect=cargo):
+            exe = desktop.build_forwarder("selected-cargo", self.root / "target")
+        self.assertEqual(exe.read_bytes(), b"MZforwarder")
+        self.assertEqual(calls[0][:4], ["selected-cargo", "build", "--release", "--locked"])
+        self.assertIn(str(self.root / "desktop/anx-forwarder/Cargo.toml"), calls[0])
+        release.build("runtime", self.out, uv=self.uv, forwarder=exe)
+        self.assertEqual(self.zip_files(self.out / "agent-nexus-runtime.zip")["bin/anx.exe"], b"MZforwarder")
+
     def test_makefile_private_and_full_targets_are_strict(self):
         makefile = (SOURCE / "Makefile").read_text(encoding="utf-8")
         for target in ("private-desktop", "ubuntu-cloud", "check-client-inputs", "build"):
@@ -480,9 +596,16 @@ class RipgrepBundleTests(unittest.TestCase):
             uv = Path(scratch) / "uv.exe"
             uv.write_bytes(b"MZuv")
             uv.chmod(0o755)
-            files = dict((name, path) for path, name in release.release_files("runtime", uv=str(uv), rg=str(rg)))
+            forwarder = Path(scratch) / "anx.exe"
+            forwarder.write_bytes(b"MZforwarder")
+            frozen = release.stub_frozen(Path(scratch) / "frozen", windows=True)
+            with patch.dict(os.environ, {"ANX_P2P_TOOLS": ""}):
+                files = dict((name, path) for path, name in release.frozen_files(
+                    frozen, uv=str(uv), rg=str(rg), forwarder=forwarder))
             self.assertEqual(files["tools/rg.exe"], rg)
             self.assertEqual(files["tools/uv.exe"], uv)
+            self.assertEqual(files["bin/anx.exe"], forwarder)
+            self.assertEqual(files["core/anx.exe"], frozen / "core/anx.exe")
 
 
 if __name__ == "__main__":
@@ -708,3 +831,46 @@ class MacosBuildTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 selfsign.main(["--out", str(out)])
             self.assertEqual((out / selfsign.P12_NAME).read_bytes(), p12)
+
+
+@unittest.skipIf(sys.platform == "win32", "POSIX symlinks")
+def test_the_macos_runtime_resources_hold_no_symlinks(tmp_path):
+    """Tauri copies resources as files without following links: the runtime's links are copies before signing."""
+    runtime = tmp_path / "runtime"
+    (runtime / "core/_internal/pkg").mkdir(parents=True)
+    (runtime / "core/_internal/libx.dylib").write_bytes(b"lib")
+    (runtime / "core/_internal/pkg/data.txt").write_text("data")
+    os.symlink("libx.dylib", runtime / "core/_internal/libx.1.dylib")
+    os.symlink("pkg", runtime / "core/_internal/Current")
+    assert desktop.flatten_links(runtime) == 2
+    assert not [path for path in runtime.rglob("*") if path.is_symlink()]
+    assert (runtime / "core/_internal/libx.1.dylib").read_bytes() == b"lib"
+    assert (runtime / "core/_internal/Current/data.txt").read_text() == "data"
+    os.symlink("/etc/hostname", runtime / "out")
+    with pytest.raises(ValueError, match="outside"):
+        desktop.flatten_links(runtime)
+    (runtime / "out").unlink()
+    os.symlink("..", runtime / "core/_internal/pkg/loop")
+    with pytest.raises(ValueError, match="holds it"):
+        desktop.flatten_links(runtime)
+
+
+@unittest.skipIf(sys.platform == "win32", "POSIX symlinks")
+def test_a_frameworks_shortcut_links_are_dropped_not_copied(tmp_path):
+    """PyInstaller's Python.framework: a copied top-level ``Python`` makes codesign refuse the framework
+    ("bundle format is ambiguous"); the outside link to the binary still becomes a copy."""
+    internal = tmp_path / "runtime/core/_internal"
+    version = internal / "Python.framework/Versions/3.12"
+    (version / "Resources").mkdir(parents=True)
+    (version / "Python").write_bytes(b"python")
+    (version / "Resources/Info.plist").write_text("plist")
+    framework = internal / "Python.framework"
+    os.symlink("3.12", framework / "Versions/Current")
+    os.symlink("Versions/Current/Python", framework / "Python")
+    os.symlink("Versions/Current/Resources", framework / "Resources")
+    os.symlink("Python.framework/Python", internal / "Python")
+    assert desktop.flatten_links(tmp_path / "runtime") == 4
+    assert not [path for path in tmp_path.rglob("*") if path.is_symlink()]
+    assert (internal / "Python").read_bytes() == b"python"
+    assert sorted(path.name for path in framework.iterdir()) == ["Versions"]
+    assert sorted(path.name for path in (framework / "Versions").iterdir()) == ["3.12"]

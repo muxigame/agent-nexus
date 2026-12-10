@@ -44,9 +44,8 @@ log = logging.getLogger(__name__)
 # about 25 s. Reconnects replace the old peer at once regardless.
 WS_PING_INTERVAL_S = 10.0
 WS_PING_TIMEOUT_S = 15.0
-#: ``service`` field of ``/healthz``; release probes accept the legacy value too.
+#: ``service`` field of ``/healthz``; release probes accept the legacy value (``workspace-cloud``) too.
 HEALTH_SERVICE = "agent-nexus-gateway"
-LEGACY_HEALTH_SERVICE = "workspace-cloud"
 #: Top-level gateway.json/cloud.json keys this gateway reads or knows about.
 #: Anything else is reported by --check-config as a warning, never an error
 #: (design §4.3): an older or newer config must not block an upgrade.
