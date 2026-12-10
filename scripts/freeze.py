@@ -16,8 +16,9 @@ checkout and Android keep ``uv run``.
     python scripts/freeze.py [--out build/frozen] [--only core|builtins] [--sign-identity "Developer ID ..."]
     python scripts/freeze.py --smoke build/frozen     # what CI's frozen-smoke job runs on the result
 
-PyInstaller comes from the ``freeze`` dependency group (pinned in pyproject.toml and each builtin's): run this on
-each target OS, there is no cross-freezing.
+PyInstaller comes from the ``freeze`` dependency group (pinned in pyproject.toml; a builtin uses its own locked
+group when it has one, else the same pins, :func:`freeze_selection`): run this on each target OS, there is no
+cross-freezing.
 """
 from __future__ import annotations
 
@@ -124,9 +125,27 @@ def version_file_text(version: str, description: str, name: str) -> str:
 
 # -- building ---------------------------------------------------------------------------------------------------
 
+def freeze_pins(repo: Path = REPO) -> list[str]:
+    """The pinned PyInstaller requirements: the core's ``freeze`` dependency group (pyproject.toml)."""
+    import tomllib
+    data = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
+    return list(data["dependency-groups"]["freeze"])
+
+
+def freeze_selection(project: Path, repo: Path = REPO) -> list[str]:
+    """How ``uv run`` gets PyInstaller into ``project``'s environment: its own locked ``freeze`` group, else the
+    core's pins with ``--with`` (a builtin whose lock was not regenerated with the group yet: device's lock needs
+    the PyTorch index to re-resolve, so it is updated where that index is reachable)."""
+    lock = project / "uv.lock"
+    if 'name = "pyinstaller"' in (lock.read_text(encoding="utf-8") if lock.is_file() else ""):
+        return ["--group", "freeze"]
+    return [item for pin in freeze_pins(repo) for item in ("--with", pin)]
+
+
 def _pyinstaller(uv: str, project: Path, flags: list[str], spec: Path, dist: Path, work: Path,
                  env: dict[str, str]) -> None:
-    command = [uv, "run", "--frozen", "--no-dev", "--group", "freeze", *flags, "--project", str(project),
+    # --isolated: a throwaway environment; the project's own .venv (with its dev group) is left alone
+    command = [uv, "run", "--isolated", "--frozen", "--no-dev", *freeze_selection(project), *flags, "--project", str(project),
                "pyinstaller", "--noconfirm", "--clean", "--distpath", str(dist), "--workpath", str(work), str(spec)]
     print("$ " + " ".join(command), flush=True)
     subprocess.run(command, cwd=project, env=env, check=True)

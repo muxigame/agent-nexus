@@ -51,6 +51,11 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23",
 ]
+# scripts/freeze.py: the frozen client (PyInstaller onedir). Never installed by default or shipped.
+freeze = [
+    "pyinstaller==6.22.3",
+    "pyinstaller-hooks-contrib==2026.9",
+]
 
 [build-system]
 requires = ["hatchling"]

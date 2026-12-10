@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """A Python builtin plugin as its own onedir (docs/design.md §9.5): ``builtins/<name>/bin/anx-<name>(.exe)``.
 
-scripts/freeze.py fills the @PLACEHOLDERS@ for each builtin whose manifest runs ``uv run ... python -m <module>``
+scripts/freeze.py fills the at-sign placeholders for each builtin whose manifest runs ``uv run ... python -m <module>``
 (today: device) and runs PyInstaller in that builtin's own environment: a builtin resolves its own versions
 (device and the core lock different websockets and cyclopts), so it cannot share the core's ``_internal``.
 The same options as packaging/pyinstaller/anx.spec (onedir, console, optimize=1, no UPX, ``X utf8`` and ``u``).

@@ -59,7 +59,7 @@ def test_core_spec_decisions():
     for needle in ('name="anx"', "console=True", "upx=False", "optimize=1", '("X utf8", None, "OPTION")',
                    '("u", None, "OPTION")', 'name="core"', "rthook_library_path.py", "copy_metadata(\"fastmcp\")"):
         assert needle in spec, needle
-    assert "onefile" not in spec.replace("never onefile", "").replace("onedir, never onefile", "")
+    assert "COLLECT(" in spec and "exclude_binaries=True" in spec  # onedir: the binaries beside the exe
     assert "agent-nexus.json" not in spec.split('"""', 2)[2]  # never shipped inside the program
 
 
@@ -88,8 +88,13 @@ def test_runtime_hook_restores_the_library_path(tmp_path):
 
 
 def test_freeze_dependency_group_is_pinned():
-    import tomllib
-    for project in (REPO, REPO / "builtins" / "device"):
-        groups = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]
-        pins = {item.split("==")[0]: item for item in groups["freeze"]}
-        assert set(pins) == {"pyinstaller", "pyinstaller-hooks-contrib"} and all("==" in v for v in pins.values())
+    pins = {item.split("==")[0]: item for item in freeze.freeze_pins()}
+    assert set(pins) == {"pyinstaller", "pyinstaller-hooks-contrib"} and all("==" in v for v in pins.values())
+    lock = (REPO / "uv.lock").read_text(encoding="utf-8")
+    assert all(f'name = "{name}"' in lock for name in pins)  # locked with hashes, never installed by default
+    assert freeze.freeze_selection(REPO) == ["--group", "freeze"]
+
+
+def test_a_builtin_without_the_locked_group_gets_the_same_pins(tmp_path):
+    (tmp_path / "uv.lock").write_text('version = 1\n[[package]]\nname = "mcpkit"\n')
+    assert freeze.freeze_selection(tmp_path) == [item for pin in freeze.freeze_pins() for item in ("--with", pin)]
