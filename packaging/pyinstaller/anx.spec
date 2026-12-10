@@ -37,6 +37,13 @@ if MACOS:
     hiddenimports += ["agent_nexus.vnc_mac"]
 if sys.platform.startswith("linux"):
     hiddenimports += collect_submodules("Xlib")
+# pystray picks its backend at import time, so importing it on a build host without a display fails and
+# collect_submodules would return nothing: list its modules from the files instead.
+import importlib.util
+
+_pystray = importlib.util.find_spec("pystray")
+hiddenimports += [f"pystray.{p.stem}" for location in _pystray.submodule_search_locations
+                  for p in Path(location).glob("*.py") if p.stem != "__init__"]
 
 datas = [
     # static/, agents/assets, geo_cn_cities.json (the bundled builtins ship beside core, not inside it)

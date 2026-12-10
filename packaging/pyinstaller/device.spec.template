@@ -21,6 +21,8 @@ MACOS = sys.platform == "darwin"
 
 # The entry runs MODULE with runpy (as ``python -m`` did), so the analysis does not see its imports: collect its
 # top-level package whole (src.platform.<os> is imported by name).
+# collect_submodules imports in a helper process that sees sys.path, not Analysis's pathex
+sys.path.insert(0, str(PROJECT))
 top = MODULE.split(".")[0]
 hiddenimports = [MODULE, *collect_submodules(top), *collect_submodules("mcpkit"), *collect_submodules("uvicorn")]
 datas = [*copy_metadata("fastmcp"), *copy_metadata("mcp"), *copy_metadata("opentelemetry-api")]

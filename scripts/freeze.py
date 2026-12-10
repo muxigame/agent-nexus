@@ -145,8 +145,8 @@ def freeze_selection(project: Path, repo: Path = REPO) -> list[str]:
 def _pyinstaller(uv: str, project: Path, flags: list[str], spec: Path, dist: Path, work: Path,
                  env: dict[str, str]) -> None:
     # --isolated: a throwaway environment; the project's own .venv (with its dev group) is left alone
-    command = [uv, "run", "--isolated", "--frozen", "--no-dev", *freeze_selection(project), *flags, "--project", str(project),
-               "pyinstaller", "--noconfirm", "--clean", "--distpath", str(dist), "--workpath", str(work), str(spec)]
+    command = [uv, "run", "--isolated", "--frozen", "--no-dev", *freeze_selection(project), *flags,
+               "--project", str(project), "pyinstaller", "--noconfirm", "--clean", "--distpath", str(dist), "--workpath", str(work), str(spec)]
     print("$ " + " ".join(command), flush=True)
     subprocess.run(command, cwd=project, env=env, check=True)
 
