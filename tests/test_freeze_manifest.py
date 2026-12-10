@@ -98,3 +98,31 @@ def test_freeze_dependency_group_is_pinned():
 def test_a_builtin_without_the_locked_group_gets_the_same_pins(tmp_path):
     (tmp_path / "uv.lock").write_text('version = 1\n[[package]]\nname = "mcpkit"\n')
     assert freeze.freeze_selection(tmp_path) == [item for pin in freeze.freeze_pins() for item in ("--with", pin)]
+
+
+def test_frozen_smoke_needs_nothing_but_the_standard_library():
+    # CI runs it with only the system's PATH (Linux: a bare python:slim, no network): any repository or
+    # third-party import would fail there before the frozen client is even started
+    import ast
+    tree = ast.parse((REPO / "scripts" / "frozen_smoke.py").read_text(encoding="utf-8"))
+    names = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
+             for alias in node.names}
+    names |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
+    assert names <= set(sys.stdlib_module_names) | {"__future__"}, names
+
+
+def test_default_output_is_per_platform():
+    tag = freeze.platform_tag()
+    assert tag.split("-")[0] in {"linux", "windows", "darwin"} and "-" in tag
+
+
+def test_ci_runs_the_frozen_smoke_on_every_os():
+    yaml = pytest.importorskip("yaml")
+    jobs = yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    job = jobs["frozen-smoke"]
+    assert "needs" not in job  # independent: a broken freeze never blocks the source-mode jobs
+    assert set(job["strategy"]["matrix"]["os"]) == {"windows-latest", "macos-15", "ubuntu-22.04"}
+    text = json.dumps(job)
+    for needle in ("scripts/freeze.py --out build/frozen", "scripts/frozen_smoke.py build/frozen",
+                   "--network none", "/usr/bin:/bin"):
+        assert needle in text, needle

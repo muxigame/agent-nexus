@@ -1,7 +1,8 @@
 """Freeze the client into PyInstaller onedirs (docs/design.md §9.5): no source, no interpreter, no uv sync on a
 user's machine.
 
-Layout written to ``--out`` (default ``build/frozen``), the same as a frozen runtime's ``runtime/<tag>/``::
+Layout written to ``--out`` (default ``build/frozen/<platform-arch>``), the same as a frozen runtime's
+``runtime/<tag>/``::
 
     core/anx(.exe) + core/_internal/                the core (packaging/pyinstaller/anx.spec)
     builtins/<name>/bin/anx-<name>(.exe) + _internal  each Python builtin, in its own environment
@@ -13,8 +14,8 @@ finds the same set). Each is frozen with its own ``uv run --project <builtin>``:
 different versions, so they cannot share one ``_internal``. The source manifest is left alone, so a development
 checkout and Android keep ``uv run``.
 
-    python scripts/freeze.py [--out build/frozen] [--only core|builtins] [--sign-identity "Developer ID ..."]
-    python scripts/freeze.py --smoke build/frozen     # what CI's frozen-smoke job runs on the result
+    python scripts/freeze.py [--out build/frozen/<platform-arch>] [--only core|builtins] [--sign-identity ID]
+    python scripts/frozen_smoke.py <out>              # what CI's frozen-smoke job runs on the result
 
 PyInstaller comes from the ``freeze`` dependency group (pinned in pyproject.toml; a builtin uses its own locked
 group when it has one, else the same pins, :func:`freeze_selection`): run this on each target OS, there is no
@@ -26,19 +27,18 @@ import argparse
 import json
 import os
 import re
+import platform
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 
 import offline_runtime  # noqa: E402
+from frozen_smoke import FORBIDDEN, FreezeError, check_tree, smoke  # noqa: E402,F401
 import version as versioning  # noqa: E402
 
 SPEC = REPO / "packaging" / "pyinstaller" / "anx.spec"
@@ -51,12 +51,6 @@ EXE_SUFFIX = ".exe" if WINDOWS else ""
 #: A builtin's files that are not copied next to its frozen program: its source and build inputs.
 SKIP = {"src", "tests", ".venv", "__pycache__", ".pytest_cache", "pyproject.toml", "uv.lock", ".python-version",
         "node_modules", "logs", "data", "secrets", "config.json"}
-#: Never inside a frozen tree: a config in the program folder would be taken for a root (paths.find_root).
-FORBIDDEN = {"agent-nexus.json", "mcp-manager.json"}
-
-
-class FreezeError(Exception):
-    pass
 
 
 # -- manifests ------------------------------------------------------------------------------------------------
@@ -146,7 +140,8 @@ def _pyinstaller(uv: str, project: Path, flags: list[str], spec: Path, dist: Pat
                  env: dict[str, str]) -> None:
     # --isolated: a throwaway environment; the project's own .venv (with its dev group) is left alone
     command = [uv, "run", "--isolated", "--frozen", "--no-dev", *freeze_selection(project), *flags,
-               "--project", str(project), "pyinstaller", "--noconfirm", "--clean", "--distpath", str(dist), "--workpath", str(work), str(spec)]
+               "--project", str(project), "pyinstaller", "--noconfirm", "--clean", "--distpath", str(dist),
+               "--workpath", str(work), str(spec)]
     print("$ " + " ".join(command), flush=True)
     subprocess.run(command, cwd=project, env=env, check=True)
 
@@ -206,18 +201,6 @@ def remove(path: Path) -> None:
         shutil.rmtree(path)
 
 
-def check_tree(out: Path) -> dict:
-    """Refuse a tree with a root-shaped config in it; report its size."""
-    found = [str(p.relative_to(out)) for p in out.rglob("*") if p.name in FORBIDDEN]
-    if found:
-        raise FreezeError(f"a frozen tree must not contain {sorted(FORBIDDEN)}: {found}")
-    sizes = {}
-    for part in [out / "core", *sorted((out / "builtins").glob("*"))]:
-        if part.is_dir():
-            sizes[str(part.relative_to(out))] = sum(p.stat().st_size for p in part.rglob("*") if p.is_file())
-    return sizes
-
-
 # -- macOS signing ----------------------------------------------------------------------------------------------
 
 def _is_macho(path: Path) -> bool:
@@ -240,166 +223,19 @@ def sign_macos(tree: Path, identity: str) -> int:
     return len(machos)
 
 
-# -- smoke test (CI frozen-smoke) -------------------------------------------------------------------------------
-
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
-def _get(url: str, timeout: float = 2) -> dict | None:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(url, timeout=timeout) as response:
-            return json.loads(response.read() or b"{}")
-    except (OSError, ValueError):
-        return None
-
-
-def _wait(predicate, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.5)
-    return False
-
-
-def smoke(out: Path, timeout: float = 120) -> dict:
-    """Run the frozen tree the way an installed client does: version, self-check, the hidden verbs, then ``serve``
-    until /api/ping answers from a frozen core and each frozen builtin's health check passes."""
-    anx = out / "core" / ("anx" + EXE_SUFFIX)
-    report: dict = {}
-    started = time.monotonic()
-    version = subprocess.run([str(anx), "--version"], capture_output=True, text=True, timeout=60, check=True)
-    report["version"] = version.stdout.strip()
-    report["first_start_s"] = round(time.monotonic() - started, 2)
-    check = subprocess.run([str(anx), "self-check"], capture_output=True, text=True, timeout=120)
-    result = json.loads(check.stdout.strip().splitlines()[-1])
-    if check.returncode != 0 or not result.get("ok") or not result.get("frozen"):
-        raise FreezeError(f"self-check failed: {result}")
-    report["optional_missing"] = result.get("optional_missing")
-
-    requests = "".join(json.dumps(r) + "\n" for r in (
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
-    approve = subprocess.run([str(anx), "approve-mcp", "--url", "http://127.0.0.1:9/approve"], input=requests,
-                             capture_output=True, text=True, timeout=60)
-    if '"anx-approve"' not in approve.stdout or '"approve"' not in approve.stdout:
-        raise FreezeError(f"approve-mcp: {approve.stdout!r} {approve.stderr[-500:]!r}")
-
-    with tempfile.TemporaryDirectory() as scratch:
-        work = Path(scratch)
-        (work / "probe.txt").write_text("frozen ok\n", encoding="utf-8")
-        request = {"workdir": str(work), "roots": [], "deny": [], "name": "read_file", "args": {"path": "probe.txt"}}
-        fileops = subprocess.run([str(anx), "__fileops"], input=json.dumps(request), capture_output=True, text=True,
-                                 timeout=60)
-        if "frozen ok" not in fileops.stdout:
-            raise FreezeError(f"__fileops: {fileops.stdout!r} {fileops.stderr[-500:]!r}")
-
-        root = work / "root"
-        root.mkdir()
-        port = _free_port()
-        (root / "agent-nexus.json").write_text(json.dumps({"manager": {"port": port}, "builtins": True}),
-                                               encoding="utf-8")
-        log = open(work / "serve.log", "wb")
-        env = {key: value for key, value in os.environ.items() if key not in ("ANX_ROOT", "MCPM_ROOT")}
-        serve = subprocess.Popen([str(anx), "--root", str(root), "serve"], stdout=log, stderr=subprocess.STDOUT,
-                                 env=env)
-        try:
-            base = f"http://127.0.0.1:{port}"
-            if not _wait(lambda: (_get(base + "/api/ping") or {}).get("frozen") is True, timeout):
-                raise FreezeError("serve: /api/ping did not answer from a frozen core\n" + _tail(work / "serve.log"))
-            report["serve_s"] = round(time.monotonic() - started, 2)
-            for builtin in sorted((out / "builtins").glob(f"*/{MANIFEST}")):
-                service = json.loads(builtin.read_text(encoding="utf-8"))
-                health = (service.get("health") or {}).get("path")
-                if not health or not str(service.get("command", [""])[0]).startswith("{dir}/bin/"):
-                    continue
-                url = f"http://127.0.0.1:{service.get('port')}{health}"
-                if not _wait(lambda: _get(url) is not None, timeout):
-                    raise FreezeError(f"{builtin.parent.name}: {url} did not answer\n" + _tail(work / "serve.log"))
-                report.setdefault("healthy", []).append(builtin.parent.name)
-            # a command run by the frozen device plugin: its environment must not carry our library path or the
-            # bootloader's keys (rthook_library_path.py), or git would load the bundled libssl / libz
-            device = out / "builtins" / "device" / MANIFEST
-            if device.is_file():
-                port_of = json.loads(device.read_text(encoding="utf-8")).get("port")
-                env_text = _mcp_tool(f"http://127.0.0.1:{port_of}/mcp", "exec_command",
-                                     {"cmd": "set" if WINDOWS else "env", "yield_time_ms": 10000})
-                leaked = [line for line in env_text.splitlines() if line.startswith(("_PYI_", "_MEIPASS2")) or
-                          (line.startswith(("LD_LIBRARY_PATH=", "DYLD_")) and "_internal" in line)]
-                if leaked:
-                    raise FreezeError(f"a command run by the device plugin inherited: {leaked}")
-                report["child_env_clean"] = True
-                if shutil.which("git"):
-                    git = _mcp_tool(f"http://127.0.0.1:{port_of}/mcp", "exec_command",
-                                    {"cmd": "git --version", "yield_time_ms": 10000})
-                    if "git version" not in git:
-                        raise FreezeError(f"git --version through the device plugin: {git[-300:]!r}")
-                    report["exec_git"] = git.strip().splitlines()[-1]
-        finally:
-            subprocess.run([str(anx), "--root", str(root), "shutdown"], capture_output=True, timeout=60, env=env)
-            try:
-                serve.wait(30)
-            except subprocess.TimeoutExpired:
-                serve.kill()
-            log.close()
-    report["sizes"] = check_tree(out)
-    return report
-
-
-def _mcp_tool(url: str, tool: str, arguments: dict, timeout: float = 60) -> str:
-    """Call one tool of a streamable-HTTP MCP server with the standard library (the smoke has no packages): the
-    text of the result. Answers come as JSON or as server-sent events."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    session: dict[str, str] = {}
-
-    def post(message: dict) -> dict | None:
-        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                   **({"mcp-session-id": session["id"]} if session else {})}
-        request = urllib.request.Request(url, data=json.dumps(message).encode("utf-8"), headers=headers,
-                                         method="POST")
-        with opener.open(request, timeout=timeout) as response:
-            if response.headers.get("mcp-session-id"):
-                session["id"] = response.headers["mcp-session-id"]
-            body = response.read().decode("utf-8", errors="replace")
-        for chunk in [line[5:].strip() for line in body.splitlines() if line.startswith("data:")] or [body]:
-            try:
-                answer = json.loads(chunk)
-            except ValueError:
-                continue
-            if isinstance(answer, dict) and "id" in answer:
-                return answer
-        return None
-
-    post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "anx-freeze-smoke", "version": "1"}}})
-    post({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    answer = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
-    if not answer or "result" not in answer:
-        raise FreezeError(f"{url} {tool}: {answer}")
-    result = answer["result"]
-    texts = [item.get("text", "") for item in result.get("content") or [] if isinstance(item, dict)]
-    structured = result.get("structuredContent") or {}
-    return "\n".join(texts) + "\n" + str(structured.get("output") or "")
-
-
-def _tail(path: Path, lines: int = 40) -> str:
-    try:
-        return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
-    except OSError:
-        return ""
+def platform_tag() -> str:
+    """``linux-x86_64``, ``windows-amd64``, ``darwin-arm64``: one output folder per target, never mixed."""
+    system = {"win32": "windows"}.get(sys.platform, sys.platform)
+    return f"{system}-{platform.machine().lower() or 'unknown'}"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--out", type=Path, default=REPO / "build" / "frozen")
+    parser.add_argument("--out", type=Path, default=REPO / "build" / "frozen" / platform_tag())
     parser.add_argument("--uv", default=shutil.which("uv") or "uv")
     parser.add_argument("--only", choices=["core", "builtins"])
     parser.add_argument("--sign-identity", help="macOS: codesign identity for every Mach-O (hardened runtime)")
-    parser.add_argument("--smoke", type=Path, metavar="TREE", help="only run the smoke test on a frozen tree")
+    parser.add_argument("--smoke", type=Path, metavar="TREE", help="only run scripts/frozen_smoke.py on a frozen tree")
     args = parser.parse_args(argv)
     try:
         if args.smoke:

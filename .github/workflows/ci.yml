@@ -151,7 +151,8 @@ jobs:
       - name: Ubuntu package on a server without a desktop (join, systemd service)
         run: bash scripts/ubuntu_headless_smoke.sh build/ubuntu/agent-nexus_*_amd64.deb
 
-  # The frozen client (PyInstaller onedirs, scripts/freeze.py; docs/design.md §9.5) on each OS it ships for:
+  # The frozen client (PyInstaller onedirs, scripts/freeze.py + scripts/frozen_smoke.py; docs/design.md §9.5.1) on
+  # each OS it ships for (Linux on 22.04: the oldest glibc we support, a onedir only runs on its build's or newer):
   # built natively, then started with only the system's own folders on PATH (no Python, no uv) and, on Linux,
   # in a container with no network. The smoke checks --version, self-check (the hidden-import oracle next to
   # scripts/check_runtime_imports.py), the approve-mcp and __fileops verbs, serve until /api/ping and each
@@ -183,14 +184,14 @@ jobs:
           set -eu
           py="$(uv python find "$PYTHON_VERSION")"
           if [ "$RUNNER_OS" = "Windows" ]; then system_path="/c/Windows/System32:/c/Windows:/c/Windows/System32/Wbem"; else system_path="/usr/bin:/bin:/usr/sbin:/sbin"; fi
-          PATH="$system_path" "$py" scripts/freeze.py --smoke build/frozen
+          PATH="$system_path" "$py" scripts/frozen_smoke.py build/frozen
       - name: Smoke test (container, no network, system PATH only)
         if: runner.os == 'Linux'
         # python:slim only drives the smoke (from /usr/local/bin, off PATH); the frozen client never sees it
         run: |
           docker run --rm --network none -v "$PWD:/repo" -v "$RUNNER_TEMP:/scratch" -e TMPDIR=/scratch \
             -e PATH=/usr/sbin:/usr/bin:/sbin:/bin python:3.12-slim-bookworm \
-            /usr/local/bin/python3 /repo/scripts/freeze.py --smoke /repo/build/frozen
+            /usr/local/bin/python3 /repo/scripts/frozen_smoke.py /repo/build/frozen
 
   console:
     runs-on: ubuntu-latest

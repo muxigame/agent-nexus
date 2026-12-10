@@ -194,6 +194,7 @@ def test_owner_script_prefers_a_frozen_runtime(tmp_path):
 def test_ping_reports_version_and_frozen():
     from types import SimpleNamespace
     from agent_nexus import web
-    cfg = SimpleNamespace(root=Path("/r"), path=Path("/r/agent-nexus.json"), scan=[], base_url="http://x", builtins=True)
+    cfg = SimpleNamespace(root=Path("/r"), path=Path("/r/agent-nexus.json"), scan=[], base_url="http://x",
+                          builtins=True)
     info = web.manager_info(SimpleNamespace(cfg=cfg))
     assert info["anx"] == __version__ and info["frozen"] is False

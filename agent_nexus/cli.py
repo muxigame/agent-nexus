@@ -111,8 +111,8 @@ def cmd_serve(args: argparse.Namespace, cfg: ManagerConfig) -> int:
         if tray is not None:
             tray.stop()
 
-    # The implementations are named, not "auto": a frozen build only holds the modules its spec collected, and
-    # auto picks by what imports (an httptools or uvloop that happens to be bundled would change the server). These are
+    # The implementations are named, not "auto": a frozen build only holds the modules its spec collected, and auto
+    # picks by what imports (an httptools or uvloop that happens to be bundled would change the server). These are
     # what auto chooses today (uvicorn 0.53 with websockets installed and no httptools / uvloop).
     server = uvicorn.Server(uvicorn.Config(build_app(sup, request_exit=request_exit, lifecycle=life),
                                            host=cfg.host, port=cfg.port, log_level="warning",
