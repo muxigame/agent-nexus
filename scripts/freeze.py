@@ -6,7 +6,7 @@ Layout written to ``--out`` (default ``build/frozen/<platform-arch>``), the same
 
     core/anx(.exe) + core/_internal/                the core (packaging/pyinstaller/anx.spec)
     builtins/<name>/bin/anx-<name>(.exe) + _internal  each Python builtin, in its own environment
-    builtins/<name>/mcp-service.json                rewritten: ["{dir}/bin/anx-<name>", <the module's arguments>]
+    builtins/<name>/mcp-service.json                rewritten: ["{dir}/bin/anx-<name>(.exe)", <the module's arguments>]
     builtins/<name>/...                             the builtin's other files (favicon, README), never its source
 
 A builtin is Python when its manifest runs ``uv run [options] python -m <module> ...`` (scripts/offline_runtime.py
@@ -82,7 +82,9 @@ def frozen_manifest(service: dict, name: str) -> dict | None:
         return None
     _module, args = found
     frozen = dict(service)
-    frozen["command"] = [f"{{dir}}/bin/{exe_name(name)}", *args]
+    # with the suffix: before Python 3.12 shutil.which tries no PATHEXT on a path with a folder in it
+    # (supervisor), and freeze.py runs on the OS it builds for
+    frozen["command"] = [f"{{dir}}/bin/{exe_name(name)}{EXE_SUFFIX}", *args]
     frozen.pop("cwd", None)  # the frozen program does not need to start in its project folder
     return frozen
 
@@ -157,6 +159,23 @@ def freeze_core(out: Path, uv: str, scratch: Path, version: str) -> Path:
     return out / "core"
 
 
+def entry_source(module: str) -> str:
+    """The frozen builtin's entry: runpy, as ``python -m`` ran it, so the module keeps its own
+    ``if __name__ == "__main__"`` block. On Windows the bootloader pointed the DLL search at ``_internal``
+    (SetDllDirectoryW) and every shell, git or python the device plugin runs would inherit it and load our
+    DLLs first: reset first, as cli._frozen_windows_startup does for the core (extension modules are loaded
+    with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR and do not need it)."""
+    return ("import sys\n"
+            "if sys.platform == 'win32':\n"
+            "    try:\n"
+            "        import ctypes\n"
+            "        ctypes.windll.kernel32.SetDllDirectoryW(None)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "import runpy\n"
+            f"runpy.run_module({module!r}, run_name='__main__', alter_sys=True)\n")
+
+
 def render_spec(name: str, project: Path, module: str, entry: Path, version_file: Path | None) -> str:
     text = TEMPLATE.read_text(encoding="utf-8")
     values = {"@PROJECT@": repr(str(project)), "@ENTRY@": repr(str(entry)), "@MODULE@": repr(module),
@@ -176,9 +195,7 @@ def freeze_builtin(name: str, project: Path, flags: list[str], module: str, out:
     target = out / "builtins" / name
     remove(target)
     entry = scratch / f"{name}_entry.py"
-    # runpy, as ``python -m`` ran it: the module keeps its own ``if __name__ == "__main__"`` block
-    entry.write_text(f"import runpy\nrunpy.run_module({module!r}, run_name='__main__', alter_sys=True)\n",
-                     encoding="utf-8")
+    entry.write_text(entry_source(module), encoding="utf-8")
     version_file = None
     if WINDOWS:
         version_file = scratch / f"{name}-version.txt"

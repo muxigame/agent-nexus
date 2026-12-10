@@ -116,21 +116,57 @@ _PYI_KEYS = ("_MEIPASS2",)
 _LIBRARY_PATHS = ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH")
 
 
+def _bundle_dirs() -> list[str]:
+    """Frozen: the folders our own libraries live in (``_internal``, the exe's folder)."""
+    found = [str(app_dir())]
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        found.append(str(bundle))
+    return [os.path.normcase(os.path.abspath(item)) for item in found]
+
+
+def _without_bundle(value: str, bundles: list[str]) -> str:
+    """``value`` (a library search path) without the entries inside our own bundle; the user's stay, in order."""
+    kept = []
+    for entry in value.split(os.pathsep):
+        if not entry:
+            continue
+        resolved = os.path.normcase(os.path.abspath(entry))
+        if any(resolved == bundle or resolved.startswith(bundle.rstrip(os.sep) + os.sep) for bundle in bundles):
+            continue
+        kept.append(entry)
+    return os.pathsep.join(kept)
+
+
+def _restore_library_paths(env: dict[str, str]) -> None:
+    """In place: ``<NAME>_ORIG`` back to ``<NAME>`` when the bootloader left one; otherwise only the entries
+    pointing into our bundle go. The runtime hook (packaging/pyinstaller/rthook_library_path.py) already did the
+    ``_ORIG`` step for this process, so a missing ``_ORIG`` usually means the value is the user's own (a CUDA /
+    conda / nix setup) and must reach the child unchanged."""
+    bundles = _bundle_dirs()
+    for key in _LIBRARY_PATHS:
+        original = env.pop(key + "_ORIG", None)
+        if original is not None:
+            env[key] = original
+        elif key in env:
+            kept = _without_bundle(env[key], bundles)
+            if kept:
+                env[key] = kept
+            else:
+                env.pop(key)
+
+
 def restore_library_path() -> None:
-    """Frozen on Linux / macOS: put this process's own ``LD_LIBRARY_PATH`` (``DYLD_*``) back to what the caller had.
+    """Frozen on Linux / macOS: make sure this process's own ``LD_LIBRARY_PATH`` (``DYLD_*``) is what the caller had.
 
     The loader read the bootloader's value when the process started and keeps using it for our own libraries;
-    the variable itself only reaches children. Restored once at startup, a child we start without an explicit
-    ``env`` (webbrowser's xdg-open, pystray's helpers) gets the user's value too; clean_env still covers the
-    ``_PYI_*`` keys."""
+    the variable itself only reaches children. The runtime hook normally did this already; repeating it must not
+    drop the user's value, so without ``_ORIG`` only our bundle's entries go. Done once at startup, a child we
+    start without an explicit ``env`` (webbrowser's xdg-open, pystray's helpers) gets the user's value too;
+    clean_env still covers the ``_PYI_*`` keys."""
     if not is_frozen() or os.name == "nt":
         return
-    for key in _LIBRARY_PATHS:
-        original = os.environ.pop(key + "_ORIG", None)
-        if original is not None:
-            os.environ[key] = original
-        else:
-            os.environ.pop(key, None)
+    _restore_library_paths(os.environ)  # type: ignore[arg-type]
 
 
 def clean_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -138,20 +174,16 @@ def clean_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
 
     Frozen, the bootloader puts ``_internal`` first on ``LD_LIBRARY_PATH`` (macOS: ``DYLD_*``) and keeps the
     caller's value in ``<NAME>_ORIG``: passed on, a ``git`` or ``xdg-open`` would load our bundled libssl / libz
-    instead of the system's. The original value comes back (or the variable goes when there was none). The
-    ``_PYI_*`` keys would make another frozen program think it is our own onefile child. From source nothing
-    but those keys changes."""
+    instead of the system's. The original value comes back; without ``_ORIG`` only the entries into our bundle
+    go, so a user's own library path (also one handed in for another account) survives. The ``_PYI_*`` keys
+    would make another frozen program think it is our own onefile child. From source nothing but those keys
+    changes."""
     result = dict(os.environ if env is None else env)
     for key in list(result):
         if key.startswith(_PYI_PREFIXES) or key in _PYI_KEYS:
             result.pop(key)
     if is_frozen():
-        for key in _LIBRARY_PATHS:
-            original = result.pop(key + "_ORIG", None)
-            if original is not None:
-                result[key] = original
-            else:
-                result.pop(key, None)
+        _restore_library_paths(result)
     return result
 
 

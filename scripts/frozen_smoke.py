@@ -1,12 +1,14 @@
 """Smoke-test a frozen tree written by scripts/freeze.py (docs/design.md §9.5.1), the way an installed client runs.
 
-    python scripts/frozen_smoke.py build/frozen [--timeout 120]
+    python scripts/frozen_smoke.py build/frozen [--timeout 120] [--require-git]
 
 Checks, in order: ``anx --version`` (cold, then warm), ``anx self-check`` (the hidden-import oracle), the
 ``approve-mcp`` and ``__fileops`` verbs, then ``anx --root <tmp> serve`` twice (cold and warm start) until
 /api/ping answers from a frozen core and each frozen builtin's health check answers, and, through the frozen device
-plugin, that a command it runs sees no bootloader keys and no library path into ``_internal`` (``git --version``
-must work). Prints one JSON report with the timings and the tree sizes; exits 1 on the first failure.
+plugin, that a command it runs sees no bootloader keys and no library path into ``_internal`` while the caller's own
+``LD_LIBRARY_PATH`` (Linux) reaches it unchanged, and that ``git --version`` works (``--require-git``: git must be
+there, so the check cannot be skipped). Prints one JSON report with the timings and the tree sizes; exits 1 on the
+first failure.
 
 Standard library only and no imports from the repository: CI runs it with only the system's folders on PATH, and
 on Linux from a bare ``python:slim`` container with no network, so the frozen client is all there is.
@@ -28,6 +30,10 @@ from pathlib import Path
 MANIFEST = "mcp-service.json"
 WINDOWS = os.name == "nt"
 EXE_SUFFIX = ".exe" if WINDOWS else ""
+LINUX = sys.platform.startswith("linux")
+#: A user's own library path (CUDA, conda, nix) handed to serve: the commands the client runs must still see it.
+#: Linux only: on macOS SIP strips DYLD_* before the system shells could show it.
+USER_LIBRARY_PATH = "/anx-smoke/user-lib"
 #: Never inside a frozen tree: a config in the program folder would be taken for a root (paths.find_root).
 FORBIDDEN = {"agent-nexus.json", "mcp-manager.json"}
 
@@ -78,7 +84,7 @@ def _timed(argv: list[str], **kwargs) -> tuple[subprocess.CompletedProcess, floa
     return result, round(time.monotonic() - started, 2)
 
 
-def smoke(out: Path, timeout: float = 120) -> dict:
+def smoke(out: Path, timeout: float = 120, require_git: bool = False) -> dict:
     anx = out / "core" / ("anx" + EXE_SUFFIX)
     if not anx.is_file():
         raise FreezeError(f"no frozen core at {anx}")
@@ -123,15 +129,18 @@ def smoke(out: Path, timeout: float = 120) -> dict:
                                                encoding="utf-8")
         # cold: a fresh root (first start writes its state); warm: the same root again, as a user's next start
         for label in ("cold", "warm"):
-            _serve_once(anx, out, root, port, work, label, report, timeout, probe_device=label == "cold")
+            _serve_once(anx, out, root, port, work, label, report, timeout, probe_device=label == "cold",
+                        require_git=require_git)
     report["sizes"] = check_tree(out)
     return report
 
 
 def _serve_once(anx: Path, out: Path, root: Path, port: int, work: Path, label: str, report: dict, timeout: float,
-                probe_device: bool) -> None:
+                probe_device: bool, require_git: bool = False) -> None:
     log_path = work / f"serve-{label}.log"
     env = {key: value for key, value in os.environ.items() if key not in ("ANX_ROOT", "MCPM_ROOT")}
+    if LINUX:
+        env["LD_LIBRARY_PATH"] = USER_LIBRARY_PATH
     with open(log_path, "wb") as log:
         started = time.monotonic()
         serve = subprocess.Popen([str(anx), "--root", str(root), "serve"], stdout=log, stderr=subprocess.STDOUT,
@@ -151,7 +160,7 @@ def _serve_once(anx: Path, out: Path, root: Path, port: int, work: Path, label: 
                     raise FreezeError(f"{builtin.parent.name} ({label}): {url} did not answer\n" + _tail(log_path))
                 report.setdefault(f"healthy_{label}_s", {})[builtin.parent.name] = round(time.monotonic() - started, 2)
             if probe_device:
-                _probe_device(out, report)
+                _probe_device(out, report, require_git)
         finally:
             subprocess.run([str(anx), "--root", str(root), "shutdown"], capture_output=True, timeout=60, env=env,
                            check=False)
@@ -169,25 +178,36 @@ def _serve_once(anx: Path, out: Path, root: Path, port: int, work: Path, label: 
             _wait(lambda url=url: _get(url, timeout=1) is None, 30)
 
 
-def _probe_device(out: Path, report: dict) -> None:
+def _probe_device(out: Path, report: dict, require_git: bool) -> None:
     """A command run by the frozen device plugin: its environment must not carry our library path or the
-    bootloader's keys (packaging/pyinstaller/rthook_library_path.py), or git would load the bundled libssl / libz."""
+    bootloader's keys (packaging/pyinstaller/rthook_library_path.py), or git would load the bundled libssl / libz;
+    the caller's own library path must survive both the core and the device."""
     device = out / "builtins" / "device" / MANIFEST
     if not device.is_file():
         return
     port_of = json.loads(device.read_text(encoding="utf-8")).get("port")
     url = f"http://127.0.0.1:{port_of}/mcp"
-    env_text = _mcp_tool(url, "exec_command", {"cmd": "set" if WINDOWS else "env", "yield_time_ms": 10000})
-    leaked = [line for line in env_text.splitlines() if line.startswith(("_PYI_", "_MEIPASS2")) or
+    # cmd's `set` on Windows: the default shell there may be PowerShell, where `set` is Set-Variable
+    listing = {"cmd": "set", "shell": "cmd"} if WINDOWS else {"cmd": "env"}
+    env_text = _mcp_tool(url, "exec_command", {**listing, "yield_time_ms": 10000})
+    lines = env_text.splitlines()
+    if not any(line.upper().startswith("PATH=") for line in lines):
+        raise FreezeError(f"the device plugin did not list an environment: {env_text[-500:]!r}")
+    leaked = [line for line in lines if line.startswith(("_PYI_", "_MEIPASS2")) or
               (line.startswith(("LD_LIBRARY_PATH=", "DYLD_")) and "_internal" in line)]
     if leaked:
         raise FreezeError(f"a command run by the device plugin inherited: {leaked}")
+    if LINUX and f"LD_LIBRARY_PATH={USER_LIBRARY_PATH}" not in lines:
+        found = [line for line in lines if line.startswith("LD_LIBRARY_PATH=")]
+        raise FreezeError(f"the caller's LD_LIBRARY_PATH did not reach a command run by the device plugin: {found}")
     report["child_env_clean"] = True
     if shutil.which("git"):
         git = _mcp_tool(url, "exec_command", {"cmd": "git --version", "yield_time_ms": 10000})
         if "git version" not in git:
             raise FreezeError(f"git --version through the device plugin: {git[-300:]!r}")
         report["exec_git"] = git.strip().splitlines()[-1]
+    elif require_git:
+        raise FreezeError("--require-git: no git on PATH, the library-path check through git cannot run")
 
 
 def _mcp_tool(url: str, tool: str, arguments: dict, timeout: float = 60) -> str:
@@ -238,9 +258,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("tree", type=Path, help="the --out of scripts/freeze.py")
     parser.add_argument("--timeout", type=float, default=120, help="seconds to wait for /api/ping and each builtin")
+    parser.add_argument("--require-git", action="store_true",
+                        help="fail when git is not on PATH instead of skipping the git check")
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(smoke(args.tree.resolve(), args.timeout), ensure_ascii=False, indent=1))
+        print(json.dumps(smoke(args.tree.resolve(), args.timeout, args.require_git), ensure_ascii=False, indent=1))
     except (FreezeError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f"frozen smoke: {exc}", file=sys.stderr)
         return 1

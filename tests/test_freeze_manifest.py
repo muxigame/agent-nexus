@@ -19,7 +19,7 @@ def test_every_uv_builtin_gets_a_frozen_manifest():
     for name, project, flags, module in found:
         service = json.loads((REPO / "builtins" / name / "mcp-service.json").read_text(encoding="utf-8-sig"))
         frozen = freeze.frozen_manifest(service, name)
-        assert frozen["command"][0] == f"{{dir}}/bin/anx-{name}"
+        assert frozen["command"][0] == f"{{dir}}/bin/anx-{name}{freeze.EXE_SUFFIX}"
         assert "uv" not in frozen["command"] and "python" not in frozen["command"] and "-m" not in frozen["command"]
         # the module's own arguments survive, placeholders included
         assert frozen["command"][1:] == freeze.python_module(service["command"])[1]
@@ -78,13 +78,47 @@ def test_check_tree_refuses_a_root_config(tmp_path):
         freeze.check_tree(tmp_path)
 
 
-def test_runtime_hook_restores_the_library_path(tmp_path):
+def _run_hook(env: dict, meipass: str | None = None) -> dict:
     import os
     import subprocess
-    env = {**os.environ, "LD_LIBRARY_PATH": "/x/_internal", "LD_LIBRARY_PATH_ORIG": "/opt/lib"}
-    code = f"exec(open({str(freeze.RUNTIME_HOOK)!r}).read()); import os; print(os.environ.get('LD_LIBRARY_PATH'))"
-    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
-    assert done.stdout.strip() == ("/x/_internal" if os.name == "nt" else "/opt/lib")
+    setup = f"import sys; sys._MEIPASS = {meipass!r}; " if meipass else ""
+    code = (f"{setup}exec(open({str(freeze.RUNTIME_HOOK)!r}).read()); import os, json; "
+            "print(json.dumps(dict(os.environ)))")
+    base = {key: value for key, value in os.environ.items() if not key.startswith(("LD_LIBRARY_PATH", "DYLD_"))}
+    done = subprocess.run([sys.executable, "-c", code], env={**base, **env}, capture_output=True, text=True,
+                          timeout=60, check=True)
+    return json.loads(done.stdout)
+
+
+def test_runtime_hook_restores_the_library_path(tmp_path):
+    import os
+    after = _run_hook({"LD_LIBRARY_PATH": "/x/_internal", "LD_LIBRARY_PATH_ORIG": "/opt/lib"})
+    assert after.get("LD_LIBRARY_PATH") == ("/x/_internal" if os.name == "nt" else "/opt/lib")
+    assert "LD_LIBRARY_PATH_ORIG" not in after or os.name == "nt"
+
+
+def test_runtime_hook_drops_the_bootloader_keys():
+    after = _run_hook({"_PYI_PARENT_PROCESS_LEVEL": "1", "_PYI_APPLICATION_HOME_DIR": "/x", "_MEIPASS2": "/x"})
+    assert not [key for key in after if key.startswith("_PYI_") or key == "_MEIPASS2"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="library paths are a Linux / macOS matter")
+def test_runtime_hook_without_orig_keeps_the_users_entries(tmp_path):
+    import os
+    bundle = str(tmp_path / "_internal")
+    # the bootloader's own value with no caller value behind it: ours only, so it goes
+    after = _run_hook({"LD_LIBRARY_PATH": bundle}, meipass=bundle)
+    assert "LD_LIBRARY_PATH" not in after
+    # a value someone else set (the core already restored it, a user's CUDA path): only our entries go
+    after = _run_hook({"LD_LIBRARY_PATH": os.pathsep.join([bundle, "/opt/cuda/lib64", bundle + "/sub"])},
+                      meipass=bundle)
+    assert after["LD_LIBRARY_PATH"] == "/opt/cuda/lib64"
+
+
+def test_builtin_entry_resets_the_dll_search_before_the_module():
+    source = freeze.entry_source("src.server")
+    compile(source, "entry", "exec")
+    assert source.index("SetDllDirectoryW(None)") < source.index("runpy.run_module('src.server'")
 
 
 def test_freeze_dependency_group_is_pinned():
@@ -122,7 +156,14 @@ def test_ci_runs_the_frozen_smoke_on_every_os():
     job = jobs["frozen-smoke"]
     assert "needs" not in job  # independent: a broken freeze never blocks the source-mode jobs
     assert set(job["strategy"]["matrix"]["os"]) == {"windows-latest", "macos-15", "ubuntu-22.04"}
-    text = json.dumps(job)
-    for needle in ("scripts/freeze.py --out build/frozen", "scripts/frozen_smoke.py build/frozen",
-                   "--network none", "/usr/bin:/bin"):
-        assert needle in text, needle
+    assert job["timeout-minutes"] <= 60  # a stalled pyinstaller must not hold the runners for hours
+    steps = {step.get("if", ""): step.get("run", "") for step in job["steps"]
+             if "frozen_smoke.py" in step.get("run", "")}
+    assert any("scripts/freeze.py --out build/frozen" in step.get("run", "") for step in job["steps"])
+    # each OS family has its own smoke step: dropping one must fail here
+    others, linux = steps["runner.os != 'Linux'"], steps["runner.os == 'Linux'"]
+    assert "scripts/frozen_smoke.py build/frozen" in others and "/usr/bin:/bin" in others
+    assert "--require-git" in others  # macOS has git on the system PATH
+    assert "/repo/scripts/frozen_smoke.py /repo/build/frozen" in linux and "--network none" in linux
+    # the git check must not be skipped on Linux, where the library path leak would load our libssl
+    assert "--require-git" in linux and "-slim" not in linux

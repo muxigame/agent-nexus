@@ -63,12 +63,24 @@ def test_frozen_program_locations(frozen):
 
 
 def test_clean_env_restores_the_library_path_when_frozen(frozen):
-    env = {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/x/_internal", "LD_LIBRARY_PATH_ORIG": "/opt/lib",
-           "DYLD_LIBRARY_PATH": "/x/_internal", "_PYI_ARCHIVE_FILE": "/x/anx", "_PYI_PARENT_PROCESS_LEVEL": "1",
+    bundle = sys._MEIPASS
+    env = {"PATH": "/usr/bin", "LD_LIBRARY_PATH": bundle, "LD_LIBRARY_PATH_ORIG": "/opt/lib",
+           "DYLD_LIBRARY_PATH": bundle, "_PYI_ARCHIVE_FILE": "/x/anx", "_PYI_PARENT_PROCESS_LEVEL": "1",
            "_MEIPASS2": "/tmp/_MEI1", "HOME": "/home/u"}
     clean = paths.clean_env(env)
     assert clean == {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/opt/lib", "HOME": "/home/u"}
-    assert env["LD_LIBRARY_PATH"] == "/x/_internal"  # the caller's mapping is not changed
+    assert env["LD_LIBRARY_PATH"] == bundle  # the caller's mapping is not changed
+
+
+def test_clean_env_keeps_a_users_library_path_without_orig(frozen):
+    # the runtime hook already restored it (or it is another account's environment): only our entries go
+    bundle = sys._MEIPASS
+    sep = paths.os.pathsep
+    env = {"LD_LIBRARY_PATH": sep.join([bundle, "/opt/cuda/lib64", str(Path(bundle) / "sub"), "/nix/lib"]),
+           "DYLD_LIBRARY_PATH": "/opt/brew/lib"}
+    assert paths.clean_env(env) == {"LD_LIBRARY_PATH": sep.join(["/opt/cuda/lib64", "/nix/lib"]),
+                                    "DYLD_LIBRARY_PATH": "/opt/brew/lib"}
+    assert paths.clean_env({"LD_LIBRARY_PATH": str(paths.app_dir())}) == {}
 
 
 def test_clean_env_from_source_keeps_the_library_path(monkeypatch):
@@ -80,19 +92,46 @@ def test_clean_env_from_source_keeps_the_library_path(monkeypatch):
 
 
 def test_restore_library_path_only_when_frozen(monkeypatch, tmp_path):
-    monkeypatch.setenv("LD_LIBRARY_PATH", "/x/_internal")
+    bundle = str(tmp_path / "core" / "_internal")
+    monkeypatch.setattr(sys, "_MEIPASS", bundle, raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", bundle)
     monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/opt/lib")
     paths.restore_library_path()  # source: nothing changes
-    assert paths.os.environ["LD_LIBRARY_PATH"] == "/x/_internal"
+    assert paths.os.environ["LD_LIBRARY_PATH"] == bundle
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     paths.restore_library_path()
     if paths.os.name == "nt":
-        assert paths.os.environ["LD_LIBRARY_PATH"] == "/x/_internal"
+        assert paths.os.environ["LD_LIBRARY_PATH"] == bundle
     else:
         assert paths.os.environ["LD_LIBRARY_PATH"] == "/opt/lib" and "LD_LIBRARY_PATH_ORIG" not in paths.os.environ
-        monkeypatch.setenv("LD_LIBRARY_PATH", "/x/_internal")
-        paths.restore_library_path()  # no _ORIG: the caller had none
+        # a second pass (the runtime hook already did the first): the user's value stays
+        paths.restore_library_path()
+        assert paths.os.environ["LD_LIBRARY_PATH"] == "/opt/lib"
+        monkeypatch.setenv("LD_LIBRARY_PATH", bundle)
+        paths.restore_library_path()  # no _ORIG and only our own entry: the caller had none
         assert "LD_LIBRARY_PATH" not in paths.os.environ
+
+
+def test_children_of_a_frozen_core_get_a_clean_environment(frozen, monkeypatch, tmp_path):
+    # every spawn site goes through clean_env: a revert to dict(os.environ) would pass the rest of the suite
+    from agent_nexus import accounts, registry, supervisor
+    from agent_nexus.agents import runner
+    from agent_nexus.agents.api import tools
+    bundle = sys._MEIPASS
+    monkeypatch.setenv("LD_LIBRARY_PATH", paths.os.pathsep.join([bundle, "/opt/user"]))
+    monkeypatch.setenv("_PYI_PARENT_PROCESS_LEVEL", "1")
+    monkeypatch.setenv("_MEIPASS2", bundle)
+    account = accounts.Account(name="u", uid=1000, gid=1000, home=str(tmp_path), shell="/bin/sh", groups=[])
+    found = {
+        "supervisor.child_env": supervisor.child_env(registry.ServiceSpec(name="demo", dir=tmp_path)),
+        "runner._env": runner.Runs._env(None, None, None),
+        "runner._env(account)": runner.Runs._env(None, account, None),
+        "accounts.env": account.env(),
+        "Toolbox.env": tools.Toolbox(str(tmp_path)).env,
+    }
+    for site, env in found.items():
+        assert not [key for key in env if key.startswith("_PYI_") or key == "_MEIPASS2"], site
+        assert env.get("LD_LIBRARY_PATH") == "/opt/user", site
 
 
 def test_frozen_root_rule(frozen, monkeypatch, tmp_path):
@@ -157,8 +196,10 @@ def test_frozen_builtins_are_discovered_beside_core(frozen, tmp_path):
 def test_frozen_uv_folders_are_stable(frozen, monkeypatch, tmp_path):
     from agent_nexus import logs
     root, _runtime, _exe = frozen
-    monkeypatch.delenv("UV_PYTHON_INSTALL_DIR", raising=False)
-    monkeypatch.delenv("UV_CACHE_DIR", raising=False)
+    # set first, so monkeypatch restores them: use_bundled_runtime setdefaults both in os.environ
+    for name in ("UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR"):
+        monkeypatch.setenv(name, "unset")
+        monkeypatch.delenv(name)
     logs.use_bundled_runtime(root)
     assert paths.os.environ["UV_PYTHON_INSTALL_DIR"] == str(root / ".anx" / "uv-python")
     assert paths.os.environ["UV_CACHE_DIR"] == str(root / ".anx" / "uv-cache")

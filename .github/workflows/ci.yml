@@ -159,6 +159,8 @@ jobs:
   # frozen builtin's health check answer, and a command run through the client (the library-path leak check).
   # Its report carries the tree sizes and start-up times.
   frozen-smoke:
+    # pyinstaller has no timeout of its own: a stalled build must not hold three runners for six hours
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -184,14 +186,17 @@ jobs:
           set -eu
           py="$(uv python find "$PYTHON_VERSION")"
           if [ "$RUNNER_OS" = "Windows" ]; then system_path="/c/Windows/System32:/c/Windows:/c/Windows/System32/Wbem"; else system_path="/usr/bin:/bin:/usr/sbin:/sbin"; fi
-          PATH="$system_path" "$py" scripts/frozen_smoke.py build/frozen
+          # git is on macOS's system PATH, not on Windows' (System32 only): required where it is there
+          if [ "$RUNNER_OS" = "macOS" ]; then require_git=--require-git; else require_git=; fi
+          PATH="$system_path" "$py" scripts/frozen_smoke.py build/frozen $require_git
       - name: Smoke test (container, no network, system PATH only)
         if: runner.os == 'Linux'
-        # python:slim only drives the smoke (from /usr/local/bin, off PATH); the frozen client never sees it
+        # the image's python only drives the smoke (from /usr/local/bin, off PATH); the frozen client never sees
+        # it. Not the slim image: that has no git, and git loading the system's libssl, not ours, is the check
         run: |
           docker run --rm --network none -v "$PWD:/repo" -v "$RUNNER_TEMP:/scratch" -e TMPDIR=/scratch \
-            -e PATH=/usr/sbin:/usr/bin:/sbin:/bin python:3.12-slim-bookworm \
-            /usr/local/bin/python3 /repo/scripts/frozen_smoke.py /repo/build/frozen
+            -e PATH=/usr/sbin:/usr/bin:/sbin:/bin python:3.12-bookworm \
+            /usr/local/bin/python3 /repo/scripts/frozen_smoke.py /repo/build/frozen --require-git
 
   console:
     runs-on: ubuntu-latest
