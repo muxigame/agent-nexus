@@ -27,6 +27,7 @@ hook for the ESC hatch, and Windows removes a hook whose thread stalls.
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -36,6 +37,10 @@ from typing import Any, Callable, Optional
 import comtypes
 import comtypes.client
 
+if getattr(sys, "frozen", False):
+    # The installed (frozen) build bundles the generated wrapper (packaging/pyinstaller/device.spec.template);
+    # comtypes must not try to write a new one into the read-only program folder.
+    comtypes.client.gen_dir = None
 UIA = comtypes.client.GetModule("UIAutomationCore.dll")
 
 TREE_ELEMENT = 1

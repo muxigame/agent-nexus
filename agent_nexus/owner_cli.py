@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agents import anx_shim
+from . import paths
 
 #: Other places an ``anx`` may already be found first on PATH (reported as ``foreign``, never written).
 SYSTEM_DIR = Path("/usr/local/bin")
@@ -63,7 +64,7 @@ def write_script(root: Path) -> Path | None:
 
 def login_path(env: dict | None = None, runner: Callable[..., Any] | None = None) -> list[str]:
     """The login shell's PATH (a GUI app's own PATH is launchd's, without the user's additions)."""
-    env = dict(os.environ if env is None else env)
+    env = paths.clean_env(env)
     shell = env.get("SHELL") or "/bin/zsh"
     runner = runner or subprocess.run
     try:

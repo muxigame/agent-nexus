@@ -1,0 +1,80 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""A Python builtin plugin as its own onedir (docs/design.md §9.5): ``builtins/<name>/bin/anx-<name>(.exe)``.
+
+scripts/freeze.py fills the @PLACEHOLDERS@ for each builtin whose manifest runs ``uv run ... python -m <module>``
+(today: device) and runs PyInstaller in that builtin's own environment: a builtin resolves its own versions
+(device and the core lock different websockets and cyclopts), so it cannot share the core's ``_internal``.
+The same options as packaging/pyinstaller/anx.spec (onedir, console, optimize=1, no UPX, ``X utf8`` and ``u``).
+"""
+import sys
+from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_all, collect_submodules, copy_metadata
+
+PROJECT = Path(@PROJECT@)
+ENTRY = @ENTRY@
+MODULE = @MODULE@
+NAME = @NAME@
+EXE_NAME = @EXE_NAME@
+WINDOWS = sys.platform == "win32"
+MACOS = sys.platform == "darwin"
+
+# The entry runs MODULE with runpy (as ``python -m`` did), so the analysis does not see its imports: collect its
+# top-level package whole (src.platform.<os> is imported by name).
+top = MODULE.split(".")[0]
+hiddenimports = [MODULE, *collect_submodules(top), *collect_submodules("mcpkit"), *collect_submodules("uvicorn")]
+datas = [*copy_metadata("fastmcp"), *copy_metadata("mcp"), *copy_metadata("opentelemetry-api")]
+binaries = []
+
+if WINDOWS:
+    # winrt: one distribution per namespace, imported lazily by the OCR code
+    hiddenimports += collect_submodules("winrt")
+    # comtypes writes its generated UIAutomation wrapper at first use; frozen, _internal is read-only and the
+    # runtime turns gen_dir off (src/control/uia.py), so the wrapper is generated now and bundled.
+    try:
+        import comtypes.client
+
+        comtypes.client.GetModule("UIAutomationCore.dll")
+        hiddenimports += collect_submodules("comtypes.gen")
+    except Exception as exc:  # a build host without UIAutomation: the frozen self-check will say so
+        print(f"warning: could not generate comtypes.gen.UIAutomationClient: {exc}")
+if MACOS:
+    for package in ("objc", "AppKit", "Foundation", "Quartz"):
+        package_datas, package_binaries, package_hidden = collect_all(package)
+        datas += package_datas
+        binaries += package_binaries
+        hiddenimports += package_hidden
+
+a = Analysis(
+    [ENTRY],
+    pathex=[str(PROJECT)],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    runtime_hooks=[@RUNTIME_HOOK@],
+    # dev tools, and the vision extra (torch/CUDA): not shipped in a frozen build (vision.py says so)
+    excludes=["pytest", "_pytest", "tkinter", "torch", "torchvision", "ultralytics", "transformers"],
+    noarchive=False,
+    optimize=1,
+)
+pyz = PYZ(a.pure)
+exe = EXE(
+    pyz,
+    a.scripts,
+    [("u", None, "OPTION"), ("X utf8", None, "OPTION")],
+    exclude_binaries=True,
+    name=EXE_NAME,
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    version=@VERSION_FILE@ if WINDOWS else None,
+)
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="bin")

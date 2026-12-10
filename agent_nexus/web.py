@@ -19,6 +19,7 @@ from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, S
 from starlette.routing import Route
 
 from . import __version__, desktop, features, logs
+from . import paths as anx_paths
 from .registry import ICON_TYPES, OBSERVE_EDITABLE_FIELDS, RegistryError, save_override
 from .supervisor import Supervisor, SupervisorError
 from .ui_assets import static_dir_route, ui_route, vendor_route
@@ -120,6 +121,7 @@ def manager_info(sup: Supervisor) -> dict[str, Any]:
         "url": sup.cfg.base_url,
         "platform": sys.platform,
         "pid": os.getpid(),
+        "frozen": anx_paths.is_frozen(),
         "builtins": sup.cfg.builtins,
         "tray_visible": bool(getattr(sup, "tray_visible", False)),
         # The core is the system service (Ubuntu root / Windows LocalSystem): it starts with the

@@ -234,7 +234,7 @@ def _config_hint(spec: "ServiceSpec") -> str:
 
 
 def child_env(spec: ServiceSpec) -> dict[str, str]:
-    env = dict(os.environ)
+    env = paths.clean_env()  # a frozen manager's own library path is not the plugin's
     # The manager usually runs inside its own venv; don't leak it into servers
     # that `uv run` against theirs.
     venv = env.pop("VIRTUAL_ENV", None)
@@ -249,8 +249,9 @@ def child_env(spec: ServiceSpec) -> dict[str, str]:
 
 
 #: The project this core runs from: a versioned runtime (``<root>/runtime/<tag>``), a portable or Ubuntu package
-#: root, or a development checkout. Its ``builtins`` are the bundled plugins (registry.discover).
-CORE_PROJECT = Path(__file__).resolve().parent.parent
+#: root, or a development checkout. Its ``builtins`` are the bundled plugins (registry.discover). Frozen, the
+#: folder beside ``core`` (paths.program_dir), not ``core/_internal`` where the package lies.
+CORE_PROJECT = paths.program_dir()
 
 
 def _is_uv_run(argv: list[str]) -> bool:

@@ -205,7 +205,10 @@ def _backend(name: str):
     try:
         return importlib.import_module(f"{__package__ or 'agent_nexus'}.{name}")
     except ImportError as exc:
-        if getattr(exc, "name", None) != f"{__package__ or 'agent_nexus'}.{name}":
+        # From source a module that is not there is simply not shipped; a frozen build was meant to collect it,
+        # so its absence is a packaging mistake worth a line in the log.
+        from . import paths
+        if paths.is_frozen() or getattr(exc, "name", None) != f"{__package__ or 'agent_nexus'}.{name}":
             log.warning("remote desktop: %s does not load here (%s)", name, exc)
         return None
 

@@ -45,6 +45,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
+from . import paths
+
 log = logging.getLogger(__name__)
 
 #: an image larger than this (decoded) is not put on / taken off the clipboard: the extension frame's
@@ -553,7 +555,7 @@ class MacScriptClipboard:
 
     features = FEATURES
     hashed = True
-    ENV = {**os.environ, "LANG": "en_US.UTF-8", "LC_CTYPE": "UTF-8"}
+    ENV = {**paths.clean_env(), "LANG": "en_US.UTF-8", "LC_CTYPE": "UTF-8"}
 
     def close(self) -> None:
         pass

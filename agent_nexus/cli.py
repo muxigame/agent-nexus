@@ -111,8 +111,11 @@ def cmd_serve(args: argparse.Namespace, cfg: ManagerConfig) -> int:
         if tray is not None:
             tray.stop()
 
+    # The implementations are named, not "auto": a frozen build only holds the modules its spec collected, and
+    # auto picks by what imports (an httptools or uvloop that happens to be bundled would change the server).
     server = uvicorn.Server(uvicorn.Config(build_app(sup, request_exit=request_exit, lifecycle=life),
-                                           host=cfg.host, port=cfg.port, log_level="warning"))
+                                           host=cfg.host, port=cfg.port, log_level="warning",
+                                           http="h11", ws="websockets", loop="asyncio"))
     if args.tray:
         try:
             from .tray import Tray
@@ -808,6 +811,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=PROG, description="agent-nexus: manage local MCP servers")
     parser.add_argument("--root", help=f"directory with {CONFIG_NAME} (or legacy {paths.LEGACY_CONFIG_NAME}) "
                                        "and the servers (default: $ANX_ROOT, else nearest one upward from cwd)")
+    from . import __version__
+    parser.add_argument("--version", action="version", version=f"{PROG} {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("serve", help="run the supervisor and the web console")
@@ -972,7 +977,88 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+#: What ``anx self-check`` imports. Required: a frozen build missing one cannot serve. Optional: platform parts
+#: (tray, video, remote desktop capture, terminal) whose absence only disables a feature, reported but not fatal.
+SELF_CHECK_REQUIRED = ("agent_nexus.cli", "agent_nexus.web", "agent_nexus.supervisor", "agent_nexus.terminal",
+                       "agent_nexus.vnc", "agent_nexus.agents.runner", "agent_nexus.agents.approve_mcp",
+                       "agent_nexus.agents.api.fileops", "agent_nexus.session_helper", "mcpkit", "fastmcp",
+                       "starlette", "httpx", "psutil", "websockets", "mss", "zstandard", "uvicorn",
+                       "uvicorn.protocols.http.h11_impl", "uvicorn.protocols.websockets.websockets_impl",
+                       "uvicorn.loops.asyncio")
+
+
+def _self_check_optional(platform: str = sys.platform) -> tuple[str, ...]:
+    names = ["pystray", "av", "agent_nexus.vnc_h264", "PIL.Image"]
+    if platform == "win32":
+        names += ["agent_nexus.vnc_dxgi", "winpty", "agent_nexus.winsession"]
+    elif platform == "darwin":
+        names += ["agent_nexus.vnc_mac"]
+    else:
+        names += ["Xlib"]
+    return tuple(names)
+
+
+def cmd_self_check() -> int:
+    """``anx self-check``: import what the program needs and print one JSON line. The installer runs it after
+    unpacking a frozen build (and CI on every frozen build): a module the spec missed shows up here, not at the
+    first remote desktop session on a user's machine."""
+    import importlib
+
+    from . import __version__
+    result: dict[str, Any] = {"version": __version__, "frozen": paths.is_frozen(), "platform": sys.platform,
+                              "executable": sys.executable, "failed": {}, "optional_missing": {}}
+    for name in (*SELF_CHECK_REQUIRED, *_self_check_optional()):
+        try:
+            importlib.import_module(name)
+        except Exception as exc:  # noqa: BLE001 - a broken import is what this reports, of any kind
+            key = "failed" if name in SELF_CHECK_REQUIRED else "optional_missing"
+            result[key][name] = f"{type(exc).__name__}: {exc}"[:300]
+    result["ok"] = not result["failed"]
+    print(json.dumps(result, ensure_ascii=False), flush=True)
+    return 0 if result["ok"] else 1
+
+
+def _hidden_session_helper(rest: list[str]) -> int:
+    from .session_helper import main as helper_main
+    return helper_main()
+
+
+def _hidden_approve_mcp(rest: list[str]) -> int:
+    from .agents.approve_mcp import main as approve_main
+    return approve_main(rest)
+
+
+def _hidden_fileops(rest: list[str]) -> int:
+    from .agents.api.fileops import main as fileops_main
+    return fileops_main()
+
+
+#: Verbs a frozen build runs instead of ``python -m <module>`` / ``python -I <copied script>`` (paths.self_argv):
+#: not in ``--help``, found before argparse, and none reads a root or sets up logging (their stdout is a protocol).
+HIDDEN_COMMANDS = {"self-check": lambda rest: cmd_self_check(), "session-helper": _hidden_session_helper,
+                   "approve-mcp": _hidden_approve_mcp, "__fileops": _hidden_fileops}
+
+
+def _frozen_windows_startup() -> None:
+    """The PyInstaller bootloader points the DLL search at ``_internal`` (SetDllDirectoryW), and every process we
+    start inherits that: a user's ``git`` or ``python`` would load our bundled DLLs first. The interpreter and its
+    extension modules are loaded by now, so the default search order comes back."""
+    if sys.platform == "win32" and paths.is_frozen():  # pragma: no cover - Windows frozen build
+        import ctypes
+        with contextlib.suppress(Exception):
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
+
+
 def main(argv: list[str] | None = None) -> int:
+    _frozen_windows_startup()
+    paths.restore_library_path()
+    raw = sys.argv[1:] if argv is None else list(argv)
+    if raw and raw[0] in HIDDEN_COMMANDS:
+        return HIDDEN_COMMANDS[raw[0]](raw[1:])
+    if raw[:1] == ["--version"]:
+        from . import __version__
+        print(f"{PROG} {__version__}")
+        return 0
     if _is_hook_call(sys.argv[1:] if argv is None else list(argv)):
         return _main_hook(sys.argv[1:] if argv is None else list(argv))
     remote = _remote_call(sys.argv[1:] if argv is None else list(argv))

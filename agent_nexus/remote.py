@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
+from . import paths
 from .federation import RoutingError
 
 
@@ -320,19 +321,12 @@ async def p2p_desktop(local, port: int, ticket: str, screen: int | None = None) 
 
 # --------------------------------------------------------------------------- 在本机终端中打开
 
-def _console_python() -> str:
-    """The runtime's python.exe, not pythonw.exe: the new window needs a console."""
-    exe = Path(sys.executable)
-    if exe.name.lower() == "pythonw.exe" and (exe.parent / "python.exe").is_file():
-        return str(exe.parent / "python.exe")
-    return str(exe)
-
-
 def external_command(root: Path, device_id: str, shell: str | None = None, console: str | None = None) -> list[str]:
     """``anx term <device>``; with ``console`` (this client's own console, http://127.0.0.1:<port>)
     it goes through the client -- its route (direct / relay) and its credential, which the user's
     own process cannot read on Windows (the system service keeps it)."""
-    command = [_console_python(), "-m", "agent_nexus.cli", "--root", str(root), "term", device_id]
+    # python.exe, not pythonw.exe (paths.console_python): the new window needs a console
+    command = [*paths.self_argv(), "--root", str(root), "term", device_id]
     if shell:
         command += ["--shell", shell]
     if console:
@@ -369,13 +363,13 @@ def open_external(root: Path, device_id: str, *, shell: str | None = None, title
             cwd = env.get("USERPROFILE") or None
             winsession.open_window(int(session["uid"]), argv, cwd, env)
             return {"opened": opened}
-        env = {**os.environ, "PYTHONUTF8": "1"}
+        env = {**paths.clean_env(), "PYTHONUTF8": "1"}
         env.pop("VIRTUAL_ENV", None)
         argv, opened = _windows_terminal_argv(env, title, command)
         subprocess.Popen(argv, env=env, close_fds=True,
                          creationflags=subprocess.CREATE_NEW_CONSOLE if opened == "console" else 0)
         return {"opened": opened}
-    env = {**os.environ, "PYTHONUTF8": "1"}
+    env = {**paths.clean_env(), "PYTHONUTF8": "1"}
     env.pop("VIRTUAL_ENV", None)
     if sys.platform == "darwin":
         script = " ".join(_sh_quote(part) for part in command)

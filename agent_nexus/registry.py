@@ -281,9 +281,7 @@ def _check_port(value: Any) -> int:
 
 def discover(cfg: ManagerConfig) -> dict[str, ServiceSpec]:
     found: dict[str, tuple[dict[str, Any], Path, str]] = {}
-    bundled = Path(__file__).parent / "builtins"
-    if not bundled.is_dir():
-        bundled = Path(__file__).parent.parent / "builtins"
+    bundled = paths.builtins_dir()
     bases = ([bundled] if cfg.builtins else []) + [(cfg.root / rel).resolve() for rel in cfg.scan]
     seen: set[Path] = set()
     # Installed plugins (plugins/<name>/<current version>) and link-mode ones

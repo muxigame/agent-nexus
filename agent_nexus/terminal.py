@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from . import paths
+
 FEATURE = "term/1"
 #: ``term/2``: ``term_write`` takes ``seq`` and applies the writes in that order, so the gateway may
 #: send keystrokes without waiting for each answer (one round trip abroad and back per key before).
@@ -117,15 +119,15 @@ def detect_shells(preferred: str | None = None) -> list[Shell]:
     else:
         seen = set()
         preferred = preferred or os.environ.get("SHELL") or ""
-        paths = [preferred] if preferred else []
+        candidates = [preferred] if preferred else []
         try:
-            paths += [line.strip() for line in Path("/etc/shells").read_text().splitlines()
+            candidates += [line.strip() for line in Path("/etc/shells").read_text().splitlines()
                       if line.strip().startswith("/")]
         except OSError:
             pass
-        paths += ["/bin/bash", "/bin/zsh", "/usr/bin/fish", "/bin/sh"]
+        candidates += ["/bin/bash", "/bin/zsh", "/usr/bin/fish", "/bin/sh"]
         names = {"bash": "Bash", "zsh": "Zsh", "fish": "Fish", "sh": "sh", "dash": "dash", "ksh": "ksh", "tcsh": "tcsh"}
-        for path in paths:
+        for path in candidates:
             base = os.path.basename(path)
             if base in seen or base not in names or not os.access(path, os.X_OK):
                 continue
@@ -193,7 +195,7 @@ def _version_of(path: str, args: tuple[str, ...], account=None) -> str | None:
     if not WINDOWS:
         from .agents import registry
         switch = account is not None and getattr(account, "session", None) is None
-        env = account.env() if switch else dict(os.environ)
+        env = account.env() if switch else paths.clean_env()
         registry.cli_folder_on_path(env, path)
         extra = {"env": env}
         if switch:
@@ -518,7 +520,7 @@ class Terminals:
         home = account.home if account is not None else self.home
         cwd = params.get("cwd")
         cwd = cwd if isinstance(cwd, str) and cwd and os.path.isdir(cwd) else home
-        env = account.env() if account is not None else dict(os.environ)
+        env = account.env() if account is not None else paths.clean_env()
         env.update(TERM="xterm-256color", COLORTERM="truecolor", AGENT_NEXUS_TERMINAL="1")
         for key in ("VIRTUAL_ENV", "ANX_ROOT", "MCPM_ROOT", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_PYTHON_PREFERENCE",
                     "ANX_SYSTEM_SERVICE", "ANX_GUI_EXE"):

@@ -1,0 +1,95 @@
+"""scripts/freeze.py: every Python builtin gets a frozen manifest; the spec files keep their decisions."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "scripts"))
+
+import freeze  # noqa: E402
+
+
+def test_every_uv_builtin_gets_a_frozen_manifest():
+    found = freeze.python_builtins()
+    assert [name for name, *_ in found] == ["device"]
+    for name, project, flags, module in found:
+        service = json.loads((REPO / "builtins" / name / "mcp-service.json").read_text(encoding="utf-8-sig"))
+        frozen = freeze.frozen_manifest(service, name)
+        assert frozen["command"][0] == f"{{dir}}/bin/anx-{name}"
+        assert "uv" not in frozen["command"] and "python" not in frozen["command"] and "-m" not in frozen["command"]
+        # the module's own arguments survive, placeholders included
+        assert frozen["command"][1:] == freeze.python_module(service["command"])[1]
+        assert {k: v for k, v in frozen.items() if k != "command"} == \
+            {k: v for k, v in service.items() if k not in ("command", "cwd")}
+        assert module == "src.server" and "--no-dev" not in flags
+        # the source manifest is untouched: a checkout and Android keep uv run
+        assert service["command"][:2] == ["uv", "run"]
+
+
+@pytest.mark.parametrize("command, expected", [
+    (["uv", "run", "python", "-m", "src.server", "--port", "{port}"], ("src.server", ["--port", "{port}"])),
+    (["uv", "run", "--no-dev", "--extra", "x", "python3", "-m", "pkg.main"], ("pkg.main", [])),
+    (["uv", "run", "--with", "rich", "python", "-m", "m", "a"], ("m", ["a"])),
+    (["uv", "run", "server.py"], None),
+    (["node", "index.js"], None),
+    (["uv", "run", "python", "script.py"], None),
+])
+def test_python_module(command, expected):
+    assert freeze.python_module(command) == expected
+
+
+def test_non_python_manifest_is_not_rewritten():
+    assert freeze.frozen_manifest({"name": "x", "command": ["npx", "chrome-devtools-mcp"]}, "x") is None
+
+
+def test_rendered_device_spec_has_no_placeholders(tmp_path):
+    text = freeze.render_spec("device", REPO / "builtins" / "device", "src.server", tmp_path / "entry.py", None)
+    assert "@" not in "".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    compile(text, "device.spec", "exec")
+    assert "'anx-device'" in text and "optimize=1" in text and "upx=False" in text
+
+
+def test_core_spec_decisions():
+    spec = freeze.SPEC.read_text(encoding="utf-8")
+    compile(spec, "anx.spec", "exec")
+    for needle in ('name="anx"', "console=True", "upx=False", "optimize=1", '("X utf8", None, "OPTION")',
+                   '("u", None, "OPTION")', 'name="core"', "rthook_library_path.py", "copy_metadata(\"fastmcp\")"):
+        assert needle in spec, needle
+    assert "onefile" not in spec.replace("never onefile", "").replace("onedir, never onefile", "")
+    assert "agent-nexus.json" not in spec.split('"""', 2)[2]  # never shipped inside the program
+
+
+def test_version_resource():
+    text = freeze.version_file_text("0.8.47", "Agent Nexus", "anx")
+    assert "filevers=(0, 8, 47, 0)" in text and "StringStruct('ProductVersion', '0.8.47')" in text
+    assert "StringStruct('OriginalFilename', 'anx.exe')" in text
+
+
+def test_check_tree_refuses_a_root_config(tmp_path):
+    (tmp_path / "core" / "_internal").mkdir(parents=True)
+    (tmp_path / "core" / "anx").write_bytes(b"x" * 10)
+    assert freeze.check_tree(tmp_path) == {"core": 10}
+    (tmp_path / "core" / "_internal" / "agent-nexus.json").write_text("{}")
+    with pytest.raises(freeze.FreezeError):
+        freeze.check_tree(tmp_path)
+
+
+def test_runtime_hook_restores_the_library_path(tmp_path):
+    import os
+    import subprocess
+    env = {**os.environ, "LD_LIBRARY_PATH": "/x/_internal", "LD_LIBRARY_PATH_ORIG": "/opt/lib"}
+    code = f"exec(open({str(freeze.RUNTIME_HOOK)!r}).read()); import os; print(os.environ.get('LD_LIBRARY_PATH'))"
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+    assert done.stdout.strip() == ("/x/_internal" if os.name == "nt" else "/opt/lib")
+
+
+def test_freeze_dependency_group_is_pinned():
+    import tomllib
+    for project in (REPO, REPO / "builtins" / "device"):
+        groups = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]
+        pins = {item.split("==")[0]: item for item in groups["freeze"]}
+        assert set(pins) == {"pyinstaller", "pyinstaller-hooks-contrib"} and all("==" in v for v in pins.values())

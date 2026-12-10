@@ -33,6 +33,7 @@ from urllib.parse import quote
 import pystray
 from PIL import Image, ImageDraw
 
+from . import paths
 from .desktop import autostart_enabled, open_console, read_update, run_verb
 from .supervisor import Supervisor, SupervisorError
 
@@ -363,7 +364,7 @@ class Tray:
         if sys.platform == "win32":
             os.startfile(root)
         else:
-            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", root])
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", root], env=paths.clean_env())
 
     def _notify(self, message: str) -> None:
         if not pystray.Icon.HAS_NOTIFICATION:

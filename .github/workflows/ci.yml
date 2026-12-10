@@ -151,6 +151,47 @@ jobs:
       - name: Ubuntu package on a server without a desktop (join, systemd service)
         run: bash scripts/ubuntu_headless_smoke.sh build/ubuntu/agent-nexus_*_amd64.deb
 
+  # The frozen client (PyInstaller onedirs, scripts/freeze.py; docs/design.md §9.5) on each OS it ships for:
+  # built natively, then started with only the system's own folders on PATH (no Python, no uv) and, on Linux,
+  # in a container with no network. The smoke checks --version, self-check (the hidden-import oracle next to
+  # scripts/check_runtime_imports.py), the approve-mcp and __fileops verbs, serve until /api/ping and each
+  # frozen builtin's health check answer, and a command run through the client (the library-path leak check).
+  # Its report carries the tree sizes and start-up times.
+  frozen-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Freeze the core and the Python builtins
+        run: uv run --no-project python scripts/freeze.py --out build/frozen
+      - name: Smoke test (system PATH only)
+        if: runner.os != 'Linux'
+        run: |
+          set -eu
+          py="$(uv python find "$PYTHON_VERSION")"
+          if [ "$RUNNER_OS" = "Windows" ]; then system_path="/c/Windows/System32:/c/Windows:/c/Windows/System32/Wbem"; else system_path="/usr/bin:/bin:/usr/sbin:/sbin"; fi
+          PATH="$system_path" "$py" scripts/freeze.py --smoke build/frozen
+      - name: Smoke test (container, no network, system PATH only)
+        if: runner.os == 'Linux'
+        # python:slim only drives the smoke (from /usr/local/bin, off PATH); the frozen client never sees it
+        run: |
+          docker run --rm --network none -v "$PWD:/repo" -v "$RUNNER_TEMP:/scratch" -e TMPDIR=/scratch \
+            -e PATH=/usr/sbin:/usr/bin:/sbin:/bin python:3.12-slim-bookworm \
+            /usr/local/bin/python3 /repo/scripts/freeze.py --smoke /repo/build/frozen
+
   console:
     runs-on: ubuntu-latest
     steps:

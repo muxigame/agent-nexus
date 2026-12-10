@@ -86,6 +86,14 @@ def use_bundled_runtime(root: Path) -> None:
     """
     python = root / "tools" / "python"
     cache = root / "tools" / "uv-cache"
+    from . import paths
+    if paths.is_frozen() and not python.is_dir() and not cache.is_dir():
+        # A frozen build ships no Python or cache; only user-installed plugins still use uv. Stable folders under
+        # the root's state, not a versioned runtime's tools: a plugin's .venv names its Python by path, and an
+        # update prunes old runtimes. (From source the desktop shell still points uv at the runtime it shipped.)
+        os.environ.setdefault("UV_PYTHON_INSTALL_DIR", str(root / paths.STATE_DIR_NAME / "uv-python"))
+        os.environ.setdefault("UV_CACHE_DIR", str(root / paths.STATE_DIR_NAME / "uv-cache"))
+        return
     if python.is_dir():
         os.environ.setdefault("UV_PYTHON_INSTALL_DIR", str(python))
         os.environ.setdefault("UV_PYTHON_PREFERENCE", "managed")

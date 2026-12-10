@@ -52,6 +52,7 @@ from typing import Any
 
 from . import adapters, attachments, registry, sessions, workdirs
 from . import tmpdirs
+from .. import paths
 from .tmpdirs import INTERNAL
 from .adapters import AdapterOptions
 from .registry import AgentDef
@@ -1249,13 +1250,15 @@ class Runs:
         try:
             servers: dict = {}
             if url:
-                script = tmpdirs.write_at(dir_fd, folder, "anx_approve_mcp.py",
-                                          Path(__file__).with_name("approve_mcp.py").read_bytes(), 0o600, owner)
-                python = sys.executable
-                if WINDOWS and python.lower().endswith("pythonw.exe"):
-                    console = python[:-len("pythonw.exe")] + "python.exe"
-                    python = console if os.path.isfile(console) else python
-                servers["anx"] = {"type": "stdio", "command": python, "args": ["-I", script, "--url", url],
+                if paths.is_frozen():
+                    # The frozen program has no source to copy; ``anx approve-mcp`` is the same server. The run-as
+                    # account can run it: the runtime is readable by every user (as its python was).
+                    command, args = str(paths.anx_exe()), ["approve-mcp", "--url", url]
+                else:
+                    script = tmpdirs.write_at(dir_fd, folder, "anx_approve_mcp.py",
+                                              Path(__file__).with_name("approve_mcp.py").read_bytes(), 0o600, owner)
+                    command, args = paths.console_python(), ["-I", script, "--url", url]
+                servers["anx"] = {"type": "stdio", "command": command, "args": args,
                                   "env": {"ANX_APPROVE_TOKEN": run.token}}
             if isinstance(attach, dict) and attach.get("url"):
                 servers[str(attach.get("name") or "agent-nexus")] = {"type": "http", "url": str(attach["url"])}
@@ -1348,7 +1351,7 @@ class Runs:
         return run
 
     def _env(self, account: Any, extra: dict | None, path_first: list[str] | None = None) -> dict:
-        env = account.env() if account is not None else dict(os.environ)
+        env = account.env() if account is not None else paths.clean_env()
         for key in STRIP_ENV:
             env.pop(key, None)
         env.update({key: str(value) for key, value in (extra or {}).items() if value is not None})

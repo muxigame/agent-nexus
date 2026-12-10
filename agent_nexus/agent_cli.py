@@ -55,7 +55,8 @@ def user_env(root=None) -> dict[str, str]:
                     return winsession.environment(int(session["uid"]))
         except Exception:
             pass
-    return dict(os.environ)
+    from . import paths
+    return paths.clean_env()  # it starts the user's CLIs: never with a frozen core's library path
 
 
 def _linux_account(root):

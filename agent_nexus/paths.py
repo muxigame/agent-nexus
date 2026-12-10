@@ -8,10 +8,15 @@ The same rules are implemented by ``find_root`` in the desktop shell
    from this package) holding ``agent-nexus.json`` or ``mcp-manager.json``. A
    versioned runtime (``<root>/runtime/<tag>/`` with ``.anx-runtime-complete``)
    is never the root: its bundled config stands for ``<root>``.
-3. Installed: ``%LOCALAPPDATA%\\AgentNexus`` / ``$XDG_DATA_HOME/agent-nexus``.
+3. Installed: ``%LOCALAPPDATA%\\AgentNexus`` / ``~/Library/Application Support/AgentNexus`` (macOS) /
+   ``$XDG_DATA_HOME/agent-nexus``.
    The legacy installed root (``%LOCALAPPDATA%\\Roc\\MCPManager\\client``,
    ``~/.local/share/roc-mcp-manager/client``) is never used in place: it stays
    the rollback target, and copying it over is ``anx migrate`` (M3).
+
+A frozen build (PyInstaller onedir, ``sys.frozen``) has no source tree to walk up from: ``ANX_ROOT``, then the
+versioned runtime it sits in (``<root>/runtime/<tag>/core/anx``), then the Ubuntu system root when its marker
+exists, then the installed root (:func:`frozen_root`).
 
 Inside a root ``agent-nexus.json`` wins over ``mcp-manager.json``. A root that
 only has the legacy file is read but never written: the first write creates
@@ -39,6 +44,115 @@ WINDOWS_DATA_DIR = "AgentNexus"
 LINUX_DATA_DIR = "agent-nexus"
 LEGACY_WINDOWS_DATA_DIR = Path("Roc/MCPManager/client")
 LEGACY_LINUX_DATA_DIR = Path("roc-mcp-manager/client")
+#: The Ubuntu system service's root (packaging/ubuntu/ubuntu_launcher.py SYSTEM_ROOT / SYSTEM_MARKER).
+SYSTEM_ROOT = "/var/lib/agent-nexus"
+SYSTEM_MARKER = ".system"
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+
+#: True in a PyInstaller build. Code that must see a test's monkeypatched ``sys.frozen`` calls :func:`is_frozen`.
+FROZEN = bool(getattr(sys, "frozen", False))
+
+
+def is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def app_dir() -> Path:
+    """The folder of this program: frozen, the one holding ``anx(.exe)`` and ``_internal`` (``<runtime>/core``);
+    from source, the project holding the ``agent_nexus`` package (a checkout, a versioned runtime)."""
+    if is_frozen():
+        return Path(sys.executable).resolve().parent
+    return PACKAGE_DIR.parent
+
+
+def program_dir() -> Path:
+    """The folder the program's parts sit side by side in (``builtins``, ``tools``): frozen, the parent of
+    :func:`app_dir` (``<root>/runtime/<tag>``, ``/usr/lib/agent-nexus``); from source, the project itself."""
+    return app_dir().parent if is_frozen() else PACKAGE_DIR.parent
+
+
+def builtin_candidates() -> list[Path]:
+    """Where bundled plugins may be, in order (registry.discover uses the first that exists)."""
+    if is_frozen():
+        return [program_dir() / "builtins"]
+    return [PACKAGE_DIR / "builtins", PACKAGE_DIR.parent / "builtins"]
+
+
+def builtins_dir() -> Path:
+    """The bundled plugins: frozen, ``builtins`` beside ``core`` (the frozen package lies in ``core/_internal``,
+    so the source rule would look inside it); from source, ``agent_nexus/builtins`` if present, else the
+    project's ``builtins``."""
+    candidates = builtin_candidates()
+    return next((path for path in candidates if path.is_dir()), candidates[-1])
+
+
+def anx_exe() -> Path:
+    """The frozen ``anx`` itself (only meaningful when frozen)."""
+    return app_dir() / ("anx.exe" if sys.platform == "win32" else "anx")
+
+
+def console_python() -> str:
+    """This interpreter, but ``python.exe`` for ``pythonw.exe``: a child that talks over stdio or opens a
+    console window needs the console one (pythonw has no standard handles)."""
+    python = sys.executable
+    if os.name == "nt" and python.lower().endswith("pythonw.exe"):
+        console = python[:-len("pythonw.exe")] + "python.exe"
+        python = console if os.path.isfile(console) else python
+    return python
+
+
+def self_argv(*python_flags: str) -> list[str]:
+    """How to run this program's ``anx`` again: the frozen executable, else ``python [flags] -m agent_nexus.cli``
+    (``-I`` for a child started as another account, which must not import from its working folder)."""
+    if is_frozen():
+        return [str(anx_exe())]
+    return [console_python(), *python_flags, "-m", "agent_nexus.cli"]
+
+
+#: What the PyInstaller bootloader adds to its own process's environment; a child must not inherit them.
+_PYI_PREFIXES = ("_PYI_",)
+_PYI_KEYS = ("_MEIPASS2",)
+_LIBRARY_PATHS = ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH")
+
+
+def restore_library_path() -> None:
+    """Frozen on Linux / macOS: put this process's own ``LD_LIBRARY_PATH`` (``DYLD_*``) back to what the caller had.
+
+    The loader read the bootloader's value when the process started and keeps using it for our own libraries;
+    the variable itself only reaches children. Restored once at startup, a child we start without an explicit
+    ``env`` (webbrowser's xdg-open, pystray's helpers) gets the user's value too; clean_env still covers the
+    ``_PYI_*`` keys."""
+    if not is_frozen() or os.name == "nt":
+        return
+    for key in _LIBRARY_PATHS:
+        original = os.environ.pop(key + "_ORIG", None)
+        if original is not None:
+            os.environ[key] = original
+        else:
+            os.environ.pop(key, None)
+
+
+def clean_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """``env`` (default: this process's) for a program that is not this one.
+
+    Frozen, the bootloader puts ``_internal`` first on ``LD_LIBRARY_PATH`` (macOS: ``DYLD_*``) and keeps the
+    caller's value in ``<NAME>_ORIG``: passed on, a ``git`` or ``xdg-open`` would load our bundled libssl / libz
+    instead of the system's. The original value comes back (or the variable goes when there was none). The
+    ``_PYI_*`` keys would make another frozen program think it is our own onefile child. From source nothing
+    but those keys changes."""
+    result = dict(os.environ if env is None else env)
+    for key in list(result):
+        if key.startswith(_PYI_PREFIXES) or key in _PYI_KEYS:
+            result.pop(key)
+    if is_frozen():
+        for key in _LIBRARY_PATHS:
+            original = result.pop(key + "_ORIG", None)
+            if original is not None:
+                result[key] = original
+            else:
+                result.pop(key, None)
+    return result
 
 
 def has_config(directory: Path) -> bool:
@@ -100,6 +214,14 @@ def _data_home(environ: Mapping[str, str]) -> Path | None:
 
 def installed_root(environ: Mapping[str, str] | None = None) -> Path | None:
     environ = os.environ if environ is None else environ
+    if sys.platform == "darwin":
+        # The desktop shell's root (bootstrap.rs user_data_base / default_root): the same folder whichever
+        # of the two finds it first.
+        configured = env.get("DATA_HOME", environ=environ)
+        if configured:
+            return Path(configured) / WINDOWS_DATA_DIR
+        home = Path(environ["HOME"]) if environ.get("HOME") else Path.home()
+        return home / "Library" / "Application Support" / WINDOWS_DATA_DIR
     base = _data_home(environ)
     if base is None:
         return None
@@ -145,11 +267,40 @@ def runtime_root(path: Path) -> Path | None:
     return None
 
 
+def system_root(environ: Mapping[str, str] | None = None) -> Path | None:
+    """The Ubuntu system service's root when this machine has one (its ``.system`` marker), else None."""
+    if not sys.platform.startswith("linux"):
+        return None
+    environ = os.environ if environ is None else environ
+    root = Path(environ.get("ANX_SYSTEM_ROOT") or SYSTEM_ROOT)
+    return root if (root / SYSTEM_MARKER).is_file() else None
+
+
+def frozen_root(environ: Mapping[str, str] | None = None, executable: Path | None = None) -> Path:
+    """The root of a frozen build without ``--root``. It never falls back to a folder next to the program: that
+    is ``_internal`` or ``/usr/lib/agent-nexus``, which is not a data root."""
+    explicit = env_root(environ)
+    if explicit is not None:
+        return explicit
+    runtime = runtime_root((executable or app_dir()).resolve())
+    if runtime is not None:
+        return runtime
+    system = system_root(environ)
+    if system is not None:
+        return system
+    installed = installed_root(environ)
+    if installed is None:
+        raise RuntimeError("no data root: set ANX_ROOT or pass --root")
+    return installed.resolve()
+
+
 def default_root(environ: Mapping[str, str] | None = None, cwd: Path | None = None,
                  package: Path | None = None) -> Path:
     explicit = env_root(environ)
     if explicit is not None:
         return explicit
+    if package is None and is_frozen():
+        return frozen_root(environ)
     package = package or Path(__file__).resolve().parent
     found = find_root([cwd or Path.cwd()])
     if found is not None:

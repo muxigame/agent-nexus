@@ -1344,6 +1344,17 @@ for job in due(state=queued, next_at<=now):
 
 `extract_runtime`（bootstrap.rs:152-169）原来是原地覆盖。改为：先解压到 `<root>/runtime/<version>-<hash8>.tmp/`，完成后 rename 为正式目录，再写入 `runtime/current`。manager 用 `runtime/<v>/.venv/python -m agent_nexus.cli --root <root> serve --tray` 启动。新版本第一次 ping 成功后，删除更早的版本，只保留上一个。根目录里只放 `agent-nexus.json`、`secrets/`、`plugins/`、`plugin-data/`、`.anx/`。`.venv` 跟着版本重建，有离线缓存时用 `uv sync --frozen --offline`。回滚 runtime 只需要改 `current`。
 
+#### 9.5.1 冻结版客户端（PyInstaller onedir，准备中）
+
+目标是真正的安装：用户机器上不再有源码、解释器和 `uv sync`，只解压冻结好的程序。现在做完的是前两步，安装包、`bootstrap.rs`、NSIS 和 Ubuntu 包都还照旧走 uv，开发 checkout、现有发布和 Android 不受影响。
+
+- **Python 认得冻结形态**（`agent_nexus/paths.py`）：`is_frozen()` 看 `sys.frozen`。`app_dir()` 是放 `anx(.exe)` 和 `_internal` 的目录（`<runtime>/core`），`program_dir()` 是它的上一级。`builtins_dir()` 冻结时是 `core` 旁边的 `builtins`（包在 `core/_internal` 里，按源码规则会找到 `_internal` 里面去），registry.discover、manage、installer.bundled_mcpkit、supervisor.CORE_PROJECT 都用它。没有 `--root` 时冻结版的根目录：`ANX_ROOT` → 所在的版本化 runtime 的根 → 有 `.system` 标记的 Ubuntu 系统根 → 安装根；从不用程序旁边的目录。macOS 的安装根和桌面壳一致：`~/Library/Application Support/AgentNexus`。
+- **重新启动自己一律经 `paths.self_argv()`**：冻结时是 `[core/anx]`，源码时是 `[python, (-I), -m, agent_nexus.cli]`。冻结版没有源码可复制，原来复制脚本或 `-m` 模块的地方改用隐藏动词：`anx session-helper`、`anx approve-mcp --url …`（Claude 的审批 MCP）、`anx __fileops`（以执行账户运行的文件工具），另有 `anx self-check`（导入关键模块、输出一行 JSON，含版本）和 `anx --version`。每次运行的 `.bin/anx` 冻结时直接指向 `core/anx`（Windows 写 `anx.cmd` 和 Git Bash 脚本，不复制 exe：单独一个冻结的 `anx.exe` 离开 `_internal` 起不来）。
+- **子进程的环境**：PyInstaller 的 bootloader 把 `_internal` 放到 `LD_LIBRARY_PATH`（macOS `DYLD_*`）最前面，原值存在 `*_ORIG`；传下去的话 git、xdg-open、用户的 shell 会加载我们自带的 libssl。启动时（运行时钩子 `rthook_library_path.py` 和 `cli.main`）恢复原值，各个起子进程的地方再用 `paths.clean_env()`（同时去掉 `_PYI_*`、`_MEIPASS2`）。Windows 冻结版启动时 `SetDllDirectoryW(NULL)`。uvicorn 显式指定 `h11` / `websockets` / `asyncio`，不靠 auto 按能导入什么来选。
+- **用户自己装的 Python 插件仍用 uv**：冻结版不带 Python 和缓存，uv 的 Python 和缓存放在根目录下固定的 `.anx/uv-python`、`.anx/uv-cache`，不放在会被清理的版本目录里。设备插件的视觉识别（torch）不进冻结版，`vision` 直接说明“此版本不包含视觉识别组件”。
+- **构建**：`scripts/freeze.py` 在每个目标系统上原生冻结（不交叉编译），PyInstaller 版本钉在 `freeze` 依赖组里。核心是 `packaging/pyinstaller/anx.spec`，每个 `uv run … python -m <模块>` 的内置插件用 `device.spec.template` 在它自己的环境里冻结成 `builtins/<名字>/bin/anx-<名字>`（核心和 device 锁定的依赖版本不同，不能共用 `_internal`），发出去的 `mcp-service.json` 改写成 `["{dir}/bin/anx-<名字>", …]`，源码里的清单不变。选项：onedir（不用 onefile：它每次解压到 %TEMP%，还让程序成了 bootloader 的子进程）、只有控制台版、`optimize=1`（fastmcp 和 mcpkit 用 docstring 生成工具说明，不能用 2）、不用 UPX、运行选项 `X utf8` 和 `u`；macOS 由 freeze.py 从里到外签名每个 Mach-O（`packaging/macos/core.entitlements`）。冻结树里不许有 `agent-nexus.json`。
+- **CI**：`ci.yml` 的 `frozen-smoke` 在 Windows、macOS 15 和 Ubuntu 22.04 上冻结，再只带系统目录的 PATH 运行 `freeze.py --smoke`（Linux 在断网的容器里）：`--version`、`self-check`、两个隐藏动词的往返、`serve` 到 `/api/ping` 报告冻结版且每个冻结插件的健康检查通过、经客户端运行 `git --version`（检查库路径泄漏），并报告大小和启动时间。
+
 ### 9.6 自启（默认开启，托盘可以切换，登录时隐藏启动）
 
 - 首次运行时，如果 `.anx/desktop.json` 里没有 `autostart_initialized`，就执行 `enable()` 并写入这个标记。之后完全尊重用户的选择，升级也不会把用户关掉的自启重新打开。

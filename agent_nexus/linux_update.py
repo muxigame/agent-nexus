@@ -38,6 +38,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import paths
 from .desktop import UPDATE_FILE
 
 PACKAGE = "agent-nexus"
@@ -196,14 +197,14 @@ def _restart() -> str:
             and os.environ.get("ANX_ROOT", "").rstrip("/") == "/var/lib/agent-nexus":
         return "system"
     active = subprocess.run(["systemctl", "--user", "is-active", "agent-nexus.service"],
-                            capture_output=True, text=True).stdout.strip() == "active"
+                            capture_output=True, text=True, env=paths.clean_env()).stdout.strip() == "active"
     if active:
         command = "sleep 2; systemctl --user restart agent-nexus.service"
     else:
         command = ("sleep 2; pkill -f /usr/lib/agent-nexus/ubuntu_launcher.py; sleep 3; "
                    "nohup agent-nexus >/dev/null 2>&1 &")
     subprocess.Popen(["setsid", "sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, env=paths.clean_env())
     return "service" if active else "desktop"
 
 
@@ -211,7 +212,8 @@ def _privileged(unattended: bool) -> list[str] | None:
     """How to run apt-get as root here: directly, with passwordless sudo, or (interactive only) pkexec."""
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         return []
-    if shutil.which("sudo") and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
+    if shutil.which("sudo") and subprocess.run(["sudo", "-n", "true"], capture_output=True,
+                                                    env=paths.clean_env()).returncode == 0:
         return ["sudo", "-n"]
     if not unattended and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("pkexec"):
         return ["pkexec"]
@@ -240,7 +242,8 @@ def apply(root: Path, *, unattended: bool = False) -> dict:
     prefix = _privileged(unattended)
     if prefix is None:
         return {"installed": False, "manual": manual, "path": str(package)}
-    result = subprocess.run([*prefix, *command], capture_output=True, text=True)
+    # apt and dpkg's maintainer scripts must not load a frozen manager's bundled libraries
+    result = subprocess.run([*prefix, *command], capture_output=True, text=True, env=paths.clean_env())
     if result.returncode in (126, 127):  # the password dialog was dismissed / not authorized
         return {"installed": False, "cancelled": True, "manual": manual, "path": str(package)}
     if result.returncode != 0:

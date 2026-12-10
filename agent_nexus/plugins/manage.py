@@ -36,8 +36,7 @@ def _manifest(directory: Path) -> dict[str, Any]:
 
 
 def _bundled_dirs(root: Path) -> list[Path]:
-    here = Path(__file__).resolve().parents[1]
-    return [p.resolve() for p in (Path(root) / "builtins", here / "builtins", here.parent / "builtins") if p.is_dir()]
+    return [p.resolve() for p in (Path(root) / "builtins", *paths.builtin_candidates()) if p.is_dir()]
 
 
 def source_of(root: Path, name: str, spec: Any, lock: dict[str, Any]) -> dict[str, Any]:

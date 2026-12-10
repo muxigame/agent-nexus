@@ -15,6 +15,10 @@ scripts would shadow the user's tools. So each run gets a folder holding only ``
   program, which would otherwise rewrite ``--cwd /srv/app -- ls /var/log`` into ``C:/Program Files/Git/srv/app``...
   and run the wrong command on the other device.
 
+A frozen build (paths.is_frozen) has neither a python nor uv's launcher: the shim runs the program's own
+``anx(.exe)`` by absolute path (POSIX: the sh script; Windows: ``anx.cmd`` plus the Git Bash script). A lone copy of
+the frozen ``anx.exe`` would not start without its ``_internal`` folder, so nothing is copied.
+
 ``--root`` is passed because the runner strips ANX_ROOT; the device commands find the client through
 ``ANX_CONSOLE_URL`` and never need to read the root.
 """
@@ -24,6 +28,8 @@ import os
 import sys
 import sysconfig
 from pathlib import Path
+
+from .. import paths
 
 WINDOWS = os.name == "nt"
 FOLDER = ".bin"
@@ -50,6 +56,9 @@ def owner_script(root: str | os.PathLike) -> str:
             f"root={quoted}\n"
             'tag=$(cat "$root/runtime/current" 2>/dev/null)\n'
             'case "$tag" in ""|*/*|*..*) tag="" ;; esac\n'
+            # a frozen runtime (core/anx) or a source one (its venv's python)
+            'frozen="$root/runtime/$tag/core/anx"\n'
+            'if [ -n "$tag" ] && [ -x "$frozen" ]; then exec "$frozen" --root "$root" "$@"; fi\n'
             'py="$root/runtime/$tag/.venv/bin/python"\n'
             'if [ -z "$tag" ] || [ ! -x "$py" ]; then\n'
             '  echo "anx: 找不到 Agent Nexus 运行环境，请先打开 Agent Nexus（已删除 Agent Nexus 的话，rm \\"$0\\" 移除这个命令）" >&2\n'
@@ -90,6 +99,7 @@ def write(tmpdir: str | os.PathLike, root: str | os.PathLike, *, python: str | N
     from . import tmpdirs
     if sys.platform == "android":
         return None  # nothing in app data may be executed there, and no CLI agent runs on Android
+    frozen = python is None and paths.is_frozen()
     python = python or sys.executable
     if not python:
         return None
@@ -101,6 +111,19 @@ def write(tmpdir: str | os.PathLike, root: str | os.PathLike, *, python: str | N
             if folder.is_symlink():
                 return None
             folder.mkdir(parents=True, exist_ok=True)
+        if frozen:
+            program = str(paths.anx_exe())
+            if windows:
+                tmpdirs.write_at(dir_fd, folder, "anx.cmd",
+                                 f'@"{program}" --root "{root}" %*\r\n'.encode("utf-8"), 0o755, owner)
+            text = ("#!/bin/sh\n" + (NO_PATHCONV if windows else "") +
+                    f"exec {_sh_quote(program)} --root {_sh_quote(str(root))} \"$@\"\n")
+            tmpdirs.write_at(dir_fd, folder, "anx", text.encode("utf-8"), 0o755, owner)
+            if dir_fd is not None:
+                os.fchmod(dir_fd, 0o755)
+            elif not windows:
+                os.chmod(folder, 0o755)
+            return str(folder)
         if windows:
             exe = launcher_exe(python)
             if exe is not None:
