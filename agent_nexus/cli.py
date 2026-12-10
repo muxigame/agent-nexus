@@ -112,10 +112,11 @@ def cmd_serve(args: argparse.Namespace, cfg: ManagerConfig) -> int:
             tray.stop()
 
     # The implementations are named, not "auto": a frozen build only holds the modules its spec collected, and
-    # auto picks by what imports (an httptools or uvloop that happens to be bundled would change the server).
+    # auto picks by what imports (an httptools or uvloop that happens to be bundled would change the server). These are
+    # what auto chooses today (uvicorn 0.53 with websockets installed and no httptools / uvloop).
     server = uvicorn.Server(uvicorn.Config(build_app(sup, request_exit=request_exit, lifecycle=life),
                                            host=cfg.host, port=cfg.port, log_level="warning",
-                                           http="h11", ws="websockets", loop="asyncio"))
+                                           http="h11", ws="websockets-sansio", loop="asyncio"))
     if args.tray:
         try:
             from .tray import Tray
@@ -983,7 +984,7 @@ SELF_CHECK_REQUIRED = ("agent_nexus.cli", "agent_nexus.web", "agent_nexus.superv
                        "agent_nexus.vnc", "agent_nexus.agents.runner", "agent_nexus.agents.approve_mcp",
                        "agent_nexus.agents.api.fileops", "agent_nexus.session_helper", "mcpkit", "fastmcp",
                        "starlette", "httpx", "psutil", "websockets", "mss", "zstandard", "uvicorn",
-                       "uvicorn.protocols.http.h11_impl", "uvicorn.protocols.websockets.websockets_impl",
+                       "uvicorn.protocols.http.h11_impl", "uvicorn.protocols.websockets.websockets_sansio_impl",
                        "uvicorn.loops.asyncio")
 
 

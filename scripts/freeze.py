@@ -321,21 +321,24 @@ def smoke(out: Path, timeout: float = 120) -> dict:
                 if not _wait(lambda: _get(url) is not None, timeout):
                     raise FreezeError(f"{builtin.parent.name}: {url} did not answer\n" + _tail(work / "serve.log"))
                 report.setdefault("healthy", []).append(builtin.parent.name)
-            # a command run through the client and the frozen device plugin: a child that inherited our library
-            # path would load the bundled libssl / libz (rthook_library_path.py, paths.clean_env)
-            listed = subprocess.run([str(anx), "--root", str(root), "devices", "--json"], capture_output=True,
-                                    text=True, timeout=60, env=env)
-            try:
-                devices = json.loads(listed.stdout).get("devices") or []
-            except ValueError:
-                devices = []
-            mine = next((d.get("device_id") for d in devices if d.get("self")), None)
-            if mine and shutil.which("git"):
-                git = subprocess.run([str(anx), "--root", str(root), "exec", mine, "--", "git", "--version"],
-                                     capture_output=True, text=True, timeout=120, env=env)
-                if git.returncode != 0 or "git version" not in git.stdout:
-                    raise FreezeError(f"exec git --version: {git.stdout[-300:]!r} {git.stderr[-300:]!r}")
-                report["exec_git"] = git.stdout.strip()
+            # a command run by the frozen device plugin: its environment must not carry our library path or the
+            # bootloader's keys (rthook_library_path.py), or git would load the bundled libssl / libz
+            device = out / "builtins" / "device" / MANIFEST
+            if device.is_file():
+                port_of = json.loads(device.read_text(encoding="utf-8")).get("port")
+                env_text = _mcp_tool(f"http://127.0.0.1:{port_of}/mcp", "exec_command",
+                                     {"cmd": "set" if WINDOWS else "env", "yield_time_ms": 10000})
+                leaked = [line for line in env_text.splitlines() if line.startswith(("_PYI_", "_MEIPASS2")) or
+                          (line.startswith(("LD_LIBRARY_PATH=", "DYLD_")) and "_internal" in line)]
+                if leaked:
+                    raise FreezeError(f"a command run by the device plugin inherited: {leaked}")
+                report["child_env_clean"] = True
+                if shutil.which("git"):
+                    git = _mcp_tool(f"http://127.0.0.1:{port_of}/mcp", "exec_command",
+                                    {"cmd": "git --version", "yield_time_ms": 10000})
+                    if "git version" not in git:
+                        raise FreezeError(f"git --version through the device plugin: {git[-300:]!r}")
+                    report["exec_git"] = git.strip().splitlines()[-1]
         finally:
             subprocess.run([str(anx), "--root", str(root), "shutdown"], capture_output=True, timeout=60, env=env)
             try:
@@ -345,6 +348,42 @@ def smoke(out: Path, timeout: float = 120) -> dict:
             log.close()
     report["sizes"] = check_tree(out)
     return report
+
+
+def _mcp_tool(url: str, tool: str, arguments: dict, timeout: float = 60) -> str:
+    """Call one tool of a streamable-HTTP MCP server with the standard library (the smoke has no packages): the
+    text of the result. Answers come as JSON or as server-sent events."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    session: dict[str, str] = {}
+
+    def post(message: dict) -> dict | None:
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                   **({"mcp-session-id": session["id"]} if session else {})}
+        request = urllib.request.Request(url, data=json.dumps(message).encode("utf-8"), headers=headers,
+                                         method="POST")
+        with opener.open(request, timeout=timeout) as response:
+            if response.headers.get("mcp-session-id"):
+                session["id"] = response.headers["mcp-session-id"]
+            body = response.read().decode("utf-8", errors="replace")
+        for chunk in [line[5:].strip() for line in body.splitlines() if line.startswith("data:")] or [body]:
+            try:
+                answer = json.loads(chunk)
+            except ValueError:
+                continue
+            if isinstance(answer, dict) and "id" in answer:
+                return answer
+        return None
+
+    post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "anx-freeze-smoke", "version": "1"}}})
+    post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    answer = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+    if not answer or "result" not in answer:
+        raise FreezeError(f"{url} {tool}: {answer}")
+    result = answer["result"]
+    texts = [item.get("text", "") for item in result.get("content") or [] if isinstance(item, dict)]
+    structured = result.get("structuredContent") or {}
+    return "\n".join(texts) + "\n" + str(structured.get("output") or "")
 
 
 def _tail(path: Path, lines: int = 40) -> str:

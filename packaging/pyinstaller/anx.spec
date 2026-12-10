@@ -24,7 +24,7 @@ WINDOWS = sys.platform == "win32"
 MACOS = sys.platform == "darwin"
 
 hiddenimports = [
-    # uvicorn imports its protocol and loop implementations by name (cli.py pins h11 / websockets / asyncio)
+    # uvicorn imports its protocol and loop implementations by name (cli.py pins h11 / websockets-sansio / asyncio)
     *collect_submodules("uvicorn"),
     # imported inside functions or by name (vnc._backend, the hidden verbs): collect the whole package
     *collect_submodules("agent_nexus", filter=lambda name: not name.startswith("agent_nexus.builtins")),
