@@ -303,6 +303,8 @@ class NoisyScreen(FakeScreen):
 def _push_session(monkeypatch, screen):
     from agent_nexus import vnc
     monkeypatch.setattr(vnc, "Screen", screen)
+    # DXGI is the Windows default: pin the Screen path the fake replaces (else a runner captures for real)
+    monkeypatch.setenv("ANX_DESKTOP_CAPTURE", "gdi")
     monkeypatch.setattr(vnc, "make_input", lambda screen: None)
     monkeypatch.setattr(vnc, "H264Encoder", FakeEncoder)
     monkeypatch.setattr(vnc, "h264_available", lambda: (True, ""))

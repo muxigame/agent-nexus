@@ -175,6 +175,7 @@ def test_vnc_serves_rfb_with_jpeg_updates_of_changed_areas(monkeypatch):
     from agent_nexus import vnc
     monkeypatch.setattr(vnc, "Screen", FakeScreen)
     monkeypatch.setattr(vnc, "make_input", lambda screen: None)
+    monkeypatch.setenv("ANX_DESKTOP_CAPTURE", "gdi")  # DXGI is the Windows default: use the fake Screen
 
     async def scenario():
         server_side: list = []
