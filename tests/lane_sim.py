@@ -52,7 +52,8 @@ class Sim:
         key = self.want_key
         self.want_key = False
         fps = self.fps or self.sender.fps
-        size = self.key_bytes if key else (self.fixed_size or int(self.sender.media_rate() / fps / 8))
+        delta = self.fixed_size or int(self.sender.media_rate() / fps / 8)
+        size = min(self.key_bytes, max(8000, 6 * delta)) if key else delta  # an IDR: some deltas' worth
         frame = self.sender.frame
         au = self._au(frame, max(64, size))
         self.submitted[frame] = (au, key, now)

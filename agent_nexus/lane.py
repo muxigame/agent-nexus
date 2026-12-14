@@ -63,6 +63,7 @@ RTX_MAX = 2
 PACER_FACTOR = 1.25
 PACER_BURST = 0.008
 PACER_AGE = 0.150
+KEY_BOOST = 4.0
 SAFETY_IDR = 10.0
 KEY_GAP = 0.3
 KEEPALIVE = 0.25
@@ -72,6 +73,11 @@ OFFER_WAIT = 5.0
 RETRY_EVERY = 30.0
 RETRY_MAX = 5
 _U32 = 0xFFFFFFFF
+
+
+def _before(a: int, b: int) -> bool:
+    """Frame number ``a`` is older than ``b`` (modulo 2**32)."""
+    return a != b and ((b - a) & _U32) < 1 << 31
 
 
 def mode_of(value) -> str:
@@ -138,6 +144,7 @@ class RateController:
         self.fps_at = now
         self.held_at = -math.inf
         self.app_limited = False
+        self.key_until = -math.inf
         self.last = "start"
         self.decreases = 0
 
@@ -154,6 +161,7 @@ class RateController:
         return 0 if self.loss < 0.01 else 1 if self.loss <= 0.03 else 2
 
     def on_feedback(self, fb: FbSample, now: float) -> tuple[int, int]:
+        keyed = now < self.key_until  # a key frame's own burst queues briefly: no delay-based cut for it
         if fb.owd_ms:
             for value in fb.owd_ms:
                 while self.owd and self.owd[-1][1] >= value:
@@ -163,7 +171,8 @@ class RateController:
                 self.owd.popleft()
             floor = self.owd[0][1]
             self.qd = max(0.0, sum(fb.owd_ms) / len(fb.owd_ms) - floor)
-            self.qds.append(self.qd)
+            if not keyed:
+                self.qds.append(self.qd)
         self.losses.append((now, fb.recv_pkts, max(0, fb.lost_pkts)))
         while len(self.losses) > 1 and self.losses[0][0] < now - self.LOSS_WINDOW:
             self.losses.popleft()
@@ -179,8 +188,8 @@ class RateController:
         self.app_limited = fb.sent_bps is not None and fb.sent_bps < 0.6 * self.rate
         rising = len(self.qds) == 3 and self.qds[0] < self.qds[1] < self.qds[2]
         decode_slow = fb.decode_ms > 0.8 * self.interval * 1000
-        if now >= self.hold_until and (self.qd >= self.QD_DECREASE or (self.qd >= self.QD_RISING and rising)
-                                       or loss > self.LOSS_DECREASE):
+        delayed = not keyed and (self.qd >= self.QD_DECREASE or (self.qd >= self.QD_RISING and rising))
+        if now >= self.hold_until and (delayed or loss > self.LOSS_DECREASE):
             base = received if received else self.rate
             self.congested = base
             self.rate = 0.85 * min(base, self.rate)
@@ -197,7 +206,7 @@ class RateController:
                 if lower:
                     self.fps_cap = lower[0]
                 self.fps_at = now
-        elif self.qd < self.QD_INCREASE and loss < self.LOSS_INCREASE and now >= self.hold_until:
+        elif self.qd < self.QD_INCREASE and loss < self.LOSS_INCREASE and now >= self.hold_until and not keyed:
             if self.app_limited:
                 self.inc_at = now
                 self.last = "app-limited"
@@ -263,6 +272,8 @@ class LaneSender:
         self.boost_until = -math.inf
         self.rtt = 0.05
         self.last_key = now  # the first frame on the lane is a key frame (the switch asks for it)
+        self.last_key_frame: int | None = None
+        self.key_tx = 0.0
         self.key_req = -math.inf
         self.on_key = on_key
         self.on_rate = on_rate
@@ -305,10 +316,15 @@ class LaneSender:
             self.queued += size
         if key:
             self.last_key = now
+            self.last_key_frame = self.frame
             self.stats["keys"] += 1
             size = sum(len(m.payload) for m in frags) * 8
-            self.boost = size / (2 * self.interval)
-            self.boost_until = now + 2 * self.interval
+            # over two frame intervals, but never faster than KEY_BOOST x the rate (a thin link would only
+            # queue it): what the link needs to carry it is key_tx
+            self.boost = min(size / (2 * self.interval), KEY_BOOST * self.ctl.rate)
+            self.key_tx = size / max(self.boost, PACER_FACTOR * self.ctl.rate)
+            self.boost_until = now + self.key_tx
+            self.ctl.key_until = now + self.key_tx + self.rtt
         number = self.frame
         self.frame = (self.frame + 1) & _U32
         self.stats["frames"] += 1
@@ -335,10 +351,7 @@ class LaneSender:
     def poll(self, now: float) -> list[bytes]:
         out: list[bytes] = []
         if self.queue and now - self.queue[0][0] > PACER_AGE:
-            self.queue.clear()
-            self.queued = 0
-            self.stats["flushes"] += 1
-            self.request_key(now, force=True)
+            self._flush(now)
         if now - self.last_key >= SAFETY_IDR:
             self.request_key(now)
         rate = self._pace_rate(now)
@@ -371,6 +384,23 @@ class LaneSender:
             self.rtx.popitem(last=False)
             self.rtx_bytes -= entry.size
         return out
+
+    def _flush(self, now: float) -> None:
+        """The pacer-age flush: what waited longer than PACER_AGE goes, and a key frame is asked for --
+        except the packets of a key frame still queued (flushing those would only ask for the next one,
+        which a thin link cannot carry in time either: a loop of flushes)."""
+        key_frame = next((m.frame for _, m, _, _ in reversed(self.queue) if m.flags & lw.F_KEY), None)
+        kept = deque(item for item in self.queue if item[1].frame == key_frame)
+        if len(kept) == len(self.queue):
+            for i, (_, msg, deadline, size) in enumerate(kept):  # waited long, all of it needed: stays
+                kept[i] = (now, msg, deadline, size)
+            self.queue = kept
+            return
+        self.queue = kept
+        self.queued = sum(item[3] for item in kept)
+        self.stats["flushes"] += 1
+        if key_frame is None:
+            self.request_key(now, force=True)
 
     def seal(self, msg, now: float) -> bytes:
         """A control packet (PROBE / PONG / BYE) under the lane's pseq sequence, for the link."""
@@ -411,6 +441,12 @@ class LaneSender:
             self._feedback(msg, now)
         elif isinstance(msg, lw.Pli):
             self.stats["plis"] += 1
+            # a viewer that has not yet decoded the last key frame (its last frame is older) asked before it
+            # arrived: another key frame helps only if that one is likely lost (sent over a round trip and
+            # a deadline ago) -- else PLIs and key frames feed each other on a thin link
+            if self.last_key_frame is not None and _before(msg.last_frame, self.last_key_frame) \
+                    and now - self.last_key < self.rtt + self.ctl.qd / 1000 + DEADLINE_MAX + self.key_tx:
+                return
             self.request_key(now)
 
     def _feedback(self, fb: lw.Feedback, now: float) -> None:

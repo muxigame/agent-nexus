@@ -1,0 +1,418 @@
+"""The viewer core's view of a remote desktop's RFB streams, for the UDP media lane (lane.py).
+
+The browser (noVNC) and the host's VNC (vnc.py) speak RFB through the viewer's core, which so far
+only piped bytes. With a lane the core has to (a) take the host's ``lane-*`` extension messages out of
+the stream to the browser, (b) put its own ``lane-*`` messages into the stream to the host, and (c) put
+the access units that arrive over UDP into the stream to the browser as ordinary H.264 rectangles --
+each only *between* two RFB messages. So both directions are parsed just enough to know where every
+message ends (the message types the host's VNC sends and takes; ``Unsupported`` for anything else,
+after which the splice passes bytes through untouched and the lane stays off).
+
+Ordering: the host writes ``{"t":"lane-video","on":true,"gen","frame"}`` into the RFB stream where its
+video leaves it, and ``"on":false`` where it comes back (followed by a key frame there). The splice
+injects lane frames only between those two markers, starting at the first key frame not older than
+``frame``; frames that arrive over UDP before the marker do over TCP wait for it.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import struct
+from collections import deque
+
+from . import lane_wire as lw
+
+log = logging.getLogger(__name__)
+
+RAW, TIGHT, H264 = 0, 7, 50
+CURSOR, DESKTOP_SIZE, LAST_RECT, EXT_DESKTOP_SIZE = -239, -223, -224, -308
+ANX_EXT, ANX_EXT_ALT = -1095976960, -0x41530000
+EXT_TYPE = 251
+#: lane frames held while waiting for the ``lane-video`` marker
+HOLD_FRAMES = 120
+#: extension messages the splice reads (the lane's and the hello); bigger ones (clipboard) are passed on
+EXT_PEEK = 64 * 1024
+
+
+class Unsupported(Exception):
+    pass
+
+
+def _compact(buf, pos):
+    """(length, bytes used) of a Tight compact length at ``pos``, or None if incomplete."""
+    value = 0
+    for i in range(3):
+        if pos + i >= len(buf):
+            return None
+        byte = buf[pos + i]
+        value |= (byte & (0x7F if i < 2 else 0xFF)) << (7 * i)
+        if i < 2 and not byte & 0x80:
+            return value, i + 1
+    return value, 3
+
+
+class ClientParser:
+    """Viewer -> host. Tracks the protocol version, the pixel format's bytes per pixel, the encodings."""
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.phase = "version"
+        self.minor = 8
+        self.bpp = 4
+        self.ext = False  # the viewer listed ANX_EXT: the host takes extension messages from it
+        self.encodings_seen = False
+
+    def feed(self, data: bytes) -> list[tuple[int, bytes]]:
+        """Complete messages ((type or -1 for the handshake), bytes) in ``data`` and what was buffered."""
+        self.buf += data
+        out = []
+        while True:
+            item = self._one()
+            if item is None:
+                return out
+            out.append(item)
+
+    def _take(self, n: int, kind: int):
+        if len(self.buf) < n:
+            return None
+        chunk = bytes(self.buf[:n])
+        del self.buf[:n]
+        return kind, chunk
+
+    def _one(self):
+        buf = self.buf
+        if self.phase == "version":
+            if len(buf) < 12:
+                return None
+            if not bytes(buf[:8]) == b"RFB 003.":
+                raise Unsupported("not RFB")
+            try:
+                self.minor = int(bytes(buf[8:11]))
+            except ValueError:
+                raise Unsupported("bad version") from None
+            self.phase = "security" if self.minor >= 7 else "init"
+            return self._take(12, -1)
+        if self.phase == "security":
+            self.phase = "init"
+            return self._take(1, -1)
+        if self.phase == "init":
+            item = self._take(1, -1)
+            if item is not None:
+                self.phase = "msgs"
+            return item
+        if not buf:
+            return None
+        kind = buf[0]
+        if kind == 0:
+            item = self._take(20, 0)
+            if item is not None:
+                self.bpp = max(1, item[1][4] // 8)
+            return item
+        if kind == 2:
+            if len(buf) < 4:
+                return None
+            count = struct.unpack_from(">H", buf, 2)[0]
+            item = self._take(4 + 4 * count, 2)
+            if item is not None:
+                values = struct.unpack_from(f">{count}i", item[1], 4)
+                if not self.encodings_seen:
+                    self.ext = ANX_EXT in values or ANX_EXT_ALT in values
+                self.encodings_seen = True
+            return item
+        if kind == 3 or kind == 150:
+            return self._take(10, kind)
+        if kind == 4:
+            return self._take(8, 4)
+        if kind == 5:
+            return self._take(6, 5)
+        if kind == 248:
+            if len(buf) < 9:
+                return None
+            return self._take(9 + buf[8], 248)
+        if kind in (6, EXT_TYPE):
+            if len(buf) < 8:
+                return None
+            length = abs(struct.unpack_from(">i", buf, 4)[0])
+            return self._take(8 + length, kind)
+        raise Unsupported(f"client message {kind}")
+
+
+class ServerParser:
+    """Host -> viewer. Needs the client parser for the version and the pixel format."""
+
+    def __init__(self, client: ClientParser):
+        self.client = client
+        self.buf = bytearray()
+        self.phase = "version"
+        self.size = (0, 0)
+
+    def feed(self, data: bytes) -> list[tuple[int, bytes, object]]:
+        self.buf += data
+        out = []
+        while True:
+            item = self._one()
+            if item is None:
+                return out
+            out.append(item)
+
+    def _take(self, n: int, kind: int, info=None):
+        if len(self.buf) < n:
+            return None
+        chunk = bytes(self.buf[:n])
+        del self.buf[:n]
+        return kind, chunk, info
+
+    def _one(self):
+        buf = self.buf
+        minor = self.client.minor
+        if self.phase == "version":
+            item = self._take(12, -1)
+            if item is not None:
+                self.phase = "security"
+            return item
+        if self.phase == "security":
+            if minor >= 7:
+                if not buf:
+                    return None
+                count = buf[0]
+                if count == 0:
+                    raise Unsupported("refused")
+                item = self._take(1 + count, -1)
+            else:
+                item = self._take(4, -1)
+            if item is not None:
+                self.phase = "result" if minor >= 8 else "init"
+            return item
+        if self.phase == "result":
+            item = self._take(4, -1)
+            if item is not None:
+                if item[1] != b"\0\0\0\0":
+                    raise Unsupported("security failed")
+                self.phase = "init"
+            return item
+        if self.phase == "init":
+            if len(buf) < 24:
+                return None
+            length = struct.unpack_from(">I", buf, 20)[0]
+            item = self._take(24 + length, -1)
+            if item is not None:
+                self.size = struct.unpack_from(">HH", item[1], 0)
+                self.phase = "msgs"
+            return item
+        if not buf:
+            return None
+        kind = buf[0]
+        if kind == 0:
+            return self._update()
+        if kind in (2, 150):
+            return self._take(1, kind)
+        if kind == 3:
+            if len(buf) < 8:
+                return None
+            return self._take(8 + abs(struct.unpack_from(">i", buf, 4)[0]), 3)
+        if kind == 248:
+            if len(buf) < 9:
+                return None
+            return self._take(9 + buf[8], 248)
+        if kind == EXT_TYPE:
+            if len(buf) < 8:
+                return None
+            return self._take(8 + struct.unpack_from(">I", buf, 4)[0], EXT_TYPE)
+        raise Unsupported(f"server message {kind}")
+
+    def _update(self):
+        buf = self.buf
+        if len(buf) < 4:
+            return None
+        count = struct.unpack_from(">H", buf, 2)[0]
+        pos = 4
+        bpp = self.client.bpp
+        size = None
+        for _ in range(count):
+            if len(buf) < pos + 12:
+                return None
+            x, y, w, h, encoding = struct.unpack_from(">HHHHi", buf, pos)
+            pos += 12
+            if encoding == RAW:
+                pos += w * h * bpp
+            elif encoding == H264:
+                if len(buf) < pos + 8:
+                    return None
+                pos += 8 + struct.unpack_from(">I", buf, pos)[0]
+            elif encoding == CURSOR:
+                pos += w * h * bpp + ((w + 7) // 8) * h
+            elif encoding == DESKTOP_SIZE:
+                size = (w, h)
+            elif encoding == LAST_RECT:
+                break
+            elif encoding == EXT_DESKTOP_SIZE:
+                if len(buf) < pos + 4:
+                    return None
+                pos += 4 + 16 * buf[pos]
+                size = (w, h)
+            elif encoding == TIGHT:
+                if len(buf) < pos + 1:
+                    return None
+                control = buf[pos] >> 4
+                if control == 9:
+                    compact = _compact(buf, pos + 1)
+                    if compact is None:
+                        return None
+                    pos += 1 + compact[1] + compact[0]
+                elif control == 8:
+                    pos += 1 + (3 if bpp == 4 else bpp)
+                else:
+                    raise Unsupported("tight subencoding")
+            else:
+                raise Unsupported(f"encoding {encoding}")
+        if len(buf) < pos:
+            return None
+        if size is not None:
+            self.size = size
+        return self._take(pos, 0, size)
+
+
+def h264_update(width: int, height: int, data: bytes, reset: bool) -> bytes:
+    """A FramebufferUpdate with one H.264 rectangle, as the host's VNC writes it."""
+    return (struct.pack(">BxH", 0, 1) + struct.pack(">HHHHi", 0, 0, width, height, H264)
+            + struct.pack(">II", len(data), 1 if reset else 0) + data)
+
+
+def ext_message(message: dict) -> bytes:
+    data = json.dumps(message, separators=(",", ":")).encode("utf-8")
+    return struct.pack(">B3xI", EXT_TYPE, len(data)) + data
+
+
+class Splice:
+    """Both directions of one desktop session in the viewer core.
+
+    ``down(data)`` -> chunks for the browser (the host's lane messages taken out, held lane frames let
+    in where the marker says); ``up(data)`` -> bytes for the host; ``frame(f)`` -> the bytes for a lane
+    frame to go to the browser now, or None. ``on_lane(message)`` gets the host's lane messages,
+    ``on_hello(video_features)`` the host's hello. After ``Unsupported`` everything passes through."""
+
+    def __init__(self, *, on_lane=None, on_hello=None, request_key=None):
+        self.client = ClientParser()
+        self.server = ServerParser(self.client)
+        self.passthrough = False
+        self.on_lane = on_lane
+        self.on_hello = on_hello
+        self.request_key = request_key
+        self.video_on = False
+        self.video_gen = 0
+        self.start_frame = 0
+        self.started = False
+        self.held: deque = deque(maxlen=HOLD_FRAMES)
+        self.injected = 0
+
+    @property
+    def can_post(self) -> bool:
+        """Whether a message may be put into the stream to the host (it listed ANX_EXT)."""
+        return not self.passthrough and self.client.phase == "msgs" and self.client.ext
+
+    def _give_up(self, why: str) -> None:
+        if not self.passthrough:
+            log.info("remote desktop: the lane is off for this session (%s)", why)
+        self.passthrough = True
+        self.video_on = False
+
+    def up(self, data: bytes) -> bytes:
+        if self.passthrough:
+            return data
+        try:
+            items = self.client.feed(data)
+        except Unsupported as exc:
+            rest = bytes(self.client.buf)
+            self._give_up(str(exc))
+            return rest
+        out = b"".join(chunk for _, chunk in items)
+        if self.client.encodings_seen and not self.client.ext:
+            self._give_up("the viewer has no extension")
+            out += bytes(self.client.buf)
+        return out
+
+    def down(self, data: bytes) -> list[bytes]:
+        if self.passthrough:
+            return [data]
+        try:
+            items = self.server.feed(data)
+        except Unsupported as exc:
+            rest = bytes(self.server.buf)
+            self._give_up(str(exc))
+            return [rest] if rest else []
+        out: list[bytes] = []
+        run: list[bytes] = []
+        for kind, chunk, _info in items:
+            if kind == EXT_TYPE and len(chunk) <= EXT_PEEK + 8:
+                message = self._ext(chunk)
+                if message is not None:
+                    t = message.get("t")
+                    if isinstance(t, str) and t.startswith("lane-"):
+                        if t == "lane-video":
+                            if run:
+                                out.append(b"".join(run))
+                                run = []
+                            out.extend(self._marker(message))
+                        elif self.on_lane is not None:
+                            self.on_lane(message)
+                        continue  # the browser never sees the lane's messages
+                    if t == "hello" and self.on_hello is not None:
+                        video = message.get("video")
+                        self.on_hello(video if isinstance(video, list) else [])
+            run.append(chunk)
+        if run:
+            out.append(b"".join(run))
+        return out
+
+    @staticmethod
+    def _ext(chunk: bytes):
+        try:
+            message = json.loads(chunk[8:].decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return message if isinstance(message, dict) else None
+
+    def _marker(self, message: dict) -> list[bytes]:
+        gen, frame = message.get("gen"), message.get("frame")
+        if message.get("on") is True and isinstance(gen, int) and isinstance(frame, int):
+            self.video_on, self.video_gen, self.start_frame, self.started = True, gen, frame, False
+            out = []
+            for held in list(self.held):
+                data = self._frame(held)
+                if data is not None:
+                    out.append(data)
+            self.held.clear()
+            return out
+        self.video_on = False
+        self.held.clear()
+        return []
+
+    def frame(self, frame: lw.Frame) -> bytes | None:
+        """The bytes for a lane frame (None: not now -- held for the marker, or dropped)."""
+        if self.passthrough:
+            return None
+        if not self.video_on or frame.gen != self.video_gen:
+            self.held.append(frame)
+            return None
+        return self._frame(frame)
+
+    def _frame(self, frame: lw.Frame) -> bytes | None:
+        if frame.gen != self.video_gen or lw._before(frame.frame, self.start_frame) if hasattr(lw, "_before") \
+                else frame.frame < self.start_frame:
+            return None
+        if not self.started:
+            if not frame.key:
+                return None
+            self.started = True
+        if len(frame.data) < 4:
+            return None
+        width, height = struct.unpack_from(">HH", frame.data)
+        if (width, height) != tuple(self.server.size):
+            # the picture's new size is not in the browser's stream yet (or the frame is stale): a key frame
+            # again once it is
+            self.started = False
+            if self.request_key is not None:
+                self.request_key()
+            return None
+        self.injected += 1
+        return h264_update(width, height, frame.data[4:], frame.reset)
