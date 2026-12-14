@@ -87,7 +87,7 @@ class VideoSink:
         if self.request_key is not None:
             try:
                 self.request_key()
-            except Exception:  # noqa: BLE001 -- the lane may be closing
+            except Exception:  # the lane may be closing
                 log.debug("desktop video: key frame request failed", exc_info=True)
 
     def offer(self, frame, width: int, height: int, au: bytes) -> None:

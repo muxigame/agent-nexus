@@ -1633,7 +1633,7 @@ def test_a_session_without_a_lane_refuses_the_video_socket_and_its_hello_has_no_
     async def scenario():
         for host_lane, mode in ((None, "on"), ({"digest": "00" * 32, "mode": "on"}, "off")):
             refused.clear()
-            viewer, sessions, log = await _desktop(vnc, host_lane=host_lane, viewer_mode=mode, until=until)
+            _viewer, _sessions, log = await _desktop(vnc, host_lane=host_lane, viewer_mode=mode, until=until)
             hello = next(m for kind, m, *_ in log if kind == "ext" and m.get("t") == "hello")
             assert "lane_ws" not in hello and refused == [False]
 
