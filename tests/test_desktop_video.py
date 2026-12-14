@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import struct
+import time
 
 import pytest
 
@@ -1346,3 +1347,294 @@ def test_the_session_clock_is_fine_grained_on_windows_before_3_13(monkeypatch):
         importlib.reload(vnc)
     fine = _sys.platform == "win32" and _sys.version_info < (3, 13)
     assert (vnc.time.monotonic is _time.perf_counter) if fine else (vnc.time is _time)
+
+
+# --------------------------------------------------------------------------- the browser's video socket (WP6)
+
+def _lane_frame(number: int, key: bool, width: int = 64, height: int = 48, gen: int = 1):
+    from agent_nexus import lane_wire as lw
+    flags = (lw.F_KEY | lw.F_RESET_CTX) if key else 0
+    au = b"\x00\x00\x00\x01" + (b"\x65" if key else b"\x41") + number.to_bytes(4, "big")
+    return lw.Frame(frame=number, cap_ts=1000 + number, data=struct.pack(">HH", width, height) + au,
+                    flags=flags, gen=gen)
+
+
+def test_the_video_message_carries_the_header_and_the_access_unit():
+    from agent_nexus import desktop_video as dv
+    data = dv.pack(7, 123456, 1920, 1080, b"\x00\x00\x00\x01\x65AU", key=True, reset=True)
+    assert len(data) == dv.HEADER.size + 7 and dv.HEADER.size == 14
+    assert data[:2] == b"\x01\x03"
+    assert dv.unpack(data) == {"key": True, "reset": True, "frame": 7, "cap_ts": 123456, "width": 1920,
+                               "height": 1080, "au": b"\x00\x00\x00\x01\x65AU"}
+    assert dv.unpack(b"\x02" + data[1:]) is None and dv.unpack(data[:13]) is None
+
+
+def test_the_sink_starts_at_a_key_frame_and_drops_deltas_behind_a_backlog():
+    """Core-side drop: more than two frames waiting for the socket -> deltas stop, a key frame is asked for
+    (once per KEY_GAP_S), and the key frame that comes drops the frames still waiting before it."""
+    from agent_nexus import desktop_video as dv
+    clock = [0.0]
+    keys = []
+    sink = dv.VideoSink(None, lambda: keys.append(clock[0]), clock=lambda: clock[0])
+    sink.offer(_lane_frame(1, False), 64, 48, b"d")  # no key frame yet
+    assert not sink.queue and keys == [0.0]
+    sink.offer(_lane_frame(2, True), 64, 48, b"k")
+    for n in (3, 4):
+        sink.offer(_lane_frame(n, False), 64, 48, b"d")
+    assert [dv.unpack(m)["frame"] for m in sink.queue] == [2, 3, 4]
+    sink.offer(_lane_frame(5, False), 64, 48, b"d")  # three waiting: behind
+    assert sink.await_key and len(sink.queue) == 3 and sink.stats["backlogs"] == 1
+    assert keys == [0.0], "throttled: within KEY_GAP_S of the last ask"
+    clock[0] = 1.0
+    sink.offer(_lane_frame(6, False), 64, 48, b"d")
+    assert keys == [0.0, 1.0] and len(sink.queue) == 3
+    sink.offer(_lane_frame(7, True), 64, 48, b"k")
+    assert [dv.unpack(m)["frame"] for m in sink.queue] == [7], "the key frame replaces what still waited"
+    assert sink.stats["dropped"] == 1 + 2 + 3
+    sink.close()
+    sink.offer(_lane_frame(8, True), 64, 48, b"k")
+    assert not sink.queue
+
+
+def test_serve_drops_deltas_while_the_socket_is_stalled_and_resumes_at_a_key_frame():
+    """desktop_video.serve with a socket whose sends stall (a browser that does not keep up): frames from a
+    fake lane go on arriving, deltas are dropped in the core, a key frame is asked for, and once the socket
+    drains the next thing the browser gets is a key frame; {"t":"kf"} from the browser is a PLI."""
+    from agent_nexus import desktop_video as dv
+
+    class StallingSocket:
+        def __init__(self):
+            self.sent = []
+            self.gate = asyncio.Event()
+            self.gate.set()
+            self.inbox: asyncio.Queue = asyncio.Queue()
+            self.closed = None
+
+        async def send_bytes(self, data):
+            await self.gate.wait()
+            self.sent.append(dv.unpack(data))
+
+        async def receive(self):
+            return await self.inbox.get()
+
+        async def close(self, code=1000, reason=""):
+            self.closed = code
+
+    class FakeSession:
+        def __init__(self):
+            self.keys = 0
+            self.sink = None
+
+        def request_lane_key(self):
+            self.keys += 1
+
+        def attach_video(self, sink):
+            self.sink = sink
+            return True
+
+        def detach_video(self, sink):
+            self.sink = None
+
+    async def scenario():
+        socket, session = StallingSocket(), FakeSession()
+        serving = asyncio.create_task(dv.serve(socket, session))
+        await asyncio.sleep(0)
+        sink = session.sink
+        number = 0
+
+        async def frames(count, key_first=False):
+            nonlocal number
+            for i in range(count):
+                number += 1
+                sink.offer(_lane_frame(number, key_first and i == 0), 64, 48, b"x" * 100)
+                await asyncio.sleep(0.005)
+
+        await frames(5, key_first=True)
+        assert [f["frame"] for f in socket.sent] == [1, 2, 3, 4, 5] and socket.sent[0]["key"]
+        socket.gate.clear()  # the browser stops reading
+        await frames(10)
+        assert session.keys >= 1 and sink.await_key and sink.stats["dropped"] >= 6
+        socket.gate.set()
+        await asyncio.sleep(0.02)
+        before = len(socket.sent)
+        await frames(3)  # deltas still: dropped until the key frame
+        assert len(socket.sent) == before
+        await frames(3, key_first=True)
+        after = socket.sent[before:]
+        assert after[0]["key"] and [f["frame"] for f in after] == list(range(after[0]["frame"], number + 1))
+        await asyncio.sleep(dv.KEY_GAP_S + 0.05)  # (asks are throttled to one per KEY_GAP_S)
+        keys = session.keys
+        socket.inbox.put_nowait({"type": "websocket.receive", "text": '{"t":"kf"}'})
+        await asyncio.sleep(0.01)
+        assert session.keys == keys + 1
+        socket.inbox.put_nowait({"type": "websocket.disconnect"})
+        await asyncio.wait_for(serving, 2)
+        assert session.sink is None and sink.closed
+
+    asyncio.run(scenario())
+
+
+def test_the_video_route_streams_lane_frames_from_a_fake_lane(tmp_path):
+    """web.py /desktop/video?sid=: a live session's sid attaches the socket -- the splice's admitted frames
+    go there (from a key frame, the RFB stream gets none), {"t":"kf"} reaches the lane, and closing the socket
+    puts the frames back into the RFB stream; a wrong sid or device is closed with 4404."""
+    from starlette.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from agent_nexus import desktop_video as dv
+    from agent_nexus import remote, rfb_splice
+    from agent_nexus.supervisor import Supervisor
+    from agent_nexus.web import build_app
+
+    class FakeLane:
+        """The viewer lane's interface the session uses (request_key), frames fed by the test."""
+        def __init__(self):
+            self.keys = 0
+
+        def request_key(self):
+            self.keys += 1
+
+    sup = Supervisor(tmp_path)
+    host = f"127.0.0.1:{sup.cfg.port}"
+    app = build_app(sup)
+    session = remote.DesktopSession(None, "the ticket", lane_mode="on")
+    session.device_id = "pc-b"
+    session.lane = FakeLane()
+    splice = session.splice = rfb_splice.Splice(request_key=session.request_lane_key)
+    splice.client.phase = splice.server.phase = "msgs"
+    splice.server.size = (64, 48)
+    splice._marker({"t": "lane-video", "on": True, "gen": 1, "frame": 0})
+    app.app.state.desktop_live.setdefault("pc-b", set()).add(session)
+    produced = []
+
+    async def feed(numbers, key_at=()):
+        for n in numbers:
+            data = splice.frame(_lane_frame(n, n in key_at))
+            produced.append(data)
+            await asyncio.sleep(0.02)  # a frame interval: the socket keeps up (no core-side drop)
+
+    client = TestClient(app, base_url=f"http://{host}")
+    with client:
+        for bad in ("/api/remote/devices/pc-b/desktop/video?sid=nope",
+                    f"/api/remote/devices/pc-x/desktop/video?sid={session.video_sid}"):
+            with pytest.raises(WebSocketDisconnect) as info:
+                with client.websocket_connect(bad, headers={"host": host}) as ws:
+                    ws.receive_bytes()
+            assert info.value.code == 4404
+        with client.websocket_connect(f"/api/remote/devices/pc-b/desktop/video?sid={session.video_sid}",
+                                      headers={"host": host}) as ws:
+            deadline = time.monotonic() + 3
+            while session.video is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert session.video is not None and session.lane.keys == 1, "attached: a key frame asked for"
+            client.portal.call(feed, [1, 2, 3, 4, 5, 6], (3,))
+            got = [dv.unpack(ws.receive_bytes()) for _ in range(4)]
+            assert [g["frame"] for g in got] == [3, 4, 5, 6] and got[0]["key"] and got[0]["reset"]
+            assert (got[0]["width"], got[0]["height"]) == (64, 48) and got[0]["au"].startswith(b"\x00\x00\x00\x01\x65")
+            assert produced == [None] * 6 and splice.injected == 0, "the RFB stream got none of them"
+            keys = session.lane.keys
+            ws.send_text(json.dumps({"t": "kf"}))
+            deadline = time.monotonic() + 3
+            while session.lane.keys == keys and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert session.lane.keys > keys
+        deadline = time.monotonic() + 3
+        while session.video is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert session.video is None and splice.sink is None
+        client.portal.call(feed, [7, 8], (8,))
+        assert produced[-2] is None and produced[-1] is not None, "back inline from the next key frame"
+        assert splice.injected == 1
+
+
+def test_the_lane_video_reaches_the_browsers_video_socket_end_to_end(monkeypatch):
+    """A real host VNC with the lane and a viewer core asking for it (test_lane's harness): the hello the
+    browser gets carries lane_ws (the host's own does not), the video socket attached by that sid gets the
+    lane's frames starting with a key frame, and the RFB stream stops carrying them."""
+    import contextlib
+
+    from test_lane import Browser, FakePath, _browser, _desktop_env
+
+    from agent_nexus import desktop_video as dv
+    from agent_nexus import lane, remote
+    from agent_nexus import lane_wire as wire
+    from agent_nexus import remote_hub as rh
+    vnc = _desktop_env(monkeypatch)
+    host_lane = {"digest": wire.ticket_digest("the ticket").hex(), "mode": "lan"}
+    received = []
+
+    async def send(data):
+        received.append(dv.unpack(data))
+
+    async def until(predicate, timeout):
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not predicate():
+            assert asyncio.get_running_loop().time() < deadline, "timed out"
+            await asyncio.sleep(0.01)
+
+    async def scenario():
+        async def serve(reader, writer):
+            writer.write(rh.frame(rh.READY, {"service": "desktop"}))
+            await writer.drain()
+            with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
+                await vnc.Session(reader, writer, "host", lane=host_lane).run()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        viewer = remote.DesktopSession(FakePath(server.sockets[0].getsockname()[1]), "the ticket", lane_mode="lan")
+        browser, log = Browser(), []
+        running = asyncio.create_task(viewer.run(browser))
+        reading = asyncio.create_task(_browser(browser, log, lambda: False))
+        sink = dv.VideoSink(send, viewer.request_lane_key)
+        writing = asyncio.create_task(sink.run())
+        try:
+            await until(lambda: viewer.lane is not None and viewer.lane.usable and viewer.splice.injected > 0, 8)
+            injected = viewer.splice.injected
+            assert viewer.attach_video(sink) and viewer.video is sink
+            await until(lambda: len(received) >= 20, 8)
+            exts = [m for kind, m, *_ in log if kind == "ext"]
+            hello = next(m for m in exts if m.get("t") == "hello")
+            assert hello["lane_ws"] == viewer.video_sid and "lane" in hello["video"]
+            assert received[0]["key"] and received[0]["reset"] and received[0]["au"].startswith(b"\x00\x00\x00\x01\x65")
+            assert (received[0]["width"], received[0]["height"]) == (64, 48)
+            for previous, current in zip(received, received[1:]):
+                assert current["key"] or current["frame"] == previous["frame"] + 1
+            # at most a frame or two already on its way into the RFB stream when the socket attached
+            assert viewer.splice.injected <= injected + 2
+        finally:
+            browser.leave()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(running, 5)
+            for task in (reading, writing):
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            server.close()
+            for endpoint in [e for e in lane.LaneEndpoint._shared.values() if isinstance(e, lane.LaneEndpoint)]:
+                endpoint.close()
+        assert viewer.video is None and sink.closed, "the session's end closes the video socket"
+
+    asyncio.run(scenario())
+
+
+def test_a_session_without_a_lane_refuses_the_video_socket_and_its_hello_has_no_lane_ws(monkeypatch):
+    """Feature gate: a viewer core with the lane off (or a host without it) adds nothing to the hello and
+    attaches no video socket -- the browser keeps the inline video."""
+    from test_lane import _desktop, _desktop_env
+
+    from agent_nexus import desktop_video as dv
+    vnc = _desktop_env(monkeypatch)
+    refused = []
+
+    def until(viewer, sessions, log):
+        if not refused:
+            refused.append(viewer.attach_video(dv.VideoSink(None)))
+        return len([item for item in log if item[0] == "h264"]) >= 5
+
+    async def scenario():
+        for host_lane, mode in ((None, "on"), ({"digest": "00" * 32, "mode": "on"}, "off")):
+            refused.clear()
+            viewer, sessions, log = await _desktop(vnc, host_lane=host_lane, viewer_mode=mode, until=until)
+            hello = next(m for kind, m, *_ in log if kind == "ext" and m.get("t") == "hello")
+            assert "lane_ws" not in hello and refused == [False]
+
+    asyncio.run(scenario())

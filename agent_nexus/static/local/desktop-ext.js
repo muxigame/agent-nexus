@@ -103,7 +103,10 @@ export class ExtState {
         const clipDir = typeof message.clip_dir === "string" && message.clip_dir ? message.clip_dir : "";
         if (!clipDir) features.delete("clip-files");  // nowhere to upload to
         for (const f of Array.isArray(message.video) ? message.video : []) if (VIDEO_FEATURES.includes(f)) features.add(f);
-        this.hello = { v: Number(message.v) || 1, features, clipDir, hostOs: String(message.host_os || "") };
+        // lane_ws: the local core runs the UDP lane for this session and serves its frames on a video socket
+        // of their own (agent_nexus/desktop_video.py, desktop-video.js); added by the core, not the host
+        const laneWs = typeof message.lane_ws === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(message.lane_ws) ? message.lane_ws : "";
+        this.hello = { v: Number(message.v) || 1, features, clipDir, hostOs: String(message.host_os || ""), laneWs };
         return [{ do: "hello" }];
       }
       case "chroma": return [{ do: "chroma", mode: message.mode === "444" ? "444" : "420" }];

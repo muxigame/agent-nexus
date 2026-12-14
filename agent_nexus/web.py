@@ -1225,6 +1225,32 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             if not live:
                 desktop_live.pop(path.target or device_id, None)
 
+    async def remote_desktop_video(socket) -> None:
+        """The browser's video socket for a live desktop session that runs the UDP lane (desktop_video.py):
+        ``?sid=`` is the one the session put into the hello the browser got (DesktopSession.video_sid)."""
+        import hmac
+
+        from . import desktop_video
+        await socket.accept()
+        try:
+            lock.require_unlocked()
+        except LockError as exc:
+            await socket.close(code=4423, reason=remote.desktop_close_reason(exc.message))
+            return
+        device_id = socket.path_params["device_id"]
+        sid = socket.query_params.get("sid", "")
+        session = None
+        if 0 < len(sid) <= 64:
+            for sessions in list(desktop_live.values()):
+                for live in list(sessions):
+                    if getattr(live, "device_id", None) == device_id and hmac.compare_digest(
+                            str(live.video_sid).encode(), sid.encode()):
+                        session = live
+        if session is None:
+            await socket.close(code=4404, reason="code:no_session no live desktop session")
+            return
+        await desktop_video.serve(socket, session)
+
     # -- file transfer with another device: P2P first, else the gateway relays ---------------
     from . import file_transfer
 
@@ -2483,6 +2509,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/remote/devices/{device_id}/files/download", remote_files_download),
         Route("/api/remote/devices/{device_id}/files/upload", remote_files_upload, methods=["POST"]),
         WebSocketRoute("/api/remote/devices/{device_id}/desktop/ws", remote_desktop_socket),
+        WebSocketRoute("/api/remote/devices/{device_id}/desktop/video", remote_desktop_video),
         vendor_route("novnc", STATIC_DIR / "vendor" / "novnc"),
     ]
     app = Starlette(routes=routes, lifespan=lifespan)
@@ -2490,6 +2517,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     app.state.hub = hub
     app.state.lock = lock
     app.state.p2p = p2p_state
+    app.state.desktop_live = desktop_live
     app.state.local_mcp = local_mcp
     app.state.mcp_link = mcp_link
     return LocalOnly(app, sup.cfg.host, sup.cfg.port)

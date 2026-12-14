@@ -18,6 +18,7 @@ import { ENCODING_H264, withH264 } from "/local/desktop-rfb.js";
 import { closeOutcome, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, statsText, statsTitle, STUCK_MS } from "/local/desktop-protocol.js";
 import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath, draggedOut,
   feedbackMessage, filesChipText, h264444Codec, isPasteKey, pasteChord, screenTabs, shortStatus, soloFeatures, soloURL } from "/local/desktop-ext.js";
+import { laneVideoSid, openLaneVideo, videoSocketURL } from "/local/desktop-video.js";
 /** how often a relayed session asks whether it moved to the direct tunnel (ms) */
 const ROUTE_POLL_MS = 2000;
 
@@ -162,6 +163,8 @@ export async function desktopPage(ctx, { params, query }) {
   let connecting = 0;
   let retryTimer = null;
   let statsTimer = null;
+  /** the UDP lane's video socket on the current connection (desktop-video.js openLaneVideo), or null: inline */
+  let laneVideo = null;
   /** the extension on the current connection (desktop-ext.js): hello, the monitors */
   let ext = new ExtState(null);
   /** the monitor to show: the one asked for (?screen=), else the last one on this device; null = the host's main one */
@@ -558,8 +561,9 @@ export async function desktopPage(ctx, { params, query }) {
     const now = performance.now();
     const bytes = rfb.anxBytes || 0;
     const updates = rfb.anxStats.updates;
-    const decoded = rfb.anxDecoder?.decoded ?? 0;
+    const decoded = (rfb.anxDecoder?.decoded ?? 0) + (laneVideo?.video.decoder.decoded ?? 0);
     rfb.anxDecoder?.watch();
+    laneVideo?.video.watch();
     if (sample) {
       const seconds = (now - sample.at) / 1000;
       const fps = Math.round(((h264 ? decoded - sample.decoded : updates - sample.updates)) / seconds);
@@ -594,13 +598,42 @@ export async function desktopPage(ctx, { params, query }) {
     const old = rfb;
     rfb = null;
     connected = false;
+    closeLaneVideo();
     pending.fail("连接已断开");
     try { old?.disconnect(); } catch { /* already closed */ }
     scheduleRetry(`对方 ${Math.round(STUCK_MS / 1000)} 秒没有任何数据（会话卡住），正在重新连接`);
   }
 
+  function closeLaneVideo() {
+    const old = laneVideo;
+    laneVideo = null;
+    old?.close();
+  }
+
+  /** The core runs the UDP lane for this session (hello.laneWs) and this browser decodes H.264: the lane's
+   *  frames on a socket of their own, drawn newest first (desktop-video.js). Anything that fails there leaves
+   *  the video inline -- the core moves the frames back into the RFB stream when the socket closes. */
+  function startLaneVideo(session) {
+    const sid = laneVideoSid(ext.hello, h264 && !jpegOnly);
+    if (!sid || session !== rfb || !session.anxDecoder || laneVideo?.sid === sid) return;
+    closeLaneVideo();
+    const handle = openLaneVideo(videoSocketURL(deviceId, sid), {
+      api: session.anxDecoder.api,
+      draw: (frame, width, height) => (session === rfb ? session.anxDrawVideo(frame, width, height) : true),
+      size: () => [session._fbWidth, session._fbHeight],
+      events: { giveUp: () => { if (laneVideo === handle) closeLaneVideo(); } },
+    }, {
+      onClose: () => { if (laneVideo === handle) laneVideo = null; },
+      onBytes: (n) => { session.anxBytes = (session.anxBytes || 0) + n; session.anxLastByte = performance.now(); },
+    });
+    handle.sid = sid;
+    laneVideo = handle;
+    session.anxEvents.inlineVideo = () => { if (session === rfb) laneVideo?.video.reset(); };
+  }
+
   function stop() {
     leaving = true;
+    closeLaneVideo();
     clearTimeout(retryTimer);
     clearInterval(statsTimer);
     pending.fail("连接已断开");
@@ -648,6 +681,7 @@ export async function desktopPage(ctx, { params, query }) {
       else if (action.do === "hello") {
         drawClip(); sendChroma();
         if (session.anxDecoder) session.anxDecoder.skipBacklog = ext.has("kf");
+        startLaneVideo(session);
       }
       else if (action.do === "chroma") { chromaMode = action.mode; drawChroma(); }
       else if (action.do === "screens") {
@@ -807,6 +841,7 @@ export async function desktopPage(ctx, { params, query }) {
     clearTimeout(retryTimer);
     clearInterval(statsTimer);
     if (rfb) { const old = rfb; rfb = null; try { old.disconnect(); } catch { /* already closed */ } }
+    closeLaneVideo();
     pending.fail("连接已断开");
     connected = false;
     sample = null;
@@ -897,11 +932,14 @@ export async function desktopPage(ctx, { params, query }) {
         // the host's rate control hears how this viewer keeps up (a host whose hello offers "feedback")
         if (session === rfb && h264 && session.anxDecoder && ext.has("feedback")) {
           const now = performance.now();
-          const message = feedbackMessage(session.anxDecoder.feedbackWindow(), session.anxRenderQueue(), session.anxBytes || 0, now, reported);
+          // the source that draws now: the lane's video socket, else the inline decoder
+          const lane = laneVideo?.video.active() ? laneVideo.video : null;
+          const message = lane ? feedbackMessage(lane.feedbackWindow(), lane.renderQueue(), session.anxBytes || 0, now, reported)
+            : feedbackMessage(session.anxDecoder.feedbackWindow(), session.anxRenderQueue(), session.anxBytes || 0, now, reported);
           reported = { bytes: session.anxBytes || 0, at: now };
           session.anxSendExt(message);
         }
-        if (!firstPicture && session.anxStats.updates > 0) {
+        if (!firstPicture && (session.anxStats.updates > 0 || session.anxStats.lanePictures > 0)) {
           firstPicture = true;
           hideOverlay();
           session.focus();
@@ -912,6 +950,7 @@ export async function desktopPage(ctx, { params, query }) {
     session.addEventListener("disconnect", (event) => {
       if (session !== rfb || leaving) return;
       clearInterval(statsTimer);
+      closeLaneVideo();
       connected = false;
       pending.fail("连接已断开");
       // 4404 + a reason (desktop-protocol.js closeOutcome): a host's refusal ("code:<x> <text>") says why

@@ -11,6 +11,7 @@ import contextlib
 import json
 import logging
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -290,8 +291,9 @@ class DesktopSession:
     ``on_route(path)``: called after every move.
 
     ``lane_mode`` (``remote.udp_lane``: off / lan / on): a host whose hello offers the UDP media lane gets
-    asked for it (lane.py); its frames go into the browser's stream (rfb_splice.py). Off: bytes are piped
-    as before."""
+    asked for it (lane.py); its frames go into the browser's stream (rfb_splice.py), or onto the browser's
+    video socket once it attaches one (:meth:`attach_video`, desktop_video.py). Off: bytes are piped as
+    before."""
 
     REDIAL_S = 14.0
 
@@ -304,6 +306,10 @@ class DesktopSession:
         self.lane_options = dict(lane_options or {})
         self.lane = None
         self.splice = None
+        #: the browser's video socket (desktop_video.py): its sid (in the hello the browser gets, when the
+        #: session runs a lane) and the sink attached now
+        self.video_sid = secrets.token_urlsafe(16)
+        self.video = None
         self.screen = screen
         self.fresh_ticket = fresh_ticket
         self.redial = redial
@@ -386,6 +392,9 @@ class DesktopSession:
         finally:
             if self.redialing is not None:
                 self.redialing.cancel()
+            if self.video is not None:
+                self.video.close()
+                self.video = None
             if self.lane is not None:
                 self.lane.close()
             with contextlib.suppress(Exception):
@@ -406,11 +415,15 @@ class DesktopSession:
             if splice is not None and splice.can_post:
                 current_writer().write(rfb_splice.ext_message(message))
 
-        def hello(video: list) -> None:
+        def hello(video: list):
             if "lane" in video and self.lane is None and splice.can_post:
                 self.lane = lane_mod.ViewerLane(self.lane_mode, digest, post, reflectors=self.lane_reflectors,
                                                 **self.lane_options)
                 self.lane.start()
+            if self.lane is not None:
+                # the browser may take the lane's frames on a socket of their own (desktop_video.py)
+                return {"lane_ws": self.video_sid}
+            return None
 
         def lane_message(message: dict) -> None:
             if self.lane is not None:
@@ -423,6 +436,32 @@ class DesktopSession:
         splice = rfb_splice.Splice(on_lane=lane_message, on_hello=hello, request_key=request_key)
         self.splice = splice
         return splice
+
+    def request_lane_key(self) -> None:
+        """A key frame over the lane now (its PLI; the lane throttles)."""
+        if self.lane is not None:
+            self.lane.request_key()
+
+    def attach_video(self, sink) -> bool:
+        """The browser's video socket (desktop_video.VideoSink) takes the lane's frames from the next key
+        frame on, in place of the RFB stream (and of a socket attached before). False: this session runs no
+        lane (the browser then keeps getting the video inline)."""
+        splice = self.splice
+        if splice is None or splice.passthrough or self.lane is None:
+            return False
+        old, self.video = self.video, sink
+        if old is not None and old is not sink:
+            old.close()
+        splice.set_sink(sink.offer)
+        return True
+
+    def detach_video(self, sink) -> None:
+        """The video socket closed: the lane's frames go into the RFB stream again, from a key frame."""
+        if self.video is not sink:
+            return
+        self.video = None
+        if self.splice is not None:
+            self.splice.set_sink(None)
 
     async def _lane_frames(self, local, splice, sending: asyncio.Lock) -> None:
         """The lane's frames into the browser's stream, between whole messages (never ends the session)."""

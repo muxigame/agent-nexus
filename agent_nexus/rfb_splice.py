@@ -12,6 +12,9 @@ Ordering: the host writes ``{"t":"lane-video","on":true,"gen","frame"}`` into th
 video leaves it, and ``"on":false`` where it comes back (followed by a key frame there). The splice
 injects lane frames only between those two markers, starting at the first key frame not older than
 ``frame``; frames that arrive over UDP before the marker do over TCP wait for it.
+
+With the browser's video socket attached (desktop_video, ``set_sink``) the same admitted frames go there
+instead of into the RFB stream; the marker and size rules are the same.
 """
 from __future__ import annotations
 
@@ -318,6 +321,10 @@ class Splice:
         self.started = False
         self.held: deque = deque(maxlen=HOLD_FRAMES)
         self.injected = 0
+        #: ``sink(frame, width, height, au)``: where admitted lane frames go instead of the browser's RFB stream
+        #: (the browser's video socket, desktop_video.VideoSink.offer); None -- into the RFB stream
+        self.sink = None
+        self.sunk = 0
 
     @property
     def can_post(self) -> bool:
@@ -367,7 +374,10 @@ class Splice:
                         continue  # the browser never sees the lane's messages
                     if t == "hello" and self.on_hello is not None:
                         video = message.get("video")
-                        self.on_hello(video if isinstance(video, list) else [])
+                        extra = self.on_hello(video if isinstance(video, list) else [])
+                        if isinstance(extra, dict) and extra:
+                            # the viewer core's own fields for the browser (the video socket: desktop_video)
+                            chunk = ext_message({**message, **extra})
             run.append(chunk)
         if self.server.failed is not None:
             self._give_up(str(self.server.failed))
@@ -400,8 +410,15 @@ class Splice:
         self.held.clear()
         return []
 
+    def set_sink(self, sink) -> None:
+        """Lane frames to ``sink`` from the next key frame on (None: back into the RFB stream, likewise)."""
+        self.sink = sink
+        self.started = False  # either way the new destination starts at a key frame
+        if self.video_on and self.request_key is not None:
+            self.request_key()
+
     def frame(self, frame: lw.Frame) -> bytes | None:
-        """The bytes for a lane frame (None: not now -- held for the marker, or dropped)."""
+        """The bytes for a lane frame (None: not now -- held for the marker, dropped, or given to the sink)."""
         if self.passthrough:
             return None
         if not self.video_on or frame.gen != self.video_gen:
@@ -425,6 +442,10 @@ class Splice:
             self.started = False
             if self.request_key is not None:
                 self.request_key()
+            return None
+        if self.sink is not None:
+            self.sunk += 1
+            self.sink(frame, width, height, frame.data[4:])
             return None
         self.injected += 1
         return h264_update(width, height, frame.data[4:], frame.reset)

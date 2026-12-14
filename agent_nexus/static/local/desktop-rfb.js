@@ -32,6 +32,14 @@ export function withH264(RFB, Parser) {
           giveUp: () => this.anxEvents.giveUp?.(),
         });
         this._decoders[ENCODING_H264] = this.anxDecoder;
+        // an H.264 rectangle in the RFB stream: the video is inline (again) -- the lane's video socket, if
+        // any, drops what it has not drawn (desktop-video.js LaneVideo.reset)
+        const decodeRect = this.anxDecoder.decodeRect.bind(this.anxDecoder);
+        this.anxDecoder.decodeRect = (...args) => {
+          const done = decodeRect(...args);
+          if (done) this.anxEvents.inlineVideo?.();
+          return done;
+        };
         this.anxNewestOnly(this._display);
       }
     }
@@ -48,6 +56,20 @@ export function withH264(RFB, Parser) {
         decoder.skipped += pruneRenderQueue(this._renderQ);
         return scan.apply(this, args);
       };
+    }
+
+    /** A picture from the lane's video socket (desktop-video.js LaneVideo's draw): straight onto the screen,
+     *  not through the render queue. false -- not now (the render queue still draws, or the picture is not
+     *  the framebuffer's size): it stays in the newest-frame slot for the next animation frame. */
+    anxDrawVideo(frame, width, height) {
+      const display = this._display;
+      if (!display || this._rfbConnectionState !== "connected") return true;  // nothing to draw on: dropped
+      if (Array.isArray(display._renderQ) && display._renderQ.length) return false;
+      if (width !== this._fbWidth || height !== this._fbHeight) return true;
+      display.drawImage(frame, 0, 0, width, height, 0, 0, width, height);
+      display.flip();
+      this.anxStats.lanePictures = (this.anxStats.lanePictures || 0) + 1;
+      return true;
     }
 
     /** Pictures waiting in noVNC's render queue (decoded or not): the feedback's rq. */
