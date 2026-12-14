@@ -34,6 +34,7 @@ class Sim:
         self.nack_packets = 0
         self.next_frame = 0.0
         self.rates: list[tuple[float, int, int]] = []
+        self.skipped = 0
 
     def _key(self):
         self.want_key = True
@@ -45,10 +46,13 @@ class Sim:
         return struct.pack(">I", frame) + body
 
     def encode(self, now: float) -> None:
+        if self.sender.backlog(now) > 1 / (self.fps or self.sender.fps):
+            self.skipped += 1  # the pre-encode skip (vnc.Session._pace)
+            return
         key = self.want_key
         self.want_key = False
         fps = self.fps or self.sender.fps
-        size = self.key_bytes if key else (self.fixed_size or int(self.sender.rate * 0.9 / fps / 8))
+        size = self.key_bytes if key else (self.fixed_size or int(self.sender.media_rate() / fps / 8))
         frame = self.sender.frame
         au = self._au(frame, max(64, size))
         self.submitted[frame] = (au, key, now)

@@ -283,6 +283,10 @@ class LaneSender:
     def set_rtt(self, rtt: float) -> None:
         self.rtt = rtt
 
+    def media_rate(self) -> int:
+        """The encoder's bit rate: 0.9 x the lane's rate, less what the FEC parities add."""
+        return int(0.9 * self.ctl.rate / (1 + 0.1 * self.ctl.fec_level()))
+
     def submit(self, au: bytes, key: bool, cap_ts_ms: int | None = None, now: float | None = None,
                reset: bool | None = None) -> int:
         """Queue one access unit; returns its frame number."""
