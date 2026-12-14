@@ -643,7 +643,10 @@ export async function desktopPage(ctx, { params, query }) {
     if (session !== rfb) return;
     for (const action of ext.receive(message)) {
       if (action.send) session.anxSendExt(action.send);
-      else if (action.do === "hello") { drawClip(); sendChroma(); }
+      else if (action.do === "hello") {
+        drawClip(); sendChroma();
+        if (session.anxDecoder) session.anxDecoder.skipBacklog = ext.has("kf");
+      }
       else if (action.do === "chroma") { chromaMode = action.mode; drawChroma(); }
       else if (action.do === "screens") {
         pendingScreen = null;

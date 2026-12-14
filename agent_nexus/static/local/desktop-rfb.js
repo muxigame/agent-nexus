@@ -27,6 +27,7 @@ export function withH264(RFB, Parser) {
       if ("VideoDecoder" in window) {
         this.anxDecoder = new SteadyH264Decoder({ Parser, VideoDecoder: window.VideoDecoder, EncodedVideoChunk: window.EncodedVideoChunk }, {
           keyFrame: () => this.anxRequestKeyFrame(),
+          backlog: () => { if (!this.anxSendExt({ t: "kf" })) this.anxRequestKeyFrame(); },
           software: () => this.anxEvents.software?.(),
           giveUp: () => this.anxEvents.giveUp?.(),
         });

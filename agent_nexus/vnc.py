@@ -227,7 +227,14 @@ WARM_QUALITY = 8
 #: video features a host of this release offers in its extension hello (``hello.video``; the ``features``
 #: list stays what it was): ``feedback`` -- it takes the viewer's ``{"t":"fb"}`` reports; ``yuv444`` -- it
 #: takes ``{"t":"chroma","mode":"444"}`` and answers with the chroma it encodes
-VIDEO_FEATURES = ("feedback", "yuv444")
+#: ``kf`` -- it takes ``{"t":"kf"}`` (a key frame now: a viewer that skipped deltas behind a decoder backlog;
+#: at most one per KF_GAP); ``stats`` -- it takes ``{"t":"stats"}`` (decode_q, render_lag ms, decoded,
+#: dropped: a viewer more than STATS_QUEUE pictures or STATS_LAG behind gets at most STATS_FPS and no raise)
+VIDEO_FEATURES = ("feedback", "yuv444", "kf", "stats")
+KF_GAP = 0.3
+STATS_QUEUE = 2
+STATS_LAG = 0.1
+STATS_FPS = 30
 
 
 def start_bitrate(quality: int, size: tuple[int, int]) -> int:
@@ -1199,6 +1206,8 @@ class Session:
         self.backlog_cut = False
         self.decoder_fps = None
         self.keeping_up_at = 0.0
+        #: when the viewer's last ``{"t":"kf"}`` was taken (KF_GAP)
+        self.kf_at = -1e9
         #: the viewer listed ANX_VIDEO (this release's 自动)
         self.video = False
         #: the chroma the viewer asked for (``{"t":"chroma"}``: "444" when its decoder takes High 4:4:4), and
@@ -1524,6 +1533,14 @@ class Session:
         elif kind == "fb":
             # the viewer's report: acted on before the next frame (_pace -> _control), not here
             self.feedback.update(message)
+        elif kind == "kf":
+            now = time.monotonic()
+            if now - self.kf_at >= KF_GAP:
+                self.kf_at = now
+                self.full = True
+                self.pending.set()
+        elif kind == "stats":
+            self._stats_message(message)
         elif kind == "chroma":
             mode = "444" if message.get("mode") == "444" else "420"
             if mode != self.chroma:
@@ -1531,6 +1548,23 @@ class Session:
                 self.chroma_reopen = True  # a new encoder (and key frame) before the next capture: _apply_rate
                 self.rerate = True
                 self.pending.set()
+
+    def _stats_message(self, message: dict) -> None:
+        """``{"t":"stats","decode_q","render_lag","decoded","dropped"}``: the viewer's decoder backlog. Into
+        the Feedback as an fb report would be (q, drop), and a viewer behind (more than STATS_QUEUE pictures
+        queued, or drawing STATS_LAG late) is held to STATS_FPS with the bit rate held (no raise for a control
+        step); one keeping up again is let go by _control as a decoder-bound one is (DECODER_FPS_RECOVER)."""
+        def number(key):
+            value = message.get(key, 0)
+            return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                and 0 <= value < 1e9 else 0.0
+        queue, lag = number("decode_q"), number("render_lag") / 1000
+        self.feedback.update({"q": queue, "drop": number("dropped"), "rx": self.feedback.values.get("rx", 0)})
+        if queue > STATS_QUEUE or lag > STATS_LAG:
+            now = time.monotonic()
+            self.decoder_fps = min(self.decoder_fps or STATS_FPS, STATS_FPS)
+            self.keeping_up_at = now
+            self.raised_at = now
 
     def _request_screen(self, index: int) -> None:
         """Switch the capture to monitor ``index`` before the next capture (:meth:`_pace`)."""

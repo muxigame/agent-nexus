@@ -15,8 +15,16 @@
 //     older ready ones from noVNC's render queue (desktop-rfb.js installs it), so the screen shows the
 //     present instead of replaying the backlog;
 //   * the host is told how the viewer keeps up (feedbackWindow: decode queue, decode time, dropped and
-//     skipped pictures; desktop.js sends it as {"t":"fb"} to a host whose hello offers "feedback").
+//     skipped pictures; desktop.js sends it as {"t":"fb"} to a host whose hello offers "feedback");
+//   * with skipBacklog (a host whose hello offers "kf"): a decoder more than BACKLOG_MAX pictures behind
+//     is not fed further deltas -- they are skipped until the next key frame, which is asked for at once
+//     ({"t":"kf"}, events.backlog) -- so a stalled decoder catches up to the present instead of working
+//     through seconds of old pictures.
 
+/** pictures a decoder may hold before the deltas behind them are skipped (skipBacklog) */
+export const BACKLOG_MAX = 2;
+/** backlog key frames are asked for at most this often (the host throttles {"t":"kf"} to 300 ms too) */
+export const KF_GAP_MS = 300;
 const RESET_CONTEXT = 1;
 const RESET_ALL = 2;
 /** a decoded picture that has not come out after this long: the decoder is stuck */
@@ -113,6 +121,12 @@ class Context {
     if (decoder && decoder.state !== "closed") { try { decoder.close(); } catch { /* closed */ } }
   }
 
+  /** Pictures this context's decoder holds: WebCodecs' decodeQueueSize where it has one, else ours. */
+  backlog() {
+    const size = this.decoder?.decodeQueueSize;
+    return Number.isFinite(size) ? size : this.pending.size;
+  }
+
   stalled(now) {
     for (const pending of this.pending.values()) return now - pending.queued > STALL_MS;
     return false;
@@ -145,6 +159,18 @@ class Context {
     if (!this.configured()) {
       if (!key || !this.profile) { this.owner.needKeyFrame(); return null; }
       try { this.configure(); } catch (error) { this.release(); this.owner.failed(error); return null; }
+    }
+    if (this.owner.skipBacklog) {
+      if (key) this.awaitKey = false;
+      else if (this.awaitKey) { this.owner.backlogSkipped++; return null; }
+      else if (this.backlog() > BACKLOG_MAX) {
+        // behind: this delta and the ones after it until a key frame are not decoded (they reference each
+        // other, so the chain restarts only at a key frame), and the host is asked for one now
+        this.awaitKey = true;
+        this.owner.backlogSkipped++;
+        this.owner.backlog();
+        return null;
+      }
     }
     const timestamp = ++this.clock;
     const pending = { timestamp, promise: null, resolve: null, frame: null, ready: false, keep: true,
@@ -233,6 +259,19 @@ export class SteadyH264Decoder {
      *  last put out a picture */
     this.queueLow = null;
     this.lastOutput = null;
+    /** skip deltas behind a backlog until a key frame (set by the page for a host that takes {"t":"kf"});
+     *  deltas skipped so; when a backlog key frame was last asked for */
+    this.skipBacklog = false;
+    this.backlogSkipped = 0;
+    this.backlogAsked = -1e9;
+  }
+
+  /** A context fell behind (skipBacklog): ask for a key frame, at most once per KF_GAP_MS. */
+  backlog() {
+    const now = this.now();
+    if (now - this.backlogAsked < KF_GAP_MS) return;
+    this.backlogAsked = now;
+    (this.events.backlog || this.events.keyFrame)?.();
   }
 
   /** The decode queue's length now, for the window's low mark: a decoder that holds a frame or two, or a

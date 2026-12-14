@@ -22,8 +22,10 @@ export const PASTE_EVENT_MS = 300;
 export const FEATURES = ["screens", "clip-text", "clip-image", "clip-files"];
 /** the video features a host may offer in its hello's ``video`` list (vnc.VIDEO_FEATURES): "feedback" -- send
  *  it {"t":"fb"} reports; "yuv444" -- it takes {"t":"chroma","mode":"444"}. A host without the list (older)
- *  is sent neither. */
-export const VIDEO_FEATURES = ["feedback", "yuv444"];
+ *  is sent neither. "kf": it takes {"t":"kf"} (a key frame now, throttled), so the decoder may skip deltas
+ *  behind a backlog (SteadyH264Decoder.skipBacklog); "stats": it takes {"t":"stats"} (the fb report's
+ *  newer name: this viewer keeps sending fb, which such a host takes too). */
+export const VIDEO_FEATURES = ["feedback", "yuv444", "kf", "stats"];
 /** how often the viewer reports to a host that takes feedback (ms) */
 export const FEEDBACK_MS = 250;
 

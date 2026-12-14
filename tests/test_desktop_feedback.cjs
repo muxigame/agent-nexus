@@ -94,7 +94,7 @@ test("the {t:fb} report: the receive rate from the socket's bytes, numbers only"
 
 test("the hello's video list gates feedback and 4:4:4; an older host offers neither; chroma answers", async () => {
   const { ExtState, VIDEO_FEATURES } = await load("local/desktop-ext.js");
-  assert.deepEqual(VIDEO_FEATURES, ["feedback", "yuv444"]);
+  assert.deepEqual(VIDEO_FEATURES, ["feedback", "yuv444", "kf", "stats"]);
   const fresh = new ExtState();
   fresh.receive({ t: "hello", v: 1, features: ["screens"], video: ["feedback", "yuv444", "nonsense"], host_os: "win32" });
   assert.ok(fresh.has("feedback") && fresh.has("yuv444") && !fresh.has("nonsense") && fresh.has("screens"));
@@ -262,6 +262,87 @@ test("noVNC's real Display still scans its render queue through this._scanRender
     assert.deepEqual(drawn, [b.frame.frame], "the real scan draws only the newest real picture");
     assert.equal(display._renderQ.length, 0);
     assert.equal(rfb.anxDecoder.skipped, 1);
+  } finally {
+    globalThis.window = saved;
+  }
+});
+
+test("skipBacklog: a decoder behind skips deltas until a key frame and asks for one ({t:kf}), throttled", async () => {
+  const { SteadyH264Decoder, BACKLOG_MAX, KF_GAP_MS } = await load("local/desktop-h264.js");
+  const decoded = [];
+  let queue = 0;
+  class VideoDecoder {
+    constructor() { this.state = "unconfigured"; }
+    configure() { this.state = "configured"; }
+    get decodeQueueSize() { return queue; }
+    decode(chunk) { decoded.push(chunk.type); }
+    close() { this.state = "closed"; }
+  }
+  let key = true;
+  class Parser {
+    constructor() { this.done = false; this.profileIdc = null; }
+    parse() {
+      if (this.done) return null;
+      this.done = true;
+      Object.assign(this, { profileIdc: 100, constraintSet: 0, levelIdc: 0x33 });
+      return { key };
+    }
+  }
+  let clock = 0;
+  const asked = [];
+  const decoder = new SteadyH264Decoder({ Parser, VideoDecoder, EncodedVideoChunk: class { constructor(c) { Object.assign(this, c); } } },
+    { backlog: () => asked.push(clock), keyFrame: () => asked.push("fbur") }, () => clock);
+  const context = decoder.context(0, 0, 64, 48, false);
+  const feed = () => context.decode(new Uint8Array(4));
+  feed();  // the key frame
+  key = false;
+  queue = BACKLOG_MAX + 1;
+  assert.ok(feed(), "off (the host does not take kf): decoded as before");
+  assert.deepEqual(decoded, ["key", "delta"]);
+  decoded.length = 0;
+  decoder.skipBacklog = true;
+  queue = BACKLOG_MAX;
+  assert.ok(feed(), "at the limit: decoded");
+  queue = BACKLOG_MAX + 1;
+  assert.equal(feed(), null, "behind: skipped");
+  assert.deepEqual(asked, [0], "a key frame asked for once");
+  queue = 0;
+  clock += 10;
+  assert.equal(feed(), null, "the deltas after it are skipped too (they reference the skipped one)");
+  assert.equal(decoder.backlogSkipped, 2);
+  key = true;
+  assert.ok(feed(), "the key frame restarts decoding");
+  key = false;
+  assert.ok(feed());
+  assert.deepEqual(decoded, ["delta", "key", "delta"]);
+  queue = BACKLOG_MAX + 5;
+  feed();
+  assert.deepEqual(asked, [0], "a second backlog within KF_GAP_MS: no second request");
+  clock += KF_GAP_MS;
+  key = true; queue = 0; feed(); key = false; queue = BACKLOG_MAX + 5;
+  feed();
+  assert.deepEqual(asked, [0, 10 + KF_GAP_MS]);
+});
+
+test("the rfb's backlog event sends {t:kf} on the extension, a full update request without it", async () => {
+  const { withH264 } = await load("local/desktop-rfb.js");
+  class StubRFB { constructor() { this._decoders = {}; this._display = null; } }
+  const requests = [];
+  StubRFB.messages = { fbUpdateRequest: (sock, incremental) => requests.push(incremental) };
+  const saved = globalThis.window;
+  globalThis.window = { console, VideoDecoder: class {}, EncodedVideoChunk: class {} };
+  try {
+    const RFB = withH264(StubRFB, class {});
+    const rfb = new RFB();
+    const sent = [];
+    rfb._rfbConnectionState = "connected";
+    rfb._sock = { sQpushBytes: (b) => sent.push(b), flush() {} };
+    rfb.anxDecoder.events.backlog();
+    assert.equal(sent.length, 1);
+    assert.match(new TextDecoder().decode(sent[0].slice(8)), /"t":"kf"/);
+    rfb.anxExt = false;
+    rfb.anxDecoder.events.backlog();
+    assert.deepEqual(requests, [false]);
   } finally {
     globalThis.window = saved;
   }
