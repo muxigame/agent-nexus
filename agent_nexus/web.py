@@ -1233,7 +1233,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if connector is None or not hub.available:
             return JSONResponse({"warming": False})
         prefetch_ticket(device_id, service)
-        if service == "desktop" and getattr(sup.cfg, "remote_udp_lane", "off") == "on":
+        if service == "desktop" and lane_mode_now() == "on" and not TELEMETRY.suppressed(device_id):
             prefetch_udp_alloc(device_id)  # the lane's relay candidate exists before the click (relay-udp/1)
         link = connector.links.get(device_id)
         if link is None or not link.alive:
@@ -1324,9 +1324,16 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             relayed = await relay_path_any(device_id, "", "会话断线后经中转续上", True, skip)
             return relayed[0] if relayed else None
 
-        lane_mode = getattr(sup.cfg, "remote_udp_lane", "off")
-        config = p2p_state.get("config") or {}
         lane_target = path.target or device_id
+        lane_mode = lane_mode_now()
+        if lane_mode != "off" and TELEMETRY.suppressed(lane_target):
+            log.info("remote desktop: no UDP lane to %s for now (it failed %d sessions in a row)", lane_target,
+                     lane_metrics.BREAKER_FAILS)
+            lane_mode = "off"
+        configured = getattr(sup.cfg, "remote_udp_lane", "off")
+        # lane-metrics/1: what this session measures, for links_report (not with remote.udp_lane off)
+        telemetry = TELEMETRY.open(lane_target, lane_mode) if configured != "off" else None
+        config = p2p_state.get("config") or {}
 
         async def lane_relay() -> dict | None:
             return await take_udp_alloc(lane_target)
@@ -1334,7 +1341,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                                         fresh_ticket=fresh_ticket if path.resume else None,
                                         redial=redial if path.resume else None, lane_mode=lane_mode,
                                         lane_reflectors=[r for r in config.get("reflectors") or [] if isinstance(r, str)],
-                                        lane_options={"relay_fn": lane_relay} if lane_mode == "on" else None)
+                                        lane_options={"relay_fn": lane_relay} if lane_mode == "on" else None,
+                                        telemetry=telemetry, measure=configured == "auto")
         session.device_id = device_id
         live = desktop_live.setdefault(path.target or device_id, set())
         live.add(session)
@@ -1342,6 +1350,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             with connector.hold(device_id) if connector is not None else contextlib.nullcontext():
                 await session.run(socket)
         finally:
+            if telemetry is not None:
+                TELEMETRY.close(telemetry)
             live.discard(session)
             if not live:
                 desktop_live.pop(path.target or device_id, None)
@@ -2055,6 +2065,20 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     from . import p2p_firewall
     p2p_exe = p2p_firewall.launch_path(p2p_mod.binary(sup.cfg.root), sup.cfg.root)
     p2p_state: dict[str, Any] = {"config": None, "sidecar": None, "connector": None, "hub": None, "sessions": None}
+
+    # -- the UDP lane's rollout (lane-metrics/1, lane_metrics.py / lane_rollout.py)
+    from . import lane_metrics
+    from .lane_metrics import TELEMETRY
+    lane_metrics_modes = ("off", "lan", "on")
+    #: the stage the gateway names for a device with remote.udp_lane ``auto`` (off until it says otherwise)
+    lane_rollout_state = {"mode": "off"}
+
+    def lane_mode_now() -> str:
+        """This device's lane mode now: remote.udp_lane, or for ``auto`` the gateway's stage."""
+        configured = getattr(sup.cfg, "remote_udp_lane", "off")
+        if configured == "auto":
+            return lane_rollout_state["mode"]
+        return configured if configured in lane_metrics_modes else "off"
     if p2p_exe and getattr(sup.cfg, "terminal", True) and anx_terminal.available():
         from . import vnc
         desktop_ok, desktop_why, desktop_code = vnc.available()
@@ -2089,8 +2113,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         # resume/1: end-to-end on direct streams too, resumable desktop sessions (resume.py)
         hub.extra_features = (*hub.extra_features, REMOTE_HUB_FEATURE, RESUME_FEATURE)
         # lane/1: the desktop's video over a direct UDP lane (lane.py), when remote.udp_lane is lan / on
-        remote_hub.lane_mode = getattr(sup.cfg, "remote_udp_lane", "off")
-        if remote_hub.lane_mode in ("lan", "on"):
+        # (auto: the stage the gateway names, lane-metrics/1 -- off until it says otherwise)
+        remote_hub.lane_mode = lane_mode_now()
+        if getattr(sup.cfg, "remote_udp_lane", "off") in ("lan", "on", "auto"):
             hub.extra_features = (*hub.extra_features, "lane/1")
         from .lifecycle import log_path as sidecar_log_path
         p2p_state["sidecar"] = p2p_mod.AgentSidecar(
@@ -2160,6 +2185,17 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     links_task: dict[str, asyncio.Task | None] = {"task": None}
 
+    def apply_lane_rollout(value) -> None:
+        """The gateway's stage for a device with remote.udp_lane ``auto`` (lane_rollout.py): off / lan / on."""
+        mode = value.get("mode") if isinstance(value, dict) else None
+        mode = mode if mode in lane_metrics_modes else "off"
+        if mode != lane_rollout_state["mode"]:
+            log.info("UDP lane: the gateway's rollout stage is %s (was %s)", mode, lane_rollout_state["mode"])
+            lane_rollout_state["mode"] = mode
+        hub_now = p2p_state.get("hub")
+        if hub_now is not None:
+            hub_now.lane_mode = lane_mode_now()
+
     async def report_links_forever() -> None:
         """Tell the gateway how this device reaches the others (``links/1``), every 30 s.
 
@@ -2167,7 +2203,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         is this device's latency to the gateway, shown next to 在线 everywhere.
         """
         import time as _time
-        from .features import LINKS
+        from .features import LANE_METRICS, LINKS
         while True:
             try:
                 if hub.available and LINKS in hub.features:
@@ -2175,6 +2211,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                               "rtt_ms": link.get("rtt_ms"), "pinned": bool(link.get("pinned"))}
                              for peer, link in (await connection_snapshot()).items()]
                     args: dict[str, Any] = {"links": links, "gateway_rtt_ms": gateway_rtt["ms"]}
+                    if LANE_METRICS in hub.features and getattr(sup.cfg, "remote_udp_lane", "off") != "off":
+                        args.update(TELEMETRY.report())  # lanes, lane_totals (lane_metrics.py)
                     if p2p_state.get("hub") is not None:
                         with contextlib.suppress(Exception):
                             await sync_udp_relay()
@@ -2182,6 +2220,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                     started = _time.monotonic()
                     reply = await hub.call("links_report", args, timeout=10)
                     gateway_rtt["ms"] = (_time.monotonic() - started) * 1000
+                    if isinstance(reply, dict) and LANE_METRICS in hub.features:
+                        apply_lane_rollout(reply.get("lane_rollout"))
+                    elif lane_rollout_state["mode"] != "off":
+                        apply_lane_rollout(None)  # a gateway without lane-metrics/1 names no stage: off
                     if isinstance(reply, dict) and isinstance(reply.get("relay_role"), dict):
                         apply_relay_role(reply["relay_role"])
                         if p2p_state.get("hub") is not None:

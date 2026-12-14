@@ -218,7 +218,8 @@ class ManagerConfig:
     remote_fast_relay: bool | None = None
     #: ``remote.udp_lane``: the remote desktop's video over a direct UDP lane between the two cores (lane.py):
     #: ``off`` (the default), ``lan`` (only between addresses of the local networks) or ``on`` (also through
-    #: NATs, with the gateway's reflector). Both ends must have it on; the narrower setting wins.
+    #: NATs, with the gateway's reflector). Both ends must have it on; the narrower setting wins. ``auto``: the
+    #: stage the gateway's rollout names for this device (lane_rollout.py, lane-metrics/1; off without one).
     remote_udp_lane: str = "off"
     #: ``files.enabled``: other devices (and the owner) may list, fetch and send files here (default on).
     files: bool = True
@@ -281,7 +282,7 @@ def load_manager_config(root: Path) -> ManagerConfig:
         fast_relay = remote_section.get("fast_relay")
         cfg.remote_fast_relay = fast_relay if isinstance(fast_relay, bool) else None
         udp_lane = remote_section.get("udp_lane")
-        cfg.remote_udp_lane = udp_lane if udp_lane in ("off", "lan", "on") else "off"
+        cfg.remote_udp_lane = udp_lane if udp_lane in ("off", "lan", "on", "auto") else "off"
         files = data.get("files") if isinstance(data.get("files"), dict) else {}
         cfg.files = files.get("enabled") is not False
         cfg.files_jobs = cfg.files and files.get("jobs") is not False

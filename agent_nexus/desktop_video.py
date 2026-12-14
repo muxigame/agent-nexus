@@ -14,7 +14,9 @@ that cannot decode, or whose socket closes, falls back to the same -- the sessio
 
 Message, both big-endian: ``u8 ver (1), u8 flags (1 key, 2 reset the decoder), u32 frame_no, u32 cap_ts
 (the host's capture clock, ms), u16 width, u16 height, AU`` (14 bytes, then the Annex B access unit). The
-browser sends ``{"t":"kf"}`` as text: a key frame now, which becomes the lane's PLI.
+browser sends ``{"t":"kf"}`` as text: a key frame now, which becomes the lane's PLI; and
+``{"t":"drawn","f":[[frame_no, ms], ...]}``: when it drew those frames, after it got them -- the browser's part
+of the frame age (lane_metrics.py; an older browser never sends it, an older core ignores it).
 """
 from __future__ import annotations
 
@@ -35,6 +37,8 @@ HEADER = struct.Struct(">BBIIHH")
 BACKLOG_FRAMES = 2
 #: a key frame is asked for at most this often while one is awaited (the lane's PLI throttles too)
 KEY_GAP_S = 0.3
+#: the longest text message read from the browser (a drawn report of DRAWN_MAX frames fits)
+TEXT_MAX = 8192
 
 
 def pack(frame_no: int, cap_ts: int, width: int, height: int, au: bytes, *, key: bool, reset: bool) -> bytes:
@@ -151,13 +155,17 @@ async def serve(socket, session) -> None:
             if message.get("type") == "websocket.disconnect":
                 return
             text = message.get("text")
-            if text and len(text) <= 1024:
+            if text and len(text) <= TEXT_MAX:
                 try:
                     body = json.loads(text)
                 except ValueError:
                     continue
                 if isinstance(body, dict) and body.get("t") == "kf":
                     sink.ask_key()
+                elif isinstance(body, dict) and body.get("t") == "drawn":
+                    drawn = getattr(session, "video_drawn", None)
+                    if callable(drawn):
+                        drawn(body.get("f"))
 
     tasks = [asyncio.create_task(sink.run()), asyncio.create_task(receive())]
     try:

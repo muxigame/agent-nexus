@@ -2282,3 +2282,33 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **WebSocket 不压缩**：本地控制台的 uvicorn 配置（`cli.server_config`）设 `ws_per_message_deflate=False`。浏览器默认请求 permessage-deflate、uvicorn 默认同意：桌面 socket 上的 H.264 / JPEG 压不小，只是两端多花 CPU、多拷一遍，每条消息还要等压缩完。终端、聊天的小文本走回环 / 局域网，影响可以忽略。
 - 测试：`tests/test_desktop_quality.py`（尺寸与起始码率、上限；`Feedback` 的校验和 `behind`；每 0.5 秒复利增长到上限；查看端积压时两步之间立即降、限频、追上后再升；往返变长立即降；NVENC 的原地改码率按间隔、x264 每步都跟；要重开的编码器在持续积压的 2 秒里只重开一次；真实 libx264 的 4:4:4（SPS 的 profile_idc 244）与 4:2:0、不支持的编码器留在 4:2:0；会话按要求的色度重开编码器并告诉查看端；JPEG 按脏矩形比较；真实 uvicorn + websockets 客户端握手不带 permessage-deflate）。`tests/test_desktop_dxgi.py` 新增：默认用 DXGI；远程桌面会话不复制直接 GDI；`remote_session`；`merge_rects` / `bounding_box` / `copy_regions`；脏矩形全空的帧算没变、`dirty_box`；假虚表上读移动 / 脏矩形、第二帧只 `CopySubresourceRegion` 那两块、保留画面只改那两块；`pick_output` 按左上角兜底。`tests/test_desktop_ext.py`：hello 的 `video`、`fb` 和 `chroma` 消息。`tests/test_desktop_feedback.cjs`：`pruneRenderQueue`、`withH264` 套住扫描并计数、解码器的反馈窗口、`feedbackMessage`、`video` 门控与 `chroma` 回答。
 - **没在真机上验证**：这里是 Linux，DXGI 的脏矩形 / `CopySubresourceRegion` / RDP 检测只在假虚表上跑过；NVENC 的 4:4:4、浏览器对 High 4:4:4 的解码支持、反馈驱动的码率在真实链路上的表现都要在 Windows 主机和真浏览器上测。
+
+### 22.9 远程桌面传输 v4：复用云中转、中转换直连、UDP 媒体通道、分步上线
+
+§22.8 只动了采集和编码；这一节是传输层。目标三条：经中转时复用已有的常驻连接、打洞成功后会话从中转换到直连而浏览器不断线、画面在丢包的链路上不再整条卡住。协议细节写在 `docs/relay-mesh.md`（"云中转与家中转""可续接的会话""UDP 媒体通道""经云中转的 UDP 转发""上线步骤与指标"），这里是总览。
+
+- **特性**（`features.py`，每一项都只在两端都宣告时才起作用，任意一端是旧版本时行为和以前完全一样）：
+
+  | 特性 | 谁宣告 | 含义 |
+  |---|---|---|
+  | `relay-tier/1` | 网关 | 设备列表给每个中转标 `relay_tier`（cloud / home）；成员先常驻云中转 |
+  | `resume/1` | 设备 | 直连的流也走端到端 hello；远程桌面会话可续接、可搬家（`resume.py`） |
+  | `desktop/4` | 设备 | VNC 接受 `kf`、`stats` 和 `lane-*` 扩展消息 |
+  | `lane/1` | 设备 | 核心运行 UDP 媒体通道（`remote.udp_lane` 为 lan / on / auto） |
+  | `relay-udp/1` | 网关、设备 | 网关可在云中转的 UDP 转发器上分配；中转运行转发器并报 UDP 地址 |
+  | `lane-metrics/1` | 网关 | `links_report` 收 `lanes` / `lane_totals`，回复里给 `lane_rollout.mode` |
+
+- **复用云中转**（`relay_policy.relay_tier`、`mesh.py`）：公网地址算 NAT 类 0；被配置了中转（`mode=on`）、服务器形态或 NAT 类 0 的中转是云中转。成员的两条常驻隧道先给 RTT 最低的云中转，家中转只在云中转不足两个、或 RTT 不到保留的最差云中转一半时才进来。`relay_path` 本来就复用 `tunnel_port(relay)` 的常驻隧道，现在常驻的就是该走的那个；悬停"远程桌面"按钮（`remote_warm`）预取排第一的云中转的票据。排第一的是有常驻隧道的云中转时，可续接的桌面流只等直连 0.3 秒（`remote.fast_relay`）。
+- **中转换直连**（`resume.py`、`remote.DesktopSession.migrate`）：会话字节走 `ResumableStream`（数据 / 确认 / 结束帧，最多 4 MiB 未确认的回放缓冲）。打洞成功时取一张**新**的一次性票据，在直连上发 `resume {tid, sid, rx, proof}`，`proof` 用旧会话的 c2t 密钥做 HMAC；主机验票据、sid、proof 后两边从对方的 rx 起重放、换传输。新传输的密钥来自新票据，nonce 不会重复。传输掉线时主机等 15 秒，观看端经直连或下一个中转重拨。
+- **UDP 媒体通道**（`lane_wire.py` 纯包层、`lane_punch.py` 候选与检查、`lane.py` 端点 / 发送 / 接收 / 码率、`rfb_splice.py` 观看端核心的 RFB 拼接、`desktop_video.py` 浏览器的视频连接）：两个 Python 核心之间的自研 UDP，不引入 aiortc 等原生依赖，冻结包不变。信令走端到端 RFB 流里的 `lane-hello / lane-offer / lane-use / lane-close`（带 gen），X25519 + HKDF（salt = 票据摘要），ChaCha20-Poly1305 封包、1024 位重放窗口。候选：本机网卡、网关反射器看到的映射（不需要公共 STUN）、云中转的 UDP 转发器（优先级最低）。丢包靠帧期限内的 NACK / RTX 和 XOR FEC，错过期限丢到关键帧并发 PLI；码率按排队时延和丢包调，解码慢时不升码率、降帧率。3 秒没有可用的候选对或 2 秒静默就回到 RFB 流（带关键帧），30 秒后再试。
+- **经云中转的 UDP 转发**（`udp_relay.py`）：只在有公网 UDP 地址的云中转上运行。观看端核心经网关 `relay_udp_alloc`，网关按中转策略检查并把分配限定在两端已知的地址，再经中转**现有**的连接分配，不新建隧道。转发器只按 sid 转发、不解密，未认证的包不回。通道先走中转那对，直连那对一通就 `lane-use` 换过去（包序号连续），5 秒后停止 BIND。
+- **分步上线与指标（`lane-metrics/1`，`lane_metrics.py`、`lane_rollout.py`）**：
+  - 观看端核心给每个桌面会话一份 `SessionTelemetry`：通道状态、候选类型、往返、丢包；冻结次数和时长（通道里一帧错过期限、后面的差分帧丢到关键帧为一次；通道在承载画面时静默回退也算一次）；按来源（通道 / RFB 内嵌）统计的卡顿（忙碌的一秒后画面停 0.3–3 秒，两种来源同一规则，所以能比）；帧龄 p95（采集到上屏：核心按通道帧的 `cap_ts` 对齐主机时钟——10 秒窗口内最小时延加半个往返——再加浏览器视频连接回报的"收到到画出"，`{"t":"drawn","f":[[帧号, 毫秒], ...]}`）；回退原因计数。
+  - 每 30 秒的 `links_report` 带上 `lanes`（每个主机一条，会话结束后保留 10 分钟）和 `lane_totals`（进程启动以来的累计和随机 `boot`）。只有网关宣告了 `lane-metrics/1` 且本机 `remote.udp_lane` 不是 off 时才发。网关清洗后把 `lanes` 放进拓扑（`device_admin topology` 的 `lanes`），把累计值的差（按 `boot` 判断重启）加进按天的桶，存在网关库里（保留 14 天，最多每分钟写一次）。
+  - 阶段：网关设置 `lane_rollout`（`device_admin lane_rollout` 读、`set_lane_rollout` 改）有一个默认阶段 off / lan / on 和按设备的覆盖。`remote.udp_lane` 设为 `auto` 的设备跑网关在 `links_report` 回复里给的阶段（只回给宣告 `lane/1` 的设备；旧网关不给，就是 off）；设成 off / lan / on 的设备照旧用自己的。`auto` 且阶段为 off 时核心仍运行 RFB 拼接只做测量（不要通道、不给浏览器 `lane_ws`），得到 RFB 内嵌画面的基线。
+  - 上线步骤：① 自己的设备设 `auto`，网关对测试设备覆盖为 `lan`；② `device_admin lane_rollout` 的结论为 `ready` 时改为 `on`：最近 7 天里至少 5 天用过通道、合计不少于 60 分钟，通道的卡顿率不高于 RFB 内嵌（内嵌不足 30 分钟时不高于每分钟 0.2 次），冻结不超过每分钟 0.1 次，每个通道会话的回退不超过 0.25 次；③ 指标继续成立后，把设备端 `remote.udp_lane` 的默认值从 off 改为 auto、网关默认阶段改为 on（desktop/4 的设备对）。结论只给建议，阶段由 owner 改。
+  - 加固：某个主机的通道连续 3 个会话失败（一直没承载画面，或承载时静默回退）后，1 小时内对它不再要通道，会话直接走 RFB 内嵌，不再每次探测几秒、来回切换；有一次承载画面就清零（`LaneTelemetry.suppressed`）。网关上一切上报都限长、限数、限类型，坏字段丢掉。
+- **安全边界**（文档不能说过头）：通道公钥只在端到端的流里传，中转既读不到也改不了。票据由网关签发，主动作恶的网关仍可替换端到端流里的公钥；"网关看不到画面"只对被动或日志泄露的网关成立。补上这一点需要设备密钥对 `lane-hello` / `lane-offer` 签名（可选的后续工作）。
+- **冻结包**：新模块都在 `agent_nexus` 包里，`packaging/pyinstaller/anx.spec` 用 `collect_submodules("agent_nexus")` 全部收进去，没有手写列表要维护（`tests/test_freeze_manifest.py` 检查）。
+- **测试**：`tests/test_relay_tier.py`、`tests/test_resume.py`、`tests/test_lane_wire.py`、`tests/test_lane_punch.py`、`tests/test_rate_controller.py`、`tests/test_lane.py`（模拟丢包 / 突发 / 乱序、真实回环 UDP 的回退与恢复、端到端、特性门控）、`tests/test_desktop_video.py` 与 `tests/desktop_video.test.cjs`、`tests/test_udp_relay.py`、`tests/test_lane_metrics.py`（接收端的冻结与丢包、卡顿规则、帧龄对齐与浏览器回报、拼接的画面计数、会话与累计、熔断、网关清洗与阶段、按 `boot` 累加不重复、7 天结论、`device_admin` 操作与锁定、真实回环通道上的会话指标、只测量不要通道）。
+- **只能在真机和真实网络上验证**：手机热点到家里电脑的对称 NAT 经云中转起通道、之后换直连；60 fps 的局域网和锥形 NAT 通道；5 % 丢包下每分钟零冻结、p95 采集到上屏不差于干净链路上的内嵌；浏览器上报的帧龄与真实观感是否一致；上线第 ② 步的 7 天数据本身。

@@ -8,6 +8,9 @@
 //     the frames keep coming inline in the RFB stream, as before.
 //   * One binary message per access unit: u8 ver (1), u8 flags (1 key, 2 reset), u32 frame_no, u32 cap_ts,
 //     u16 width, u16 height, then the AU (desktop_video.pack). {"t":"kf"} goes back as text (the lane's PLI).
+//   * Frame age (lane-metrics/1): every drawn picture's frame number and how long after it arrived it reached
+//     the screen go back as text, {"t":"drawn","f":[[frame_no, ms], ...]} at most every DRAWN_MS (an older core
+//     ignores it); the core adds its own part, capture to arrival (agent_nexus/lane_metrics.py).
 //   * Newest-frame slot: a decoded picture waits in one slot per screen for the next animation frame; a newer
 //     one replaces it (the older is closed, counted as skipped), so a burst never replays.
 // No DOM and no /ui/ imports: node's tests load it with a mocked VideoDecoder (tests/desktop_video.test.cjs).
@@ -21,6 +24,9 @@ export const F_RESET = 2;
 export const KF_GAP_MS = 300;
 /** lane pictures drawn within this long make the lane the active source (feedback, the stats overlay) */
 export const ACTIVE_MS = 1000;
+/** drawn pictures are reported at most this often, and at most DRAWN_MAX of them in one report */
+export const DRAWN_MS = 1000;
+export const DRAWN_MAX = 120;
 
 /** One video message -> { key, reset, frame, capTs, width, height, au } (au: a view, no copy), or null. */
 export function parseVideoMessage(data) {
@@ -58,13 +64,17 @@ export function laneVideoSid(hello, h264, hasDecoder = typeof window !== "undefi
  *    draw(frame, width, height) -> bool: put the picture on the screen (false: not now, it stays in the slot)
  *    size() -> [width, height]: the framebuffer's size (a picture of another size waits for a key frame)
  *    keyFrame(): ask for a key frame ({"t":"kf"} on the socket)
+ *    report(message): a text message for the core ({"t":"drawn"}: the frame ages' browser part)
  *    raf(run): requestAnimationFrame; now(): performance.now */
 export class LaneVideo {
-  constructor({ api, draw, size = () => null, keyFrame = () => {}, raf = (run) => requestAnimationFrame(run),
-    now = () => performance.now(), events = {} }) {
+  constructor({ api, draw, size = () => null, keyFrame = () => {}, report = () => {},
+    raf = (run) => requestAnimationFrame(run), now = () => performance.now(), events = {} }) {
     this.draw = draw;
     this.size = size;
     this.keyFrame = keyFrame;
+    this.report = report;
+    this.drawnLog = [];
+    this.reportedAt = null;
     this.raf = raf;
     this.now = now;
     this.decoder = new SteadyH264Decoder(api, {
@@ -116,6 +126,7 @@ export class LaneVideo {
     }
     if (message.key) this.awaitKey = false;
     else if (this.awaitKey) { this.askKey(); return true; }
+    message.at = this.now();
     const context = this.decoder.context(0, 0, message.width, message.height, message.reset);
     this.decoder.received++;
     this.decoder.bytes += message.au.length;
@@ -132,7 +143,8 @@ export class LaneVideo {
       this.skipped++;
       this.decoder.skipped++;
     }
-    this.slot = { frame: picture.frame, width: message.width, height: message.height, capTs: message.capTs };
+    this.slot = { frame: picture.frame, width: message.width, height: message.height, capTs: message.capTs,
+      frameNo: message.frame, at: message.at };
     this.schedule();
   }
 
@@ -157,6 +169,23 @@ export class LaneVideo {
     this.drawn++;
     this.lastDrawn = this.now();
     this.lastCapTs = slot.capTs;
+    this.noteDrawn(slot, this.lastDrawn);
+  }
+
+  /** A picture reached the screen: into the next {"t":"drawn"} report (sent once DRAWN_MS passed). */
+  noteDrawn(slot, now) {
+    if (typeof slot.frameNo !== "number" || typeof slot.at !== "number") return;
+    if (this.drawnLog.length < DRAWN_MAX) this.drawnLog.push([slot.frameNo, Math.max(0, Math.round(now - slot.at))]);
+    if (this.reportedAt === null) this.reportedAt = now;
+    if (now - this.reportedAt >= DRAWN_MS) this.flushDrawn(now);
+  }
+
+  flushDrawn(now = this.now()) {
+    this.reportedAt = now;
+    if (!this.drawnLog.length) return;
+    const items = this.drawnLog;
+    this.drawnLog = [];
+    try { this.report({ t: "drawn", f: items }); } catch { /* closing */ }
   }
 
   closeFrame(frame) {
@@ -195,6 +224,7 @@ export function openLaneVideo(url, options, { WebSocket: Socket = globalThis.Web
   const video = new LaneVideo({
     ...options,
     keyFrame: () => { if (socket && socket.readyState === 1) socket.send(JSON.stringify({ t: "kf" })); },
+    report: (message) => { if (socket && socket.readyState === 1) socket.send(JSON.stringify(message)); },
   });
   socket = new Socket(url);
   socket.binaryType = "arraybuffer";

@@ -47,7 +47,12 @@ AGENT_FEATURES: tuple[str, ...] = ("device-contract/1", "mcp-alias/1", "hub_call
 #: are recognized by their workspace handles), so :func:`gateway_anx` leaves it out with ``projects=False``.
 GATEWAY_FEATURES: tuple[str, ...] = ("hub_call/1", "mcp-alias/1", "mail/1", "ask/1", "inbox/1", "wake/1", "invites/1",
                                      "plugin_repo/1", "remote/1", "p2p/1", "links/1", "agents/1", "files/2",
-                                     "mcp_device/1", "projects/1", "relay-tier/1", "relay-udp/1")
+                                     "mcp_device/1", "projects/1", "relay-tier/1", "relay-udp/1",
+                                     "lane-metrics/1")
+#: ``lane-metrics/1`` (gateway): ``links_report`` takes ``lanes`` / ``lane_totals`` (lane_metrics.py: the viewer's
+#: desktop sessions, for the lane's rollout) and its reply names ``lane_rollout.mode``, the stage a device whose
+#: ``remote.udp_lane`` is ``auto`` runs (lane_rollout.py); device_admin ``lane_rollout`` / ``set_lane_rollout``.
+LANE_METRICS = "lane-metrics/1"
 #: ``relay-tier/1`` (gateway): the device list gives each relay its ``relay_tier`` (``cloud`` / ``home``,
 #: relay_policy.relay_tier); members pin cloud relays first (mesh.py). Without it every relay ranks alike.
 RELAY_TIER = "relay-tier/1"
@@ -77,7 +82,7 @@ TERM_PIPELINED = "term/2"
 #: sessions (``resume.py``: a session moves from a relay to the direct tunnel without a reconnect).
 #: ``desktop/4``: that VNC takes the viewer's ``kf`` and ``stats`` extension messages and the ``lane-*`` ones
 #: (lane.py; the lane itself only when the hello's ``video`` lists ``lane``).
-#: ``lane/1``: the core runs the UDP media lane (``remote.udp_lane`` is lan or on): as a host it offers it to
+#: ``lane/1``: the core runs the UDP media lane (``remote.udp_lane`` is lan, on or auto): as a host it offers it to
 #: desktop viewers, as a viewer core it asks hosts for it.
 #: ``files/1``: file transfer: ``fx_*`` reverse RPC (the relay) and the remote hub's ``files`` service.
 FILES = "files/1"

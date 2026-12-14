@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 from .federation import Hub, Peer, RoutingError
+from .lane_rollout import LANE, LaneRollout, clean_lanes, clean_totals
 from .osinfo import family
 from .relay_policy import RelayPolicy, clean_report
 from .store import GatewayStore, clean_hostname
@@ -48,6 +49,8 @@ class Devices:
         self.store = store
         #: who relays for whom (relay_policy.py, docs/relay-mesh.md)
         self.relays = RelayPolicy(hub, store)
+        #: the UDP lane's rollout: the owner's stages and what viewers measure (lane_rollout.py, lane-metrics/1)
+        self.lane_rollout = LaneRollout(store)
 
     # -- names --------------------------------------------------------------
     def _known(self) -> dict[str, dict]:
@@ -203,6 +206,7 @@ class Devices:
             raise RoutingError("not_revoked: 这台设备的凭据仍然有效；先吊销再删除")
         self.store.delete_device(agent_id)
         self.relays.forget(agent_id)
+        self.lane_rollout.forget(agent_id)
         return agent_id
 
     def set_relay(self, value: Any, changes: Any) -> dict:
@@ -344,6 +348,13 @@ class Devices:
         if isinstance(rtt, (int, float)) and 0 <= rtt < 600000:
             peer.gateway_rtt_ms = float(rtt)
         result: dict = {"links": len(links)}
+        # lane-metrics/1: its desktop sessions as a viewer (now, and counters for the rollout), and the stage a
+        # device with remote.udp_lane "auto" runs (lane_rollout.py); an older device sends and reads neither
+        if "lanes" in args or "lane_totals" in args:
+            peer.lanes = clean_lanes(args.get("lanes"), peer.agent_id)
+            self.lane_rollout.report(peer.agent_id, clean_totals(args.get("lane_totals")))
+        if LANE in peer.features:
+            result["lane_rollout"] = {"mode": self.lane_rollout.stage(peer.agent_id)}
         if self.relays.managed(peer):
             # relay/2: what it says about itself decides its role; the reply tells it
             facts = clean_report(args.get("relay"))
@@ -385,7 +396,11 @@ class Devices:
             edge["reported_by"] = sorted(set(edge["reported_by"]))
             result.append(edge)
         result.sort(key=lambda e: (e["a"], e["b"], e["kind"]))
-        return {"devices": self.console_list(), "edges": result, "gateway": {"geo": self.gateway_geo()}}
+        # lane-metrics/1: each viewer's desktop sessions (the lane's state, freezes, frame age, fallbacks)
+        lanes = [{"viewer": agent_id, **lane} for agent_id, peer in sorted(self.hub.peers.items())
+                 if peer.lanes and now - peer.links_at <= self.LINKS_TTL_S for lane in peer.lanes]
+        return {"devices": self.console_list(), "edges": result, "gateway": {"geo": self.gateway_geo()},
+                "lanes": lanes}
 
     def console_list(self, viewer: str | None = None) -> list[dict]:
         known = self._known()

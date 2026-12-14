@@ -562,10 +562,29 @@ class LaneReceiver:
         self.last_frame = 0
         self.jb: deque = deque(maxlen=32)
         self.stats = {"delivered": 0, "dropped": 0, "missed": 0, "nacked": 0, "spurious": 0, "plis": 0,
-                      "recovered": 0, "keys": 0}
+                      "recovered": 0, "keys": 0, "freezes": 0, "frozen_ms": 0}
+        #: when the picture froze (a frame given up while frames were flowing: every later delta is dropped
+        #: until a key frame); None while it flows (lane_metrics: the freeze count and the time frozen)
+        self.frozen_at: float | None = None
 
     def set_rtt(self, srtt: float, rttvar: float) -> None:
         self.srtt, self.rttvar = srtt, rttvar
+
+    def loss(self) -> float:
+        """The share of the lane's packets lost since the first media packet (0..1; FEC and retransmissions
+        may still have saved the frames)."""
+        expected = (self.top - self.first + 1) if self.top is not None and self.media_seen else 0
+        return max(0, expected - self.received) / expected if expected > 0 else 0.0
+
+    def _freeze(self, now: float) -> None:
+        if self.frozen_at is None and self.stats["delivered"] > 0:
+            self.frozen_at = now
+            self.stats["freezes"] += 1
+
+    def _thaw(self, now: float) -> None:
+        if self.frozen_at is not None:
+            self.stats["frozen_ms"] += int((now - self.frozen_at) * 1000)
+            self.frozen_at = None
 
     def budget(self) -> float:
         # the frame's own spread (paced over most of a frame interval), the gap detection and one
@@ -681,6 +700,7 @@ class LaneReceiver:
                     if frame.key:
                         self.stats["keys"] += 1
                         self.key_wanted = False
+                        self._thaw(now)
                     if meta is not None:
                         self.jb.append((now - meta.first) * 1000)
                 self.next = current + 1
@@ -698,6 +718,7 @@ class LaneReceiver:
                 self.meta.pop(current, None)
                 self.reasm.drop(current)
                 self.stats["missed"] += 1
+                self._freeze(now)
                 self.need_key = True
                 self.key_wanted = True
                 self.next = current + 1
@@ -1176,13 +1197,15 @@ class LaneLink:
         self._changed()
 
     def summary(self) -> dict:
-        out = {"state": self.state, "why": self.why, "rtt_ms": round(self.rtt * 1000, 1)}
+        out = {"state": self.state, "why": self.why, "rtt_ms": round(self.rtt * 1000, 1),
+               "on_relay": self.on_relay}
         if self.pair is not None and self.pair < len(self.remote):
             out["candidate"] = self.remote[self.pair].kind
         if self.sender is not None:
             out.update(rate=self.sender.rate, fps=self.sender.fps, **self.sender.stats)
         if self.receiver is not None:
             out.update(self.receiver.stats)
+            out["loss"] = round(self.receiver.loss(), 4)
         if self.relay is not None:
             out["relay"] = "released" if self.relay_released else "in use" if self.on_relay else "bound"
         return out

@@ -191,3 +191,15 @@ def test_uv_projects_finds_each_locked_uv_builtin(tmp_path):
     found = {label: (path.relative_to(tmp_path.resolve()).as_posix(), flags)
              for label, path, flags in freeze.uv_projects(tmp_path.resolve())}
     assert found == {"plain": ("builtins/plain", []), "nested": ("builtins/nested/Server", ["--extra", "mcp"])}
+
+
+def test_core_spec_collects_the_desktop_transport_modules():
+    # imported inside functions (web.py, remote.py, vnc.py): the spec collects every agent_nexus submodule, so the
+    # remote desktop's v4 transport ships in the frozen core without a list to keep up to date
+    import importlib.util
+    spec = freeze.SPEC.read_text(encoding="utf-8")
+    assert 'collect_submodules("agent_nexus"' in spec
+    for name in ("lane", "lane_wire", "lane_punch", "lane_metrics", "lane_rollout", "udp_relay", "resume",
+                 "desktop_video", "rfb_splice"):
+        assert importlib.util.find_spec(f"agent_nexus.{name}") is not None, name
+        assert not name.startswith("builtins")  # the spec's filter leaves only agent_nexus.builtins out

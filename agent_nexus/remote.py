@@ -293,12 +293,19 @@ class DesktopSession:
     ``lane_mode`` (``remote.udp_lane``: off / lan / on): a host whose hello offers the UDP media lane gets
     asked for it (lane.py); its frames go into the browser's stream (rfb_splice.py), or onto the browser's
     video socket once it attaches one (:meth:`attach_video`, desktop_video.py). Off: bytes are piped as
-    before."""
+    before.
+
+    ``telemetry`` (lane_metrics.SessionTelemetry): what this session measures for ``links_report`` -- pictures
+    per source, the lane's state and freezes, frame ages, fallbacks (only where the splice runs). ``measure``:
+    run the splice without a lane too (``remote.udp_lane`` auto at stage off: the inline video's baseline)."""
 
     REDIAL_S = 14.0
 
     def __init__(self, path, ticket: str, *, screen: int | None = None, fresh_ticket=None, redial=None,
-                 on_route=None, lane_mode: str = "off", lane_reflectors=(), lane_options: dict | None = None):
+                 on_route=None, lane_mode: str = "off", lane_reflectors=(), lane_options: dict | None = None,
+                 telemetry=None, measure: bool = False):
+        self.telemetry = telemetry
+        self.measure = bool(measure and telemetry is not None)
         self.path = path
         self.ticket = ticket
         self.lane_mode = lane_mode if lane_mode in ("lan", "on") else "off"
@@ -350,7 +357,7 @@ class DesktopSession:
 
             stream = self.stream
             splice = self._lane_splice(local, lambda: stream.writer if stream is not None else writer) \
-                if self.lane_mode != "off" else None
+                if self.lane_mode != "off" or self.measure else None
             sending = asyncio.Lock()
 
             async def down():
@@ -377,7 +384,8 @@ class DesktopSession:
                             await writer.drain()
 
             tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
-            frames = [asyncio.create_task(self._lane_frames(local, splice, sending))] if splice is not None else []
+            frames = [asyncio.create_task(self._lane_frames(local, splice, sending))] \
+                if splice is not None and self.lane_mode != "off" else []
             try:
                 await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             finally:
@@ -416,9 +424,21 @@ class DesktopSession:
                 current_writer().write(rfb_splice.ext_message(message))
 
         def hello(video: list):
-            if "lane" in video and self.lane is None and splice.can_post:
+            if "lane" in video and self.lane is None and splice.can_post and self.lane_mode != "off":
+                options = dict(self.lane_options)
+                telemetry = self.telemetry
+                if telemetry is not None:
+                    outer = options.get("on_change")
+
+                    def on_change() -> None:
+                        telemetry.lane_changed()
+                        if outer is not None:
+                            outer()
+                    options["on_change"] = on_change
                 self.lane = lane_mod.ViewerLane(self.lane_mode, digest, post, reflectors=self.lane_reflectors,
-                                                **self.lane_options)
+                                                **options)
+                if telemetry is not None:
+                    telemetry.attach_lane(self.lane)
                 self.lane.start()
             if self.lane is not None:
                 # the browser may take the lane's frames on a socket of their own (desktop_video.py)
@@ -434,6 +454,8 @@ class DesktopSession:
                 self.lane.request_key()
 
         splice = rfb_splice.Splice(on_lane=lane_message, on_hello=hello, request_key=request_key)
+        if self.telemetry is not None:
+            splice.on_picture = self.telemetry.picture
         self.splice = splice
         return splice
 
@@ -447,6 +469,11 @@ class DesktopSession:
         """A key frame over the lane now (its PLI; the lane throttles)."""
         if self.lane is not None:
             self.lane.request_key()
+
+    def video_drawn(self, items) -> None:
+        """The browser's video socket says when it drew which frames (desktop_video ``{"t":"drawn"}``)."""
+        if self.telemetry is not None:
+            self.telemetry.drawn(items)
 
     def attach_video(self, sink) -> bool:
         """The browser's video socket (desktop_video.VideoSink) takes the lane's frames from the next key
@@ -476,6 +503,9 @@ class DesktopSession:
             if splice.passthrough:
                 return
         async for frame in self.lane.frames():
+            if self.telemetry is not None:
+                link = self.lane.link if self.lane is not None else None
+                self.telemetry.lane_frame(frame, link.rtt if link is not None else 0.0)
             async with sending:
                 data = splice.frame(frame)
                 if data is not None:

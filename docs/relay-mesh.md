@@ -161,7 +161,7 @@ ANX-REMOTE/1 {"service": "relay", "ticket": "<中转签发的票据>", "target":
 
 ## UDP 媒体通道（`lane/1`，`agent_nexus/lane.py`）
 
-`remote.udp_lane`（`off` 默认 / `lan` 只走局域网地址 / `on` 也经网关反射器穿 NAT）两端都打开时，
+`remote.udp_lane`（`off` 默认 / `lan` 只走局域网地址 / `on` 也经网关反射器穿 NAT / `auto` 跟网关的上线阶段，见"上线步骤与指标"）两端都打开时，
 远程桌面的 H.264 画面改走两个核心之间的 UDP（`lane_wire.py` 的包格式），RFB 流（直连隧道或中转，
 端到端加密）只剩光标、剪贴板、输入和扩展消息。丢一个包只补这一个包（NACK 重传或 XOR FEC），
 不再像 TCP 那样卡住后面所有数据。
@@ -224,6 +224,22 @@ ANX-REMOTE/1 {"service": "relay", "ticket": "<中转签发的票据>", "target":
 
 安全：公钥只在端到端的 RFB 流里传，中转读不到也改不了；签发票据的网关若主动作恶仍可替换公钥
 （与端到端流本身相同的前提），设备密钥签名留给以后。
+
+### 上线步骤与指标（`lane-metrics/1`，`agent_nexus/lane_metrics.py`、`agent_nexus/lane_rollout.py`）
+
+1. 测量：观看端核心给每个远程桌面会话记通道状态、候选类型、往返、丢包、冻结（错过期限后丢到关键帧，
+   或承载画面时静默回退）、按来源（通道 / RFB 内嵌）的卡顿（忙碌的一秒后停 0.3–3 秒）、帧龄 p95
+   （核心按 `cap_ts` 对齐主机时钟、加浏览器视频连接回报的 `{"t":"drawn"}`）和回退原因。
+2. 上报：网关宣告 `lane-metrics/1` 且 `remote.udp_lane` 不是 off 时，`links_report` 带 `lanes`
+   （每个主机一条）和 `lane_totals`（进程累计 + `boot`）。网关把 `lanes` 放进拓扑，把累计值的差加进
+   按天的桶（存库，保留 14 天）。
+3. 阶段：网关设置 `lane_rollout`（默认阶段 + 按设备覆盖，`device_admin lane_rollout` /
+   `set_lane_rollout`）。`remote.udp_lane: auto` 的设备跑回复里的 `lane_rollout.mode`（只回给有
+   `lane/1` 的设备，旧网关没有即 off）；auto 在 off 阶段仍只测量 RFB 内嵌画面作为基线。
+4. 步骤：自己的测试设备 `lan` → 7 天指标达标（至少 5 天、60 分钟通道；卡顿率不高于内嵌；冻结
+   ≤ 0.1 次/分钟；回退 ≤ 0.25 次/会话；`device_admin lane_rollout` 的 `ready`）后 `on` → 再稳定后设备
+   默认改为 auto、网关默认 on。
+5. 熔断：某主机的通道连续 3 个会话失败，1 小时内不再对它要通道。
 
 ## 网关侧改动
 

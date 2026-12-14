@@ -157,6 +157,8 @@ class ServerParser:
         self.phase = "version"
         self.size = (0, 0)
         self.failed: Unsupported | None = None
+        #: framebuffer updates that carried a picture (H.264, Tight, raw): the inline video's frames
+        self.pictures = 0
 
     def feed(self, data: bytes) -> list[tuple[int, bytes, object]]:
         self.buf += data
@@ -245,6 +247,7 @@ class ServerParser:
         pos = 4
         bpp = self.client.bpp
         size = None
+        picture = False
         for _ in range(count):
             if len(buf) < pos + 12:
                 return None
@@ -252,10 +255,12 @@ class ServerParser:
             pos += 12
             if encoding == RAW:
                 pos += w * h * bpp
+                picture = True
             elif encoding == H264:
                 if len(buf) < pos + 8:
                     return None
                 pos += 8 + struct.unpack_from(">I", buf, pos)[0]
+                picture = True
             elif encoding == CURSOR:
                 pos += w * h * bpp + ((w + 7) // 8) * h
             elif encoding == DESKTOP_SIZE:
@@ -271,6 +276,7 @@ class ServerParser:
                 if len(buf) < pos + 1:
                     return None
                 control = buf[pos] >> 4
+                picture = True
                 if control == 9:
                     compact = _compact(buf, pos + 1)
                     if compact is None:
@@ -286,6 +292,8 @@ class ServerParser:
             return None
         if size is not None:
             self.size = size
+        if picture:
+            self.pictures += 1
         return self._take(pos, 0, size)
 
 
@@ -325,6 +333,16 @@ class Splice:
         #: (the browser's video socket, desktop_video.VideoSink.offer); None -- into the RFB stream
         self.sink = None
         self.sunk = 0
+        #: ``on_picture(source)`` for every picture the browser gets: "inline" (a framebuffer update with one,
+        #: from the host's RFB stream) or "lane" (a lane frame let in, or given to the sink) -- lane_metrics
+        self.on_picture = None
+
+    def _picture(self, source: str, count: int = 1) -> None:
+        if self.on_picture is not None and count > 0:
+            try:
+                self.on_picture(source, count)
+            except Exception:  # metrics never break the stream
+                log.debug("remote desktop: picture callback failed", exc_info=True)
 
     @property
     def can_post(self) -> bool:
@@ -355,7 +373,9 @@ class Splice:
             if self.server.buf:
                 data, self.server.buf = bytes(self.server.buf) + data, bytearray()
             return [data]
+        before = self.server.pictures
         items = self.server.feed(data)
+        self._picture("inline", self.server.pictures - before)
         out: list[bytes] = []
         run: list[bytes] = []
         for kind, chunk, _info in items:
@@ -443,6 +463,7 @@ class Splice:
             if self.request_key is not None:
                 self.request_key()
             return None
+        self._picture("lane")
         if self.sink is not None:
             self.sunk += 1
             self.sink(frame, width, height, frame.data[4:])

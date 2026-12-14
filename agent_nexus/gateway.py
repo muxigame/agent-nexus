@@ -1462,7 +1462,7 @@ class Gateway:
             return result
         if op == "device_admin":
             action = args.get("op")
-            if action not in ("list", "topology") and getattr(peer, "locked", False):
+            if action not in ("list", "topology", "lane_rollout") and getattr(peer, "locked", False):
                 raise RoutingError("locked: 这台设备已锁定，解锁后才能操作其他设备")
             if action == "list":
                 if self.enrollment is not None:
@@ -1472,6 +1472,15 @@ class Gateway:
                 return {"devices": self.devices.list(include_offline=bool(args.get("include_offline", True)))}
             if action == "topology":
                 return self.devices.topology()
+            if action == "lane_rollout":
+                # lane-metrics/1: the owner's stages for the UDP lane and the last week's numbers (lane_rollout.py)
+                return self.devices.lane_rollout.evaluate()
+            if action == "set_lane_rollout":
+                try:
+                    self.devices.lane_rollout.set(args.get("lane_rollout"))
+                except ValueError as exc:
+                    raise RoutingError(str(exc)) from None
+                return self.devices.lane_rollout.evaluate()
             if action == "set_alias":
                 return {"device": self.devices.set_alias(args.get("device_id"), args.get("alias"))}
             if action == "set_location":

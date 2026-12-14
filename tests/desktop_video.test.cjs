@@ -242,3 +242,60 @@ test("the viewer draws a lane picture straight onto the screen, never while noVN
     if (saved) globalThis.window.VideoDecoder = saved;
   }
 });
+
+test("drawn pictures go back as {\"t\":\"drawn\"} with how long after arrival they reached the screen", async () => {
+  FakeDecoder.made = [];
+  const video = await load("local/desktop-video.js");
+  const { H264Parser } = await load("vendor/novnc/core/decoders/h264.js");
+  let clock = 0;
+  const frames = [];
+  const reports = [];
+  const lane = new video.LaneVideo({
+    api: { Parser: H264Parser, VideoDecoder: FakeDecoder, EncodedVideoChunk: Chunk },
+    draw: () => true, size: () => [64, 48], raf: (run) => frames.push(run), now: () => clock,
+    report: (m) => reports.push(m),
+  });
+  const animate = () => frames.splice(0).forEach((f) => f());
+  lane.receive(message(5, { key: true }));
+  clock += 7;
+  FakeDecoder.made.at(-1).emitAll();
+  await flush();
+  clock += 5;
+  animate();  // drawn 12 ms after it arrived: the first report waits for DRAWN_MS
+  assert.deepEqual(reports, []);
+  clock += video.DRAWN_MS;
+  lane.receive(message(6));
+  FakeDecoder.made.at(-1).emitAll();
+  await flush();
+  clock += 3;
+  animate();
+  assert.deepEqual(reports, [{ t: "drawn", f: [[5, 12], [6, 3]] }]);
+  // skipped pictures (replaced in the slot before drawing) are not reported
+  clock += 1;
+  lane.receive(message(7));
+  lane.receive(message(8));
+  FakeDecoder.made.at(-1).emitAll();
+  await flush();
+  clock += video.DRAWN_MS;
+  animate();
+  assert.deepEqual(reports.at(-1), { t: "drawn", f: [[8, video.DRAWN_MS]] });
+  // at most DRAWN_MAX in one report
+  assert.ok(video.DRAWN_MAX >= 60 && video.DRAWN_MAX <= 200);
+});
+
+test("openLaneVideo sends the drawn report as text on the socket", async () => {
+  const { openLaneVideo } = await load("local/desktop-video.js");
+  const { H264Parser } = await load("vendor/novnc/core/decoders/h264.js");
+  class FakeSocket {
+    static last = null;
+    constructor() { this.sent = []; this.readyState = 1; FakeSocket.last = this; }
+    send(data) { this.sent.push(data); }
+    close() { this.readyState = 3; }
+  }
+  const handle = openLaneVideo("ws://x", {
+    api: { Parser: H264Parser, VideoDecoder: FakeDecoder, EncodedVideoChunk: Chunk }, draw: () => true,
+  }, { WebSocket: FakeSocket });
+  handle.video.report({ t: "drawn", f: [[1, 2]] });
+  assert.deepEqual(FakeSocket.last.sent, [JSON.stringify({ t: "drawn", f: [[1, 2]] })]);
+  handle.close();
+});
