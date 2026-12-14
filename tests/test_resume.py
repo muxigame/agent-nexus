@@ -627,7 +627,9 @@ def test_the_console_moves_a_relayed_desktop_to_the_direct_tunnel_when_the_punch
         hubs, calls, _ = _wire(app, tunnels, features=["remote-hub/1", "resume/1"], desktop=desktop)
         got = bytearray()
         routes = []
-        with client.websocket_connect("/api/remote/devices/pc-b/desktop/ws", headers={"X-ANX": "1"}) as socket:
+        host = app.state.sup.cfg.base_url.split("://", 1)[1]
+        with client.websocket_connect("/api/remote/devices/pc-b/desktop/ws", headers={"host": host}) as socket:
+            got += socket.receive_bytes()  # (the session is registered once the stream is open)
             routes.append(client.get("/api/remote/devices/pc-b/desktop/route").json())
             while len(got) < size:
                 got += socket.receive_bytes()
@@ -640,5 +642,25 @@ def test_the_console_moves_a_relayed_desktop_to_the_direct_tunnel_when_the_punch
         assert bytes(desktop.up) == b"still-here"
         assert desktop.sessions == 1, "one session: no reconnect"
         assert ("remote_ticket", "cloud-1", "relay") in calls
-        assert [c for c in calls if c[:3] == ("remote_ticket", "pc-b", "desktop")].__len__() >= 2  # a fresh ticket to move
+        assert len([c for c in calls if c == ("remote_ticket", "pc-b", "desktop")]) >= 2  # a fresh ticket to move
+        deadline = time.monotonic() + 3
+        while hubs["T"].sessions and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert hubs["T"].sessions == {}  # ended with the socket (END: no wait for a resume)
         assert routes[0]["relayed"] is True and routes[1]["relayed"] is False
+
+
+def test_fast_relay_setting_is_unset_true_or_false(tmp_path):
+    from agent_nexus.registry import load_manager_config as load_config
+    for value, expected in ((None, None), (True, True), (False, False), ("yes", None)):
+        root = tmp_path / str(value)
+        root.mkdir()
+        config = {"remote": {"fast_relay": value}} if value is not None else {}
+        (root / "agent-nexus.json").write_text(json.dumps(config), encoding="utf-8")
+        assert load_config(root).remote_fast_relay is expected
+
+
+def test_resume_is_an_optional_device_feature():
+    from agent_nexus.features import AGENT_OPTIONAL_FEATURES, agent_anx
+    assert resume.FEATURE in AGENT_OPTIONAL_FEATURES
+    assert resume.FEATURE in agent_anx([resume.FEATURE])["features"]
