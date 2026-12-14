@@ -18,6 +18,8 @@ import { ENCODING_H264, withH264 } from "/local/desktop-rfb.js";
 import { closeOutcome, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, statsText, statsTitle, STUCK_MS } from "/local/desktop-protocol.js";
 import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath, draggedOut,
   feedbackMessage, filesChipText, h264444Codec, isPasteKey, pasteChord, screenTabs, shortStatus, soloFeatures, soloURL } from "/local/desktop-ext.js";
+/** how often a relayed session asks whether it moved to the direct tunnel (ms) */
+const ROUTE_POLL_MS = 2000;
 
 export { ENCODING_H264 };
 /** the quality levels offered (noVNC 0..9; the server maps them to a bit-rate ceiling and a size) */
@@ -879,8 +881,19 @@ export async function desktopPage(ctx, { params, query }) {
         session.anxLastByte = performance.now();
       });
       let reported = null;
+      let routeAsked = performance.now();
       statsTimer = setInterval(() => {
         readStats();
+        // a session that moves from a relay to the direct tunnel (resume/1) keeps its socket: the route
+        // badge follows what the core says the device's streams use now
+        if (session === rfb && link.relayed && performance.now() - routeAsked >= ROUTE_POLL_MS) {
+          routeAsked = performance.now();
+          fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/route`, { quiet: true }).then((now) => {
+            if (session !== rfb || !now || now.relayed !== false || !now.route) return;
+            link = { relayed: false, route: now.route };
+            drawStatus();
+          }).catch(() => {});
+        }
         // the host's rate control hears how this viewer keeps up (a host whose hello offers "feedback")
         if (session === rfb && h264 && session.anxDecoder && ext.has("feedback")) {
           const now = performance.now();

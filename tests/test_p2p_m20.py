@@ -66,7 +66,7 @@ def test_a_ticket_comes_from_the_target_device(tmp_path, monkeypatch):
         thread.start()
         try:
             result = hub_call(a, "remote_ticket", {"device_id": "pc-b", "service": "terminal"})["result"]
-            assert result == {"ticket": "t-123", "server_id": "pc-b", "expires_in": 60}
+            assert result == {"ticket": "t-123", "server_id": "pc-b", "expires_in": 60, "features": []}
         finally:
             thread.join(5)
             for ws in (a, b):

@@ -69,6 +69,8 @@ TERM_PIPELINED = "term/2"
 #: ``desktop/2``: that VNC paces frames with fences, adapts its bit rate and scales large screens.
 #: ``desktop/3``: it takes the viewer's frame rate and idle heartbeats (``vnc.ANX_FPS_BASE``,
 #: ``vnc.ANX_KEEPALIVE``) and refuses with a ``code`` (``code:<x>`` in the viewer's close reason).
+#: ``resume/1``: the remote hub takes the end-to-end hello on direct streams too and runs resumable desktop
+#: sessions (``resume.py``: a session moves from a relay to the direct tunnel without a reconnect).
 #: ``files/1``: file transfer: ``fx_*`` reverse RPC (the relay) and the remote hub's ``files`` service.
 FILES = "files/1"
 #: ``files/2`` (device): the share understands the copy-job extensions (resume, overwrite, sha256, walk,
@@ -96,7 +98,7 @@ AGENT_MAIL = "agent_mail/1"
 AGENT_PROJECT = "agent_project/1"
 AGENT_OPTIONAL_FEATURES: tuple[str, ...] = (PLUGIN_REPO, TERM, TERM_PIPELINED, "remote-hub/1", "desktop/1", "desktop/2",
                                                 "desktop/3", FILES, RELAY, AGENTS, FILES2, FXJOB, RELAY2, AGENT_MAIL,
-                                                AGENT_PROJECT)
+                                                AGENT_PROJECT, "resume/1")
 ASK = "ask/1"
 INBOX = "inbox/1"
 WAKE = "wake/1"

@@ -900,10 +900,19 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     #: NATs connect well within it, a symmetric pair needs 2-20 s and goes through a relay meanwhile
     DIRECT_GRACE_S = 2.0
 
-    async def direct_grace(device_id: str) -> float:
-        """DIRECT_GRACE_S, or FAST_GRACE_S with ``remote.fast_relay`` when the relay a stream would
-        take is a cloud relay with a live tunnel (the relayed stream starts at once)."""
-        if not getattr(sup.cfg, "remote_fast_relay", False):
+    def fast_relay_on(service: str, resume: bool) -> bool:
+        """Whether a stream may take a ready cloud relay after FAST_GRACE_S: ``remote.fast_relay`` true --
+        every stream; false -- none; unset (the default) -- a desktop stream to a target with resume/1,
+        which moves to the direct tunnel once the punch is through (DesktopSession.migrate)."""
+        setting = getattr(sup.cfg, "remote_fast_relay", None)
+        if setting is None:
+            return service == "desktop" and resume
+        return bool(setting)
+
+    async def direct_grace(device_id: str, service: str = "", resume: bool = False) -> float:
+        """DIRECT_GRACE_S, or FAST_GRACE_S (fast_relay_on) when the relay a stream would take is a cloud
+        relay with a live tunnel (the relayed stream starts at once)."""
+        if not fast_relay_on(service, resume):
             return DIRECT_GRACE_S
         me = joining.cloud_config(sup.cfg.root).get("agent_id")
         try:
@@ -911,6 +920,42 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         except Exception:  # noqa: BLE001 -- no listing: wait as long as before
             return DIRECT_GRACE_S
         return fast_grace(candidates[:1], live_links(), DIRECT_GRACE_S)
+
+    from .resume import FEATURE as RESUME_FEATURE
+
+    async def target_resume(target: str, ticket: dict) -> bool:
+        """Whether ``target``'s hub has resume/1 (end-to-end on direct streams, resumable desktop sessions):
+        the ticket says so on a gateway that passes the target's features on, else the device list (cached
+        as relay_candidates keeps it; an older gateway or no list: no)."""
+        features = ticket.get("features")
+        if isinstance(features, list):
+            return RESUME_FEATURE in features
+        import time as _time
+        now = _time.monotonic()
+        try:
+            if now - relay_listing["at"] > RELAY_LISTING_S:
+                listing = await hub.call("device_admin", {"op": "list"}, timeout=5)
+                relay_listing.update(at=now, rows=list((listing or {}).get("devices", [])))
+        except Exception:  # noqa: BLE001 -- no list: a plain stream, as before
+            return False
+        row = next((d for d in relay_listing["rows"] if d.get("device_id") == target), None)
+        return bool(row and RESUME_FEATURE in (row.get("features") or ()))
+
+    #: target -> the live desktop sessions to it (remote.DesktopSession): moved to the direct tunnel
+    #: when a punch gets through (direct_task)
+    desktop_live: dict[str, set] = {}
+
+    def migrate_desktops(target: str, port: int, route: str) -> None:
+        """The direct tunnel to ``target`` is through: its relayed resumable desktop sessions move onto it."""
+        for session in list(desktop_live.get(target, ())):
+            if not session.resumable or not session.path.relayed:
+                continue
+
+            async def move(session=session) -> None:
+                if await session.migrate(HubPath(port, resume=True)):
+                    note_route(session.device_id, "direct", route)
+            task = asyncio.ensure_future(move())
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
 
     def direct_task(target: str) -> asyncio.Task:
         task = direct_pending.get(target)
@@ -926,14 +971,19 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 else:
                     direct_failed.pop(target, None)
                     direct_took[target] = _time.monotonic() - started
+                    port, route = t.result()
+                    migrate_desktops(target, port, route)
             task.add_done_callback(settled)
             direct_pending[target] = task
         return task
 
-    async def relay_path(device_id: str, ticket: str, note: str) -> tuple | None:
+    async def relay_path_any(device_id: str, ticket: str, note: str, resume: bool = False,
+                         skip: set | None = None) -> tuple | None:
+        """(path, route, ticket) through the first relay that answers; ``resume``: the target has resume/1
+        (Path.resume); ``skip``: relay ids not to use (one that just dropped a session)."""
         import time as _time
         me = joining.cloud_config(sup.cfg.root).get("agent_id")
-        for relay in await relay_candidates({device_id, me}):
+        for relay in await relay_candidates({device_id, me, *(skip or ())}):
             relay_id = relay["device_id"]
             try:
                 port, _route = await tunnel_port(relay_id)
@@ -946,8 +996,11 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             name = relay.get("display_name") or relay_id
             route = f"经 {name} 中转（端到端加密；{note}）"
             note_route(device_id, "relay", route, name, relay_id)
-            return (HubPath(port, relay_ticket=relay_ticket["ticket"], target=device_id, label=name), route, ticket)
+            return (HubPath(port, relay_ticket=relay_ticket["ticket"], target=device_id, label=name, resume=resume,
+                            relay_id=relay_id), route, ticket)
         return None
+
+    relay_path = relay_path_any
 
     #: (device, service) -> a ticket fetched ahead: the 终端 page asks for one while it loads, the
     #: desktop's prepare keeps the one it got for the socket. A ticket is a gateway round trip
@@ -997,6 +1050,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         """
         ticket = await take_ticket(device_id, service)
         target = ticket["server_id"]
+        resume = await target_resume(target, ticket)
+
+        async def relay_path(device_id, ticket, note):  # noqa: F811 -- every relayed path knows resume
+            return await relay_path_any(device_id, ticket, note, resume)
         if not direct:
             relayed = await relay_path(device_id, ticket["ticket"], "按要求不直连")
             if relayed is None:
@@ -1008,7 +1065,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if link is not None and link.alive:  # the connection already there: every service shares it
             port, route = await tunnel_port(target)
             note_route(device_id, "direct", route)
-            return HubPath(port), route, ticket["ticket"]
+            return HubPath(port, resume=resume), route, ticket["ticket"]
         pending = direct_pending.get(target)
         recently_failed = _time.monotonic() - direct_failed.get(target, -1e9) < DIRECT_RETRY_S
         if recently_failed and (pending is None or pending.done()):
@@ -1028,7 +1085,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             relayed = await relay_path(device_id, ticket["ticket"], "直连在后台打洞，打通后新连接自动走直连")
             if relayed is not None:
                 return relayed
-        await asyncio.wait({task}, timeout=await direct_grace(device_id))
+        await asyncio.wait({task}, timeout=await direct_grace(device_id, service, resume))
         if not task.done():
             relayed = await relay_path(device_id, ticket["ticket"], "直连在后台打洞，打通后新连接自动走直连")
             if relayed is not None:
@@ -1036,7 +1093,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         try:
             port, route = await asyncio.shield(task)
             note_route(device_id, "direct", route)
-            return HubPath(port), route, ticket["ticket"]
+            return HubPath(port, resume=resume), route, ticket["ticket"]
         except remote.RemoteError as exc:
             if exc.code == "no_p2p":
                 raise
@@ -1072,6 +1129,18 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 direct_task(device_id)
         return JSONResponse({"warming": True})
 
+    async def remote_desktop_route(request: Request) -> JSONResponse:
+        """The route a device's streams use now (route_seen): the desktop page asks while connected, so its
+        route badge follows a session that moved from a relay to the direct tunnel (resume/1)."""
+        device_id = request.path_params["device_id"]
+        seen = route_seen.get(device_id) or {}
+        sessions = desktop_live.get(device_id) or ()
+        if not sessions:
+            return JSONResponse({"route": seen.get("route", ""), "relayed": None})
+        relayed = any(session.path.relayed for session in sessions)
+        route = seen.get("route", "") if (seen.get("kind") == "direct") != relayed else ""
+        return JSONResponse({"route": route or ("中转" if relayed else "P2P 直连"), "relayed": relayed})
+
     async def remote_desktop_prepare(request: Request) -> JSONResponse:
         """Build (or reuse) the tunnel first, so the page can say which route it got."""
         from .federation import RoutingError
@@ -1101,7 +1170,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         await socket.accept(subprotocol="binary" if "binary" in protocols else None)
         try:
             lock.require_unlocked()
-            port, _route, ticket = await p2p_link(socket.path_params["device_id"], "desktop")
+            device_id = socket.path_params["device_id"]
+            path, _route, ticket = await p2p_link(device_id, "desktop")
         # The reason is cut by UTF-8 bytes (a close reason is at most 123; Chinese is 3 bytes a character,
         # and a longer one fails the close -- the viewer would see 1006 and no reason) and carries the
         # error's code, so the viewer tells these passing local failures from a host's refusal
@@ -1116,10 +1186,41 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             await socket.close(code=4404, reason=remote.desktop_close_reason(exc, "routing"))
             return
         connector = p2p_state["connector"]
-        with connector.hold(socket.path_params["device_id"]) if connector is not None else contextlib.nullcontext():
-            screen = socket.query_params.get("screen", "").strip()  # a monitor of the host (vnc.screen_index)
-            index = int(screen) if screen.isascii() and screen.isdigit() and len(screen) <= 2 else None
-            await remote.p2p_desktop(socket, port, ticket, index if index is not None and index < 64 else None)
+        screen = socket.query_params.get("screen", "").strip()  # a monitor of the host (vnc.screen_index)
+        index = int(screen) if screen.isascii() and screen.isdigit() and len(screen) <= 2 else None
+
+        async def fresh_ticket() -> str:
+            return (await take_ticket(device_id, "desktop"))["ticket"]
+
+        async def redial(failed):
+            """A new path for a session whose transport dropped: the direct tunnel when it is up, else
+            the next relay (not the one that just failed)."""
+            import time as _time
+            skip = set()
+            if failed is not None and failed.relayed and failed.relay_id:
+                relay_failed[failed.relay_id] = _time.monotonic()
+                skip.add(failed.relay_id)
+            link = connector.links.get(device_id) if connector is not None else None
+            if link is not None and link.alive and not (failed is not None and not failed.relayed):
+                port, route = await tunnel_port(device_id)
+                note_route(device_id, "direct", route)
+                return HubPath(port, resume=True)
+            relayed = await relay_path_any(device_id, "", "会话断线后经中转续上", True, skip)
+            return relayed[0] if relayed else None
+
+        session = remote.DesktopSession(path, ticket, screen=index if index is not None and index < 64 else None,
+                                        fresh_ticket=fresh_ticket if path.resume else None,
+                                        redial=redial if path.resume else None)
+        session.device_id = device_id
+        live = desktop_live.setdefault(path.target or device_id, set())
+        live.add(session)
+        try:
+            with connector.hold(device_id) if connector is not None else contextlib.nullcontext():
+                await session.run(socket)
+        finally:
+            live.discard(session)
+            if not live:
+                desktop_live.pop(path.target or device_id, None)
 
     # -- file transfer with another device: P2P first, else the gateway relays ---------------
     from . import file_transfer
@@ -1831,7 +1932,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         apply_relay_role({"relay": relay_state["local"] == "on"})  # until the gateway says otherwise
         hub.handlers.update(remote_hub.handlers())
         hub.handlers["relay_role"] = relay_role_call
-        hub.extra_features = (*hub.extra_features, REMOTE_HUB_FEATURE)
+        # resume/1: end-to-end on direct streams too, resumable desktop sessions (resume.py)
+        hub.extra_features = (*hub.extra_features, REMOTE_HUB_FEATURE, RESUME_FEATURE)
         from .lifecycle import log_path as sidecar_log_path
         p2p_state["sidecar"] = p2p_mod.AgentSidecar(
             p2p_exe, log_file=sidecar_log_path(sup.cfg.root).parent / "p2p-agent.log")
@@ -2367,6 +2469,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/remote/devices/{device_id}/terminal/external", remote_terminal_external, methods=["POST"]),
         WebSocketRoute("/api/remote/devices/{device_id}/terminal/ws", remote_terminal_socket),
         Route("/api/remote/devices/{device_id}/desktop/prepare", remote_desktop_prepare, methods=["POST"]),
+        Route("/api/remote/devices/{device_id}/desktop/route", remote_desktop_route),
         Route("/api/remote/devices/{device_id}/warm", remote_warm, methods=["POST"]),
         Route("/api/remote/devices/{device_id}/files", remote_files_list),
         Route("/api/remote/devices/{device_id}/files/download", remote_files_download),

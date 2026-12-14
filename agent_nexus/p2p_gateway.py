@@ -28,6 +28,9 @@ FEATURE = "p2p/1"
 
 #: Punch requests per source IP per 30 s (muxi_p2p_signaling's public default is 4).
 PUNCH_QUOTA = 30
+#: target features passed on with a ticket (``remote_ticket``): what the caller's stream depends on
+TICKET_FEATURES = ("resume/1",)
+
 
 class P2PGateway:
     def __init__(self, config: dict, state_dir: Path, *, hub, store, device_credential, owner):
@@ -180,4 +183,8 @@ class P2PGateway:
         result = await peer.call("remote_ticket", {"service": service, "from": caller.agent_id})
         if not isinstance(result, dict) or "ticket" not in result:
             raise RoutingError(str((result or {}).get("error") or "the device gave no ticket"))
-        return {"ticket": result["ticket"], "server_id": target_id, "expires_in": result.get("expires_in")}
+        # the target's stream features (resume/1: end-to-end on direct streams, resumable sessions), so the
+        # caller need not look them up; an older caller ignores the key
+        features = sorted(f for f in getattr(peer, "features", ()) if f in TICKET_FEATURES)
+        return {"ticket": result["ticket"], "server_id": target_id, "expires_in": result.get("expires_in"),
+                "features": features}

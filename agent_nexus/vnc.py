@@ -1272,8 +1272,17 @@ class Session:
         self.clip = None
         self.screens_sent = None
 
+    def _resumed(self) -> None:
+        """The stream moved to another transport (resume.py): a key frame next, so the picture is current
+        at once on the new path whatever the replay carried."""
+        self.full = True
+        self.pending.set()
+
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
+        hooks = getattr(self.reader, "resume_hooks", None)  # a resumable stream (remote_hub, resume/1)
+        if isinstance(hooks, list):
+            hooks.append(self._resumed)
         self.screen = await loop.run_in_executor(self.capture, self._open_screen)
         self.input = make_input(self.screen)
         self.fb = encoded_size(self.screen.width, self.screen.height, self._profile())

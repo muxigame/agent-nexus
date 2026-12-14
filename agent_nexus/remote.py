@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -18,6 +19,8 @@ from urllib.parse import quote, urlencode
 
 from . import paths
 from .federation import RoutingError
+
+log = logging.getLogger(__name__)
 
 
 class RemoteError(RoutingError):
@@ -266,57 +269,184 @@ def desktop_close_reason(error, code=None) -> str:
     return text.encode("utf-8")[:CLOSE_REASON_BYTES].decode("utf-8", "ignore").rstrip()
 
 
-async def p2p_desktop(local, port: int, ticket: str, screen: int | None = None) -> None:
+async def p2p_desktop(local, port, ticket: str, screen: int | None = None) -> None:
     """Bridge noVNC (a local WebSocket carrying raw RFB) to the other device's VNC over the tunnel.
 
-    ``screen``: the monitor the viewer asked for (the WebSocket's ``?screen=``), carried in the stream's
-    hello to the host (``vnc.screen_index``; a host before it ignores it)."""
-    from starlette.websockets import WebSocketDisconnect
-
+    ``port``: a tunnel port or a remote_hub.Path. ``screen``: the monitor the viewer asked for (the
+    WebSocket's ``?screen=``), carried in the stream's hello to the host (``vnc.screen_index``; a host
+    before it ignores it). A session that should move between paths: :class:`DesktopSession`."""
     from . import remote_hub as rh
+    await DesktopSession(rh.as_path(port), ticket, screen=screen).run(local)
 
-    extra = {"screen": screen} if screen is not None else {}
-    reader, writer = await rh.as_path(port).open("desktop", ticket, **extra)
-    try:
-        kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
-        if kind != rh.READY:
-            body = json.loads(payload) if kind == rh.ERROR else {}
-            await local.close(code=4404, reason=desktop_close_reason(body.get("error", "remote desktop refused"),
-                                                                    body.get("code")))
-            return
 
-        async def down():
-            while True:
-                data = await reader.read(256 * 1024)
-                if not data:
-                    return
-                await local.send_bytes(data)
+class DesktopSession:
+    """One remote desktop viewer session: the browser's WebSocket bridged to the host's VNC.
 
-        async def up():
-            while True:
-                message = await local.receive()
-                if message.get("type") == "websocket.disconnect":
-                    return
-                if message.get("bytes") is not None:
-                    writer.write(message["bytes"])
-                    await writer.drain()
+    On a path whose target has ``resume/1`` (``path.resume``) the session is resumable (resume.py): it
+    can move to another path without the browser noticing -- :meth:`migrate` (relayed -> direct once
+    the punch is through, web.p2p_link) -- and a transport that drops is re-dialed through
+    ``redial()`` (a coroutine giving a new path, e.g. through the next relay) for up to REDIAL_S.
+    ``fresh_ticket()``: a coroutine giving a new single-use desktop ticket for each move.
+    ``on_route(path)``: called after every move."""
 
-        tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
+    REDIAL_S = 14.0
+
+    def __init__(self, path, ticket: str, *, screen: int | None = None, fresh_ticket=None, redial=None,
+                 on_route=None):
+        self.path = path
+        self.ticket = ticket
+        self.screen = screen
+        self.fresh_ticket = fresh_ticket
+        self.redial = redial
+        self.on_route = on_route
+        self.stream = None
+        self.moving: asyncio.Lock | None = None
+        self.redialing: asyncio.Task | None = None
+
+    @property
+    def resumable(self) -> bool:
+        return self.stream is not None and self.fresh_ticket is not None
+
+    async def run(self, local) -> None:
+        from starlette.websockets import WebSocketDisconnect
+
+        from . import remote_hub as rh
+        from . import resume as resume_mod
+
+        self.moving = asyncio.Lock()
+        extra = {"screen": self.screen} if self.screen is not None else {}
+        if getattr(self.path, "resume", False):
+            extra["resume"] = 1
+        reader, writer = await self.path.open("desktop", self.ticket, **extra)
         try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
+            if kind == rh.READY and extra.get("resume"):
+                body = json.loads(payload)
+                if body.get("resume") == 1 and resume_mod.valid_sid(body.get("sid")):
+                    self.stream = resume_mod.ResumableStream(reader, writer, body["sid"], "caller",
+                                                             on_detach=self._detached)
+                    reader, writer = self.stream.reader, self.stream.writer
+                    kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
+            if kind != rh.READY:
+                body = json.loads(payload) if kind == rh.ERROR else {}
+                await local.close(code=4404, reason=desktop_close_reason(body.get("error", "remote desktop refused"),
+                                                                        body.get("code")))
+                return
+
+            async def down():
+                while True:
+                    data = await reader.read(256 * 1024)
+                    if not data:
+                        return
+                    await local.send_bytes(data)
+
+            async def up():
+                while True:
+                    message = await local.receive()
+                    if message.get("type") == "websocket.disconnect":
+                        return
+                    if message.get("bytes") is not None:
+                        writer.write(message["bytes"])
+                        await writer.drain()
+
+            tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
+            try:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                for task in tasks:
+                    with contextlib.suppress(BaseException):
+                        await task
+        except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+            pass
         finally:
-            for task in tasks:
-                task.cancel()
-            for task in tasks:
-                with contextlib.suppress(BaseException):
-                    await task
-    except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
-        pass
-    finally:
-        with contextlib.suppress(Exception):
-            writer.close()
-        with contextlib.suppress(Exception, WebSocketDisconnect):
-            await local.close()
+            if self.redialing is not None:
+                self.redialing.cancel()
+            with contextlib.suppress(Exception):
+                writer.close()
+            with contextlib.suppress(Exception, WebSocketDisconnect):
+                await local.close()
+
+    async def migrate(self, path) -> bool:
+        """Move the session onto ``path`` (resume.py): a fresh ticket, the resume handshake, the replay.
+        False -- the session stays where it is -- when it is not resumable, the target refuses or the
+        path does not answer."""
+        from . import remote_hub as rh
+        from . import resume as resume_mod
+
+        stream = self.stream
+        if stream is None or self.fresh_ticket is None or self.moving is None or not getattr(path, "resume", False):
+            return False
+        async with self.moving:
+            if not stream.can_migrate():
+                return False
+            try:
+                ticket = await self.fresh_ticket()
+            except Exception as exc:  # noqa: BLE001
+                log.info("remote desktop: no ticket to move the session (%s)", exc)
+                return False
+            if not stream.can_migrate():
+                return False
+            stream.freeze()
+            reader = writer = None
+            try:
+                rx = stream.rx
+                reader, writer = await path.open("resume", ticket, sid=stream.sid, rx=rx,
+                                                 proof=resume_mod.proof(self.ticket, stream.sid, rx))
+                kind, payload = await asyncio.wait_for(rh.read_frame(reader), 10)
+                body = json.loads(payload) if kind in (rh.READY, rh.ERROR) else {}
+                if kind != rh.READY:
+                    raise ConnectionError(body.get("error") or "resume refused")
+                peer_rx = body.get("rx")
+                if not stream.can_resume(peer_rx):
+                    raise ConnectionError("the host's position is outside the replay buffer")
+                stream.swap(reader, writer, peer_rx)
+            except BaseException as exc:  # noqa: BLE001 -- the session carries on where it was
+                log.info("remote desktop: the session did not move to %s (%s)", path.label or path.port,
+                         str(exc) or type(exc).__name__)
+                if writer is not None:
+                    with contextlib.suppress(Exception):
+                        writer.close()
+                    cancel = getattr(reader, "cancel", None)
+                    if callable(cancel):
+                        cancel()
+                stream.thaw()
+                if not isinstance(exc, Exception):
+                    raise
+                return False
+            self.ticket = ticket
+            self.path = path
+            log.info("remote desktop: session %s moved to %s", stream.sid[:8],
+                     "a relay (" + path.label + ")" if path.relayed else "the direct tunnel")
+        if self.on_route is not None:
+            with contextlib.suppress(Exception):
+                self.on_route(path)
+        return True
+
+    def _detached(self, stream) -> None:
+        if self.redial is None or self.fresh_ticket is None:
+            return  # nobody re-dials: the host's wait runs out, as does ours (resume.DETACH_WAIT_S)
+        if self.redialing is None or self.redialing.done():
+            self.redialing = asyncio.get_running_loop().create_task(self._redial(stream))
+
+    async def _redial(self, stream) -> None:
+        """The transport dropped: a new path (redial()), the session moved onto it, for up to REDIAL_S."""
+        import time
+        deadline = time.monotonic() + self.REDIAL_S
+        failed = self.path
+        while time.monotonic() < deadline and stream.state == "detached":
+            try:
+                path = await asyncio.wait_for(self.redial(failed), max(0.1, deadline - time.monotonic()))
+                if path is not None and await asyncio.wait_for(self.migrate(path),
+                                                               max(0.1, deadline - time.monotonic())):
+                    return
+                failed = path or failed
+            except Exception as exc:  # noqa: BLE001
+                log.info("remote desktop: re-dial failed (%s)", exc)
+            await asyncio.sleep(1.0)
+        if stream.state == "detached":
+            stream.abort()
 
 
 # --------------------------------------------------------------------------- 在本机终端中打开
