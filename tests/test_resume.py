@@ -202,9 +202,13 @@ def test_replay_overflow_means_no_move_and_the_old_stream_intact():
 class Desktop:
     """A desktop service that streams a numbered pattern down and records what comes up."""
 
-    def __init__(self, size: int, pause: float = 0.0005):
+    def __init__(self, size: int, pause: float = 0.0005, hold_at: int | None = None):
+        import threading
         self.size = size
         self.pause = pause
+        #: stop streaming at this offset until ``release`` is set (a test's deterministic point in mid-stream)
+        self.hold_at = hold_at
+        self.release = threading.Event()
         self.up = bytearray()
         self.ended = asyncio.Event()
         self.sessions = 0
@@ -217,6 +221,11 @@ class Desktop:
 
         async def produce():
             for at in range(0, len(data), 4096):
+                if self.hold_at is not None and at >= self.hold_at:
+                    for _ in range(1500):  # at most 15 s
+                        if self.release.is_set():
+                            break
+                        await asyncio.sleep(0.01)
                 writer.write(data[at:at + 4096])
                 await writer.drain()
                 await asyncio.sleep(self.pause)
@@ -619,7 +628,7 @@ def test_the_console_moves_a_relayed_desktop_to_the_direct_tunnel_when_the_punch
     punch gets through, the session moves onto the direct tunnel: the browser's socket gets every byte, stays
     open, and the route the page asks for turns direct."""
     size = 2 * 1024 * 1024
-    desktop = Desktop(size, pause=0.002)
+    desktop = Desktop(size, pause=0.002, hold_at=size // 2)
     local_only = console()
     app = local_only.app
     with TestClient(local_only, base_url=app.state.sup.cfg.base_url) as client:
@@ -631,6 +640,14 @@ def test_the_console_moves_a_relayed_desktop_to_the_direct_tunnel_when_the_punch
         with client.websocket_connect("/api/remote/devices/pc-b/desktop/ws", headers={"host": host}) as socket:
             got += socket.receive_bytes()  # (the session is registered once the stream is open)
             routes.append(client.get("/api/remote/devices/pc-b/desktop/route").json())
+            while len(got) < size // 2:
+                got += socket.receive_bytes()
+            # the stream holds at half way: the punch gets through and the session moves meanwhile
+            deadline = time.monotonic() + 10
+            while client.get("/api/remote/devices/pc-b/desktop/route").json().get("relayed") is not False \
+                    and time.monotonic() < deadline:
+                time.sleep(0.05)
+            desktop.release.set()
             while len(got) < size:
                 got += socket.receive_bytes()
             routes.append(client.get("/api/remote/devices/pc-b/desktop/route").json())
