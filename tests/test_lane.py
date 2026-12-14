@@ -472,3 +472,21 @@ def test_udp_lane_setting_and_features(tmp_path):
     assert registry.load_manager_config(tmp_path).remote_udp_lane == "off"
     assert {"lane/1", "desktop/4"} <= set(features.AGENT_OPTIONAL_FEATURES)
     assert lane.FEATURE == "lane/1"
+
+
+def test_a_lane_reported_closed_by_both_ends_is_asked_for_once():
+    """Its own silence and the host's lane-close both report one dead lane: one re-ask, not two hellos racing
+    (the host refuses the newer as busy, the viewer drops the older, and the retries run out)."""
+    from agent_nexus import lane
+
+    async def scenario():
+        viewer = lane.ViewerLane("auto", b"\0" * 32, lambda message: None, retry_every=0.05, retry_max=3)
+        starts = []
+        viewer.start = lambda: (starts.append(1), setattr(viewer, "retry_timer", None))
+        viewer._retry()
+        viewer._retry()  # the second report of the same close
+        await asyncio.sleep(0.15)
+        assert starts == [1]
+        viewer.close()
+
+    asyncio.run(scenario())

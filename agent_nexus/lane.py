@@ -1292,6 +1292,10 @@ class ViewerLane:
         self.queue: asyncio.Queue = asyncio.Queue()
         self.tasks: set[asyncio.Task] = set()
         self.offer_timer: asyncio.TimerHandle | None = None
+        #: the one pending re-ask: a lane that dies is reported by both ends (its own close and the host's
+        #: lane-close), and two hellos in flight make the host refuse the newer as busy and the viewer drop
+        #: the older -- the retries then run out with the path working
+        self.retry_timer: asyncio.TimerHandle | None = None
         self.history: list[str] = []
 
     @property
@@ -1306,6 +1310,7 @@ class ViewerLane:
                                or log.warning("lane: %s", t.exception()))
 
     def start(self) -> None:
+        self.retry_timer = None
         if self.closed or self.mode == "off" or self.attempts >= self.retry_max:
             return
         self.attempts += 1
@@ -1335,9 +1340,9 @@ class ViewerLane:
             self._retry()
 
     def _retry(self) -> None:
-        if self.closed or self.attempts >= self.retry_max:
+        if self.closed or self.attempts >= self.retry_max or self.retry_timer is not None:
             return
-        asyncio.get_running_loop().call_later(self.retry_every, self.start)
+        self.retry_timer = asyncio.get_running_loop().call_later(self.retry_every, self.start)
 
     def on_message(self, message: dict) -> None:
         kind = message.get("t")
@@ -1382,6 +1387,8 @@ class ViewerLane:
     def _changed(self, link: LaneLink) -> None:
         if link is not self.link:
             return
+        if link.state == "ready":
+            self.attempts = 0  # RETRY_MAX counts failures in a row: a lane that worked earns its retries back
         if link.state == "closed":
             self.history.append(link.why)
             if link.why not in ("host", "closed"):
@@ -1406,6 +1413,8 @@ class ViewerLane:
         self.closed = True
         if self.offer_timer is not None:
             self.offer_timer.cancel()
+        if self.retry_timer is not None:
+            self.retry_timer.cancel()
         if self.link is not None:
             self.link.close("closed")
         for task in list(self.tasks):
