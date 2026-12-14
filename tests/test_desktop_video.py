@@ -444,7 +444,7 @@ def test_a_fixed_rate_encoder_climbs_back_to_the_ceiling_after_a_dip(monkeypatch
     clock = [1000.0]
     monkeypatch.setattr(vnc.time, "monotonic", lambda: clock[0])
     session = vnc.Session(None, None, "host")
-    session.quality = 8
+    session.quality, session.video = 8, True  # 自动 from a viewer of this release (ANX_VIDEO)
     session.flow.enabled = True
     cap = vnc.H264_BITRATE[8]
     session.encoder = Fixed(64, 48, vnc.START_BITRATE)

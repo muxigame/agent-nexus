@@ -20,6 +20,12 @@ export const CLIP_TIMEOUT_MS = 20000;
 /** a Ctrl/Cmd+V whose DOM paste event did not come by then is forwarded as the plain key chord */
 export const PASTE_EVENT_MS = 300;
 export const FEATURES = ["screens", "clip-text", "clip-image", "clip-files"];
+/** the video features a host may offer in its hello's ``video`` list (vnc.VIDEO_FEATURES): "feedback" -- send
+ *  it {"t":"fb"} reports; "yuv444" -- it takes {"t":"chroma","mode":"444"}. A host without the list (older)
+ *  is sent neither. */
+export const VIDEO_FEATURES = ["feedback", "yuv444"];
+/** how often the viewer reports to a host that takes feedback (ms) */
+export const FEEDBACK_MS = 250;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -94,9 +100,11 @@ export class ExtState {
         const features = new Set((Array.isArray(message.features) ? message.features : []).filter((f) => FEATURES.includes(f)));
         const clipDir = typeof message.clip_dir === "string" && message.clip_dir ? message.clip_dir : "";
         if (!clipDir) features.delete("clip-files");  // nowhere to upload to
+        for (const f of Array.isArray(message.video) ? message.video : []) if (VIDEO_FEATURES.includes(f)) features.add(f);
         this.hello = { v: Number(message.v) || 1, features, clipDir, hostOs: String(message.host_os || "") };
         return [{ do: "hello" }];
       }
+      case "chroma": return [{ do: "chroma", mode: message.mode === "444" ? "444" : "420" }];
       case "screens": {
         if (!Array.isArray(message.screens)) return [];
         this.screens = message.screens.filter((s) => s && Number.isInteger(s.index)).map((s) => ({
@@ -120,6 +128,34 @@ export class ExtState {
       default: return [];
     }
   }
+}
+
+/** The {"t":"fb"} report for the host (vnc.Feedback): the decoder's window (SteadyH264Decoder.feedbackWindow:
+ *  q, dec, drop, skip, fps), the render queue's length (rq) and the bytes a second received since the last
+ *  report (rx, from the socket's byte count). ``last``: { bytes, at } of the previous report (null at first). */
+export function feedbackMessage(window, renderQueue, bytes, now, last) {
+  const seconds = last ? (now - last.at) / 1000 : 0;
+  const rx = seconds > 0 ? Math.max(0, Math.round((bytes - last.bytes) / seconds)) : 0;
+  const n = (v) => (Number.isFinite(v) && v >= 0 ? v : 0);
+  return { t: "fb", rx, q: n(window?.q), rq: n(renderQueue), dec: n(window?.dec), drop: n(window?.drop), skip: n(window?.skip), fps: n(window?.fps) };
+}
+
+/** The chroma to ask the host for now ({"t":"chroma","mode":...}), or null for nothing to send. ``want``: the
+ *  文字锐利 switch; ``decodes``: this browser decodes High 4:4:4 at the picture's size (null: not probed
+ *  yet); ``offered``: the host's hello offers "yuv444"; ``asked``: "444" was sent on this connection and not
+ *  taken back. 4:4:4 once when wanted and decodable; 4:2:0 whenever it was asked and is no longer wanted --
+ *  whether or not the host has answered yet (an answer still on its way must not leave the host at 4:4:4). */
+export function chromaRequest({ want, decodes, offered, asked }) {
+  if (!offered) return null;
+  if (want && decodes === true) return asked ? null : "444";
+  return asked ? "420" : null;
+}
+
+/** The codec string to probe High 4:4:4 decoding with at ``width`` x ``height``: level 5.1 up to 4096x2304
+ *  (36864 macroblocks), level 6 above. */
+export function h264444Codec(width, height) {
+  const blocks = Math.ceil((width || 0) / 16) * Math.ceil((height || 0) / 16);
+  return blocks > 36864 ? "avc1.f4003c" : "avc1.f40033";
 }
 
 /** The screen tabs: one per monitor in the OS's order ("屏幕 1", "屏幕 2"…), the current one active; none

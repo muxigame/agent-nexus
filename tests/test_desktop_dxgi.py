@@ -728,3 +728,178 @@ def test_the_com_layer_duplicates_acquires_copies_and_maps_with_the_row_pitch():
     del log[:]
     duplication.close()
     assert log == ["dup.Release", "context.Release", "device.Release", "output.Release"]
+
+
+# ------------------------------------------------------------------ on by default, RDP, dirty rectangles
+
+def test_dxgi_is_the_default_capture_on_windows(monkeypatch):
+    from agent_nexus import vnc
+    assert vnc_dxgi.DEFAULT is True
+    monkeypatch.setattr(vnc_dxgi, "Duplication", lambda: FakeDup([True]))
+    monkeypatch.setattr(vnc_dxgi, "Power", FakePower)
+    monkeypatch.delenv("ANX_DESKTOP_CAPTURE", raising=False)
+    assert isinstance(vnc.open_screen("win32"), DxgiScreen)
+
+
+def test_a_remote_desktop_session_goes_to_gdi_without_duplicating():
+    opened = []
+    screen = DxgiScreen(duplication=lambda: opened.append(1) or FakeDup([True]), gdi=FakeGdi, power=FakePower(),
+                        remote=True)
+    assert screen.pinned and screen.dup is None and not opened and screen.gdi is not None
+    assert screen.grab_raw()[0] == b"G" * 16 and not opened  # and it never tries later
+
+
+def test_remote_session_reads_the_system_metric():
+    class User32:
+        def __init__(self, value):
+            self.value = value
+
+        def GetSystemMetrics(self, index):
+            assert index == vnc_dxgi.SM_REMOTESESSION
+            return self.value
+
+    assert vnc_dxgi.remote_session(User32(1)) is True
+    assert vnc_dxgi.remote_session(User32(0)) is False
+    assert vnc_dxgi.remote_session() is False  # not Windows: unknown is no
+
+
+def test_merge_rects_clips_drops_and_falls_back_to_the_whole_picture():
+    merge = vnc_dxgi.merge_rects
+    assert merge([], 100, 50) == []
+    assert merge([(10, 10, 10, 20), (-5, -5, 0, 0), (200, 0, 300, 10)], 100, 50) == []  # empty or outside
+    assert merge([(90, 40, 120, 60)], 100, 50) == [(90, 40, 100, 50)]  # clipped
+    assert merge([(0, 0, 50, 50), (10, 10, 20, 20), (0, 0, 50, 50)], 100, 50) == [(0, 0, 50, 50)]  # inside one
+    assert merge([(0, 0, 10, 10), (20, 20, 30, 30)], 100, 50) == [(0, 0, 10, 10), (20, 20, 30, 30)]
+    many = [(i, 0, i + 1, 1) for i in range(0, 80, 2)]
+    assert merge(many, 100, 50, max_regions=32) == [(0, 0, 100, 50)]
+    assert merge([(0, 0, 90, 50)], 100, 50) == [(0, 0, 100, 50)]  # most of it: the whole picture
+    assert vnc_dxgi.bounding_box([(5, 6, 10, 12), (1, 9, 4, 20)]) == (1, 6, 10, 20)
+    assert vnc_dxgi.bounding_box([]) == ()
+
+
+def test_copy_regions_patches_only_the_dirty_parts_of_the_kept_picture():
+    width, height, pitch = 4, 3, 20  # 16 bytes of pixels a row, 4 of padding
+    source = ctypes.create_string_buffer(bytes(range(100, 100 + pitch * height)), pitch * height)
+    target = bytearray(b"\x00" * width * 4 * height)
+    vnc_dxgi.copy_regions(target, ctypes.addressof(source), pitch, width, [(1, 1, 3, 2)])
+    row = bytes(target[16:32])
+    assert row[:4] == b"\x00" * 4 and row[12:] == b"\x00" * 4
+    assert row[4:12] == bytes(source.raw[pitch + 4:pitch + 12])
+    assert target[:16] == b"\x00" * 16 and target[32:] == b"\x00" * 16
+
+
+class DirtyDup(FakeDup):
+    """A duplication whose frames come with dirty regions (``regions``: one list per presented frame)."""
+
+    def __init__(self, script, regions, **kwargs):
+        super().__init__(script, **kwargs)
+        self.region_script = list(regions)
+        self.regions = None
+
+    def acquire(self, timeout_ms):
+        present = super().acquire(timeout_ms)
+        self.regions = self.region_script.pop(0) if present and self.region_script else None
+        return present
+
+
+def test_a_frame_whose_dirty_rectangles_cover_nothing_is_no_change():
+    dup = DirtyDup([True, True, True], [[(0, 0, 2, 2)], [], [(1, 0, 2, 1)]], frames=[b"A" * 16, b"A" * 16, b"B" * 16])
+    screen = screen_of(dup)
+    assert screen.grab_raw()[2] is None and screen.dirty_box is None  # the first picture: unknown
+    raw, _, changed = screen.grab_raw()  # presented, but nothing in the picture changed: like the pointer
+    assert changed is False and screen.dirty_box == () and dup.reads == 1
+    raw, _, changed = screen.grab_raw()
+    assert changed is True and raw == b"B" * 16 and screen.dirty_box == (1, 0, 2, 1)
+
+
+def test_the_com_layer_reads_dirty_rects_and_copies_only_those_regions():
+    """GetFrameMoveRects / GetFrameDirtyRects after the acquire; the next read copies their regions with
+    CopySubresourceRegion into the staging texture and patches the kept picture, never the whole one."""
+    width, height, pitch = 8, 8, 32
+    duplication, log, pixels = fake_duplication(pitch=pitch, width=width, height=height, script=[0, 0])
+    V, U = ctypes.c_void_p, vnc_dxgi.U32
+    dirty = [(2, 3, 4, 5)]
+    move = [((0, 0), (6, 6, 8, 8))]
+    keep = []
+
+    def frame_metadata(info):
+        frame = ctypes.cast(info, ctypes.POINTER(vnc_dxgi._FRAME_INFO)).contents
+        frame.TotalMetadataBufferSize = 256
+
+    def get_moves(this, size, buffer, need):
+        rects = (vnc_dxgi._MOVE_RECT * len(move)).from_address(buffer)
+        for slot, ((sx, sy), (l, t, r, b)) in zip(rects, move):
+            slot.SourceX, slot.SourceY = sx, sy
+            slot.Destination.left, slot.Destination.top, slot.Destination.right, slot.Destination.bottom = l, t, r, b
+        ctypes.c_uint32.from_address(need).value = ctypes.sizeof(vnc_dxgi._MOVE_RECT) * len(move)
+        log.append("GetFrameMoveRects")
+        return 0
+
+    def get_dirty(this, size, buffer, need):
+        rects = (vnc_dxgi._RECT * len(dirty)).from_address(buffer)
+        for slot, (l, t, r, b) in zip(rects, dirty):
+            slot.left, slot.top, slot.right, slot.bottom = l, t, r, b
+        ctypes.c_uint32.from_address(need).value = ctypes.sizeof(vnc_dxgi._RECT) * len(dirty)
+        log.append("GetFrameDirtyRects")
+        return 0
+
+    boxes = []
+
+    def copy_region(this, target, sub, x, y, z, source, source_sub, box):
+        b = ctypes.cast(box, ctypes.POINTER(vnc_dxgi._BOX)).contents
+        boxes.append((x, y, b.left, b.top, b.right, b.bottom))
+        log.append("CopySubresourceRegion")
+
+    dup_object = next(item for item in duplication.keep if getattr(item, "name", "") == "dup")
+    context_object = next(item for item in duplication.keep if getattr(item, "name", "") == "context")
+    for target, index, restype, argtypes, fn in (
+            (dup_object, vnc_dxgi.DUPL_GET_MOVE_RECTS, ctypes.c_long, (U, V, V), get_moves),
+            (dup_object, vnc_dxgi.DUPL_GET_DIRTY_RECTS, ctypes.c_long, (U, V, V), get_dirty),
+            (context_object, vnc_dxgi.CONTEXT_COPY_SUBRESOURCE_REGION, None, (V, U, U, U, U, V, U, V), copy_region)):
+        callback = vnc_dxgi._FUNCTYPE(restype, ctypes.c_void_p, *argtypes)(fn)
+        keep.append(callback)
+        target.table[index] = ctypes.cast(callback, ctypes.c_void_p).value
+    acquire_index = vnc_dxgi.DUPL_ACQUIRE
+    original = ctypes.cast(dup_object.table[acquire_index], ctypes.c_void_p).value
+    plain_acquire = vnc_dxgi._FUNCTYPE(ctypes.c_long, ctypes.c_void_p, U, V, V)(original)
+
+    def acquire(this, timeout, info, out):
+        hr = plain_acquire(this, timeout, info, out)
+        if hr == 0:
+            frame_metadata(info)
+        return hr
+
+    callback = vnc_dxgi._FUNCTYPE(ctypes.c_long, ctypes.c_void_p, U, V, V)(acquire)
+    keep.append(callback)
+    dup_object.table[acquire_index] = ctypes.cast(callback, ctypes.c_void_p).value
+
+    duplication.duplicate()
+    assert duplication.acquire(16) is True
+    assert duplication.regions == [(6, 6, 8, 8), (2, 3, 4, 5)]
+    first = bytes(duplication.read())  # nothing kept yet: the whole picture
+    duplication.release()
+    assert "CopyResource" in log and "CopySubresourceRegion" not in log and len(first) == width * height * 4
+    source = bytes(pixels.raw)
+    ctypes.memmove(pixels, b"\xff" * len(source), len(source))  # the screen changes everywhere ...
+    del log[:]
+    assert duplication.acquire(16) is True
+    second = duplication.read()  # ... but only the dirty regions are taken
+    duplication.release()
+    assert "CopyResource" not in log and log.count("CopySubresourceRegion") == 2
+    assert boxes == [(6, 6, 6, 6, 8, 8), (2, 3, 2, 3, 4, 5)]
+    row = width * 4
+    for y in range(height):
+        for x in range(width):
+            px = second[y * row + x * 4:y * row + x * 4 + 4]
+            inside = (6 <= x < 8 and 6 <= y < 8) or (2 <= x < 4 and 3 <= y < 5)
+            assert (px == b"\xff" * 4) == inside, (x, y)
+    assert first != second and isinstance(second, bytes)
+    del keep
+
+
+def test_pick_output_takes_the_monitor_at_the_asked_origin_when_its_size_differs():
+    outputs = [{"rect": (0, 0, 1920, 1080), "attached": True, "vendor": 0x10DE, "flags": 0},
+               {"rect": (1920, 0, 4480, 1440), "attached": True, "vendor": 0x10DE, "flags": 0}]
+    assert vnc_dxgi.pick_output(outputs, (1920, 0, 2560, 1440)) is outputs[1]
+    assert vnc_dxgi.pick_output(outputs, (1920, 0, 2048, 1152)) is outputs[1]  # listed at another DPI scale
+    assert vnc_dxgi.pick_output(outputs, (5000, 0, 100, 100)) is None

@@ -12,6 +12,10 @@
 export const ANX_FPS_BASE = -0x414E5000;
 export const ANX_FPS_MAX = 240;
 export const ANX_KEEPALIVE = ANX_FPS_BASE + 1;
+/** Must match vnc.ANX_VIDEO: this viewer sends {"t":"fb"} reports and draws only the newest picture, so a
+ *  host of this release may give 自动 its native size, high ceiling and fast ramp (an older viewer's 自动
+ *  keeps the old profile). Always listed: an older host ignores it. */
+export const ANX_VIDEO = ANX_FPS_BASE + 2;
 /** the 帧率 menu (0 = 自动: the host adapts 15-60 to the link) */
 export const FPS_CHOICES = [0, 15, 30, 60, 90, 120, 144];
 /** what a host without desktop/3 can do (its loop is fixed at 60) */

@@ -82,6 +82,23 @@ def _uptime(seconds: int | None) -> str:
 TRAY_STOP_GRACE_S = 15.0
 
 
+def server_config(app, host: str, port: int):
+    """The local console's uvicorn configuration.
+
+    The implementations are named, not "auto": a frozen build only holds the modules its spec collected, and
+    auto picks by what imports (an httptools or uvloop that happens to be bundled would change the server).
+    These are what auto chooses today (uvicorn 0.53 with websockets installed and no httptools / uvloop);
+    websockets-sansio exists from uvicorn 0.35 on, pyproject's floor.
+
+    No permessage-deflate (``ws_per_message_deflate=False``; uvicorn offers it by default and browsers ask for
+    it): the remote desktop's socket carries H.264 / JPEG, which deflate cannot shrink -- it only spent CPU on
+    both ends and a copy of every frame, and its zlib window held up each message until it was compressed.
+    The other sockets (terminal, chat) are small text on loopback or the LAN."""
+    import uvicorn
+    return uvicorn.Config(app, host=host, port=port, log_level="warning", http="h11", ws="websockets-sansio",
+                          loop="asyncio", ws_per_message_deflate=False)
+
+
 def cmd_serve(args: argparse.Namespace, cfg: ManagerConfig) -> int:
     if Api(cfg).alive():
         print(f"agent-nexus is already running at {cfg.base_url}")
@@ -111,13 +128,7 @@ def cmd_serve(args: argparse.Namespace, cfg: ManagerConfig) -> int:
         if tray is not None:
             tray.stop()
 
-    # The implementations are named, not "auto": a frozen build only holds the modules its spec collected, and auto
-    # picks by what imports (an httptools or uvloop that happens to be bundled would change the server). These are
-    # what auto chooses today (uvicorn 0.53 with websockets installed and no httptools / uvloop); websockets-sansio
-    # exists from uvicorn 0.35 on, pyproject's floor.
-    server = uvicorn.Server(uvicorn.Config(build_app(sup, request_exit=request_exit, lifecycle=life),
-                                           host=cfg.host, port=cfg.port, log_level="warning",
-                                           http="h11", ws="websockets-sansio", loop="asyncio"))
+    server = uvicorn.Server(server_config(build_app(sup, request_exit=request_exit, lifecycle=life), cfg.host, cfg.port))
     if args.tray:
         try:
             from .tray import Tray
