@@ -856,22 +856,27 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     relay_listing: dict = {"at": float("-inf"), "rows": []}
     RELAY_LISTING_S = 15.0
 
+    from .mesh import fast_grace, relay_order_key
+
+    def live_links() -> set[str]:
+        """Devices this one has a live tunnel to now (a stream through one starts at once)."""
+        connector = p2p_state["connector"]
+        links = getattr(connector, "links", {}) or {}
+        return {target for target, link in links.items() if getattr(link, "alive", True)}
+
     async def relay_candidates(exclude: set[str]) -> list[dict]:
-        """Online relay devices, the ones we already have a tunnel to first."""
+        """Online relay devices: cloud relays first (relay-tier/1; an older gateway gives no tiers and
+        every relay ranks alike), then the mesh's order, then the ones we already have a live tunnel to."""
         import time as _time
         now = _time.monotonic()
         if now - relay_listing["at"] > RELAY_LISTING_S:
             listing = await hub.call("device_admin", {"op": "list"}, timeout=20)
             relay_listing.update(at=now, rows=list((listing or {}).get("devices", [])))
-        connector = p2p_state["connector"]
         rows = [d for d in relay_listing["rows"]
                 if d.get("relay") and d.get("online") and d.get("device_id") not in exclude
                 and now - relay_failed.get(d.get("device_id"), -1e9) > RELAY_RETRY_S]
-        linked = set(getattr(connector, "links", {}) or {})
         mesh = p2p_state.get("mesh")
-        order = {r: i for i, r in enumerate(mesh.preferred())} if mesh is not None else {}
-        rows.sort(key=lambda d: (order.get(d.get("device_id"), len(order)),
-                                 d.get("device_id") not in linked, d.get("device_id")))
+        rows.sort(key=relay_order_key(mesh.preferred() if mesh is not None else [], live_links()))
         return rows
 
     #: target -> the direct punch running in the background (see p2p_link)
@@ -894,6 +899,18 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     #: how long a request waits for a direct tunnel before taking a relay; LAN, IPv6 and cone
     #: NATs connect well within it, a symmetric pair needs 2-20 s and goes through a relay meanwhile
     DIRECT_GRACE_S = 2.0
+
+    async def direct_grace(device_id: str) -> float:
+        """DIRECT_GRACE_S, or FAST_GRACE_S with ``remote.fast_relay`` when the relay a stream would
+        take is a cloud relay with a live tunnel (the relayed stream starts at once)."""
+        if not getattr(sup.cfg, "remote_fast_relay", False):
+            return DIRECT_GRACE_S
+        me = joining.cloud_config(sup.cfg.root).get("agent_id")
+        try:
+            candidates = await relay_candidates({device_id, me})
+        except Exception:  # noqa: BLE001 -- no listing: wait as long as before
+            return DIRECT_GRACE_S
+        return fast_grace(candidates[:1], live_links(), DIRECT_GRACE_S)
 
     def direct_task(target: str) -> asyncio.Task:
         task = direct_pending.get(target)
@@ -1011,7 +1028,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             relayed = await relay_path(device_id, ticket["ticket"], "直连在后台打洞，打通后新连接自动走直连")
             if relayed is not None:
                 return relayed
-        await asyncio.wait({task}, timeout=DIRECT_GRACE_S)
+        await asyncio.wait({task}, timeout=await direct_grace(device_id))
         if not task.done():
             relayed = await relay_path(device_id, ticket["ticket"], "直连在后台打洞，打通后新连接自动走直连")
             if relayed is not None:
@@ -1048,8 +1065,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         link = connector.links.get(device_id)
         if link is None or not link.alive:
             mesh = p2p_state.get("mesh")
-            if mesh is not None and mesh.preferred():
-                prefetch_ticket(mesh.preferred()[0], "relay")
+            relay_id = mesh.preferred_cloud() if mesh is not None else None
+            if relay_id:  # the cloud relay the stream will take: its tunnel is standing (pinned), the ticket ready
+                prefetch_ticket(relay_id, "relay")
             if _time.monotonic() - direct_failed.get(device_id, -1e9) >= DIRECT_RETRY_S:
                 direct_task(device_id)
         return JSONResponse({"warming": True})

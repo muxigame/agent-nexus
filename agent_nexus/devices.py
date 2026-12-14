@@ -305,6 +305,8 @@ class Devices:
             agents=bool(peer is not None and "agents/1" in getattr(peer, "features", ())),
             # it forwards other devices' streams now (docs/relay-mesh.md): the gateway's decision
             relay=bool(roles.get(agent_id)) and (viewer is None or self.relays.allowed(agent_id, viewer, settings)),
+            # relay_on / relay_mode / ... and relay_tier (relay-tier/1): "cloud" or "home" for a relay, which
+            # members rank their home relays by (mesh.py); None for a device that does not relay now
             **self.relays.describe(agent_id, peer, roles, settings),
             # roughly where it is (the 设备 page's map): set by hand, else from its egress address
             geo=self._geo(agent_id, stored),

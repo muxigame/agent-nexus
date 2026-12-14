@@ -39,11 +39,24 @@ DEFAULT_MAX_STREAMS = 32
 MAX_ALLOW = 500
 
 
-def nat_class(label: Any) -> int | None:
-    """1-4 from the tunnel agent's NAT label (``NAT3 端口限制锥形``); 3 for a cone whose filtering
-    was not measured; None when unknown."""
+#: NAT labels of a device that is reachable as it is (a public address, no NAT in the way): class 0
+PUBLIC_LABELS = ("公网", "开放", "Public", "Open", "NAT0", "无 NAT")
+#: the relay tiers (relay-tier/1): a cloud relay is one the owner or the device configured to relay, a
+#: server, or a device on a public address; every other relay is a home relay (a PC behind a cone NAT
+#: the automatic pick chose). Members keep their standing tunnels to cloud relays first (mesh.py).
+CLOUD, HOME = "cloud", "home"
+
+
+def nat_class(label: Any, public: Any = None) -> int | None:
+    """0 for a public address (a ``公网`` / ``Public`` ... label, or ``public`` -- the device found
+    its reflector mapping on one of its own interfaces); 1-4 from the tunnel agent's NAT label
+    (``NAT3 端口限制锥形``); 3 for a cone whose filtering was not measured; None when unknown."""
+    if public is True:
+        return 0
     if not isinstance(label, str):
         return None
+    if label.startswith(PUBLIC_LABELS):
+        return 0
     for n in (1, 2, 3, 4):
         if label.startswith(f"NAT{n}"):
             return n
@@ -67,6 +80,36 @@ def clean_setting(value: Any) -> dict:
         return max(1, min(top, int(number)))
     return {"mode": mode, "allow": allow, "max_streams": limit("max_streams", 256),
             "max_members": limit("max_members", 1000)}
+
+
+def _facts(peer: Any) -> dict:
+    facts = getattr(peer, "relay_facts", None)
+    return facts if isinstance(facts, dict) else {}
+
+
+def _form(peer: Any) -> tuple[str, str]:
+    catalog = getattr(peer, "catalog", None)
+    block = catalog.get("device") if isinstance(catalog, dict) else None
+    block = block if isinstance(block, dict) else {}
+    nested = block.get("device") if isinstance(block.get("device"), dict) else {}
+    return (str(block.get("form") or nested.get("form") or "").lower(),
+            str(block.get("platform") or nested.get("platform") or "").lower())
+
+
+def relay_tier(peer: Any, setting: dict | None = None) -> str:
+    """``"cloud"`` or ``"home"`` for a device (when it relays): cloud when the owner set it to 开启
+    (``setting`` is its stored relay setting) or the device's own ``relay.mode`` is on (被配置了中转的
+    设备都算云中转; an older relay/1 client relays only that way), when it is a server, or when it is
+    on a public address (NAT class 0)."""
+    facts = _facts(peer)
+    if (setting or {}).get("mode") == "on" or facts.get("mode") == "on":
+        return CLOUD
+    features = getattr(peer, "features", ())
+    if RELAY in features and RELAY2 not in features:
+        return CLOUD  # an older client relays only when its own relay.mode is on: configured, too
+    if _form(peer)[0] == "server":
+        return CLOUD
+    return CLOUD if nat_class(facts.get("nat"), facts.get("public")) == 0 else HOME
 
 
 class RelayPolicy:
@@ -119,19 +162,8 @@ class RelayPolicy:
     def managed(peer: Any) -> bool:
         return RELAY2 in getattr(peer, "features", ())
 
-    @staticmethod
-    def facts(peer: Any) -> dict:
-        facts = getattr(peer, "relay_facts", None)
-        return facts if isinstance(facts, dict) else {}
-
-    @staticmethod
-    def form(peer: Any) -> tuple[str, str]:
-        catalog = getattr(peer, "catalog", None)
-        block = catalog.get("device") if isinstance(catalog, dict) else None
-        block = block if isinstance(block, dict) else {}
-        nested = block.get("device") if isinstance(block.get("device"), dict) else {}
-        return (str(block.get("form") or nested.get("form") or "").lower(),
-                str(block.get("platform") or nested.get("platform") or "").lower())
+    facts = staticmethod(_facts)
+    form = staticmethod(_form)
 
     def eligible(self, peer: Any) -> bool:
         """自动 may pick it: always on, easy to reach, memory to spare."""
@@ -139,14 +171,18 @@ class RelayPolicy:
         form, platform = self.form(peer)
         memory = facts.get("memory_mb")
         return (form not in MOBILE_FORMS and platform not in MOBILE_PLATFORMS
-                and nat_class(facts.get("nat")) in (1, 2, 3)
+                and nat_class(facts.get("nat"), facts.get("public")) in (0, 1, 2, 3)
                 and isinstance(memory, (int, float)) and memory >= AUTO_MIN_MEMORY_MB)
 
     def _rank(self, agent_id: str) -> tuple:
+        """Cloud tier first (a server or a public address: automatic picks never have mode on), then
+        servers, the better NAT, more memory."""
         peer = self.hub.peers.get(agent_id)
         facts = self.facts(peer)
         form, _ = self.form(peer)
-        return (form != "server", nat_class(facts.get("nat")) or 9, -(facts.get("memory_mb") or 0), agent_id)
+        nat = nat_class(facts.get("nat"), facts.get("public"))
+        return (relay_tier(peer) != CLOUD, form != "server", 9 if nat is None else nat,
+                -(facts.get("memory_mb") or 0), agent_id)
 
     # -- roles
     def roles(self, settings: dict | None = None) -> dict[str, bool]:
@@ -225,7 +261,10 @@ class RelayPolicy:
                 "relay_max_streams": setting["max_streams"], "relay_max_members": setting["max_members"],
                 "relay_managed": managed, "relay_local": facts.get("mode") if managed else None,
                 "relay_capable": peer is not None and (managed or RELAY in getattr(peer, "features", ())),
-                "relay_load": load}
+                "relay_load": load,
+                # relay-tier/1: members keep standing tunnels to cloud relays first (mesh.py); None when it
+                # does not relay now
+                "relay_tier": relay_tier(peer, setting) if role and peer is not None else None}
 
 
 def clean_report(value: Any) -> dict | None:
@@ -237,6 +276,8 @@ def clean_report(value: Any) -> dict | None:
         out["mode"] = value["mode"]
     if isinstance(value.get("nat"), str):
         out["nat"] = value["nat"][:80]
+    if value.get("public") is True:  # its reflector mapping is one of its own interface addresses
+        out["public"] = True
     for key in ("memory_mb", "streams"):
         number = value.get(key)
         if isinstance(number, int) and not isinstance(number, bool) and 0 <= number < 10**9:

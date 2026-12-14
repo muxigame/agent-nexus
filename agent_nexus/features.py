@@ -47,7 +47,10 @@ AGENT_FEATURES: tuple[str, ...] = ("device-contract/1", "mcp-alias/1", "hub_call
 #: are recognized by their workspace handles), so :func:`gateway_anx` leaves it out with ``projects=False``.
 GATEWAY_FEATURES: tuple[str, ...] = ("hub_call/1", "mcp-alias/1", "mail/1", "ask/1", "inbox/1", "wake/1", "invites/1",
                                      "plugin_repo/1", "remote/1", "p2p/1", "links/1", "agents/1", "files/2",
-                                     "mcp_device/1", "projects/1")
+                                     "mcp_device/1", "projects/1", "relay-tier/1")
+#: ``relay-tier/1`` (gateway): the device list gives each relay its ``relay_tier`` (``cloud`` / ``home``,
+#: relay_policy.relay_tier); members pin cloud relays first (mesh.py). Without it every relay ranks alike.
+RELAY_TIER = "relay-tier/1"
 PROJECTS = "projects/1"
 MCP_DEVICE = "mcp_device/1"
 REMOTE = "remote/1"

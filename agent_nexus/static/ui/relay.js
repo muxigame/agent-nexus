@@ -5,9 +5,12 @@ import { el, icon, modal, toast } from "/ui/ui.js";
 
 const MODES = [["auto", "自动"], ["on", "开启"], ["off", "关闭"]];
 
-/** A small 中转 tag for a device that relays now. */
+/** A small 中转 tag for a device that relays now (云中转 for a cloud-tier relay: relay-tier/1). */
 export function relayTag(device) {
-  return device?.relay_on ? el("span", { class: "tag", title: "转发其他设备之间的加密流量" }, icon("network", { size: 11 }), "中转") : null;
+  if (!device?.relay_on) return null;
+  const cloud = device.relay_tier === "cloud";
+  return el("span", { class: "tag", title: cloud ? "云中转：其他设备优先经它转发加密流量" : "转发其他设备之间的加密流量" },
+    icon("network", { size: 11 }), cloud ? "云中转" : "中转");
 }
 
 /** Whether the 中转设置 entry makes sense for this device (offline ones keep a setting for later). */
