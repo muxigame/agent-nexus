@@ -25,7 +25,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .features import RELAY, RELAY2
+from .features import RELAY, RELAY2, RELAY_UDP
 
 SETTING = "relay_policy"
 MODES = ("auto", "on", "off")
@@ -110,6 +110,17 @@ def relay_tier(peer: Any, setting: dict | None = None) -> str:
     if _form(peer)[0] == "server":
         return CLOUD
     return CLOUD if nat_class(facts.get("nat"), facts.get("public")) == 0 else HOME
+
+
+def udp_address(peer: Any) -> tuple[str, int] | None:
+    """(ip, port) of the device's UDP forwarder for the lane (``relay-udp/1``: it announced the feature and
+    reported a public UDP address in ``links_report``), else None."""
+    if RELAY_UDP not in getattr(peer, "features", ()):
+        return None
+    udp = _facts(peer).get("udp")
+    if not isinstance(udp, dict):
+        return None
+    return udp["ip"], udp["port"]
 
 
 class RelayPolicy:
@@ -264,7 +275,10 @@ class RelayPolicy:
                 "relay_load": load,
                 # relay-tier/1: members keep standing tunnels to cloud relays first (mesh.py); None when it
                 # does not relay now
-                "relay_tier": relay_tier(peer, setting) if role and peer is not None else None}
+                "relay_tier": relay_tier(peer, setting) if role and peer is not None else None,
+                # relay-udp/1: a cloud relay that runs the lane's UDP forwarder (udp_relay.py)
+                "relay_udp": bool(role and peer is not None and relay_tier(peer, setting) == CLOUD
+                                  and udp_address(peer) is not None)}
 
 
 def clean_report(value: Any) -> dict | None:
@@ -284,4 +298,14 @@ def clean_report(value: Any) -> dict | None:
             out[key] = number
     if isinstance(value.get("members"), list):
         out["members"] = [m[:200] for m in value["members"][:500] if isinstance(m, str)]
+    udp = value.get("udp")  # relay-udp/1: its UDP forwarder's public address
+    if isinstance(udp, dict) and isinstance(udp.get("ip"), str) and isinstance(udp.get("port"), int) \
+            and not isinstance(udp.get("port"), bool) and 0 < udp["port"] < 65536:
+        import ipaddress
+        try:
+            address = ipaddress.ip_address(udp["ip"])
+        except ValueError:
+            address = None
+        if address is not None and address.version == 4 and not (address.is_unspecified or address.is_multicast):
+            out["udp"] = {"ip": str(address), "port": udp["port"]}
     return out

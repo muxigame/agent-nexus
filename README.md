@@ -365,7 +365,7 @@ make desktop                  # 先生成内嵌运行包，再构建 artifacts/a
 - **本机 MCP（不用填网关地址和令牌）**：装了客户端的电脑在本机控制台端口的 `/mcp`（默认 `http://127.0.0.1:8399/mcp`）提供一个本机 MCP，工具和网关 MCP 完全相同（device_list、use_device、各设备的工具、mail_*、ask_user、file_copy……），调用方记为这台设备；不需要任何凭据，只接受本机的连接，设备凭据始终留在客户端进程里。客户端会自动在已安装的 Claude Code（`~/.claude.json`）、Codex（`~/.codex/config.toml`）、Gemini CLI（`~/.gemini/settings.json`）里写入一个名为 `agent-nexus` 的配置项指向它（写入前备份，可在“设置 → 本机 MCP”移除；关掉开关会一并移除）。已经通过云端网关接入的 CLI——配置里已有网关地址，或者在 Claude.ai / ChatGPT 账户里加过 Agent Nexus 连接器——不会重复添加。Agent Nexus 发起的对话会自动带上这个连接器和已选好的工作区（`workspace_id`），模型不用先调 device_list / use_device。设备锁定或被吊销时它只提供一个 `nexus_status` 工具；网关主人可以在网关控制台“设置 → 在 AI 客户端中添加 Agent Nexus”关闭设备接入；网关需要 0.8.31 以上。命令行：`anx mcp status`、`anx mcp unlink --all`；卸载客户端时会自动移除这些配置项。详见 docs/design.md §19。
 - **锁定**：右上角的锁。锁定后这台电脑**不能操作其他设备，但其他设备仍然可以操作它**；锁定密码可选（设置 → 锁定密码）。网关同样拒绝已锁定设备发起的操作。
 
-每台设备的客户端带着 `tools/muxi-p2p-agent`（和 MsQuic），作为后台进程向网关的信令（`/p2p`）登记自己并响应打洞；对方每次连接都要先经网关向这台设备要一张一次性票据（60 秒，只能用一次）。网关在 UDP 45701–45703、TCP 45711–45712 上运行反射器（`gateway.json` 的 `p2p.reflector_hosts` 写网关自己的公网 IP，不要写 CDN 的域名），防火墙需要放行这些端口。Windows 第一次运行直连组件时可能弹出防火墙提示，允许即可（不允许也能打洞，只是少了局域网直连）。
+每台设备的客户端带着 `tools/muxi-p2p-agent`（和 MsQuic），作为后台进程向网关的信令（`/p2p`）登记自己并响应打洞；对方每次连接都要先经网关向这台设备要一张一次性票据（60 秒，只能用一次）。网关在 UDP 45701–45703、TCP 45711–45712 上运行反射器（`gateway.json` 的 `p2p.reflector_hosts` 写网关自己的公网 IP，不要写 CDN 的域名），防火墙需要放行这些端口。做云中转的服务器另在 UDP 45760（`relay.udp_port`）上为远程桌面的 UDP 通道转发，也需要放行。Windows 第一次运行直连组件时可能弹出防火墙提示，允许即可（不允许也能打洞，只是少了局域网直连）。
 
 **自动更新**：设置 → 更新 → “自动更新”开关（`agent-nexus.json` 的 `desktop.update.mode`：`auto` / `notify` / `off`）。打开后每 5 分钟检查一次，发现新版本自动安装并重启。**没有桌面的设备（Ubuntu 服务器）默认打开**；Ubuntu 上自动安装需要以 root 运行或免密 sudo，否则只记录原因、不弹密码框。
 

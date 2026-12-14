@@ -52,6 +52,8 @@ class P2PGateway:
         self.device_credential, self.owner = device_credential, owner
         #: (relay device, caller) -> why no relay ticket, or None; set by build_cloud_app (relay_policy.py)
         self.relay_check = None
+        #: relay device id -> its relay tier (relay_policy.relay_tier: "cloud" / "home"); set by build_cloud_app
+        self.relay_tier_of = None
         self._lock = threading.Lock()
         self._reflector = None
         self._reflector_lock = asyncio.Lock()
@@ -188,3 +190,56 @@ class P2PGateway:
         features = sorted(f for f in getattr(peer, "features", ()) if f in TICKET_FEATURES)
         return {"ticket": result["ticket"], "server_id": target_id, "expires_in": result.get("expires_in"),
                 "features": features}
+
+    # -- relay-udp/1: an allocation on a cloud relay's UDP forwarder for the lane (udp_relay.py)
+    def scope_ips(self, peer) -> list[str]:
+        """The addresses the gateway knows a device by: the public IPv4 its tunnel agent registered (where its
+        UDP comes from) and the address of its gateway link, when that is a public one (not a proxy's)."""
+        import ipaddress
+        found = []
+        ip = self.device_ip(peer.agent_id)
+        if ip:
+            found.append(ip)
+        client = getattr(getattr(peer, "socket", None), "client", None)
+        host = getattr(client, "host", None)
+        try:
+            address = ipaddress.ip_address(host) if isinstance(host, str) else None
+        except ValueError:
+            address = None
+        if address is not None and address.version == 6 and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        if address is not None and address.is_global and str(address) not in found:
+            found.append(str(address))
+        return found
+
+    async def udp_alloc(self, caller, args: dict) -> dict:
+        """``hub_call relay_udp_alloc {relay_id, device_id}``: the caller (a viewer core) wants its lane to
+        ``device_id`` able to go through ``relay_id``'s UDP forwarder. The relay policy applies as for a relay
+        ticket; the allocation is scoped to the two devices' known addresses (no open proxy) and made over the
+        relay's live link to this gateway (``relay_udp_alloc`` on the relay): ``{ip, port, key, ttl}``."""
+        from .relay_policy import CLOUD, udp_address
+        if getattr(caller, "locked", False):
+            raise RoutingError("locked: 这台设备已锁定，解锁后才能操作其他设备")
+        relay_id = str(args.get("relay_id") or "")
+        target_id = str(args.get("device_id") or "")
+        if not relay_id or not target_id or caller.agent_id in (relay_id, target_id) or relay_id == target_id:
+            raise RoutingError("relay_udp_alloc needs another device as relay_id and as device_id")
+        relay = self.hub.peers.get(relay_id)
+        target = self.hub.peers.get(target_id)
+        if relay is None or target is None:
+            raise RoutingError("offline: 中转设备或对方不在线")
+        if self.relay_check is not None:
+            refused = self.relay_check(relay_id, caller.agent_id)
+            if refused:
+                raise RoutingError(refused)
+        if udp_address(relay) is None or (self.relay_tier_of is not None and self.relay_tier_of(relay_id) != CLOUD):
+            raise RoutingError("no_udp: 这台中转设备没有 UDP 转发")
+        scope = {"viewer": self.scope_ips(caller), "host": self.scope_ips(target)}
+        if not scope["viewer"] or not scope["host"]:
+            raise RoutingError("no_scope: 网关不知道两端的公网地址")
+        result = await relay.call("relay_udp_alloc", {"scope": scope, "ttl": 30})
+        if not isinstance(result, dict) or not all(k in result for k in ("ip", "port", "key")):
+            raise RoutingError(str((result or {}).get("error") if isinstance(result, dict) else "")
+                               or "the relay gave no allocation")
+        return {"ip": result["ip"], "port": result["port"], "key": result["key"], "ttl": result.get("ttl", 30),
+                "relay_id": relay_id}

@@ -437,6 +437,12 @@ class DesktopSession:
         self.splice = splice
         return splice
 
+    def lane_recheck(self) -> None:
+        """The direct tunnel to the host just got through: a lane on a cloud relay's forwarder checks the
+        direct pairs again at once (lane.ViewerLane.recheck), so its video moves off the relay too."""
+        if self.lane is not None:
+            self.lane.recheck()
+
     def request_lane_key(self) -> None:
         """A key frame over the lane now (its PLI; the lane throttles)."""
         if self.lane is not None:

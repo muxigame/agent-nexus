@@ -205,6 +205,12 @@ class ManagerConfig:
     #: ``relay.mode``: forward other devices' streams (docs/relay-mesh.md): on / off / auto.
     #: ``auto`` is off for now; it will pick well-reachable, always-on machines.
     relay: str = "auto"
+    #: ``relay.udp``: while this device relays, also run the UDP media lane's forwarder (udp_relay.py,
+    #: ``relay-udp/1``; offered only when the gateway's reflector finds it on a public UDP address);
+    #: ``relay.udp_port`` (45760 by default; open it in the firewall) and ``relay.udp_max`` lanes at most
+    relay_udp: bool = True
+    relay_udp_port: int = 45760
+    relay_udp_max: int = 64
     #: ``remote.fast_relay``: a stream waits only 0.3 s (not 2 s) for a direct tunnel when a cloud relay
     #: with a live tunnel is ready (web.p2p_link). Unset (None, the default): only desktop streams to a
     #: device with resume/1, which move to the direct tunnel once it is through (remote.DesktopSession);
@@ -264,6 +270,13 @@ def load_manager_config(root: Path) -> ManagerConfig:
         relay = data.get("relay")
         if isinstance(relay, dict) and relay.get("mode") in ("on", "off", "auto"):
             cfg.relay = relay["mode"]
+        if isinstance(relay, dict):
+            cfg.relay_udp = relay.get("udp") is not False
+            port, most = relay.get("udp_port"), relay.get("udp_max")
+            if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536:
+                cfg.relay_udp_port = port
+            if isinstance(most, int) and not isinstance(most, bool) and 0 < most <= 4096:
+                cfg.relay_udp_max = most
         remote_section = data.get("remote") if isinstance(data.get("remote"), dict) else {}
         fast_relay = remote_section.get("fast_relay")
         cfg.remote_fast_relay = fast_relay if isinstance(fast_relay, bool) else None

@@ -42,9 +42,11 @@ class Pair:
             self.viewer_ep = await lane.LaneEndpoint.create("0.0.0.0", 0, v6=False)
 
     async def start(self, host_cands, viewer_cands=None, *, check_window: float = lane.CHECK_WINDOW,
-                    retry_every: float = lane.RETRY_EVERY, retry_max: int = lane.RETRY_MAX, mode: str = "on"):
+                    retry_every: float = lane.RETRY_EVERY, retry_max: int = lane.RETRY_MAX, mode: str = "on",
+                    relay_fn=None, to_host_filter=None):
         """``host_cands(port)`` -> the host's candidates for its endpoint's port (likewise the viewer's;
-        default: 127.0.0.1)."""
+        default: 127.0.0.1). ``relay_fn``: the viewer's relay allocation (lane.ViewerLane); ``to_host_filter(message)``
+        rewrites what the viewer sends the host (an older host, say)."""
         await self.open()
         self.host_cands = host_cands(self.host_ep.port)
         self.viewer_cands = (viewer_cands or (lambda port: [lp.Candidate("host", "127.0.0.1", port, 4100)]))(
@@ -65,6 +67,8 @@ class Pair:
 
         def to_host(message):
             self.messages.append(("viewer", message))
+            if to_host_filter is not None:
+                message = to_host_filter(dict(message))
             task = loop.create_task(self.host.on_message(message))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
@@ -77,7 +81,8 @@ class Pair:
         self.host = lane.HostLane({"digest": digest.hex(), "mode": mode}, to_viewer, endpoint=self.host_ep,
                                   gather_fn=host_gather, on_key=key, check_window=check_window)
         self.viewer = lane.ViewerLane(mode, digest, to_host, endpoint=self.viewer_ep, gather_fn=viewer_gather,
-                                      retry_every=retry_every, retry_max=retry_max, check_window=check_window)
+                                      retry_every=retry_every, retry_max=retry_max, check_window=check_window,
+                                      relay_fn=relay_fn)
         self.viewer.start()
         self.tasks.add(loop.create_task(self._collect()))
         self.tasks.add(loop.create_task(self._video()))

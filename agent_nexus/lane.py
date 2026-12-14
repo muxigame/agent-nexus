@@ -9,8 +9,8 @@ retransmission or an FEC repair inside a frame deadline, never a TCP stall of ev
 Signaling rides the E2E stream as extension messages (vnc.py, rfb_splice.py), each with the lane
 negotiation's ``gen`` (messages of an older gen are ignored)::
 
-    viewer core -> host   {"t":"lane-hello","gen","pub","cands","mode"}
-    host -> viewer core   {"t":"lane-offer","gen","sid","pub","cands"}  (or lane-close)
+    viewer core -> host   {"t":"lane-hello","gen","pub","cands","mode"[,"relay":{ip,port,key}]}
+    host -> viewer core   {"t":"lane-offer","gen","sid","pub","cands"[,"relay":1]}  (or lane-close)
     viewer core -> host   {"t":"lane-use","gen","pair"}   the checked pair to send on (again on a better one)
     either way            {"t":"lane-close","gen","why"}
     host -> viewer core   {"t":"lane-video","gen","on","frame"}  in the RFB stream where the video leaves
@@ -21,6 +21,12 @@ access units back into the stream it forwards, rfb_splice.py). Keys: X25519 per 
 desktop ticket's digest (lane_wire.keys). Fallback: no checked pair in CHECK_WINDOW, or SILENCE without
 an authenticated packet -- the video goes back into the RFB stream with a key frame, and the viewer
 asks again after RETRY_EVERY, at most RETRY_MAX times per session.
+
+Relay (``relay-udp/1``, udp_relay.py): with an allocation on a cloud relay's UDP forwarder the viewer adds the
+relay's address to its candidates and the allocation (address, key) to the hello; a host that knows relays
+adds the same candidate to its offer and says ``relay``: both ends then BIND there, and the relay pair (the
+lowest priority) carries the lane until a direct pair answers -- the viewer's ``lane-use`` moves it, the
+pseq continuing, and RELAY_RELEASE later the ends stop binding. An older host ignores ``relay``.
 
 The sender, receiver and rate controller are sans-IO (time passed in), so the impairment tests run
 them in simulated time; :class:`LaneLink` drives them with asyncio over a :class:`LaneEndpoint`.
@@ -73,6 +79,16 @@ CHECK_WINDOW = lp.CHECK_WINDOW
 OFFER_WAIT = 5.0
 RETRY_EVERY = 30.0
 RETRY_MAX = 5
+#: a cloud relay's forwarder (udp_relay.py): BIND every REBIND (every REBIND_FAST while the relay pair in use
+#: has been quiet for REBIND_QUIET: a NAT that rebound is caught before SILENCE); a BIND's token is good for
+#: BIND_LIFE (unix seconds, room for clock skew); RELAY_RELEASE on a direct pair and the ends stop binding,
+#: so the allocation expires; the viewer waits at most RELAY_WAIT for one before it says hello without
+REBIND = 10.0
+REBIND_FAST = 0.5
+REBIND_QUIET = 0.75
+BIND_LIFE = 60
+RELAY_RELEASE = 5.0
+RELAY_WAIT = 3.0
 _U32 = 0xFFFFFFFF
 
 
@@ -122,6 +138,9 @@ class RateController:
     LOSS_WINDOW = 0.5
     QD_DECREASE, QD_RISING, QD_INCREASE = 60.0, 25.0, 15.0
     LOSS_DECREASE, LOSS_INCREASE = 0.10, 0.02
+    #: the loss rule needs this many packets in LOSS_WINDOW: one packet late from a slower pair at the start
+    #: (a relay's, while a direct probe already arrived) is not 33 % loss
+    LOSS_MIN_PACKETS = 20
     HOLD_AFTER_DECREASE = 0.3
     INCREASE_EVERY = 0.2
     INCREASE_FACTOR = 1.08
@@ -190,8 +209,10 @@ class RateController:
         rising = len(self.qds) == 3 and self.qds[0] < self.qds[1] < self.qds[2]
         decode_slow = fb.decode_ms > 0.8 * self.interval * 1000
         delayed = not keyed and (self.qd >= self.QD_DECREASE or (self.qd >= self.QD_RISING and rising))
-        if now >= self.hold_until and (delayed or loss > self.LOSS_DECREASE):
-            base = received if received else self.rate
+        lossy = loss > self.LOSS_DECREASE and total >= self.LOSS_MIN_PACKETS
+        if now >= self.hold_until and (delayed or lossy):
+            # what got through says what the path carries -- unless the sender sent little (app-limited)
+            base = received if received and not self.app_limited else self.rate
             self.congested = base
             self.rate = 0.85 * min(base, self.rate)
             self.hold_until = now + self.HOLD_AFTER_DECREASE
@@ -928,7 +949,8 @@ class LaneLink:
 
     def __init__(self, endpoint: LaneEndpoint, role: str, sid: int, h2v: bytes, v2h: bytes, gen: int,
                  remote: list, *, rate: float = 3_000_000, on_change=None, on_use=None, on_frames=None,
-                 on_key=None, on_rate=None, check_window: float = CHECK_WINDOW, silence: float = SILENCE):
+                 on_key=None, on_rate=None, check_window: float = CHECK_WINDOW, silence: float = SILENCE,
+                 relay: lp.Relay | None = None):
         now = time.monotonic()
         self.endpoint = endpoint
         self.role = role
@@ -957,6 +979,48 @@ class LaneLink:
         self.wake: asyncio.Event | None = None
         self.task: asyncio.Task | None = None
         self.rx_dir = self.cipher.rx_dir
+        #: the cloud relay's forwarder this lane may use (both ends BIND there), when the bind was last sent,
+        #: since when the lane is on another pair, and whether the ends stopped binding (released)
+        self.relay = relay
+        self.bind_at = -math.inf
+        self.off_relay_since: float | None = None
+        self.relay_released = False
+
+    @property
+    def on_relay(self) -> bool:
+        return self.relay is not None and self.dest is not None and tuple(self.dest) == self.relay.addr
+
+    def _relay_tick(self, now: float) -> float:
+        """BIND at the relay when due; the time of the next one (inf: no relay, or released)."""
+        relay = self.relay
+        if relay is None or self.state == "closed":
+            return math.inf
+        if self.state == "ready" and not self.on_relay:
+            if self.off_relay_since is None:
+                self.off_relay_since = now
+            if now - self.off_relay_since >= RELAY_RELEASE:
+                if not self.relay_released:
+                    self.relay_released = True
+                    log.info("lane %016x: on a direct pair; relay %s:%d released", self.sid, *relay.addr)
+                return math.inf
+        else:
+            self.off_relay_since = None
+            self.relay_released = False
+        quiet = self.state == "ready" and self.on_relay and now - self.last_rx >= REBIND_QUIET
+        interval = REBIND_FAST if quiet else REBIND
+        if now - self.bind_at >= interval:
+            self.bind_at = now
+            expiry = int(time.time()) + BIND_LIFE
+            self.endpoint.sendto(lw.pack_bind(relay.key, self.sid, self.cipher.tx_dir, expiry), relay.addr)
+        return self.bind_at + interval
+
+    def recheck(self) -> None:
+        """Check the better candidates densely again (lane_punch.Checker.kick)."""
+        if self.state == "closed":
+            return
+        self.checker.kick(time.monotonic())
+        if self.wake is not None:
+            self.wake.set()
 
     def _seal(self, msg) -> bytes:
         return self.sender.seal(msg, time.monotonic()) if self.sender is not None else self.cipher.seal_msg(msg)
@@ -1060,9 +1124,9 @@ class LaneLink:
         try:
             while self.state != "closed":
                 now = time.monotonic()
+                wake = min(now + 0.25, self._relay_tick(now))  # the BIND first: the checks may go through it
                 for packet, addr in self.checker.poll(now):
                     self.endpoint.sendto(packet, addr)
-                wake = now + 0.25
                 if self.state == "ready" and self.dest is not None:
                     if now - self.ka_at >= KEEPALIVE:
                         self.ka_at = now
@@ -1119,6 +1183,8 @@ class LaneLink:
             out.update(rate=self.sender.rate, fps=self.sender.fps, **self.sender.stats)
         if self.receiver is not None:
             out.update(self.receiver.stats)
+        if self.relay is not None:
+            out["relay"] = "released" if self.relay_released else "in use" if self.on_relay else "bound"
         return out
 
 
@@ -1228,9 +1294,13 @@ class HostLane:
             return
         if self.link is not None:
             self.link.close("replaced")
+        # the viewer's allocation on a cloud relay (udp_relay.py): only where the lane may cross NATs
+        relay = lp.parse_relay(message.get("relay")) if mode == "on" else None
         endpoint = self.endpoint or await LaneEndpoint.get()
         gather = self.gather_fn or lp.gather
         cands = await gather(endpoint, mode, self.reflectors)
+        if relay is not None:
+            cands = [c for c in cands if c.addr != relay.addr][:lp.MAX_CANDIDATES - 1] + [relay.candidate()]
         private, public = lw.keypair()
         keys = lw.derive(private, peer, self.digest)
         if keys is None or not cands:
@@ -1239,11 +1309,15 @@ class HostLane:
         sid = secrets.randbits(64) or 1
         self.gen = gen
         self.link = LaneLink(endpoint, lw.HOST, sid, *keys, gen, remote, rate=self.rate, on_change=self._changed,
-                             on_key=self.on_key, on_rate=self.on_rate, check_window=self.check_window)
+                             on_key=self.on_key, on_rate=self.on_rate, check_window=self.check_window, relay=relay)
         self.link.start()
-        log.info("lane %016x offered (%s; %d candidates here, %d there)", sid, mode, len(cands), len(remote))
-        self.post({"t": "lane-offer", "gen": gen, "sid": f"{sid:016x}", "pub": _b64(public),
-                   "cands": [c.wire() for c in cands]})
+        log.info("lane %016x offered (%s; %d candidates here, %d there%s)", sid, mode, len(cands), len(remote),
+                 f"; relay {relay.ip}:{relay.port}" if relay is not None else "")
+        offer = {"t": "lane-offer", "gen": gen, "sid": f"{sid:016x}", "pub": _b64(public),
+                 "cands": [c.wire() for c in cands]}
+        if relay is not None:
+            offer["relay"] = 1
+        self.post(offer)
 
     def _changed(self, link: LaneLink) -> None:
         if link is not self.link:
@@ -1273,7 +1347,7 @@ class ViewerLane:
 
     def __init__(self, mode: str, digest: bytes, post, *, reflectors=(), endpoint=None, gather_fn=None,
                  retry_every: float = RETRY_EVERY, retry_max: int = RETRY_MAX, check_window: float = CHECK_WINDOW,
-                 on_change=None):
+                 on_change=None, relay_fn=None):
         self.mode = mode_of(mode)
         self.digest = digest
         self.post = post
@@ -1297,10 +1371,23 @@ class ViewerLane:
         #: the older -- the retries then run out with the path working
         self.retry_timer: asyncio.TimerHandle | None = None
         self.history: list[str] = []
+        #: ``relay_fn()``: a coroutine giving an allocation on a cloud relay's UDP forwarder ({ip, port, key};
+        #: None: none) -- asked with every hello in mode "on"; the allocation of the hello in flight
+        self.relay_fn = relay_fn
+        self.relay: lp.Relay | None = None
 
     @property
     def usable(self) -> bool:
         return self.link is not None and self.link.state == "ready"
+
+    async def _relay(self) -> lp.Relay | None:
+        if self.relay_fn is None or self.mode != "on":
+            return None
+        try:
+            return lp.parse_relay(await asyncio.wait_for(self.relay_fn(), RELAY_WAIT))
+        except Exception as exc:  # noqa: BLE001 -- no relay: the direct candidates alone, as before
+            log.info("lane: no relay allocation (%s)", exc or type(exc).__name__)
+            return None
 
     def _task(self, coroutine) -> None:
         task = asyncio.get_running_loop().create_task(coroutine)
@@ -1320,17 +1407,23 @@ class ViewerLane:
         endpoint = self.endpoint or await LaneEndpoint.get()
         self.endpoint = endpoint
         gather = self.gather_fn or lp.gather
-        cands = await gather(endpoint, self.mode, self.reflectors)
+        cands, relay = await asyncio.gather(gather(endpoint, self.mode, self.reflectors), self._relay())
         if self.closed:
             return
+        if relay is not None:
+            cands = [c for c in cands if c.addr != relay.addr][:lp.MAX_CANDIDATES - 1] + [relay.candidate()]
+        self.relay = relay
         if not cands:
             self.history.append("no-candidates")
             self._retry()
             return
         self.gen = self.gen % 255 + 1
         self.private, public = lw.keypair()
-        self.post({"t": "lane-hello", "gen": self.gen, "v": 1, "pub": _b64(public), "mode": self.mode,
-                   "cands": [c.wire() for c in cands]})
+        hello = {"t": "lane-hello", "gen": self.gen, "v": 1, "pub": _b64(public), "mode": self.mode,
+                 "cands": [c.wire() for c in cands]}
+        if relay is not None:
+            hello["relay"] = relay.wire()
+        self.post(hello)
         gen = self.gen
         self.offer_timer = asyncio.get_running_loop().call_later(OFFER_WAIT, self._no_offer, gen)
 
@@ -1364,8 +1457,11 @@ class ViewerLane:
                 self.post({"t": "lane-close", "gen": self.gen, "why": "bad-offer"})
                 self._retry()
                 return
+            # an older host ignores the relay: it never binds there, so neither does this end
+            relay = self.relay if message.get("relay") == 1 else None
             self.link = LaneLink(self.endpoint, lw.VIEWER, sid, *keys, self.gen, remote, on_change=self._changed,
-                                 on_use=self._use, on_frames=self._frames, check_window=self.check_window)
+                                 on_use=self._use, on_frames=self._frames, check_window=self.check_window,
+                                 relay=relay)
             self.link.start()
         elif kind == "lane-close":
             self.history.append("host:" + str(message.get("why") or "")[:32])
@@ -1397,6 +1493,12 @@ class ViewerLane:
             self._retry()
         if self.on_change is not None:
             self.on_change()
+
+    def recheck(self) -> None:
+        """Something may have opened a better path (the direct tunnel to the host got through): check the
+        better candidates densely again, so a lane on the relay moves to a direct pair at once."""
+        if self.link is not None:
+            self.link.recheck()
 
     def request_key(self) -> None:
         link = self.link

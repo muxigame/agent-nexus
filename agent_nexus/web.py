@@ -807,7 +807,65 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     async def relay_role_call(params: dict) -> dict:
         """``relay_role`` from the gateway (relay/2): the owner changed something, or the pick moved."""
-        return {"relay": apply_relay_role(params)}
+        on = apply_relay_role(params)
+        task = asyncio.ensure_future(sync_udp_relay())
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        return {"relay": on}
+
+    #: relay-udp/1 (udp_relay.py): the UDP media lane's forwarder while this device relays (``relay.udp``),
+    #: when its public address was last looked for and when it last failed to listen
+    udp_state: dict[str, Any] = {"relay": None, "found_at": float("-inf"), "failed_at": float("-inf"),
+                                 "lock": None}
+    UDP_RELAY_RETRY_S = 300.0
+
+    async def sync_udp_relay() -> None:
+        """Run the forwarder while this device relays (and ``relay.udp`` is not false), else stop it; look for
+        its public address (the gateway's reflector) until found, every UDP_RELAY_RETRY_S."""
+        import time as _time
+        from . import udp_relay
+        if udp_state["lock"] is None:
+            udp_state["lock"] = asyncio.Lock()
+        async with udp_state["lock"]:
+            relay = udp_state["relay"]
+            if not (relay_state["on"] and getattr(sup.cfg, "relay_udp", True)):
+                if relay is not None:
+                    relay.close()
+                    udp_state.update(relay=None, found_at=float("-inf"))
+                    log.info("relay udp: forwarder stopped")
+                return
+            now = _time.monotonic()
+            if relay is None:
+                if now - udp_state["failed_at"] < UDP_RELAY_RETRY_S:
+                    return
+                try:
+                    relay = await udp_relay.UdpRelay.start(
+                        "0.0.0.0", getattr(sup.cfg, "relay_udp_port", udp_relay.PORT),
+                        core=udp_relay.RelayCore(max_allocs=getattr(sup.cfg, "relay_udp_max", udp_relay.MAX_ALLOCS)))
+                except OSError as exc:
+                    udp_state["failed_at"] = now
+                    log.warning("relay udp: cannot listen on UDP %s: %s", getattr(sup.cfg, "relay_udp_port", ""), exc)
+                    return
+                udp_state["relay"] = relay
+            if relay.public is None and now - udp_state["found_at"] >= UDP_RELAY_RETRY_S:
+                udp_state["found_at"] = now
+                try:
+                    config = await p2p_config()
+                    if config is not None:
+                        await relay.discover(config.get("reflectors") or [])
+                except Exception as exc:  # noqa: BLE001 -- tried again later
+                    log.info("relay udp: public address not known yet: %s", exc)
+
+    async def relay_udp_alloc_call(params: dict) -> dict:
+        """``relay_udp_alloc`` from the gateway (relay-udp/1): an allocation on this relay's UDP forwarder for
+        one lane, scoped to the two devices' addresses the gateway gave (udp_relay.UdpRelay.allocate)."""
+        from .udp_relay import RelayFull
+        relay = udp_state["relay"]
+        if not relay_state["on"] or relay is None:
+            return {"error": "not_relay: 这台设备现在不做 UDP 转发"}
+        try:
+            return relay.allocate((params or {}).get("scope"))
+        except (LookupError, ValueError, RelayFull) as exc:
+            return {"error": f"no_udp: {exc}"}
 
     def relay_report() -> dict:
         """What decides this device's relay role (``links_report``'s ``relay``): its own mode, NAT
@@ -826,6 +884,11 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                   "members": sorted(relay_members) if relay_state["on"] else []}
         if relay_state["nat"]:
             report["nat"] = relay_state["nat"]
+        udp = udp_state["relay"]
+        if relay_state["on"] and udp is not None and udp.public is not None:
+            report["udp"] = {"ip": udp.public[0], "port": udp.public[1]}  # relay-udp/1
+            if udp.on_public_interface:
+                report["public"] = True  # its own interface is public: NAT class 0 (a cloud relay)
         return report
 
     async def mesh_warm(relay_id: str) -> None:
@@ -946,8 +1009,11 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     desktop_live: dict[str, set] = {}
 
     def migrate_desktops(target: str, port: int, route: str) -> None:
-        """The direct tunnel to ``target`` is through: its relayed resumable desktop sessions move onto it."""
+        """The direct tunnel to ``target`` is through: its relayed resumable desktop sessions move onto it,
+        and a UDP lane on a cloud relay's forwarder checks its direct pairs again (relay-udp/1)."""
         for session in list(desktop_live.get(target, ())):
+            with contextlib.suppress(Exception):
+                session.lane_recheck()
             if not session.resumable or not session.path.relayed:
                 continue
 
@@ -1103,6 +1169,54 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             raise failure
         return relayed
 
+    #: relay-udp/1: target -> an allocation on a cloud relay's UDP forwarder fetched ahead (remote_warm), for the
+    #: lane of the desktop session that follows; good while the relay keeps an unbound one (30 s)
+    udp_allocs: dict[str, asyncio.Future] = {}
+    UDP_ALLOC_FRESH_S = 20.0
+
+    async def fetch_udp_alloc(device_id: str) -> dict | None:
+        """An allocation for a lane to ``device_id`` on the first cloud relay with a UDP forwarder (the device
+        list's ``relay_udp``), through the gateway (``hub_call relay_udp_alloc``); None: no such relay, or a
+        gateway without relay-udp/1."""
+        import time as _time
+        from .features import RELAY_UDP
+        if RELAY_UDP not in hub.features or not hub.available:
+            return None
+        me = joining.cloud_config(sup.cfg.root).get("agent_id")
+        rows = await relay_candidates({device_id, me})
+        relay = next((r for r in rows if r.get("relay_udp") and r.get("relay_tier") == "cloud"), None)
+        if relay is None:
+            return None
+        started = _time.monotonic()
+        result = await hub.call("relay_udp_alloc", {"relay_id": relay["device_id"], "device_id": device_id},
+                                timeout=10)
+        return {**result, "_at": started} if isinstance(result, dict) else None
+
+    def prefetch_udp_alloc(device_id: str) -> None:
+        import time as _time
+        stashed = udp_allocs.get(device_id)
+        if stashed is not None and not (stashed.done() and (stashed.cancelled() or stashed.exception() is not None
+                                                             or not stashed.result()
+                                                             or _time.monotonic() - stashed.result()["_at"]
+                                                             >= UDP_ALLOC_FRESH_S)):
+            return
+        task = asyncio.ensure_future(fetch_udp_alloc(device_id))
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        udp_allocs[device_id] = task
+
+    async def take_udp_alloc(device_id: str) -> dict | None:
+        """The allocation fetched ahead when it is still fresh, else a new one (each lane hello takes one)."""
+        import time as _time
+        stashed = udp_allocs.pop(device_id, None)
+        if stashed is not None:
+            try:
+                alloc = await stashed
+                if alloc and _time.monotonic() - alloc["_at"] < UDP_ALLOC_FRESH_S:
+                    return alloc
+            except Exception:  # noqa: BLE001
+                pass
+        return await fetch_udp_alloc(device_id)
+
     async def remote_warm(request: Request) -> JSONResponse:
         """The pointer is on a device's 终端 / 远程桌面 button: fetch the ticket the page will need
         (a gateway round trip) and start the direct tunnel, a moment before the click."""
@@ -1119,6 +1233,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if connector is None or not hub.available:
             return JSONResponse({"warming": False})
         prefetch_ticket(device_id, service)
+        if service == "desktop" and getattr(sup.cfg, "remote_udp_lane", "off") == "on":
+            prefetch_udp_alloc(device_id)  # the lane's relay candidate exists before the click (relay-udp/1)
         link = connector.links.get(device_id)
         if link is None or not link.alive:
             mesh = p2p_state.get("mesh")
@@ -1210,10 +1326,15 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
         lane_mode = getattr(sup.cfg, "remote_udp_lane", "off")
         config = p2p_state.get("config") or {}
+        lane_target = path.target or device_id
+
+        async def lane_relay() -> dict | None:
+            return await take_udp_alloc(lane_target)
         session = remote.DesktopSession(path, ticket, screen=index if index is not None and index < 64 else None,
                                         fresh_ticket=fresh_ticket if path.resume else None,
                                         redial=redial if path.resume else None, lane_mode=lane_mode,
-                                        lane_reflectors=[r for r in config.get("reflectors") or [] if isinstance(r, str)])
+                                        lane_reflectors=[r for r in config.get("reflectors") or [] if isinstance(r, str)],
+                                        lane_options={"relay_fn": lane_relay} if lane_mode == "on" else None)
         session.device_id = device_id
         live = desktop_live.setdefault(path.target or device_id, set())
         live.add(session)
@@ -1961,6 +2082,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         apply_relay_role({"relay": relay_state["local"] == "on"})  # until the gateway says otherwise
         hub.handlers.update(remote_hub.handlers())
         hub.handlers["relay_role"] = relay_role_call
+        hub.handlers["relay_udp_alloc"] = relay_udp_alloc_call
+        if getattr(sup.cfg, "relay_udp", True):  # relay-udp/1: the lane's forwarder while it relays
+            from .features import RELAY_UDP as RELAY_UDP_FEATURE
+            hub.extra_features = (*hub.extra_features, RELAY_UDP_FEATURE)
         # resume/1: end-to-end on direct streams too, resumable desktop sessions (resume.py)
         hub.extra_features = (*hub.extra_features, REMOTE_HUB_FEATURE, RESUME_FEATURE)
         # lane/1: the desktop's video over a direct UDP lane (lane.py), when remote.udp_lane is lan / on
@@ -2051,12 +2176,17 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                              for peer, link in (await connection_snapshot()).items()]
                     args: dict[str, Any] = {"links": links, "gateway_rtt_ms": gateway_rtt["ms"]}
                     if p2p_state.get("hub") is not None:
+                        with contextlib.suppress(Exception):
+                            await sync_udp_relay()
                         args["relay"] = await asyncio.to_thread(relay_report)  # reads the tunnel agent's log
                     started = _time.monotonic()
                     reply = await hub.call("links_report", args, timeout=10)
                     gateway_rtt["ms"] = (_time.monotonic() - started) * 1000
                     if isinstance(reply, dict) and isinstance(reply.get("relay_role"), dict):
                         apply_relay_role(reply["relay_role"])
+                        if p2p_state.get("hub") is not None:
+                            with contextlib.suppress(Exception):
+                                await sync_udp_relay()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

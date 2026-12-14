@@ -1442,6 +1442,11 @@ class Gateway:
             if self.p2p is None:
                 raise RoutingError("p2p is not available on this gateway")
             return await self.p2p.ticket(peer, args)
+        if op == "relay_udp_alloc":
+            # relay-udp/1: the lane's allocation on a cloud relay's UDP forwarder, over the relay's live link
+            if self.p2p is None:
+                raise RoutingError("p2p is not available on this gateway")
+            return await self.p2p.udp_alloc(peer, args)
         if op == "lock_report":
             # The client's 锁定 (private-network model): a locked device can be operated on
             # but may not operate on other devices. Reported on connect and on every change.

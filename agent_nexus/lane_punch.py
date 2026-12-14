@@ -7,7 +7,10 @@ address at which the *other* side may reach that socket:
 * ``srflx`` -- the address the gateway's reflector (``MUXI-REFLECT/1``, UDP 45701/45702) saw the
   socket's packets come from. Two reflector ports that saw two different mappings mean a symmetric
   NAT: the candidate is ``srflx-sym`` (rarely punchable; a relay (WP7) is preferred);
-* ``relay`` -- a cloud relay's forwarder (WP7; nothing here makes one yet).
+* ``relay`` -- a cloud relay's forwarder (udp_relay.py, ``relay-udp/1``): the same address for both
+  sides; the viewer core gets an allocation through the gateway and passes it (:class:`Relay`: the
+  address and the allocation key) to the host in the E2E ``lane-hello``; both ends BIND their lane
+  socket there and the relay forwards by sid.
 
 Candidates travel in the E2E ``lane-hello`` / ``lane-offer`` messages as ``[kind, ip, port,
 priority]``; at most MAX_CANDIDATES. ``Checker`` sends sealed PROBEs to every candidate of the peer
@@ -21,6 +24,8 @@ Everything here except :func:`gather` is pure (no sockets, time passed in).
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import ipaddress
 import logging
 import secrets
@@ -57,6 +62,44 @@ class Candidate:
 
     def wire(self) -> list:
         return [self.kind, self.ip, self.port, self.priority]
+
+
+@dataclass(frozen=True)
+class Relay:
+    """A cloud relay's UDP forwarder allocated for one lane: where it is and the allocation key the BINDs
+    are signed with (lane_wire.pack_bind)."""
+    ip: str
+    port: int
+    key: bytes
+
+    @property
+    def addr(self) -> tuple[str, int]:
+        return self.ip, self.port
+
+    def candidate(self) -> Candidate:
+        return Candidate("relay", self.ip, self.port, KIND_RANK["relay"])
+
+    def wire(self) -> dict:
+        return {"ip": self.ip, "port": self.port, "key": base64.b64encode(self.key).decode("ascii")}
+
+
+def parse_relay(value) -> Relay | None:
+    """A :class:`Relay` from ``{ip, port, key (base64 of 32 bytes)}`` (the allocation, or a lane-hello's
+    ``relay``); None for anything malformed."""
+    if not isinstance(value, dict):
+        return None
+    ip, port, key = value.get("ip"), value.get("port"), value.get("key")
+    if not (isinstance(ip, str) and len(ip) <= 64 and isinstance(port, int) and not isinstance(port, bool)
+            and 0 < port < 65536 and isinstance(key, str) and len(key) <= 64):
+        return None
+    try:
+        address = ipaddress.ip_address(ip)
+        raw = base64.b64decode(key, validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    if address.version != 4 or address.is_unspecified or address.is_multicast or len(raw) != 32:
+        return None
+    return Relay(str(address), port, raw)
 
 
 def _private(ip: str) -> bool:
@@ -221,6 +264,12 @@ class Checker:
         self.valid: dict[int, Valid] = {}
         self.next_at = now
         self.sent = 0
+
+    def kick(self, now: float) -> None:
+        """Check the unvalidated candidates densely again from ``now`` (another window): something changed
+        that may have opened a better path (the direct tunnel to the peer just got through)."""
+        self.started = now
+        self.next_at = now
 
     def in_window(self, now: float) -> bool:
         return now - self.started < self.window

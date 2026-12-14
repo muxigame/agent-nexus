@@ -47,10 +47,14 @@ AGENT_FEATURES: tuple[str, ...] = ("device-contract/1", "mcp-alias/1", "hub_call
 #: are recognized by their workspace handles), so :func:`gateway_anx` leaves it out with ``projects=False``.
 GATEWAY_FEATURES: tuple[str, ...] = ("hub_call/1", "mcp-alias/1", "mail/1", "ask/1", "inbox/1", "wake/1", "invites/1",
                                      "plugin_repo/1", "remote/1", "p2p/1", "links/1", "agents/1", "files/2",
-                                     "mcp_device/1", "projects/1", "relay-tier/1")
+                                     "mcp_device/1", "projects/1", "relay-tier/1", "relay-udp/1")
 #: ``relay-tier/1`` (gateway): the device list gives each relay its ``relay_tier`` (``cloud`` / ``home``,
 #: relay_policy.relay_tier); members pin cloud relays first (mesh.py). Without it every relay ranks alike.
 RELAY_TIER = "relay-tier/1"
+#: ``relay-udp/1`` -- gateway: ``hub_call relay_udp_alloc`` allocates on a cloud relay's UDP forwarder for the
+#: lane (the device list's ``relay_udp`` says which relays have one); device: it runs that forwarder while it
+#: relays (udp_relay.py, ``relay.udp``) and reports its public UDP address (``links_report`` ``relay.udp``).
+RELAY_UDP = "relay-udp/1"
 PROJECTS = "projects/1"
 MCP_DEVICE = "mcp_device/1"
 REMOTE = "remote/1"
@@ -102,7 +106,7 @@ AGENT_MAIL = "agent_mail/1"
 AGENT_PROJECT = "agent_project/1"
 AGENT_OPTIONAL_FEATURES: tuple[str, ...] = (PLUGIN_REPO, TERM, TERM_PIPELINED, "remote-hub/1", "desktop/1", "desktop/2",
                                                 "desktop/3", FILES, RELAY, AGENTS, FILES2, FXJOB, RELAY2, AGENT_MAIL,
-                                                AGENT_PROJECT, "resume/1", "desktop/4", "lane/1")
+                                                AGENT_PROJECT, "resume/1", "desktop/4", "lane/1", RELAY_UDP)
 ASK = "ask/1"
 INBOX = "inbox/1"
 WAKE = "wake/1"
