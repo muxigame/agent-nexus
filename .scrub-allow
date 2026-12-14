@@ -2,3 +2,4 @@
 *uv.lock ipv4 # four-part package version numbers (e.g. nvidia wheels), not addresses
 scripts/build_android.py ipv4 # the four-part patchelf version pin, not an address
 tests/test_hygiene.py * # synthetic positive samples that exercise every scrub rule
+tests/test_lane_punch.py ipv4 # generic public / multicast / link-local sample addresses for the lane's candidate ranking and filtering

@@ -287,14 +287,23 @@ class DesktopSession:
     the punch is through, web.p2p_link) -- and a transport that drops is re-dialed through
     ``redial()`` (a coroutine giving a new path, e.g. through the next relay) for up to REDIAL_S.
     ``fresh_ticket()``: a coroutine giving a new single-use desktop ticket for each move.
-    ``on_route(path)``: called after every move."""
+    ``on_route(path)``: called after every move.
+
+    ``lane_mode`` (``remote.udp_lane``: off / lan / on): a host whose hello offers the UDP media lane gets
+    asked for it (lane.py); its frames go into the browser's stream (rfb_splice.py). Off: bytes are piped
+    as before."""
 
     REDIAL_S = 14.0
 
     def __init__(self, path, ticket: str, *, screen: int | None = None, fresh_ticket=None, redial=None,
-                 on_route=None):
+                 on_route=None, lane_mode: str = "off", lane_reflectors=(), lane_options: dict | None = None):
         self.path = path
         self.ticket = ticket
+        self.lane_mode = lane_mode if lane_mode in ("lan", "on") else "off"
+        self.lane_reflectors = list(lane_reflectors or [])
+        self.lane_options = dict(lane_options or {})
+        self.lane = None
+        self.splice = None
         self.screen = screen
         self.fresh_ticket = fresh_ticket
         self.redial = redial
@@ -333,12 +342,22 @@ class DesktopSession:
                                                                         body.get("code")))
                 return
 
+            stream = self.stream
+            splice = self._lane_splice(local, lambda: stream.writer if stream is not None else writer) \
+                if self.lane_mode != "off" else None
+            sending = asyncio.Lock()
+
             async def down():
                 while True:
                     data = await reader.read(256 * 1024)
                     if not data:
                         return
-                    await local.send_bytes(data)
+                    if splice is None:
+                        await local.send_bytes(data)
+                        continue
+                    async with sending:  # lane frames go in between whole messages only
+                        for chunk in splice.down(data):
+                            await local.send_bytes(chunk)
 
             async def up():
                 while True:
@@ -346,13 +365,17 @@ class DesktopSession:
                     if message.get("type") == "websocket.disconnect":
                         return
                     if message.get("bytes") is not None:
-                        writer.write(message["bytes"])
-                        await writer.drain()
+                        data = message["bytes"] if splice is None else splice.up(message["bytes"])
+                        if data:
+                            writer.write(data)
+                            await writer.drain()
 
             tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
+            frames = [asyncio.create_task(self._lane_frames(local, splice, sending))] if splice is not None else []
             try:
                 await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             finally:
+                tasks += frames
                 for task in tasks:
                     task.cancel()
                 for task in tasks:
@@ -363,10 +386,55 @@ class DesktopSession:
         finally:
             if self.redialing is not None:
                 self.redialing.cancel()
+            if self.lane is not None:
+                self.lane.close()
             with contextlib.suppress(Exception):
                 writer.close()
             with contextlib.suppress(Exception, WebSocketDisconnect):
                 await local.close()
+
+    def _lane_splice(self, local, current_writer):
+        """The RFB splice for the UDP lane, and the lane once the host's hello offers it."""
+        from . import lane as lane_mod
+        from . import lane_wire
+        from . import rfb_splice
+
+        digest = lane_wire.ticket_digest(self.ticket)  # the ticket that opened the session (the host's salt)
+        splice = None
+
+        def post(message: dict) -> None:
+            if splice is not None and splice.can_post:
+                current_writer().write(rfb_splice.ext_message(message))
+
+        def hello(video: list) -> None:
+            if "lane" in video and self.lane is None and splice.can_post:
+                self.lane = lane_mod.ViewerLane(self.lane_mode, digest, post, reflectors=self.lane_reflectors,
+                                                **self.lane_options)
+                self.lane.start()
+
+        def lane_message(message: dict) -> None:
+            if self.lane is not None:
+                self.lane.on_message(message)
+
+        def request_key() -> None:
+            if self.lane is not None:
+                self.lane.request_key()
+
+        splice = rfb_splice.Splice(on_lane=lane_message, on_hello=hello, request_key=request_key)
+        self.splice = splice
+        return splice
+
+    async def _lane_frames(self, local, splice, sending: asyncio.Lock) -> None:
+        """The lane's frames into the browser's stream, between whole messages (never ends the session)."""
+        while self.lane is None:
+            await asyncio.sleep(0.2)
+            if splice.passthrough:
+                return
+        async for frame in self.lane.frames():
+            async with sending:
+                data = splice.frame(frame)
+                if data is not None:
+                    await local.send_bytes(data)
 
     async def migrate(self, path) -> bool:
         """Move the session onto ``path`` (resume.py): a fresh ticket, the resume handshake, the replay.

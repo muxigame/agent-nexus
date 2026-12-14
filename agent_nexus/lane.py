@@ -36,6 +36,7 @@ import math
 import secrets
 import socket
 import time
+import typing
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 
@@ -210,7 +211,7 @@ class RateController:
             if self.app_limited:
                 self.inc_at = now
                 self.last = "app-limited"
-            elif now - self.inc_at >= self.INCREASE_EVERY:
+            elif now - self.inc_at >= self.INCREASE_EVERY - 1e-6:
                 elapsed = min(1.0, now - self.inc_at)
                 if self.congested and abs(self.rate - self.congested) <= 0.15 * self.congested:
                     self.rate += self.ADDITIVE_BPS * elapsed
@@ -234,7 +235,7 @@ class RateController:
 # --------------------------------------------------------------------------- the host's sender
 
 class _Sent:
-    __slots__ = ("msg", "deadline", "count", "at", "size")
+    __slots__ = ("at", "count", "deadline", "msg", "size")
 
     def __init__(self, msg, deadline: float, at: float):
         self.msg, self.deadline, self.count, self.at = msg, deadline, 0, at
@@ -445,7 +446,7 @@ class LaneSender:
             # arrived: another key frame helps only if that one is likely lost (sent over a round trip and
             # a deadline ago) -- else PLIs and key frames feed each other on a thin link
             if self.last_key_frame is not None and _before(msg.last_frame, self.last_key_frame) \
-                    and now - self.last_key < self.rtt + self.ctl.qd / 1000 + DEADLINE_MAX + self.key_tx:
+                    and now - self.last_key < self.rtt + self.ctl.qd / 1000 + self.key_tx + 0.05:
                 return
             self.request_key(now)
 
@@ -482,14 +483,14 @@ class LaneSender:
 # --------------------------------------------------------------------------- the viewer's receiver
 
 class _Missing:
-    __slots__ = ("at", "nacks", "last")
+    __slots__ = ("at", "last", "nacks")
 
     def __init__(self, at: float):
         self.at, self.nacks, self.last = at, 0, -math.inf
 
 
 class _Meta:
-    __slots__ = ("first", "deadline", "key")
+    __slots__ = ("deadline", "first", "key")
 
     def __init__(self, first: float, deadline: float, key: bool | None):
         self.first, self.deadline, self.key = first, deadline, key
@@ -525,6 +526,7 @@ class LaneReceiver:
         self.first = 0
         self.received = 0
         self.missing: dict[int, _Missing] = {}
+        self.pseq_frame: dict[int, int] = {}  # pseq -> frame of the media / FEC packets received
         self.recv_bytes = 0
         self.samples: list = []
         self.fb_at = now
@@ -568,6 +570,9 @@ class LaneReceiver:
         if not isinstance(msg, (lw.Media, lw.Fec)) or msg.gen != self.gen:
             return
         frame = msg.frame
+        self.pseq_frame[pseq] = frame
+        if len(self.pseq_frame) > 8192:
+            del self.pseq_frame[next(iter(self.pseq_frame))]
         if self.next is not None and frame < self.next:
             return
         self._note(frame, msg, now)
@@ -729,17 +734,27 @@ class LaneReceiver:
             return []
         out = []
         top = self.top if self.top is not None else 0
+        for pseq in [p for p in self.missing if self._settled(p)]:
+            del self.missing[pseq]  # its frame is whole (FEC) or given up: a retransmission is no use
         for pseq, entry in self.missing.items():
             age = now - entry.at
             if age < self.reorder_wait or (top - pseq < REORDER_DISTANCE and age < 2 * self.reorder_wait):
                 continue
-            if entry.nacks >= RTX_MAX or (entry.nacks and now - entry.last < max(1.2 * self.srtt, 0.01)):
+            if entry.nacks >= RTX_MAX or (entry.nacks and now - entry.last < max(1.5 * self.srtt, 0.02) + self.reorder_wait):
                 continue
             entry.nacks += 1
             entry.last = now
             out.append(pseq)
         self.stats["nacked"] += len(out)
         return out
+
+    def _settled(self, pseq: int) -> bool:
+        """The frames on both sides of a missing pseq are done with (whole, or given up): so is it."""
+        below = next((self.pseq_frame[p] for p in range(pseq - 1, pseq - 9, -1) if p in self.pseq_frame), None)
+        above = next((self.pseq_frame[p] for p in range(pseq + 1, pseq + 9) if p in self.pseq_frame), None)
+        if below is None or above is None:
+            return False
+        return all(f in self.ready or (self.next is not None and f < self.next) for f in {below, above})
 
     def next_wake(self, now: float) -> float:
         wake = self.fb_at + FB_INTERVAL if self.since_fb else now + 0.1
@@ -757,7 +772,7 @@ class LaneReceiver:
 # --------------------------------------------------------------------------- the endpoint
 
 class _Proto(asyncio.DatagramProtocol):
-    def __init__(self, endpoint: "LaneEndpoint"):
+    def __init__(self, endpoint: LaneEndpoint):
         self.endpoint = endpoint
 
     def datagram_received(self, data, addr):
@@ -772,8 +787,7 @@ class LaneEndpoint:
     packets go to the lane registered for their (sid, direction). Also asks the gateway's reflector
     what address its packets come from (``reflect``)."""
 
-    _shared: dict = {}
-    _lock: asyncio.Lock | None = None
+    _shared: typing.ClassVar[dict] = {}  # event loop -> the endpoint (or the future of the one being made)
 
     def __init__(self):
         self.handlers: dict[tuple[int, int], object] = {}
@@ -785,17 +799,29 @@ class LaneEndpoint:
         self.closed = False
 
     @classmethod
-    async def get(cls) -> "LaneEndpoint":
+    async def get(cls) -> LaneEndpoint:
         loop = asyncio.get_running_loop()
-        endpoint = cls._shared.get(loop)
-        if endpoint is None or endpoint.closed:
+        current = cls._shared.get(loop)
+        if isinstance(current, asyncio.Future):
+            return await asyncio.shield(current)
+        if current is not None and not current.closed:
+            return current
+        making = loop.create_future()
+        cls._shared = {k: v for k, v in cls._shared.items() if not k.is_closed()}
+        cls._shared[loop] = making
+        try:
             endpoint = await cls.create()
-            cls._shared = {k: v for k, v in cls._shared.items() if not k.is_closed()}
-            cls._shared[loop] = endpoint
+        except BaseException as exc:
+            cls._shared.pop(loop, None)
+            making.set_exception(exc if isinstance(exc, Exception) else ConnectionError("cancelled"))
+            making.exception()  # retrieved: nobody else may be waiting
+            raise
+        cls._shared[loop] = endpoint
+        making.set_result(endpoint)
         return endpoint
 
     @classmethod
-    async def create(cls, host: str = "0.0.0.0", port: int = 0, v6: bool = True) -> "LaneEndpoint":
+    async def create(cls, host: str = "0.0.0.0", port: int = 0, v6: bool = True) -> LaneEndpoint:
         endpoint = cls()
         loop = asyncio.get_running_loop()
         endpoint.transport, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), local_addr=(host, port))
@@ -841,7 +867,7 @@ class LaneEndpoint:
         if handler is not None:
             try:
                 handler(data, (addr[0], addr[1]))
-            except Exception:  # noqa: BLE001 -- one lane's bug must not stop the socket
+            except Exception:
                 log.exception("lane: packet handler failed")
 
     def _reflected(self, data: bytes) -> None:
@@ -948,7 +974,7 @@ class LaneLink:
         if self.on_change is not None:
             try:
                 self.on_change(self)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 log.exception("lane: state callback failed")
 
     def _rtt(self, sample: float) -> None:
@@ -1067,7 +1093,7 @@ class LaneLink:
                     await asyncio.wait_for(self.wake.wait(), delay)
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.exception("lane %016x failed", self.sid)
             self.close("error")
 

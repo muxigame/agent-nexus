@@ -244,6 +244,10 @@ class RemoteHub:
         #: resumable sessions (resume/1): sid -> the live session
         self.sessions: dict[str, LiveSession] = {}
         self.detach_wait = resume_mod.DETACH_WAIT_S
+        #: the UDP media lane for desktop streams (lane.py): ``remote.udp_lane`` here (off / lan / on) and the
+        #: gateway's reflectors (the p2p configuration), passed to the desktop service per stream
+        self.lane_mode = "off"
+        self.lane_reflectors: list[str] = []
 
     # -- tickets (reverse RPC from the gateway)
     async def issue(self, params: dict) -> dict:
@@ -315,6 +319,8 @@ class RemoteHub:
             if service == "relay" and self.relay is not None and not secure:
                 await self._relay(request, caller, reader, writer)
                 return
+            if service == "desktop":
+                request = self._lane_request(request, ticket, secure)
             live = None
             if secure and service == "desktop" and request.get("resume") == 1 and self.desktop is not None:
                 # resume/1: the session can move to another stream later (resume.py)
@@ -344,6 +350,17 @@ class RemoteHub:
         finally:
             with contextlib.suppress(Exception):
                 writer.close()
+
+    def _lane_request(self, request: dict, ticket: str, secure: bool) -> dict:
+        """The desktop request as the desktop service sees it: ``_lane`` (the lane's key salt -- the digest of
+        this stream's ticket --, the mode, the reflectors) only on an end-to-end stream with the lane on
+        here; never what the caller put there."""
+        request = {key: value for key, value in request.items() if key != "_lane"}
+        if secure and self.lane_mode in ("lan", "on"):
+            from . import lane_wire
+            request["_lane"] = {"digest": lane_wire.ticket_digest(ticket).hex(), "mode": self.lane_mode,
+                                "reflectors": [r for r in self.lane_reflectors if isinstance(r, str)][:4]}
+        return request
 
     def resume(self, sid, proof, rx, caller: str | None = None) -> tuple[LiveSession | None, str]:
         """Whether the live session ``sid`` may move to a new stream: (session, "") or (None, why).

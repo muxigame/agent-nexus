@@ -110,7 +110,7 @@ class UdpImpairProxy(asyncio.DatagramProtocol):
         self.started = 0.0
 
     @classmethod
-    async def start(cls, listen, target, **kwargs) -> "UdpImpairProxy":
+    async def start(cls, listen, target, **kwargs) -> UdpImpairProxy:
         loop = asyncio.get_running_loop()
         proxy = cls(target, **kwargs)
         proxy.started = loop.time()

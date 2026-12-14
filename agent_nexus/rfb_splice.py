@@ -61,16 +61,22 @@ class ClientParser:
         self.bpp = 4
         self.ext = False  # the viewer listed ANX_EXT: the host takes extension messages from it
         self.encodings_seen = False
+        self.failed: Unsupported | None = None
 
     def feed(self, data: bytes) -> list[tuple[int, bytes]]:
         """Complete messages ((type or -1 for the handshake), bytes) in ``data`` and what was buffered."""
         self.buf += data
         out = []
-        while True:
-            item = self._one()
+        while self.failed is None:
+            try:
+                item = self._one()
+            except Unsupported as exc:
+                self.failed = exc
+                break
             if item is None:
-                return out
+                break
             out.append(item)
+        return out
 
     def _take(self, n: int, kind: int):
         if len(self.buf) < n:
@@ -93,8 +99,10 @@ class ClientParser:
             self.phase = "security" if self.minor >= 7 else "init"
             return self._take(12, -1)
         if self.phase == "security":
-            self.phase = "init"
-            return self._take(1, -1)
+            item = self._take(1, -1)
+            if item is not None:
+                self.phase = "init"
+            return item
         if self.phase == "init":
             item = self._take(1, -1)
             if item is not None:
@@ -145,15 +153,21 @@ class ServerParser:
         self.buf = bytearray()
         self.phase = "version"
         self.size = (0, 0)
+        self.failed: Unsupported | None = None
 
     def feed(self, data: bytes) -> list[tuple[int, bytes, object]]:
         self.buf += data
         out = []
-        while True:
-            item = self._one()
+        while self.failed is None:
+            try:
+                item = self._one()
+            except Unsupported as exc:
+                self.failed = exc
+                break
             if item is None:
-                return out
+                break
             out.append(item)
+        return out
 
     def _take(self, n: int, kind: int, info=None):
         if len(self.buf) < n:
@@ -231,7 +245,7 @@ class ServerParser:
         for _ in range(count):
             if len(buf) < pos + 12:
                 return None
-            x, y, w, h, encoding = struct.unpack_from(">HHHHi", buf, pos)
+            _x, _y, w, h, encoding = struct.unpack_from(">HHHHi", buf, pos)
             pos += 12
             if encoding == RAW:
                 pos += w * h * bpp
@@ -318,28 +332,23 @@ class Splice:
 
     def up(self, data: bytes) -> bytes:
         if self.passthrough:
+            if self.client.buf:  # a partial message held when the other direction gave up
+                data, self.client.buf = bytes(self.client.buf) + data, bytearray()
             return data
-        try:
-            items = self.client.feed(data)
-        except Unsupported as exc:
-            rest = bytes(self.client.buf)
-            self._give_up(str(exc))
-            return rest
+        items = self.client.feed(data)
         out = b"".join(chunk for _, chunk in items)
-        if self.client.encodings_seen and not self.client.ext:
-            self._give_up("the viewer has no extension")
+        if self.client.failed is not None or (self.client.encodings_seen and not self.client.ext):
+            self._give_up(str(self.client.failed) if self.client.failed else "the viewer has no extension")
             out += bytes(self.client.buf)
+            self.client.buf = bytearray()
         return out
 
     def down(self, data: bytes) -> list[bytes]:
         if self.passthrough:
+            if self.server.buf:
+                data, self.server.buf = bytes(self.server.buf) + data, bytearray()
             return [data]
-        try:
-            items = self.server.feed(data)
-        except Unsupported as exc:
-            rest = bytes(self.server.buf)
-            self._give_up(str(exc))
-            return [rest] if rest else []
+        items = self.server.feed(data)
         out: list[bytes] = []
         run: list[bytes] = []
         for kind, chunk, _info in items:
@@ -360,6 +369,10 @@ class Splice:
                         video = message.get("video")
                         self.on_hello(video if isinstance(video, list) else [])
             run.append(chunk)
+        if self.server.failed is not None:
+            self._give_up(str(self.server.failed))
+            run.append(bytes(self.server.buf))
+            self.server.buf = bytearray()
         if run:
             out.append(b"".join(run))
         return out
@@ -397,8 +410,7 @@ class Splice:
         return self._frame(frame)
 
     def _frame(self, frame: lw.Frame) -> bytes | None:
-        if frame.gen != self.video_gen or lw._before(frame.frame, self.start_frame) if hasattr(lw, "_before") \
-                else frame.frame < self.start_frame:
+        if frame.gen != self.video_gen or (frame.frame - self.start_frame) & 0xFFFFFFFF >= 1 << 31:
             return None
         if not self.started:
             if not frame.key:

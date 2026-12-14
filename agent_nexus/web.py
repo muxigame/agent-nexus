@@ -1208,9 +1208,12 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             relayed = await relay_path_any(device_id, "", "会话断线后经中转续上", True, skip)
             return relayed[0] if relayed else None
 
+        lane_mode = getattr(sup.cfg, "remote_udp_lane", "off")
+        config = p2p_state.get("config") or {}
         session = remote.DesktopSession(path, ticket, screen=index if index is not None and index < 64 else None,
                                         fresh_ticket=fresh_ticket if path.resume else None,
-                                        redial=redial if path.resume else None)
+                                        redial=redial if path.resume else None, lane_mode=lane_mode,
+                                        lane_reflectors=[r for r in config.get("reflectors") or [] if isinstance(r, str)])
         session.device_id = device_id
         live = desktop_live.setdefault(path.target or device_id, set())
         live.add(session)
@@ -1927,13 +1930,17 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if relay_state["local"] == "on":
             hub.extra_features = (*hub.extra_features, RELAY_FEATURE)
         if desktop_service is not None:
-            hub.extra_features = (*hub.extra_features, "desktop/1", "desktop/2", "desktop/3")
+            hub.extra_features = (*hub.extra_features, "desktop/1", "desktop/2", "desktop/3", "desktop/4")
         p2p_state["hub"] = remote_hub
         apply_relay_role({"relay": relay_state["local"] == "on"})  # until the gateway says otherwise
         hub.handlers.update(remote_hub.handlers())
         hub.handlers["relay_role"] = relay_role_call
         # resume/1: end-to-end on direct streams too, resumable desktop sessions (resume.py)
         hub.extra_features = (*hub.extra_features, REMOTE_HUB_FEATURE, RESUME_FEATURE)
+        # lane/1: the desktop's video over a direct UDP lane (lane.py), when remote.udp_lane is lan / on
+        remote_hub.lane_mode = getattr(sup.cfg, "remote_udp_lane", "off")
+        if remote_hub.lane_mode in ("lan", "on"):
+            hub.extra_features = (*hub.extra_features, "lane/1")
         from .lifecycle import log_path as sidecar_log_path
         p2p_state["sidecar"] = p2p_mod.AgentSidecar(
             p2p_exe, log_file=sidecar_log_path(sup.cfg.root).parent / "p2p-agent.log")
@@ -1962,6 +1969,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 return
             if not remote_hub.port:
                 await remote_hub.start()
+            remote_hub.lane_reflectors = [r for r in config.get("reflectors") or [] if isinstance(r, str)]
             sidecar.apply(config, remote_hub.port)
         except Exception as exc:
             log.warning("p2p tunnel agent not started: %s", exc)

@@ -71,6 +71,10 @@ TERM_PIPELINED = "term/2"
 #: ``vnc.ANX_KEEPALIVE``) and refuses with a ``code`` (``code:<x>`` in the viewer's close reason).
 #: ``resume/1``: the remote hub takes the end-to-end hello on direct streams too and runs resumable desktop
 #: sessions (``resume.py``: a session moves from a relay to the direct tunnel without a reconnect).
+#: ``desktop/4``: that VNC takes the viewer's ``kf`` and ``stats`` extension messages and the ``lane-*`` ones
+#: (lane.py; the lane itself only when the hello's ``video`` lists ``lane``).
+#: ``lane/1``: the core runs the UDP media lane (``remote.udp_lane`` is lan or on): as a host it offers it to
+#: desktop viewers, as a viewer core it asks hosts for it.
 #: ``files/1``: file transfer: ``fx_*`` reverse RPC (the relay) and the remote hub's ``files`` service.
 FILES = "files/1"
 #: ``files/2`` (device): the share understands the copy-job extensions (resume, overwrite, sha256, walk,
@@ -98,7 +102,7 @@ AGENT_MAIL = "agent_mail/1"
 AGENT_PROJECT = "agent_project/1"
 AGENT_OPTIONAL_FEATURES: tuple[str, ...] = (PLUGIN_REPO, TERM, TERM_PIPELINED, "remote-hub/1", "desktop/1", "desktop/2",
                                                 "desktop/3", FILES, RELAY, AGENTS, FILES2, FXJOB, RELAY2, AGENT_MAIL,
-                                                AGENT_PROJECT, "resume/1")
+                                                AGENT_PROJECT, "resume/1", "desktop/4", "lane/1")
 ASK = "ask/1"
 INBOX = "inbox/1"
 WAKE = "wake/1"

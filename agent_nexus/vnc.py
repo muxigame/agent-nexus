@@ -1159,8 +1159,15 @@ def host_os(platform: str | None = None) -> str:
 
 class Session:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, name: str,
-                 screen: int | None = None):
+                 screen: int | None = None, lane: dict | None = None):
         self.reader, self.writer, self.name = reader, writer, name
+        #: the UDP media lane (lane.py, ``lane/1``): what the remote hub allows for this stream (the request's
+        #: ``_lane``: the ticket's digest, the mode, the reflectors; None: no lane), the host end once the
+        #: viewer core asked (``lane-hello``), and whether the video goes over it now
+        self.lane_config = lane if isinstance(lane, dict) and lane.get("mode") in ("lan", "on") else None
+        self.lane = None
+        self.on_lane = False
+        self.lane_fps: int | None = None
         # mss keeps per-thread handles: every capture call runs on this one thread (the capture thread:
         # it also sleeps to each capture's deadline and compares the picture, off the event loop).
         from concurrent.futures import ThreadPoolExecutor
@@ -1321,6 +1328,11 @@ class Session:
                         await task
         finally:
             timers.__exit__(None, None, None)
+            if self.lane is not None:
+                with contextlib.suppress(Exception):
+                    if self.lane.link is not None:
+                        log.info("remote desktop UDP lane: %s", self.lane.link.summary())
+                    self.lane.close()
             if self.clip is not None:  # the paste folder goes with the session
                 self.clip.close()
             if self.stats.total_frames:
@@ -1401,7 +1413,7 @@ class Session:
         """The bit rate to encode at: the quality's ceiling, held down to what the link carries
         when the viewer answers fences (without them there is nothing to measure)."""
         cap = self._cap()
-        return int(min(self.target, cap)) if self.flow.enabled else cap
+        return int(min(self.target, cap)) if self.flow.enabled or self.on_lane else cap
 
     def _screen_point(self, x: int, y: int) -> tuple[int, int]:
         """Viewer (framebuffer) coordinates -> screen pixels."""
@@ -1550,6 +1562,9 @@ class Session:
                 self.pending.set()
         elif kind == "stats":
             self._stats_message(message)
+        elif isinstance(kind, str) and kind.startswith("lane-"):
+            if self.lane_config is not None:  # offered in the hello only then; otherwise ignored
+                self._spawn(self._lane_message(message))
         elif kind == "chroma":
             mode = "444" if message.get("mode") == "444" else "420"
             if mode != self.chroma:
@@ -1575,6 +1590,56 @@ class Session:
             self.keeping_up_at = now
             self.raised_at = now
 
+    # ------------------------------------------------------------ the UDP media lane (lane.py)
+
+    async def _lane_message(self, message: dict) -> None:
+        if self.lane is None:
+            from . import lane as lane_mod
+            self.lane = lane_mod.HostLane(self.lane_config, self._lane_post, on_change=self._lane_changed,
+                                          on_key=self._lane_key, rate=max(MIN_BITRATE, self._bitrate() / 0.9))
+        await self.lane.on_message(message)
+
+    def _lane_post(self, message: dict) -> None:
+        self._spawn(self._ext_send(message))
+
+    def _lane_key(self) -> None:
+        """The lane asks for a key frame (a PLI, a flushed pacer, the safety IDR)."""
+        self.full = True
+        self.pending.set()
+
+    def _lane_changed(self) -> None:
+        """The lane became usable or stopped being so: the frame loop comes round to switch the video
+        (:meth:`_lane_switch`), with a key frame on the new path."""
+        self.pending.set()
+        self.poke.set()
+
+    def _lane_switch(self) -> None:
+        """Before a frame: the video onto the lane (usable, H.264) or back into the RFB stream. The marker
+        goes into the RFB stream right here, in order with the frames (rfb_splice.py), and the next frame
+        is a key frame on its new path."""
+        lane = self.lane
+        want = lane is not None and lane.usable and self._want_h264() and self.ext
+        if want == self.on_lane:
+            return
+        self.on_lane = want
+        marker = {"t": "lane-video", "on": want, "gen": lane.gen if lane is not None else 0}
+        if want:
+            marker["frame"] = lane.sender.frame
+        data = json.dumps(marker, separators=(",", ":")).encode("utf-8")
+        self.writer.write(struct.pack(">B3xI", EXT_TYPE, len(data)) + data)
+        log.info("remote desktop: video %s", "over the UDP lane" if want else "back in the stream")
+        self.full = True
+        self.lane_fps = None
+
+    def _lane_control(self, now: float) -> None:
+        """While the video is on the lane, its rate controller sets the bit rate and frame rate."""
+        sender = self.lane.sender if self.lane is not None else None
+        if sender is None:
+            return
+        self.target = max(MIN_BITRATE, min(self._cap(), sender.media_rate()))
+        self.lane_fps = sender.fps
+        self._retune(now)
+
     def _request_screen(self, index: int) -> None:
         """Switch the capture to monitor ``index`` before the next capture (:meth:`_pace`)."""
         self.switch_to = index
@@ -1590,7 +1655,7 @@ class Session:
         except Exception as exc:
             log.warning("remote desktop: no clipboard (%s)", exc)
         hello = {"t": "hello", "v": EXT_VERSION, "features": ["screens", *clip.features], "host_os": host_os(),
-                 "video": list(VIDEO_FEATURES)}
+                 "video": list(VIDEO_FEATURES) + (["lane"] if self.lane_config is not None else [])}
         if clip.dir_ok:
             hello["clip_dir"] = str(clip.clip_dir.path)
         await self._ext_send(hello)
@@ -1862,6 +1927,8 @@ class Session:
         hz = self._refresh_hz()
         bitrate = self.encoder.bitrate if self.encoder is not None else self._bitrate()
         held = self.decoder_fps or ANX_FPS_MAX  # a decoder-bound viewer (_read_feedback)
+        if self.on_lane and self.lane_fps:
+            held = min(held, self.lane_fps)  # the lane's rate controller (60 / 30 / 15)
         if bitrate < 3_000_000:
             return min(hz, held, 30 if bitrate >= 1_200_000 else 15)
         if hz >= 90 and self.fast:
@@ -1922,6 +1989,12 @@ class Session:
         wait = self._interval() - (time.monotonic() - self.last_capture)
         if wait > 0:
             await asyncio.sleep(wait)
+        # the lane's pre-encode skip: no capture while its pacer still holds more than a frame interval
+        # (the pacer flushes what is older than lane.PACER_AGE, so this never waits long)
+        for _ in range(20):
+            if not (self.on_lane and self.lane is not None and self.lane.backlogged(self._interval())):
+                break
+            await asyncio.sleep(min(0.01, self._interval() / 2))
         if self.switch_to is not None:
             await self._switch_screen()
         if self.relayout or (self.screen.width, self.screen.height) != self._screen_size:
@@ -1981,7 +2054,11 @@ class Session:
 
         Every CONTROL_PERIOD: congested (the byte window full, or round trips growing) -- down (:meth:`_cut`);
         clear (and the viewer keeping up) -- up by RAMP_PER_SECOND a second, compounded per step, to the
-        quality's ceiling. The encoder follows (:meth:`_retune`)."""
+        quality's ceiling. The encoder follows (:meth:`_retune`). With the video on the UDP lane its rate
+        controller decides instead (:meth:`_lane_control`)."""
+        if self.on_lane:
+            self._lane_control(time.monotonic())
+            return
         if not self.flow.enabled:
             return
         now = time.monotonic()
@@ -2361,6 +2438,7 @@ class Session:
         loop = asyncio.get_running_loop()
         await self._pace()
         encoder = await self._encoder()
+        self._lane_switch()
         wait, repeat = 0.0, False
         while True:
             raw, size, changed = await self._grab(raw=True, wait=wait)
@@ -2440,6 +2518,18 @@ class Session:
             if cursor:
                 await self._send([cursor])
             self.pending.set()
+            return
+        if self.on_lane and self.lane is not None and self.lane.usable:
+            # over the UDP lane: the access unit with its size (rfb_splice puts it back into the browser's
+            # stream as this very rectangle); the pointer's shape stays in the RFB stream
+            self.lane.submit(struct.pack(">HH", encoder.width, encoder.height) + data, keyframe,
+                             int(started * 1000) & 0xFFFFFFFF)
+            if self.continuous:
+                self.pending.set()
+            if cursor:
+                await self._send([cursor])
+            self.last_sent = time.monotonic()
+            self.stats.frame(len(data), self._interval())
             return
         flags = 1 if keyframe else 0  # bit 0: reset the decoder context
         header = struct.pack(">HHHHi", 0, 0, encoder.width, encoder.height, H264)
@@ -2550,8 +2640,10 @@ class DesktopService:
         writer.write(rh.frame(rh.READY, {"service": "desktop"}))
         await writer.drain()
         screen = screen_index(request)
-        await (Session(reader, writer, self.name) if screen is None else
-               Session(reader, writer, self.name, screen=screen)).run()
+        lane = request.get("_lane") if isinstance(request, dict) else None
+        kwargs = {"lane": lane} if isinstance(lane, dict) else {}
+        await (Session(reader, writer, self.name, **kwargs) if screen is None else
+               Session(reader, writer, self.name, screen=screen, **kwargs)).run()
 
 
 def screen_index(request: dict | None) -> int | None:
