@@ -41,7 +41,7 @@ def _key(ticket: str, direction: bytes) -> bytes:
                 info=b"anx-remote/2 " + direction).derive(ticket.encode("utf-8"))
 
 
-#: the session key for one direction (resume.py proves a resumed session with the c2t key)
+#: the session key for one direction, or of another label (resume.py proves a resumed session with "resume")
 key = _key
 
 

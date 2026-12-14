@@ -72,20 +72,33 @@ def test_auto_picks_a_few_eligible_devices_servers_first_and_keeps_them():
     picked = sorted(a for a, on in roles.items() if on)
     assert len(picked) == AUTO_MIN and "srv" in picked
     assert not {"laptop", "small", "sym", "phone", "unknown"} & set(picked)
-    # a better device coming online does not displace the ones already picked
-    hub.peers["srv2"] = device("srv2", form="server", nat="NAT1 全锥形", memory=64000)
+    # a better device of the same tier coming online does not displace the ones already picked
+    hub.peers["pc9"] = device("pc9", memory=64000)
     assert sorted(a for a, on in devices.relays.roles().items() if on) == picked
-    # one of them going away frees a slot for the best of the rest
-    gone = next(a for a in picked if a != "srv")
-    del hub.peers[gone]
+    # a fresh cloud-tier one (a server that came online after the home PCs) takes a home PC's slot
+    hub.peers["srv2"] = device("srv2", form="server", nat="NAT1 全锥形", memory=64000)
     now = sorted(a for a, on in devices.relays.roles().items() if on)
-    assert "srv2" in now and gone not in now and len(now) == AUTO_MIN
+    assert {"srv", "srv2"} <= set(now) and len(now) == AUTO_MIN
+    # another, better server takes the last home PC's slot, never a server's (picks of its own tier stay)
+    hub.peers["srv3"] = device("srv3", form="server", nat="NAT1 全锥形", memory=128000)
+    assert sorted(a for a, on in devices.relays.roles().items() if on) == ["srv", "srv2", "srv3"]
+    # one of them going away frees a slot for the best of the rest
+    del hub.peers["srv3"]
+    now = sorted(a for a, on in devices.relays.roles().items() if on)
+    assert now == ["pc9", "srv", "srv2"]
     # devices forced on take the slots first
     for name in ("pc0", "pc1", "pc2", "pc3"):
         if name in hub.peers:
             devices.relays.set(name, {"mode": "on"})
     roles = devices.relays.roles()
     assert not any(roles[a] for a in roles if devices.relays.setting(a)["mode"] == "auto")
+
+
+def test_a_server_with_an_unknown_nat_label_can_still_be_picked():
+    devices, _ = network(device("vps", form="server", nat="某种未知标签"), device("pc", nat=None),
+                         *(device(f"m{i}", nat=SYM) for i in range(3)))
+    roles = devices.relays.roles()
+    assert roles["vps"] is True and roles["pc"] is False
 
 
 def test_an_older_client_relays_only_on_its_own_and_can_be_turned_off():

@@ -2531,6 +2531,14 @@ class Session:
             self.last_sent = time.monotonic()
             self.stats.frame(len(data), self._interval())
             return
+        if self.on_lane:
+            # the lane closed while this frame was encoded: it references lane frames the stream's decoder
+            # never saw. Dropped; _lane_switch puts the "off" marker in first and a key frame follows.
+            self.full = True
+            if cursor:
+                await self._send([cursor])
+            self.pending.set()
+            return
         flags = 1 if keyframe else 0  # bit 0: reset the decoder context
         header = struct.pack(">HHHHi", 0, 0, encoder.width, encoder.height, H264)
         rects = [header + struct.pack(">II", len(data), flags) + data]

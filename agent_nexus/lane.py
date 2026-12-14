@@ -85,6 +85,8 @@ RETRY_MAX = 5
 #: so the allocation expires; the viewer waits at most RELAY_WAIT for one before it says hello without
 REBIND = 10.0
 REBIND_FAST = 0.5
+#: BIND this often until the relay pair is checked (a lost first BIND must not cost the CHECK_WINDOW)
+REBIND_CHECKING = 0.25
 REBIND_QUIET = 0.75
 BIND_LIFE = 60
 RELAY_RELEASE = 5.0
@@ -410,9 +412,11 @@ class LaneSender:
     def _flush(self, now: float) -> None:
         """The pacer-age flush: what waited longer than PACER_AGE goes, and a key frame is asked for --
         except the packets of a key frame still queued (flushing those would only ask for the next one,
-        which a thin link cannot carry in time either: a loop of flushes)."""
+        which a thin link cannot carry in time either: a loop of flushes) and the deltas after it, which
+        reference it (dropping those would leave the receiver a gap to freeze on until its PLI)."""
         key_frame = next((m.frame for _, m, _, _ in reversed(self.queue) if m.flags & lw.F_KEY), None)
-        kept = deque(item for item in self.queue if item[1].frame == key_frame)
+        kept = deque() if key_frame is None else \
+            deque(item for item in self.queue if not _before(item[1].frame, key_frame))
         if len(kept) == len(self.queue):
             for i, (_, msg, deadline, size) in enumerate(kept):  # waited long, all of it needed: stays
                 kept[i] = (now, msg, deadline, size)
@@ -425,15 +429,18 @@ class LaneSender:
             self.request_key(now, force=True)
 
     def seal(self, msg, now: float) -> bytes:
-        """A control packet (PROBE / PONG / BYE) under the lane's pseq sequence, for the link."""
+        """A control packet (PROBE / PONG / BYE) for the link. The checks have a pseq sequence of their own
+        (lane_wire.CHECK_TYPES): no send time is kept for them -- FB samples name the main sequence."""
         packet = self.cipher.seal_msg(msg)
-        self._sent(self.cipher.next_pseq - 1, len(packet), now)
+        check = msg.ptype in lw.CHECK_TYPES
+        self._sent(None if check else self.cipher.next_pseq - 1, len(packet), now)
         return packet
 
-    def _sent(self, pseq: int, size: int, now: float) -> None:
-        self.sent_at[pseq & _U32] = int(now * 1000) & _U32
-        if len(self.sent_at) > 16384:
-            self.sent_at.popitem(last=False)
+    def _sent(self, pseq: int | None, size: int, now: float) -> None:
+        if pseq is not None:
+            self.sent_at[pseq & _U32] = int(now * 1000) & _U32
+            if len(self.sent_at) > 16384:
+                self.sent_at.popitem(last=False)
         self.wire.append((now, size))
         while self.wire and self.wire[0][0] < now - 0.5:
             self.wire.popleft()
@@ -996,6 +1003,14 @@ class LaneLink:
         self.rttvar = 0.01
         self.ka_token = secrets.randbits(32)
         self.ka_at = -math.inf
+        #: host: the video follows the viewer's control packets to a new source address (NAT rebinding, a
+        #: move to another pair) only once that address answered a probe of ours (consent: an injected copy
+        #: of a viewer packet from another source cannot aim the video there) and only for a packet newer
+        #: than every control packet before it (a late one through the old path does not pull it back)
+        self.consent_token = secrets.randbits(32)
+        self.consent_pending: dict[tuple, tuple[int, float]] = {}
+        self.consented: set[tuple] = set()
+        self.ctl_top = -1
         self.on_change, self.on_use, self.on_frames = on_change, on_use, on_frames
         self.wake: asyncio.Event | None = None
         self.task: asyncio.Task | None = None
@@ -1003,6 +1018,8 @@ class LaneLink:
         #: the cloud relay's forwarder this lane may use (both ends BIND there), when the bind was last sent,
         #: since when the lane is on another pair, and whether the ends stopped binding (released)
         self.relay = relay
+        self.relay_pair = next((i for i, c in enumerate(self.checker.remote) if c.addr == relay.addr), None) \
+            if relay is not None else None
         self.bind_at = -math.inf
         self.off_relay_since: float | None = None
         self.relay_released = False
@@ -1028,7 +1045,10 @@ class LaneLink:
             self.off_relay_since = None
             self.relay_released = False
         quiet = self.state == "ready" and self.on_relay and now - self.last_rx >= REBIND_QUIET
-        interval = REBIND_FAST if quiet else REBIND
+        # until the relay pair answered, the relay drops the checks through it: a lost BIND is retried soon
+        unchecked = self.relay_pair is not None and self.relay_pair not in self.checker.valid
+        checking = self.state != "ready" or (unchecked and self.checker.in_window(now))
+        interval = REBIND_CHECKING if checking else REBIND_FAST if quiet else REBIND
         if now - self.bind_at >= interval:
             self.bind_at = now
             expiry = int(time.time()) + BIND_LIFE
@@ -1082,14 +1102,17 @@ class LaneLink:
         pseq, msg = opened
         now = time.monotonic()
         self.last_rx = now
-        if self.receiver is not None:
+        if self.receiver is not None and msg.ptype not in lw.CHECK_TYPES:
+            # the checks count in a sequence of their own: only the main one measures loss
             self.receiver.on_packet(pseq, msg, len(data), now)
         if isinstance(msg, lw.Probe):
             self.endpoint.sendto(self._seal(lw.Pong(msg.gen, msg.pair, msg.token, msg.ts_us, 0)), addr)
             if self.role == lw.HOST and msg.pair != lp.KEEPALIVE_PAIR and msg.gen == self.gen:
                 self.pair_src[msg.pair] = addr
         elif isinstance(msg, lw.Pong):
-            if msg.token == self.ka_token:
+            if msg.token == self.consent_token and self.sender is not None:
+                self._consent(msg, addr, now)
+            elif msg.token == self.ka_token:
                 self._rtt(max(0.0, now - msg.echo_ts_us / 1e6))
             elif self.checker.on_pong(msg, now) or msg.pair == self.pair:
                 valid = self.checker.valid.get(msg.pair)
@@ -1099,7 +1122,9 @@ class LaneLink:
                     self._consider()
         elif isinstance(msg, (lw.Nack, lw.Feedback, lw.Pli)) and self.sender is not None:
             if self.state == "ready":
-                self.dest = addr  # latch: NAT rebinding, or the viewer moved to another pair
+                if tuple(addr) != tuple(self.dest or ()) and pseq > self.ctl_top:
+                    self._latch(tuple(addr), now)  # NAT rebinding, or the viewer moved to another pair
+                self.ctl_top = max(self.ctl_top, pseq)
                 self.sender.on_message(msg, now)
         elif isinstance(msg, lw.Bye):
             self.close("bye", bye=False)
@@ -1108,6 +1133,33 @@ class LaneLink:
             self.on_frames(self)
         if self.wake is not None:
             self.wake.set()
+
+    def _latch(self, addr: tuple, now: float) -> None:
+        """Host: send the video to ``addr`` if it is a checked address, else check it first (``_consent``)."""
+        if addr in self.consented or any(v.addr == addr for v in self.checker.valid.values()):
+            self.dest = addr
+            return
+        pending = self.consent_pending.get(addr)
+        if pending is not None and now - pending[1] < 0.1:
+            return
+        if pending is None and len(self.consent_pending) >= 4:
+            self.consent_pending.pop(next(iter(self.consent_pending)))
+        ts = int(now * 1e6) & 0xFFFFFFFFFFFFFFFF
+        self.consent_pending[addr] = (ts, now)
+        self.endpoint.sendto(self._seal(lw.Probe(self.gen, lp.KEEPALIVE_PAIR, self.consent_token, ts)), addr)
+
+    def _consent(self, pong, addr, now: float) -> None:
+        addr = tuple(addr)
+        pending = self.consent_pending.get(addr)
+        if pending is None or pong.echo_ts_us != pending[0] or now - pending[1] > 2.0:
+            return
+        del self.consent_pending[addr]
+        if len(self.consented) >= 8:
+            self.consented.clear()
+        self.consented.add(addr)
+        if self.state == "ready" and tuple(self.dest or ()) != addr:
+            log.info("lane %016x: video follows the viewer to %s:%d", self.sid, *addr)
+            self.dest = addr
 
     def _consider(self) -> None:
         best = self.checker.best()

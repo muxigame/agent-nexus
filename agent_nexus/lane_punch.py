@@ -247,8 +247,8 @@ class Valid:
 class Checker:
     """Connectivity checks to the peer's candidates (pure: ``poll(now)`` gives the PROBEs to send).
 
-    ``seal(msg) -> bytes`` seals one lane message (the side's LaneCipher, so the pseq sequence is the
-    lane's). Each candidate's PROBE carries its index as the pair id and this checker's token; a PONG
+    ``seal(msg) -> bytes`` seals one lane message (the side's LaneCipher; PROBE and PONG take the checks'
+    own pseq sequence, so a probe that never arrives is no gap in the media's). Each candidate's PROBE carries its index as the pair id and this checker's token; a PONG
     with both validates that pair (``on_pong``), its round trip the PROBE's own."""
 
     def __init__(self, seal, gen: int, remote: list[Candidate], now: float, *, window: float = CHECK_WINDOW,

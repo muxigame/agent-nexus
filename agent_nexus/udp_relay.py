@@ -19,7 +19,11 @@ the bound address of the other role; anything else -- an unknown sid, an unbound
 forged or expired BIND -- is dropped without an answer, so the relay is no open proxy and no reflector.
 
 Limits: RATE_BPS and RATE_PPS per allocation (token buckets, both directions together), IDLE_TTL
-without a forwarded packet or a valid BIND, and at most ``max_allocs`` allocations.
+without a forwarded packet or a valid BIND (UNBOUND_TTL for one nobody bound yet), at most ``max_allocs``
+allocations and at most PER_OWNER for one caller (the gateway names it: ``owner``). A role already bound
+moves to another address only for a BIND with a later expiry than the last one taken (a BIND replayed
+from another port of a scoped address cannot redirect the lane). BINDs for an unknown sid cost HMACs, so
+they are counted per source address -- and only from an address some allocation is scoped to.
 
 :class:`RelayCore` is pure (time passed in); :class:`UdpRelay` runs it on an asyncio socket and also
 asks the gateway's reflector for the socket's public mapping (``public``).
@@ -44,6 +48,10 @@ log = logging.getLogger(__name__)
 FEATURE = "relay-udp/1"
 PORT = 45760
 IDLE_TTL = 30.0
+#: an allocation no end has bound yet goes after this (the gateway's callers cannot hold slots by asking)
+UNBOUND_TTL = 10.0
+#: allocations one caller (the gateway's ``owner``) may hold on this relay at once
+PER_OWNER = 8
 REBIND = 10.0
 MAX_ALLOCS = 64
 RATE_BPS = 40_000_000
@@ -51,8 +59,10 @@ RATE_PPS = 5000
 BURST = 0.25  # seconds of rate a bucket holds
 #: a BIND may not claim an expiry further ahead than this (unix seconds): tokens stay short-lived
 EXPIRY_AHEAD_MAX = 600
-#: BINDs for a sid no allocation holds yet, per second (each costs an HMAC per scoped allocation)
-UNKNOWN_BINDS_PER_S = 200
+#: BINDs for a sid no allocation holds yet, per second and source address (each costs an HMAC per
+#: allocation scoped to that address; addresses no allocation is scoped to cost nothing and are refused)
+UNKNOWN_BINDS_PER_S = 20
+_UNKNOWN_SOURCES_MAX = 1024
 ROLES = {"host": lw.H2V, "viewer": lw.V2H}
 
 
@@ -94,6 +104,9 @@ class Allocation:
     last: float
     sid: int | None = None
     bound: dict[int, tuple[str, int]] = field(default_factory=dict)
+    #: dir -> the expiry of the last BIND taken for it (a move to another address needs a later one)
+    bind_expiry: dict[int, int] = field(default_factory=dict)
+    owner: str | None = None
     bytes_tokens: float = RATE_BPS / 8 * BURST
     pkt_tokens: float = RATE_PPS * BURST
     tokens_at: float = 0.0
@@ -120,20 +133,24 @@ class RelayCore:
                  rate_pps: float = RATE_PPS):
         self.max_allocs = max_allocs
         self.idle_ttl = idle_ttl
+        self.unbound_ttl = min(UNBOUND_TTL, idle_ttl)
         self.rate_bps = rate_bps
         self.rate_pps = rate_pps
         self.allocs: dict[str, Allocation] = {}
         self.by_sid: dict[int, Allocation] = {}
-        self.unknown_binds = 0.0
-        self.unknown_at = 0.0
+        #: source ip -> (tokens, when) for BINDs of an unknown sid
+        self.unknown: dict[str, tuple[float, float]] = {}
         self.stats = {"forwarded": 0, "dropped": 0, "binds": 0, "refused_binds": 0}
 
-    def allocate(self, scope: dict[int, frozenset[str]], now: float) -> Allocation:
+    def allocate(self, scope: dict[int, frozenset[str]], now: float, owner: str | None = None) -> Allocation:
         self.expire(now)
         if len(self.allocs) >= self.max_allocs:
             raise RelayFull(f"this relay already forwards {self.max_allocs} lanes")
+        if owner is not None and sum(1 for a in self.allocs.values() if a.owner == owner) >= PER_OWNER:
+            raise RelayFull(f"this caller already holds {PER_OWNER} allocations here")
         alloc = Allocation(secrets.token_hex(8), secrets.token_bytes(32), scope, now, now,
-                           bytes_tokens=self.rate_bps / 8 * BURST, pkt_tokens=self.rate_pps * BURST, tokens_at=now)
+                           bytes_tokens=self.rate_bps / 8 * BURST, pkt_tokens=self.rate_pps * BURST, tokens_at=now,
+                           owner=owner)
         self.allocs[alloc.id] = alloc
         return alloc
 
@@ -144,7 +161,8 @@ class RelayCore:
 
     def expire(self, now: float) -> int:
         """Drop allocations idle for ``idle_ttl``; how many went."""
-        gone = [a for a in self.allocs.values() if now - a.last >= self.idle_ttl]
+        gone = [a for a in self.allocs.values()
+                if now - a.last >= (self.idle_ttl if a.bound else self.unbound_ttl)]
         for alloc in gone:
             log.info("relay udp: allocation %s expired (%d forwarded, %d dropped)", alloc.id, alloc.forwarded,
                      alloc.dropped)
@@ -157,36 +175,51 @@ class RelayCore:
             return
         role = header.dir
         known = self.by_sid.get(header.sid)
-        if known is not None:
-            candidates = [known]
-        else:
-            # an unknown sid costs one HMAC per allocation scoped to this source: cap how often
-            elapsed = max(0.0, now - self.unknown_at)
-            self.unknown_at = now
-            self.unknown_binds = min(UNKNOWN_BINDS_PER_S, self.unknown_binds + elapsed * UNKNOWN_BINDS_PER_S)
-            if self.unknown_binds < 1:
-                self.stats["refused_binds"] += 1
-                return
-            self.unknown_binds -= 1
-            candidates = list(self.allocs.values())
+        # only from the addresses the gateway gave for this role (no reflection to others): a cheap filter
+        # before any HMAC, so a source no allocation is scoped to costs nothing and spends nobody's budget
+        candidates = [a for a in ([known] if known is not None else self.allocs.values())
+                      if addr[0] in a.scope.get(role, ())]
+        if not candidates:
+            self.stats["refused_binds"] += 1
+            return
+        if known is None and not self._unknown_budget(addr[0], now):
+            self.stats["refused_binds"] += 1
+            return
         for alloc in candidates:
-            if addr[0] not in alloc.scope.get(role, ()):
-                continue  # only from the addresses the gateway gave for this role (no reflection to others)
             if lw.verify_bind(alloc.key, data, unix) is None:
                 continue
             if alloc.sid != header.sid:  # the first lane on this allocation, or a new negotiation on it
                 if alloc.sid is not None and self.by_sid.get(alloc.sid) is alloc:
                     self.by_sid.pop(alloc.sid, None)
-                alloc.sid, alloc.bound = header.sid, {}
+                alloc.sid, alloc.bound, alloc.bind_expiry = header.sid, {}, {}
                 self.by_sid[header.sid] = alloc
+            expiry = header.pseq
             if alloc.bound.get(role) != addr:
+                if role in alloc.bound and expiry <= alloc.bind_expiry.get(role, -1):
+                    break  # a move needs a BIND newer than the last one taken: not a replay of an old one
                 log.info("relay udp: allocation %s %s bound at %s:%d", alloc.id,
                          "host" if role == lw.H2V else "viewer", *addr)
+            alloc.bind_expiry[role] = max(expiry, alloc.bind_expiry.get(role, -1))
             alloc.bound[role] = addr
             alloc.last = now
             self.stats["binds"] += 1
             return
         self.stats["refused_binds"] += 1
+
+    def _unknown_budget(self, ip: str, now: float) -> bool:
+        """Take one from ``ip``'s budget of BINDs for an unknown sid (False: spent)."""
+        tokens, at = self.unknown.get(ip, (float(UNKNOWN_BINDS_PER_S), now))
+        tokens = min(float(UNKNOWN_BINDS_PER_S), tokens + max(0.0, now - at) * UNKNOWN_BINDS_PER_S)
+        if ip not in self.unknown and len(self.unknown) >= _UNKNOWN_SOURCES_MAX:
+            # forget the sources whose budget is whole again (they cost nothing), else the oldest
+            full = [k for k, (t, a) in self.unknown.items() if t + (now - a) * UNKNOWN_BINDS_PER_S >= UNKNOWN_BINDS_PER_S]
+            for k in full or [next(iter(self.unknown))]:
+                self.unknown.pop(k, None)
+        if tokens < 1:
+            self.unknown[ip] = (tokens, now)
+            return False
+        self.unknown[ip] = (tokens - 1, now)
+        return True
 
     def on_datagram(self, data: bytes, addr, now: float, unix: int | None = None) -> list[tuple[bytes, tuple]]:
         """What to send for a datagram that came from ``addr``: [(packet, destination)] or nothing."""
@@ -272,7 +305,7 @@ class UdpRelay:
             with contextlib.suppress(OSError, ValueError, TypeError):
                 self.transport.sendto(packet, dest)
 
-    def allocate(self, scope_value, ttl: float | None = None) -> dict:
+    def allocate(self, scope_value, ttl: float | None = None, owner: str | None = None) -> dict:
         """The gateway's ``relay_udp_alloc``: {ip, port, key (base64), ttl, alloc}. Raises ValueError for a
         bad scope, RelayFull, or LookupError while the public address is unknown."""
         if self.public is None or self.closed:
@@ -280,7 +313,7 @@ class UdpRelay:
         scope = clean_scope(scope_value)
         if scope is None:
             raise ValueError("the allocation needs an address for the host and for the viewer")
-        alloc = self.core.allocate(scope, time.monotonic())
+        alloc = self.core.allocate(scope, time.monotonic(), owner=owner[:128] if isinstance(owner, str) else None)
         return {"ip": self.public[0], "port": self.public[1], "key": base64.b64encode(alloc.key).decode("ascii"),
                 "ttl": int(self.core.idle_ttl), "alloc": alloc.id}
 

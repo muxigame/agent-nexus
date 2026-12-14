@@ -28,6 +28,10 @@ FEATURE = "p2p/1"
 
 #: Punch requests per source IP per 30 s (muxi_p2p_signaling's public default is 4).
 PUNCH_QUOTA = 30
+#: relay-udp/1: allocations one caller may ask a relay for in UDP_ALLOC_WINDOW seconds (the relay itself also
+#: caps what one caller holds: udp_relay.PER_OWNER)
+UDP_ALLOC_QUOTA = 8
+UDP_ALLOC_WINDOW = 30.0
 #: target features passed on with a ticket (``remote_ticket``): what the caller's stream depends on
 TICKET_FEATURES = ("resume/1",)
 
@@ -57,6 +61,8 @@ class P2PGateway:
         self._lock = threading.Lock()
         self._reflector = None
         self._reflector_lock = asyncio.Lock()
+        #: (caller, relay) -> when its recent relay_udp_alloc calls were (UDP_ALLOC_QUOTA)
+        self._udp_allocs: dict[tuple[str, str], list[float]] = {}
 
     # -- per-device tunnel tokens
     def _tokens(self) -> dict:
@@ -212,6 +218,18 @@ class P2PGateway:
             found.append(str(address))
         return found
 
+    def _udp_quota(self, caller_id: str, relay_id: str) -> None:
+        """One more relay_udp_alloc from ``caller_id`` on ``relay_id``, or RoutingError over UDP_ALLOC_QUOTA."""
+        import time
+        now = time.monotonic()
+        for key in [k for k, v in self._udp_allocs.items() if not v or now - v[-1] >= UDP_ALLOC_WINDOW]:
+            del self._udp_allocs[key]
+        recent = [t for t in self._udp_allocs.get((caller_id, relay_id), []) if now - t < UDP_ALLOC_WINDOW]
+        if len(recent) >= UDP_ALLOC_QUOTA:
+            raise RoutingError("busy: 这台设备申请 UDP 转发太频繁，稍后再试")
+        recent.append(now)
+        self._udp_allocs[(caller_id, relay_id)] = recent
+
     async def udp_alloc(self, caller, args: dict) -> dict:
         """``hub_call relay_udp_alloc {relay_id, device_id}``: the caller (a viewer core) wants its lane to
         ``device_id`` able to go through ``relay_id``'s UDP forwarder. The relay policy applies as for a relay
@@ -237,7 +255,8 @@ class P2PGateway:
         scope = {"viewer": self.scope_ips(caller), "host": self.scope_ips(target)}
         if not scope["viewer"] or not scope["host"]:
             raise RoutingError("no_scope: 网关不知道两端的公网地址")
-        result = await relay.call("relay_udp_alloc", {"scope": scope, "ttl": 30})
+        self._udp_quota(caller.agent_id, relay_id)
+        result = await relay.call("relay_udp_alloc", {"scope": scope, "ttl": 30, "owner": caller.agent_id})
         if not isinstance(result, dict) or not all(k in result for k in ("ip", "port", "key")):
             raise RoutingError(str((result or {}).get("error") if isinstance(result, dict) else "")
                                or "the relay gave no allocation")

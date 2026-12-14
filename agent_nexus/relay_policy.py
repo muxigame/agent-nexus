@@ -181,8 +181,10 @@ class RelayPolicy:
         facts = self.facts(peer)
         form, platform = self.form(peer)
         memory = facts.get("memory_mb")
-        return (form not in MOBILE_FORMS and platform not in MOBILE_PLATFORMS
-                and nat_class(facts.get("nat"), facts.get("public")) in (0, 1, 2, 3)
+        nat = nat_class(facts.get("nat"), facts.get("public"))
+        # a server whose NAT label is not one we know is still a server (relay_tier calls it cloud)
+        reachable = nat in (0, 1, 2, 3) or (nat is None and form == "server")
+        return (form not in MOBILE_FORMS and platform not in MOBILE_PLATFORMS and reachable
                 and isinstance(memory, (int, float)) and memory >= AUTO_MIN_MEMORY_MB)
 
     def _rank(self, agent_id: str) -> tuple:
@@ -216,9 +218,12 @@ class RelayPolicy:
                 if self.eligible(peer):
                     candidates.append(agent_id)
         slots = max(AUTO_MIN, math.ceil(len(self.hub.peers) / AUTO_PER)) - sum(roles.values())
-        kept = sorted((a for a in candidates if a in self.chosen), key=self._rank)[:max(0, slots)]
-        fresh = sorted((a for a in candidates if a not in self.chosen), key=self._rank)
-        picked = kept + fresh[:max(0, slots - len(kept))]
+        # a pick stays picked over a fresh candidate of its own tier or a worse one; a fresh cloud-tier one
+        # (a server that came online after the home PCs, a VPS found public later) displaces home-tier picks
+        def order(agent_id: str) -> tuple:
+            rank = self._rank(agent_id)
+            return (rank[0], agent_id not in self.chosen, rank)
+        picked = sorted(candidates, key=order)[:max(0, slots)]
         self.chosen = set(picked)
         for agent_id in picked:
             roles[agent_id] = True

@@ -218,3 +218,24 @@ def test_fast_relay_waits_briefly_when_a_cloud_relay_is_linked(relay_app):
     assert body["relayed"] is True and "cloud-1" in body["route"]
     assert connector.builds == ["pc-b"]
     assert took < 1.0
+
+
+def test_the_mesh_home_relays_go_first_even_when_home_tier():
+    """Two LAN PCs the mesh chose over the cloud relays (much nearer, pinned, warm) are tried first."""
+    rows = [{"device_id": "cloud-a", "relay_tier": CLOUD}, {"device_id": "cloud-b", "relay_tier": CLOUD},
+            {"device_id": "pc-b", "relay_tier": HOME}, {"device_id": "pc-a", "relay_tier": HOME}]
+    rows.sort(key=mesh_mod.relay_order_key(["pc-a", "pc-b", "cloud-a"], {"pc-a", "pc-b"}, home=["pc-a", "pc-b"],
+                                           tiered=True))
+    assert [r["device_id"] for r in rows] == ["pc-a", "pc-b", "cloud-a", "cloud-b"]
+    assert mesh_mod.fast_grace(rows[:1], {"pc-a"}, 2.0, home=["pc-a", "pc-b"]) == mesh_mod.FAST_GRACE_S
+
+
+def test_a_row_without_a_tier_ranks_as_the_mesh_ranks_it():
+    rows = [{"device_id": "untiered"}, {"device_id": "home", "relay_tier": HOME},
+            {"device_id": "cloud", "relay_tier": CLOUD}]
+    rows.sort(key=mesh_mod.relay_order_key([], set(), tiered=True))  # a tiered gateway: no tier is not cloud
+    assert rows[0]["device_id"] == "cloud" and rows[-1]["device_id"] != "cloud"
+    manager = mesh_mod.MeshManager(me=lambda: "me", is_relay=False, list_devices=None, tunnel_port=None,
+                                   warm=None, connector=None)
+    manager.tiers = {"untiered": None, "cloud": CLOUD}
+    assert not manager._cloud("untiered")

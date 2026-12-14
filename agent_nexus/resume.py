@@ -22,7 +22,7 @@ Moving to another transport (remote.DesktopSession.migrate): the caller takes a 
 the gateway (single use: the gateway's policy applies to the move as to the first stream) and opens::
 
     ANX-REMOTE/2 {"service": "resume", "tid": <digest of the new ticket>, "sid": ..., "rx": ...,
-                  "proof": HMAC-SHA256(key c2t of the session's current ticket, "resume|" sid "|" rx)}
+                  "proof": HMAC-SHA256(key "resume" of the session's current ticket, "resume|" sid "|" rx)}
 
 The target checks the ticket (one of its own, unused, issued to this same caller for the session's
 service), that the sid is a live session of that caller and the proof, and answers READY ``{"rx"}``
@@ -59,6 +59,10 @@ UNACKED_SHARE = 0.75
 #: service bytes per DATA frame (a bigger write goes as several)
 CHUNK = 256 * 1024
 FRAME_MAX = CHUNK + 64
+#: the pump stops reading the transport while the service has more than this unread and is not waiting
+#: for more (the peer's writes then back up on the transport, as on a plain stream: acknowledgements never
+#: run further ahead of the service than this, or than the one message it is reading)
+RX_BUFFER_MAX = 1024 * 1024
 #: how long a detached session waits for a resume before it ends
 DETACH_WAIT_S = 15.0
 #: how long the old transport stays open after a move (what it still carries is replayed anyway)
@@ -76,8 +80,9 @@ def valid_sid(sid) -> bool:
 
 
 def proof(ticket: str, sid: str, rx: int) -> str:
-    """The caller's proof that it holds the session's keys: HMAC under the session's c2t key."""
-    return hmac.new(e2e.key(ticket, b"c2t"), f"resume|{sid}|{int(rx)}".encode("ascii"), hashlib.sha256).hexdigest()
+    """The caller's proof that it holds the session's ticket: HMAC under a key of its own label (not an AEAD
+    key of the stream)."""
+    return hmac.new(e2e.key(ticket, b"resume"), f"resume|{sid}|{int(rx)}".encode("ascii"), hashlib.sha256).hexdigest()
 
 
 def check_proof(ticket: str, sid: str, rx: int, given) -> bool:
@@ -91,6 +96,23 @@ class _Reader(asyncio.StreamReader):
     def __init__(self):
         super().__init__(limit=FRAME_MAX * 4)
         self.resume_hooks: list[Callable[[], None]] = []
+        #: set when the service read some of what is buffered (the pump waits on it: RX_BUFFER_MAX)
+        self.consumed = asyncio.Event()
+
+    def buffered(self) -> int:
+        return len(getattr(self, "_buffer", b""))
+
+    def waiting(self) -> bool:
+        """The service waits for more than is buffered (a readexactly of a big message): feed it on."""
+        return getattr(self, "_waiter", None) is not None
+
+    def _maybe_resume_transport(self):  # asyncio calls this after every read that took bytes
+        super()._maybe_resume_transport()
+        self.consumed.set()
+
+    async def _wait_for_data(self, func_name):  # asyncio: a read needs more than is buffered
+        self.consumed.set()
+        await super()._wait_for_data(func_name)
 
 
 class _Writer:
@@ -195,6 +217,12 @@ class ResumableStream:
                 self._frame(kind, body)
                 if kind == END:
                     return
+                while self.reader.buffered() > RX_BUFFER_MAX and not self.reader.waiting() \
+                        and self._reader is reader and self.state not in (CLOSED, FROZEN):
+                    # the service is not reading: stop taking more (no unbounded buffer behind it)
+                    self.reader.consumed.clear()
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self.reader.consumed.wait(), 1.0)
         except asyncio.CancelledError:
             raise
         except (asyncio.IncompleteReadError, ConnectionError, OSError, ValueError, struct.error):

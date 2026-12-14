@@ -681,3 +681,31 @@ def test_resume_is_an_optional_device_feature():
     from agent_nexus.features import AGENT_OPTIONAL_FEATURES, agent_anx
     assert resume.FEATURE in AGENT_OPTIONAL_FEATURES
     assert resume.FEATURE in agent_anx([resume.FEATURE])["features"]
+
+
+def test_a_service_that_stops_reading_holds_the_sender_back_not_its_memory():
+    """Acknowledgements follow what the service can still take: the receiving side buffers at most about
+    RX_BUFFER_MAX, the sender's drain() waits, and everything arrives once the service reads again."""
+    data = _pattern(8 * 1024 * 1024)
+
+    async def run():
+        (c_r, c_w), (t_r, t_w) = await _wrapped("ticket-bp")
+        sid = resume.new_sid()
+        caller = resume.ResumableStream(c_r, c_w, sid, e2e.CALLER)
+        target = resume.ResumableStream(t_r, t_w, sid, e2e.TARGET)
+
+        async def send():
+            for at in range(0, len(data), 64 * 1024):
+                target.writer.write(data[at:at + 64 * 1024])
+                await target.writer.drain()
+        sender = asyncio.ensure_future(send())
+        await asyncio.sleep(1.0)  # nobody reads on the caller's side
+        assert not sender.done()
+        assert caller.reader.buffered() <= resume.RX_BUFFER_MAX + resume.CHUNK
+        got = await asyncio.wait_for(caller.reader.readexactly(len(data)), 20)
+        await asyncio.wait_for(sender, 20)
+        assert got == data
+        caller.close()
+        target.close()
+
+    asyncio.run(run())

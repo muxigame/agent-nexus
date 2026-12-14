@@ -44,18 +44,34 @@ BACKOFF_MIN_S, BACKOFF_MAX_S = 60.0, 1800.0
 FAST_GRACE_S = 0.3
 
 
-def relay_order_key(preferred: list[str], linked: set[str]) -> Callable[[dict], tuple]:
-    """Sort key for relay rows of the device list (web.relay_candidates): cloud relays first, then
-    the mesh's order (``preferred``), then the ones with a live tunnel (``linked``), then the id. A
-    row without a tier (an older gateway) ranks with every other such row, as before tiers."""
+def relay_order_key(preferred: list[str], linked: set[str], home=(), tiered: bool | None = None) \
+        -> Callable[[dict], tuple]:
+    """Sort key for relay rows of the device list (web.relay_candidates): the mesh's home relays first
+    (``home``, in its order: what it pinned and keeps warm -- a home-tier relay it chose over a cloud one
+    is tried before that cloud one), then cloud relays, then the mesh's order (``preferred``), then the
+    ones with a live tunnel (``linked``), then the id. ``tiered``: whether the gateway gives tiers at all
+    (as MeshManager._tiered) -- then a row without one ranks as a home-tier relay, as in the mesh; without
+    tiers every row ranks alike. None (not known): a row without a tier ranks alike with cloud ones."""
     order = {r: i for i, r in enumerate(preferred)}
-    return lambda d: (d.get("relay_tier") not in (None, CLOUD), order.get(d.get("device_id"), len(order)),
-                      d.get("device_id") not in linked, str(d.get("device_id")))
+    homes = {r: i for i, r in enumerate(home)}
+
+    def not_cloud(d: dict) -> bool:
+        tier = d.get("relay_tier")
+        if tiered is None:
+            return tier not in (None, CLOUD)
+        return bool(tiered) and tier != CLOUD
+    return lambda d: (homes.get(d.get("device_id"), len(homes)), not_cloud(d),
+                      order.get(d.get("device_id"), len(order)), d.get("device_id") not in linked,
+                      str(d.get("device_id")))
 
 
-def fast_grace(first: list[dict], linked: set[str], default: float) -> float:
-    """FAST_GRACE_S when the first relay candidate is a cloud relay with a live tunnel, else ``default``."""
-    if first and first[0].get("relay_tier") == CLOUD and first[0].get("device_id") in linked:
+def fast_grace(first: list[dict], linked: set[str], default: float, home=()) -> float:
+    """FAST_GRACE_S when the first relay candidate is a cloud relay, or one of the mesh's home relays
+    (``home``: a home-tier relay there was chosen over the cloud ones as much nearer), with a live tunnel,
+    else ``default``. From a gateway without tiers: never."""
+    tier = first[0].get("relay_tier") if first else None
+    if first and (tier == CLOUD or (tier is not None and first[0].get("device_id") in home)) \
+            and first[0].get("device_id") in linked:
         return FAST_GRACE_S
     return default
 

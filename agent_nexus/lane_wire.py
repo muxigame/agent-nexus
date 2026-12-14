@@ -11,7 +11,12 @@ Datagram::
         u8  dir             0 host->viewer (h2v), 1 viewer->host (v2h)
         u64 sid             lane session id (the relay routes on it without decrypting)
         u32 pseq            per-direction packet sequence, never reused under one key
-    body: ChaCha20-Poly1305(key[dir], nonce = dir | 000 | u64 pseq, aad = header)
+    body: ChaCha20-Poly1305(key[dir], nonce = dir | space | 00 | u64 pseq, aad = header)
+
+Two pseq spaces per direction: the connectivity checks (PROBE, PONG: ``space`` 1) count apart from
+everything else (``space`` 0), so a probe to a candidate that never answers leaves no gap in the
+sequence the receiver measures loss, NACKs and feedback on. The type is in the header, so the
+receiver knows the space before it decrypts.
 
 A datagram is at most ``MAX_PACKET`` (1200) bytes. BIND is the one unsealed type: it goes to
 the relay, which holds no lane key; its pseq field is an expiry and its body an HMAC token
@@ -87,6 +92,12 @@ _PROBE = struct.Struct(">BHIQ")
 _PONG = struct.Struct(">BHIQI")
 BIND_TOKEN_LEN = 16
 _U32 = 0xFFFFFFFF
+#: the types sealed in the checks' own pseq space (see the module docstring)
+CHECK_TYPES = frozenset((PROBE, PONG))
+
+
+def space_of(ptype: int) -> int:
+    return 1 if ptype in CHECK_TYPES else 0
 
 
 # --------------------------------------------------------------------------- keys
@@ -143,8 +154,8 @@ def parse_header(packet: bytes) -> Header | None:
     return Header(ptype, direction, sid, pseq)
 
 
-def _nonce(direction: int, pseq: int) -> bytes:
-    return struct.pack(">B3xQ", direction, pseq)
+def _nonce(direction: int, pseq: int, space: int = 0) -> bytes:
+    return struct.pack(">BB2xQ", direction, space, pseq)
 
 
 def seal(aead: ChaCha20Poly1305, direction: int, sid: int, pseq: int, ptype: int, body: bytes) -> bytes:
@@ -156,7 +167,7 @@ def seal(aead: ChaCha20Poly1305, direction: int, sid: int, pseq: int, ptype: int
     if not 0 <= pseq <= MAX_PSEQ:
         raise ValueError("pseq out of range")
     header = HEADER.pack(MAGIC | ptype, direction, sid, pseq)
-    return header + aead.encrypt(_nonce(direction, pseq), bytes(body), header)
+    return header + aead.encrypt(_nonce(direction, pseq, space_of(ptype)), bytes(body), header)
 
 
 def open_packet(aead: ChaCha20Poly1305, packet: bytes) -> tuple[Header, bytes] | None:
@@ -166,7 +177,8 @@ def open_packet(aead: ChaCha20Poly1305, packet: bytes) -> tuple[Header, bytes] |
         return None
     packet = bytes(packet)
     try:
-        body = aead.decrypt(_nonce(header.dir, header.pseq), packet[HEADER_LEN:], packet[:HEADER_LEN])
+        body = aead.decrypt(_nonce(header.dir, header.pseq, space_of(header.ptype)), packet[HEADER_LEN:],
+                            packet[:HEADER_LEN])
     except InvalidTag:
         return None
     return header, body
@@ -208,7 +220,8 @@ class LaneCipher:
     """Both directions of one lane for one side: assigns pseq, seals, opens, rejects replays.
 
     The pseq keeps counting when the lane switches candidate pairs, so a migration needs no
-    new keys and the receiver's jitter buffer sees one sequence.
+    new keys and the receiver's jitter buffer sees one sequence. The checks (PROBE / PONG) have
+    their own sequence and replay window (``next_check_pseq``, ``check_replay``).
     """
 
     def __init__(self, sid: int, role: str, h2v: bytes, v2h: bytes, next_pseq: int = 0):
@@ -221,12 +234,19 @@ class LaneCipher:
         self._rx = ChaCha20Poly1305(v2h if role == HOST else h2v)
         self.next_pseq = next_pseq
         self.replay = ReplayWindow()
+        self.next_check_pseq = 0
+        self.check_replay = ReplayWindow()
 
     def seal(self, ptype: int, body: bytes) -> bytes:
-        if self.next_pseq > MAX_PSEQ:
+        check = ptype in CHECK_TYPES
+        pseq = self.next_check_pseq if check else self.next_pseq
+        if pseq > MAX_PSEQ:
             raise ValueError("lane pseq exhausted; negotiate a new lane")
-        packet = seal(self._tx, self.tx_dir, self.sid, self.next_pseq, ptype, body)
-        self.next_pseq += 1
+        packet = seal(self._tx, self.tx_dir, self.sid, pseq, ptype, body)
+        if check:
+            self.next_check_pseq += 1
+        else:
+            self.next_pseq += 1
         return packet
 
     def seal_msg(self, msg) -> bytes:
@@ -237,12 +257,13 @@ class LaneCipher:
         header = parse_header(packet)
         if header is None or header.sid != self.sid or header.dir != self.rx_dir:
             return None
-        if not self.replay.check(header.pseq):
+        replay = self.check_replay if header.ptype in CHECK_TYPES else self.replay
+        if not replay.check(header.pseq):
             return None
         opened = open_packet(self._rx, packet)
         if opened is None:
             return None
-        self.replay.update(header.pseq)
+        replay.update(header.pseq)
         return header.ptype, header.pseq, opened[1]
 
     def open_msg(self, packet: bytes):

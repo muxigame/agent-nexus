@@ -8,6 +8,7 @@ import contextlib
 import json
 import socket
 import struct
+from types import SimpleNamespace
 
 import pytest
 from lane_harness import Pair, loopback_aliases
@@ -75,6 +76,71 @@ def test_the_pacer_flush_keeps_the_key_frame_and_asks_once():
     sender.poll(0.6)
     assert sender.queue and all(m.flags & lw.F_KEY for _, m, _, _ in sender.queue), "the key frame stays"
     assert asked == [1]
+
+
+def test_the_pacer_flush_keeps_the_deltas_after_the_key_frame():
+    keys = lw.keys(b"\x02" * 32, lw.ticket_digest("t"))
+    asked = []
+    sender = lane.LaneSender(lw.LaneCipher(1, lw.HOST, *keys), rate=500_000, now=0.0, on_key=lambda: asked.append(1))
+    sender.submit(bytes(3000), False, now=0.0)         # frame 0: older than the key frame, goes
+    sender.submit(bytes(100_000), True, now=0.01)      # frame 1: the key frame
+    sender.submit(bytes(2000), False, now=0.02)        # frames 2, 3 reference it: they stay with it
+    sender.submit(bytes(2000), False, now=0.03)
+    sender.poll(0.2)
+    assert sender.stats["flushes"] == 1 and asked == []
+    frames = {m.frame for _, m, _, _ in sender.queue}
+    assert 0 not in frames and {2, 3} <= frames
+
+
+def test_probes_leave_no_gap_in_the_sequence_the_receiver_measures():
+    """A connectivity check to a candidate that never answers is no media loss (its own pseq space)."""
+    keys = lw.keys(b"\x05" * 32, lw.ticket_digest("t"))
+    host, viewer = lw.LaneCipher(1, lw.HOST, *keys), lw.LaneCipher(1, lw.VIEWER, *keys)
+    sender = lane.LaneSender(host, rate=4_000_000, now=0.0)
+    rx = lane.LaneReceiver(viewer, gen=0, now=0.0)
+    t = 0.0
+    for frame in range(30):
+        t += 1 / 60
+        sender.seal(lw.Probe(0, 3, 1, int(t * 1e6)), t)  # to a dead candidate: never arrives
+        sender.submit(bytes(2000), frame == 0, now=t)
+        for packet in sender.poll(t):
+            opened = viewer.open_msg(packet)
+            assert opened is not None
+            rx.on_packet(opened[0], opened[1], len(packet), t)
+        rx.poll(t)
+    assert rx.loss() == 0.0 and rx.stats["nacked"] == 0 and rx.feedback(t).lost_pkts == 0
+    assert host.next_check_pseq == 30 and rx.stats["delivered"] == 30
+
+
+def test_the_host_sends_video_to_a_new_source_only_after_it_answers_a_probe():
+    sent = []
+    endpoint = SimpleNamespace(sendto=lambda data, addr: sent.append((data, addr)))
+    keys = lw.keys(b"\x06" * 32, lw.ticket_digest("t"))
+    remote = [lp.Candidate("srflx", "203.0.113.20", 5000, 1000)]
+    host = lane.LaneLink(endpoint, lw.HOST, 9, *keys, 1, remote)
+    viewer = lw.LaneCipher(9, lw.VIEWER, *keys)
+    old, new, victim = ("203.0.113.20", 5000), ("203.0.113.20", 6000), ("192.0.2.1", 80)
+    host.pair_src[0] = old
+    assert host.use(0) and host.dest == old
+    def fb():
+        return viewer.seal_msg(lw.Feedback(0, 0, 0, 0, 0, ()))
+    captured = fb()
+    host._datagram(captured, victim)  # an injected copy from another source address
+    assert host.dest == old
+    probe = next((viewer.open_msg(d) for d, a in sent if a == victim), None)
+    assert probe is not None and isinstance(probe[1], lw.Probe)  # the victim never answers it: no move
+    # the viewer itself moved (NAT rebinding): its packets from there, then its answer to the probe
+    host._datagram(fb(), new)
+    assert host.dest == old
+    probe = next(viewer.open_msg(d) for d, a in reversed(sent) if a == new)[1]
+    host._datagram(viewer.seal_msg(lw.Pong(probe.gen, probe.pair, probe.token, probe.ts_us, 0)), new)
+    assert host.dest == new
+    # a late packet through the old path (older than one already seen) does not pull it back
+    late = viewer.seal_msg(lw.Feedback(0, 0, 0, 0, 0, ()))
+    host._datagram(fb(), new)
+    host.consented.add(old)
+    host._datagram(late, old)
+    assert host.dest == new
 
 
 def test_pli_for_a_key_frame_still_in_flight_is_not_answered_with_another():

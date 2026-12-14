@@ -58,6 +58,22 @@ def test_seal_open_round_trip_both_directions():
     assert host.seal(lw.PLI, b"") and host.next_pseq == 2
 
 
+def test_checks_count_in_a_pseq_space_of_their_own():
+    host, viewer = _pair()
+    probe = host.seal(lw.PROBE, b"p")
+    media = host.seal(lw.MEDIA, b"m")
+    assert lw.parse_header(probe).pseq == 0 and lw.parse_header(media).pseq == 0  # both start at 0 ...
+    assert host.next_pseq == 1 and host.next_check_pseq == 1
+    assert viewer.open(probe) == (lw.PROBE, 0, b"p") and viewer.open(media) == (lw.MEDIA, 0, b"m")
+    assert viewer.open(probe) is None and viewer.open(media) is None  # ... each with its replay window
+    # a check packet relabelled as media does not authenticate
+    host2 = lw.LaneCipher(SID, lw.HOST, b"\x01" * 32, b"\x02" * 32)
+    viewer2 = lw.LaneCipher(SID, lw.VIEWER, b"\x01" * 32, b"\x02" * 32)
+    check = host2.seal(lw.PROBE, b"p")
+    assert viewer2.open(bytes([lw.MAGIC | lw.MEDIA]) + check[1:]) is None
+    assert viewer2.open(check) == (lw.PROBE, 0, b"p")
+
+
 def test_misdirected_foreign_and_own_packets_rejected():
     host, viewer = _pair()
     other_host, other_viewer = _pair(sid=SID + 1)

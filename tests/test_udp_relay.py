@@ -104,13 +104,20 @@ def test_rebinding_from_a_new_port_moves_the_route():
     alloc = bound(core, core.allocate(scope(), NOW))
     moved = (HOST_IP, 4999)  # the host's NAT gave it another port
     assert core.on_datagram(media(7, lw.H2V), moved, NOW, UNIX) == []  # not before it binds again
+    # the BIND already taken, replayed from another port of the same address, moves nothing
     core.on_datagram(lw.pack_bind(alloc.key, 7, lw.H2V, UNIX + 30), moved, NOW + 1, UNIX)
+    assert alloc.bound[lw.H2V] == HOST
+    # a later one (the end binds again after its NAT moved) does
+    core.on_datagram(lw.pack_bind(alloc.key, 7, lw.H2V, UNIX + 31), moved, NOW + 1, UNIX)
     assert core.on_datagram(media(7, lw.H2V), moved, NOW + 1, UNIX) == [(media(7, lw.H2V), VIEWER)]
     assert core.on_datagram(media(7, lw.V2H), VIEWER, NOW + 1, UNIX) == [(media(7, lw.V2H), moved)]
     assert core.on_datagram(media(7, lw.H2V), HOST, NOW + 1, UNIX) == []  # the old port is gone
     # a new negotiation (another sid) on the same allocation starts over
     core.on_datagram(lw.pack_bind(alloc.key, 11, lw.H2V, UNIX + 30), HOST, NOW + 2, UNIX)
     assert alloc.sid == 11 and alloc.bound == {lw.H2V: HOST} and 7 not in core.by_sid
+    # the same BIND again from the bound address only refreshes it
+    core.on_datagram(lw.pack_bind(alloc.key, 11, lw.H2V, UNIX + 30), HOST, NOW + 3, UNIX)
+    assert alloc.bound == {lw.H2V: HOST} and alloc.last == NOW + 3
 
 
 def test_the_rate_caps_drop_what_is_over():
@@ -137,18 +144,44 @@ def test_idle_allocations_expire_and_the_global_cap_holds():
         core.allocate(scope(), NOW + 1)
     core.on_datagram(media(7, lw.H2V), HOST, NOW + 20, UNIX)  # a keeps forwarding, b was never bound
     assert core.expire(NOW + 31) == 1 and b.id not in core.allocs and a.id in core.allocs
-    core.allocate(scope(), NOW + 31)  # room again
+    c = core.allocate(scope(), NOW + 31)  # room again
+    assert core.expire(NOW + 31 + ur.UNBOUND_TTL) == 1 and c.id not in core.allocs  # never bound: gone soon
     assert core.expire(NOW + 51) == 1 and 7 not in core.by_sid  # a idle for 30 s
     assert core.on_datagram(media(7, lw.H2V), HOST, NOW + 52, UNIX) == []
 
 
 def test_binds_for_unknown_sids_are_rate_limited():
     core = ur.RelayCore()
-    core.allocate(scope(), NOW)
+    alloc = core.allocate(scope(), NOW)
     for i in range(ur.UNKNOWN_BINDS_PER_S + 50):
         core.on_datagram(lw.pack_bind(bytes(32), 1000 + i, lw.H2V, UNIX + 30), HOST, NOW, UNIX)
     assert core.stats["refused_binds"] == ur.UNKNOWN_BINDS_PER_S + 50
-    assert core.unknown_binds < 1  # the last 50 cost no HMAC at all
+    assert core.unknown[HOST_IP][0] < 1  # the last 50 cost no HMAC at all
+    # the budget is the source's own: the viewer's first BIND still gets through
+    core.on_datagram(lw.pack_bind(alloc.key, 7, lw.V2H, UNIX + 30), VIEWER, NOW, UNIX)
+    assert alloc.bound == {lw.V2H: VIEWER}
+
+
+def test_a_flood_from_outside_every_scope_costs_nothing_and_blocks_nobody():
+    core = ur.RelayCore()
+    alloc = core.allocate(scope(), NOW)
+    for i in range(5000):  # random sids from an address no allocation is scoped to
+        core.on_datagram(lw.pack_bind(bytes(32), 1000 + i, lw.H2V, UNIX + 30), ("192.0.2.66", 1000 + i), NOW, UNIX)
+    assert core.unknown == {}  # refused before any budget (or HMAC) was spent
+    bound(core, alloc)
+    assert alloc.bound == {lw.H2V: HOST, lw.V2H: VIEWER}
+
+
+def test_unbound_allocations_go_soon_and_one_caller_holds_a_few():
+    core = ur.RelayCore()
+    mine = [core.allocate(scope(), NOW, owner="dev-a") for _ in range(ur.PER_OWNER)]
+    with pytest.raises(ur.RelayFull):
+        core.allocate(scope(), NOW, owner="dev-a")
+    core.allocate(scope(), NOW, owner="dev-b")  # another caller is not held up
+    bound(core, mine[0])
+    assert core.expire(NOW + ur.UNBOUND_TTL) == ur.PER_OWNER  # every unbound one, not the bound one
+    assert mine[0].id in core.allocs
+    core.allocate(scope(), NOW + ur.UNBOUND_TTL, owner="dev-a")
 
 
 # --------------------------------------------------------------------------- the forwarder on a socket
@@ -421,7 +454,20 @@ def test_the_gateway_allocates_over_the_relays_link_scoped_to_both_devices(tmp_p
     got = asyncio.run(gateway.udp_alloc(viewer, {"relay_id": "relay", "device_id": "host"}))
     assert got == {"ip": "198.51.100.99", "port": 45760, "key": "k" * 44, "ttl": 30, "relay_id": "relay"}
     assert calls == [("relay_udp_alloc", {"scope": {"viewer": ["203.0.113.20"], "host": ["198.51.100.10"]},
-                                          "ttl": 30})]
+                                          "ttl": 30, "owner": "viewer"})]
+
+
+def test_the_gateway_caps_how_often_one_caller_allocates(tmp_path):
+    from agent_nexus.p2p_gateway import UDP_ALLOC_QUOTA
+    calls = []
+    viewer = Peer(agent_id="viewer", socket=None, catalog={})
+    host = Peer(agent_id="host", socket=None, catalog={})
+    gateway = _gateway(tmp_path, [viewer, host, _relay_peer(calls)])
+    for _ in range(UDP_ALLOC_QUOTA):
+        asyncio.run(gateway.udp_alloc(viewer, {"relay_id": "relay", "device_id": "host"}))
+    with pytest.raises(RoutingError):
+        asyncio.run(gateway.udp_alloc(viewer, {"relay_id": "relay", "device_id": "host"}))
+    assert len(calls) == UDP_ALLOC_QUOTA
 
 
 @pytest.mark.parametrize("case", ["policy", "home", "no_udp", "no_scope", "offline", "locked", "self"])
@@ -589,22 +635,28 @@ def test_the_link_binds_every_10_s_faster_when_the_relay_pair_goes_quiet_and_sto
     remote = [lp.Candidate("host", "192.168.1.9", 5000, 4100), relay.candidate()]
     link = lane.LaneLink(endpoint, lw.VIEWER, 9, *keys, 1, remote, relay=relay)
     t = link.started
-    assert link._relay_tick(t) == t + lane.REBIND and sent[-1][0].ptype == lw.BIND and sent[-1][1] == relay.addr
+    assert link._relay_tick(t) == t + lane.REBIND_CHECKING and sent[-1][0].ptype == lw.BIND \
+        and sent[-1][1] == relay.addr
     assert sent[-1][0].dir == lw.V2H and sent[-1][0].sid == 9
-    link._relay_tick(t + 5)
+    link._relay_tick(t + 0.1)
     assert len(sent) == 1  # not yet
-    link._relay_tick(t + 10)
+    link._relay_tick(t + lane.REBIND_CHECKING)  # still checking: a lost first BIND must not cost the window
     assert len(sent) == 2
-    link.state, link.dest, link.last_rx = "ready", relay.addr, t + 10
-    link._relay_tick(t + 10.5)
+    link.checker.valid[1] = lp.Valid(relay.addr, 0.02, t + 0.3)  # the relay pair answered
+    link.state, link.dest = "ready", relay.addr
+    link.last_rx = t + 5
+    link._relay_tick(t + 5)
     assert len(sent) == 2  # on the relay and hearing from it: every 10 s
-    link._relay_tick(t + 11)  # quiet for 1 s on the relay pair (a NAT that rebound?): every 0.5 s
+    link.last_rx = t + 10.25
+    link._relay_tick(t + 10.25)
     assert len(sent) == 3
-    link._relay_tick(t + 11.5)
+    link._relay_tick(t + 11)  # quiet for 0.75 s on the relay pair (a NAT that rebound?): every 0.5 s
     assert len(sent) == 4
+    link._relay_tick(t + 11.5)
+    assert len(sent) == 5
     link.dest = ("192.168.1.9", 5000)  # moved to the direct pair
     link._relay_tick(t + 12)
-    assert len(sent) == 4 and not link.relay_released  # direct and quiet: no hurry for the relay
+    assert len(sent) == 5 and not link.relay_released  # direct and quiet: no hurry for the relay
     assert link._relay_tick(t + 12 + lane.RELAY_RELEASE) == float("inf") and link.relay_released
     link._relay_tick(t + 40)
-    assert len(sent) == 4 and link.summary()["relay"] == "released"
+    assert len(sent) == 5 and link.summary()["relay"] == "released"
