@@ -122,6 +122,8 @@ def quick(monkeypatch):
     monkeypatch.setattr(vnc_dxgi, "REOPEN_FRAME_TIMEOUT", 0.01)
     FakeDup.opened = FakeGdi.made = 0
     FakeGdi.fails, FakeGdi.rects = False, []
+    monkeypatch.setattr(DxgiScreen, "_pinned_said", {})
+    monkeypatch.setattr(vnc_dxgi.Power, "_said", None)
 
 
 def screen_of(*dups, power=None, wake=True):
@@ -903,3 +905,26 @@ def test_pick_output_takes_the_monitor_at_the_asked_origin_when_its_size_differs
     assert vnc_dxgi.pick_output(outputs, (1920, 0, 2560, 1440)) is outputs[1]
     assert vnc_dxgi.pick_output(outputs, (1920, 0, 2048, 1152)) is outputs[1]  # listed at another DPI scale
     assert vnc_dxgi.pick_output(outputs, (5000, 0, 100, 100)) is None
+
+
+def test_a_capture_opened_again_and_again_logs_its_reasons_once(caplog):
+    """A disconnected RDP session: vnc.Session._recapture opens a new DxgiScreen every retry; "DXGI capture
+    unavailable" and the Power tick's "no input" were logged by each of them, four lines a second for hours."""
+    import logging
+    caplog.set_level(logging.INFO, logger=vnc_dxgi.log.name)
+    for _ in range(3):
+        screen = DxgiScreen(duplication=lambda: FakeDup([True]), gdi=FakeGdi, power=FakePower(), remote=True)
+        assert screen.pinned
+    assert sum("DXGI capture unavailable" in r.getMessage() for r in caplog.records) == 1
+    caplog.clear()
+    kernel32, user32 = FakeKernel32(), FakeUser32()
+    kernel32.tick = user32.last_input + int(vnc_dxgi.DISPLAY_IDLE_SECONDS * 1000) + 1
+    for _ in range(3):
+        power = vnc_dxgi.Power(kernel32, user32)
+        power.keep_awake()
+        power.tick()
+        assert not power.display  # each lets go of the display
+    assert sum("no input for" in r.getMessage() for r in caplog.records) == 1
+    user32.last_input = kernel32.tick - 500
+    power.tick()
+    assert sum("input again" in r.getMessage() for r in caplog.records) == 1

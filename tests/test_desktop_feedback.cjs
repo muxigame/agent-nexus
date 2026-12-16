@@ -268,7 +268,7 @@ test("noVNC's real Display still scans its render queue through this._scanRender
 });
 
 test("skipBacklog: a decoder behind skips deltas until a key frame and asks for one ({t:kf}), throttled", async () => {
-  const { SteadyH264Decoder, BACKLOG_MAX, KF_GAP_MS } = await load("local/desktop-h264.js");
+  const { SteadyH264Decoder, BACKLOG_MAX, KF_GAP_MS, BACKLOG_HOLD_MS } = await load("local/desktop-h264.js");
   const decoded = [];
   let queue = 0;
   class VideoDecoder {
@@ -304,24 +304,77 @@ test("skipBacklog: a decoder behind skips deltas until a key frame and asks for 
   queue = BACKLOG_MAX;
   assert.ok(feed(), "at the limit: decoded");
   queue = BACKLOG_MAX + 1;
-  assert.equal(feed(), null, "behind: skipped");
-  assert.deepEqual(asked, [0], "a key frame asked for once");
+  assert.ok(feed(), "a backlog just seen (a burst off the network): still decoded");
+  clock += BACKLOG_HOLD_MS;
+  assert.equal(feed(), null, "behind for BACKLOG_HOLD_MS: skipped");
+  const first = clock;
+  assert.deepEqual(asked, [first], "a key frame asked for once");
   queue = 0;
   clock += 10;
   assert.equal(feed(), null, "the deltas after it are skipped too (they reference the skipped one)");
   assert.equal(decoder.backlogSkipped, 2);
+  assert.deepEqual(asked, [first], "asked again only after KF_GAP_MS");
   key = true;
   assert.ok(feed(), "the key frame restarts decoding");
   key = false;
   assert.ok(feed());
-  assert.deepEqual(decoded, ["delta", "key", "delta"]);
+  assert.deepEqual(decoded, ["delta", "delta", "key", "delta"]);
   queue = BACKLOG_MAX + 5;
   feed();
-  assert.deepEqual(asked, [0], "a second backlog within KF_GAP_MS: no second request");
+  clock += BACKLOG_HOLD_MS;
+  feed();
+  assert.deepEqual(asked, [first], "a second backlog within KF_GAP_MS: no second request");
   clock += KF_GAP_MS;
   key = true; queue = 0; feed(); key = false; queue = BACKLOG_MAX + 5;
   feed();
-  assert.deepEqual(asked, [0, 10 + KF_GAP_MS]);
+  clock += BACKLOG_HOLD_MS;
+  feed();
+  assert.deepEqual(asked, [first, clock]);
+});
+
+test("skipBacklog: a key frame request the host dropped is asked again, then a full update (no frozen picture)", async () => {
+  const { SteadyH264Decoder, BACKLOG_MAX, KF_GAP_MS, BACKLOG_HOLD_MS, AWAIT_KEY_MS } = await load("local/desktop-h264.js");
+  let queue = 0;
+  class VideoDecoder {
+    constructor() { this.state = "unconfigured"; }
+    configure() { this.state = "configured"; }
+    get decodeQueueSize() { return queue; }
+    decode() {}
+    close() { this.state = "closed"; }
+  }
+  let key = true;
+  class Parser {
+    constructor() { this.done = false; this.profileIdc = null; }
+    parse() {
+      if (this.done) return null;
+      this.done = true;
+      Object.assign(this, { profileIdc: 100, constraintSet: 0, levelIdc: 0x33 });
+      return { key };
+    }
+  }
+  let clock = 1000;
+  const asked = [];
+  const decoder = new SteadyH264Decoder({ Parser, VideoDecoder, EncodedVideoChunk: class { constructor(c) { Object.assign(this, c); } } },
+    { backlog: () => asked.push(["kf", clock]), keyFrame: () => asked.push(["full", clock]) }, () => clock);
+  decoder.skipBacklog = true;
+  const context = decoder.context(0, 0, 64, 48, false);
+  const feed = () => context.decode(new Uint8Array(4));
+  feed();  // the key frame
+  key = false;
+  queue = BACKLOG_MAX + 3;
+  feed();
+  clock += BACKLOG_HOLD_MS;
+  assert.equal(feed(), null);
+  const start = clock;
+  queue = 0;
+  // deltas keep coming (60 fps) but no key frame: the host dropped the request (its own KF_GAP)
+  for (let t = 16; t <= AWAIT_KEY_MS + 16; t += 16) { clock = start + t; assert.equal(feed(), null); }
+  const kfs = asked.filter(([kind]) => kind === "kf").map(([, at]) => at);
+  assert.ok(kfs.length >= Math.floor(AWAIT_KEY_MS / KF_GAP_MS), `asked again every KF_GAP_MS: ${kfs}`);
+  for (let i = 1; i < kfs.length; i++) assert.ok(kfs[i] - kfs[i - 1] >= KF_GAP_MS);
+  assert.ok(asked.some(([kind, at]) => kind === "full" && at - start >= AWAIT_KEY_MS), "then a full update request");
+  key = true;
+  assert.ok(feed(), "the key frame ends the wait");
 });
 
 test("the rfb's backlog event sends {t:kf} on the extension, a full update request without it", async () => {

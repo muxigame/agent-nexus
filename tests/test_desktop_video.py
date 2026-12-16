@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import struct
+import sys
 import time
 
 import pytest
@@ -1638,3 +1639,86 @@ def test_a_session_without_a_lane_refuses_the_video_socket_and_its_hello_has_no_
             assert "lane_ws" not in hello and refused == [False]
 
     asyncio.run(scenario())
+
+
+def test_a_disconnected_windows_session_is_refused_with_its_code(monkeypatch):
+    """131: the only Windows session was an RDP one whose client had closed -- no picture by GDI or DXGI. The
+    viewer now gets ``session_disconnected`` (its guidance, then reconnects until the session is back) instead
+    of a session that never shows a first picture."""
+    from agent_nexus import remote_hub as rh, vnc
+    monkeypatch.setattr(vnc, "available", lambda: (True, "", ""))
+    monkeypatch.setattr(vnc, "session_disconnected", lambda: True)
+
+    class Writer:
+        def __init__(self):
+            self.data = b""
+
+        def write(self, data):
+            self.data += data
+
+        async def drain(self):
+            pass
+
+    async def scenario():
+        writer = Writer()
+        await vnc.DesktopService("host").serve({}, None, writer)
+        reader = asyncio.StreamReader()
+        reader.feed_data(writer.data)
+        reader.feed_eof()
+        return await rh.read_frame(reader)
+
+    kind, payload = asyncio.run(scenario())
+    assert kind == rh.ERROR and json.loads(payload)["code"] == "session_disconnected"
+
+
+def test_session_disconnected_is_false_off_windows():
+    from agent_nexus import vnc, winsession
+    if sys.platform != "win32":
+        assert vnc.session_disconnected() is False and winsession.own_session_disconnected() is False
+        assert winsession.connect_state(1) is None
+
+
+def test_recapture_backs_off_and_ends_in_a_disconnected_session(monkeypatch):
+    """A capture that keeps failing is reopened after 0.5, 1, 2, 2 ... s (heartbeats meanwhile), not every 0.5 s
+    for hours; in a disconnected Windows session it ends after DISCONNECTED_GRACE (the viewer's reconnect is
+    then refused with its reason). A capture that works again starts the count afresh."""
+    from agent_nexus import vnc
+    clock = [1000.0]
+    monkeypatch.setattr(vnc.time, "monotonic", lambda: clock[0])
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+    monkeypatch.setattr(vnc.asyncio, "sleep", sleep)
+    monkeypatch.setattr(vnc, "open_screen", lambda: object())
+    disconnected = [False]
+    monkeypatch.setattr(vnc, "session_disconnected", lambda: disconnected[0])
+
+    class Old:
+        def close(self):
+            pass
+
+    async def go():
+        session = vnc.Session(None, None, "host")
+        session.screen = Old()
+        try:
+            waits = []
+            for _ in range(4):
+                before = clock[0]
+                await session._recapture(OSError("BitBlt"))
+                waits.append(round(clock[0] - before, 3))
+            assert waits == [vnc.RECAPTURE_FIRST, 2 * vnc.RECAPTURE_FIRST, vnc.RECAPTURE_MAX, vnc.RECAPTURE_MAX]
+            assert max(slept) <= vnc.KEEPALIVE_INTERVAL + 1e-9  # the heartbeat goes on while it waits
+            disconnected[0] = True
+            with pytest.raises(vnc._SessionDisconnected):
+                await session._recapture(OSError("BitBlt"))
+            session.capture_failing_since, session.recaptures = None, 0  # a capture worked (as _grab does)
+            before = clock[0]
+            await session._recapture(OSError("BitBlt"))  # disconnected, but not for DISCONNECTED_GRACE yet
+            assert round(clock[0] - before, 3) == vnc.RECAPTURE_FIRST
+        finally:
+            session.capture.shutdown(wait=False)
+            session.encoding.shutdown(wait=False)
+
+    asyncio.run(go())

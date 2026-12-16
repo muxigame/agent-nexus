@@ -228,10 +228,16 @@ WARM_QUALITY = 8
 #: list stays what it was): ``feedback`` -- it takes the viewer's ``{"t":"fb"}`` reports; ``yuv444`` -- it
 #: takes ``{"t":"chroma","mode":"444"}`` and answers with the chroma it encodes
 #: ``kf`` -- it takes ``{"t":"kf"}`` (a key frame now: a viewer that skipped deltas behind a decoder backlog;
-#: at most one per KF_GAP); ``stats`` -- it takes ``{"t":"stats"}`` (decode_q, render_lag ms, decoded,
+#: at most one per KF_GAP, one asked for sooner put off to then); ``stats`` -- it takes ``{"t":"stats"}`` (decode_q, render_lag ms, decoded,
 #: dropped: a viewer more than STATS_QUEUE pictures or STATS_LAG behind gets at most STATS_FPS and no raise)
 VIDEO_FEATURES = ("feedback", "yuv444", "kf", "stats")
 KF_GAP = 0.3
+#: capture failing: the first retry after this long, doubling up to RECAPTURE_MAX (a lock screen or UAC prompt
+#: comes back within that; a capture that cannot work is not reopened twice a second for hours)
+RECAPTURE_FIRST = 0.5
+RECAPTURE_MAX = 2.0
+#: capture failing this long in a disconnected Windows session: the session ends (session_disconnected)
+DISCONNECTED_GRACE = 3.0
 STATS_QUEUE = 2
 STATS_LAG = 0.1
 STATS_FPS = 30
@@ -317,6 +323,19 @@ def available() -> tuple[bool, str, str]:
         if mac is not None and hasattr(mac, "available"):
             return mac.available()
     return True, "", ""
+
+
+def session_disconnected() -> bool:
+    """Whether this process's Windows session is a disconnected one (its Remote Desktop client closed, nobody
+    took it over at the console): nothing to capture there, by GDI or DXGI. False elsewhere, for session 0 (the
+    service, whose session helpers capture) and whenever Windows does not say."""
+    if sys.platform != "win32":
+        return False
+    try:
+        from . import winsession
+        return winsession.own_session_disconnected()
+    except Exception:
+        return False
 
 
 #: refusals the owner fixes at the machine itself (a macOS privacy permission): the desktop service is
@@ -1018,6 +1037,12 @@ class _Stuck(ConnectionError):
     """A capture / encode thread did not come back (WORK_TIMEOUT): the session ends."""
 
 
+class _SessionDisconnected(ConnectionError):
+    """The Windows session this capture runs in is disconnected (its Remote Desktop client closed): there is no
+    picture until someone connects to it again, so the session ends and the viewer's reconnect is refused with
+    ``session_disconnected`` (its guidance) until then."""
+
+
 def _percentile(values, fraction: float) -> float:
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, int(len(ordered) * fraction))] if ordered else 0.0
@@ -1213,8 +1238,12 @@ class Session:
         self.backlog_cut = False
         self.decoder_fps = None
         self.keeping_up_at = 0.0
-        #: when the viewer's last ``{"t":"kf"}`` was taken (KF_GAP)
+        #: when the viewer's last ``{"t":"kf"}`` was taken (KF_GAP), and whether one is put off to its end
         self.kf_at = -1e9
+        self.kf_deferred = False
+        #: capture failing (_recapture): since when, and how many times in a row
+        self.capture_failing_since = None
+        self.recaptures = 0
         #: the viewer listed ANX_VIDEO (this release's 自动)
         self.video = False
         #: the chroma the viewer asked for (``{"t":"chroma"}``: "444" when its decoder takes High 4:4:4), and
@@ -1555,11 +1584,7 @@ class Session:
             # the viewer's report: acted on before the next frame (_pace -> _control), not here
             self.feedback.update(message)
         elif kind == "kf":
-            now = time.monotonic()
-            if now - self.kf_at >= KF_GAP:
-                self.kf_at = now
-                self.full = True
-                self.pending.set()
+            self._key_frame_asked()
         elif kind == "stats":
             self._stats_message(message)
         elif isinstance(kind, str) and kind.startswith("lane-"):
@@ -1572,6 +1597,40 @@ class Session:
                 self.chroma_reopen = True  # a new encoder (and key frame) before the next capture: _apply_rate
                 self.rerate = True
                 self.pending.set()
+
+    def _key_frame_asked(self) -> None:
+        """``{"t":"kf"}``: a key frame now, at most one per KF_GAP. One asked for within the gap is put off to
+        its end, not dropped: the viewer skips every delta until a key frame comes, so a dropped request (the
+        viewer asks again only every KF_GAP_MS too, and network jitter puts two requests closer than that)
+        left its picture standing still until something else forced a key frame."""
+        now = time.monotonic()
+        wait = KF_GAP - (now - self.kf_at)
+        if wait <= 0:
+            self.kf_deferred = False
+            self.kf_at = now
+            self.full = True
+            self.pending.set()
+            return
+        if self.kf_deferred:
+            return
+        self.kf_deferred = True
+        try:
+            asyncio.get_running_loop().call_later(wait, self._key_frame_due, True)
+        except RuntimeError:
+            pass  # no loop (a test): _pace takes it when it is due
+
+    def _key_frame_due(self, timer: bool = False) -> None:
+        """A put-off ``{"t":"kf"}`` (_key_frame_asked) whose KF_GAP is over: the key frame now. ``timer``: called
+        by the timer set for the gap's end -- no second look at KF_GAP then: asyncio runs a timer up to one
+        clock tick early (15.6 ms on Windows), and the check would drop the key frame for good."""
+        if not self.kf_deferred:
+            return  # taken meanwhile
+        if not timer and time.monotonic() - self.kf_at < KF_GAP:
+            return
+        self.kf_deferred = False
+        self.kf_at = time.monotonic()
+        self.full = True
+        self.pending.set()
 
     def _stats_message(self, message: dict) -> None:
         """``{"t":"stats","decode_q","render_lag","decoded","dropped"}``: the viewer's decoder backlog. Into
@@ -1980,6 +2039,8 @@ class Session:
         """Before a capture: a request is due, the viewer has room, and the frame interval passed."""
         await self.pending.wait()
         await self.flow.wait()
+        if getattr(self, "kf_deferred", False):
+            self._key_frame_due()  # (its timer does it too; this is for a frame that comes first)
         self._control()
         if self.rerate:
             self.rerate = False
@@ -2227,7 +2288,9 @@ class Session:
         while True:
             try:
                 if raw:
-                    return await self._grab_raw(wait)
+                    result = await self._grab_raw(wait)
+                    self.capture_failing_since, self.recaptures = None, 0
+                    return result
                 self.looked_at = time.monotonic()
                 image = await self._bounded(loop.run_in_executor(self.capture, self.screen.grab), "screen capture")
                 self.dirty_hint = getattr(self.screen, "dirty_box", None)  # what the backend says changed
@@ -2242,6 +2305,7 @@ class Session:
                                            min(self.fb[0], math.ceil(hint[2] * scale[0]) + reach),
                                            min(self.fb[1], math.ceil(hint[3] * scale[1]) + reach))
                     image = await asyncio.to_thread(image.resize, self.fb, Image.LANCZOS)
+                self.capture_failing_since, self.recaptures = None, 0
                 return image
             except _Stuck:
                 raise  # the capture thread does not come back: a new capture would queue behind it
@@ -2553,12 +2617,25 @@ class Session:
         """Capture failed: wait, then start a new capture (the desktop may have switched). The heartbeat
         goes on meanwhile: a lock screen or a UAC prompt can last minutes, and a viewer that hears
         nothing for STUCK_MS (desktop-protocol.js) takes the session for wedged and reconnects."""
+        now = time.monotonic()
+        if getattr(self, "capture_failing_since", None) is None:
+            self.capture_failing_since = now
+        self.recaptures = getattr(self, "recaptures", 0) + 1
         if "capture" not in self.announced:
             self.announced.add("capture")
             log.warning("remote desktop: screen capture failed (%s); retrying", exc)
+        if now - self.capture_failing_since >= DISCONNECTED_GRACE and session_disconnected():
+            log.warning("remote desktop: the Windows desktop session is disconnected (its Remote Desktop client "
+                        "closed): no picture until someone connects to it again; this session ends")
+            raise _SessionDisconnected("the desktop session is disconnected")
+        # RECAPTURE_FIRST, doubling to RECAPTURE_MAX while it keeps failing (each try opens a new capture: a
+        # D3D device, a GDI context), with the heartbeat going on throughout
+        delay = min(RECAPTURE_MAX, RECAPTURE_FIRST * 2 ** min(self.recaptures - 1, 8))
+        end = time.monotonic() + delay
         await self._heartbeat()
-        await asyncio.sleep(0.5)
-        await self._heartbeat()
+        while (left := end - time.monotonic()) > 0:
+            await asyncio.sleep(min(left, KEEPALIVE_INTERVAL))
+            await self._heartbeat()
         if self.ahead is not None:
             self.ahead.cancel()
             self.ahead = None
@@ -2633,6 +2710,10 @@ class DesktopService:
     async def serve(self, request: dict, reader, writer) -> None:
         from . import remote_hub as rh
         ok, why, code = available()
+        if ok and session_disconnected():
+            ok, why, code = False, "the Windows desktop session is disconnected (Remote Desktop closed)", \
+                "session_disconnected"
+            log.info("remote desktop refused: %s", why)
         mac = _backend("vnc_mac") if sys.platform == "darwin" else None
         if not ok and code in GRANTABLE:
             log.warning("remote desktop refused: %s (%s); the owner grants it at this Mac", why, code)

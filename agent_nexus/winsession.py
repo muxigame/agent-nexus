@@ -37,6 +37,8 @@ if WINDOWS:
     WTS_CURRENT_SERVER_HANDLE = 0
     WTSUserName, WTSDomainName = 5, 7
     WTSActive = 0
+    WTSConnectState = 8  # WTS_INFO_CLASS: the session's WTS_CONNECTSTATE_CLASS (an INT)
+    WTSDisconnected = 4
     EXTENDED_STARTUPINFO_PRESENT = 0x0008_0000
     CREATE_UNICODE_ENVIRONMENT = 0x0000_0400
     CREATE_NO_WINDOW = 0x0800_0000
@@ -150,6 +152,32 @@ def _session_text(session: int, kind: int) -> str:
         return buffer.value or ""
     finally:
         _wts.WTSFreeMemory(buffer)
+
+
+def connect_state(session: int) -> int | None:
+    """A session's WTS_CONNECTSTATE_CLASS (WTSActive 0 ... WTSDisconnected 4), None when Windows does not say."""
+    if not WINDOWS:
+        return None
+    buffer, size = wintypes.LPWSTR(), wintypes.DWORD()
+    if not _wts.WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session, WTSConnectState,
+                                            ctypes.byref(buffer), ctypes.byref(size)):
+        return None
+    try:
+        address = ctypes.cast(buffer, ctypes.c_void_p).value
+        if not address or size.value < ctypes.sizeof(ctypes.c_int):
+            return None
+        return int(ctypes.c_int.from_address(address).value)
+    finally:
+        _wts.WTSFreeMemory(buffer)
+
+
+def own_session_disconnected() -> bool:
+    """This process runs in a disconnected user session (a Remote Desktop session whose client closed): there
+    is no picture to capture until it is connected again. Session 0 (services: always "disconnected") is not."""
+    if not WINDOWS:
+        return False
+    session = process_session(os.getpid())
+    return bool(session) and connect_state(session) == WTSDisconnected
 
 
 def session_user(session: int) -> tuple[str, str]:

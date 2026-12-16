@@ -229,7 +229,8 @@ test("a refusal's close reason becomes Chinese guidance; every host code has wor
     if (code.startsWith("mac_")) continue;  // sent by vnc_mac (Track A)
     assert.ok(sources.includes(`"${code}"`), `${code} is not a host code any more`);
   }
-  for (const code of ["missing_dependency", "no_display", "no_desktop", "no_desktop_user", "no_session_helper", "session_helper_timeout"]) {
+  for (const code of ["missing_dependency", "no_display", "no_desktop", "no_desktop_user", "no_session_helper", "session_helper_timeout",
+    "session_disconnected"]) {
     assert.ok(REFUSALS[code], code);
   }
   const grantable = [...sources.match(/^GRANTABLE = frozenset\(\{([^}]*)\}\)/m)[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]).sort();
@@ -402,4 +403,14 @@ test("a wedged session is dropped through the back-off; the host beats on while 
   const vnc = fs.readFileSync(path.join(__dirname, "../agent_nexus/vnc.py"), "utf8");
   const recapture = vnc.slice(vnc.indexOf("async def _recapture"), vnc.indexOf("def _cursor_query"));
   assert.match(recapture, /await self\._heartbeat\(\)/, "lock screen / UAC: still heard, not taken for wedged");
+});
+
+test("a disconnected Windows session (RDP closed): guidance first, then reconnects by itself until it is back", async () => {
+  const { closeOutcome, CLOSE_REFUSED, REFUSALS } = await load("local/desktop-protocol.js");
+  assert.ok(REFUSALS.session_disconnected.transient);
+  const reason = "code:session_disconnected 这台设备不能共享桌面：the Windows desktop session is disconnected";
+  const first = closeOutcome({ code: CLOSE_REFUSED, reason }, 0);
+  assert.equal(first.kind, "refused");
+  assert.match(first.info.title, /远程桌面/);
+  assert.deepEqual(closeOutcome({ code: CLOSE_REFUSED, reason }, 3), { kind: "retry", hint: REFUSALS.session_disconnected.title });
 });

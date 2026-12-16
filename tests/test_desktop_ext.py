@@ -714,7 +714,8 @@ def test_ext_hello_offers_the_video_features_and_takes_feedback_and_chroma(monke
 
 def test_kf_asks_for_a_key_frame_at_most_once_per_gap(monkeypatch):
     """{"t":"kf"} (a viewer that skipped deltas behind a decoder backlog): a full picture now, but not more
-    than one per KF_GAP however often it is sent."""
+    than one per KF_GAP however often it is sent -- one asked for within the gap is put off to its end, never
+    dropped (the viewer skips every delta until a key frame comes)."""
     from agent_nexus import vnc
     clock = [100.0]
     monkeypatch.setattr(vnc.time, "monotonic", lambda: clock[0])
@@ -725,11 +726,61 @@ def test_kf_asks_for_a_key_frame_at_most_once_per_gap(monkeypatch):
     session.full = False
     clock[0] += 0.1
     session._ext_message(b'{"t":"kf"}')
-    assert not session.full, "throttled"
-    clock[0] += vnc.KF_GAP
     session._ext_message(b'{"t":"kf"}')
-    assert session.full
+    assert not session.full and session.kf_deferred, "throttled: put off, not dropped"
+    session._key_frame_due()
+    assert not session.full, "not before the gap is over"
+    clock[0] += vnc.KF_GAP
+    session._key_frame_due()
+    assert session.full and not session.kf_deferred and session.kf_at == clock[0]
+    session.full = False
+    session._key_frame_due()
+    assert not session.full, "once"
+    clock[0] += vnc.KF_GAP + 0.01
+    session._ext_message(b'{"t":"kf"}')
+    assert session.full and not session.kf_deferred
 
+
+def test_kf_put_off_comes_when_the_gap_is_over():
+    """With the event loop running, a put-off {"t":"kf"} sets the full update by itself at the gap's end."""
+    from agent_nexus import vnc
+
+    async def scenario():
+        session = vnc.Session(None, None, "host")
+        session._ext_message(b'{"t":"kf"}')
+        session.full = False
+        session.pending.clear()
+        session._ext_message(b'{"t":"kf"}')
+        assert not session.full and session.kf_deferred
+        await asyncio.wait_for(session.pending.wait(), vnc.KF_GAP * 5)
+        assert session.full and not session.kf_deferred
+
+    asyncio.run(scenario())
+
+
+def test_kf_put_off_survives_a_timer_that_fires_a_tick_early(monkeypatch):
+    """Windows: monotonic() moves in 15.6 ms steps and asyncio runs a timer up to a tick early, so the timer
+    set for the gap's end can run while the gap still looks unfinished: the key frame must come anyway."""
+    from agent_nexus import vnc
+    clock = [100.0]
+    monkeypatch.setattr(vnc.time, "monotonic", lambda: clock[0])
+    session = vnc.Session(None, None, "host")
+    timers = []
+
+    class Loop:
+        def call_later(self, delay, callback, *args):
+            timers.append((delay, callback, *args))
+
+    monkeypatch.setattr(vnc.asyncio, "get_running_loop", lambda: Loop())
+    session._ext_message(b'{"t":"kf"}')
+    session.full = False
+    session.pending.clear()
+    session._ext_message(b'{"t":"kf"}')
+    assert session.kf_deferred and len(timers) == 1
+    delay, callback, *args = timers[0]
+    clock[0] += delay - 0.0156  # one coarse tick before the gap is over
+    callback(*args)
+    assert session.full and not session.kf_deferred and session.pending.is_set()
 
 def test_stats_holds_a_lagging_viewer_at_30_fps_and_the_bit_rate(monkeypatch):
     """{"t":"stats"}: a decode queue over STATS_QUEUE (or drawing over STATS_LAG late) caps the frame rate at

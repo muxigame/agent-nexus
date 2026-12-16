@@ -17,7 +17,7 @@
 //   * the host is told how the viewer keeps up (feedbackWindow: decode queue, decode time, dropped and
 //     skipped pictures; desktop.js sends it as {"t":"fb"} to a host whose hello offers "feedback");
 //   * with skipBacklog (a host whose hello offers "kf"): a decoder more than BACKLOG_MAX pictures behind
-//     is not fed further deltas -- they are skipped until the next key frame, which is asked for at once
+//     (for BACKLOG_HOLD_MS) is not fed further deltas -- they are skipped until the next key frame, which is asked for at once
 //     ({"t":"kf"}, events.backlog) -- so a stalled decoder catches up to the present instead of working
 //     through seconds of old pictures.
 
@@ -25,6 +25,13 @@
 export const BACKLOG_MAX = 2;
 /** backlog key frames are asked for at most this often (the host throttles {"t":"kf"} to 300 ms too) */
 export const KF_GAP_MS = 300;
+/** a backlog over BACKLOG_MAX that lasts at least this long is one: a burst off the network that the
+ *  decoder works through at once (WebCodecs' decodeQueueSize for a moment) does not cost a key frame, a
+ *  decoder reset and a blurred picture each time */
+export const BACKLOG_HOLD_MS = 150;
+/** waiting for the key frame a backlog asked for longer than this: a full update is asked for too (the host
+ *  dropped or never got the {"t":"kf"}: without it the picture would stay as it was until the next key frame) */
+export const AWAIT_KEY_MS = 1000;
 const RESET_CONTEXT = 1;
 const RESET_ALL = 2;
 /** a decoded picture that has not come out after this long: the decoder is stuck */
@@ -59,6 +66,11 @@ class Context {
     /** the profile the decoder was configured for (a key unit of another -- 4:2:0 <-> 4:4:4 -- reconfigures) */
     this.configuredProfile = null;
     this.lastUsed = 0;
+    /** skipBacklog: deltas are skipped until a key frame (since awaitSince); the backlog over BACKLOG_MAX
+     *  since behindSince (null: not over it) */
+    this.awaitKey = false;
+    this.awaitSince = 0;
+    this.behindSince = null;
   }
 
   configured() { return this.decoder !== null && this.decoder.state === "configured"; }
@@ -161,12 +173,24 @@ class Context {
       try { this.configure(); } catch (error) { this.release(); this.owner.failed(error); return null; }
     }
     if (this.owner.skipBacklog) {
-      if (key) this.awaitKey = false;
-      else if (this.awaitKey) { this.owner.backlogSkipped++; return null; }
-      else if (this.backlog() > BACKLOG_MAX) {
+      const now = this.owner.now();
+      const behind = this.backlog() > BACKLOG_MAX;
+      if (!behind) this.behindSince = null;
+      else if (this.behindSince == null) this.behindSince = now;
+      if (key) { this.awaitKey = false; this.behindSince = null; }
+      else if (this.awaitKey) {
+        // still waiting: asked again (backlog() keeps it to one per KF_GAP_MS -- the host drops a {"t":"kf"}
+        // within its own KF_GAP of the last, so one request alone can be lost), and after AWAIT_KEY_MS a full
+        // update request as well
+        this.owner.backlogSkipped++;
+        this.owner.backlog();
+        if (now - this.awaitSince >= AWAIT_KEY_MS) this.owner.needKeyFrame();
+        return null;
+      } else if (behind && now - this.behindSince >= BACKLOG_HOLD_MS) {
         // behind: this delta and the ones after it until a key frame are not decoded (they reference each
         // other, so the chain restarts only at a key frame), and the host is asked for one now
         this.awaitKey = true;
+        this.awaitSince = now;
         this.owner.backlogSkipped++;
         this.owner.backlog();
         return null;
