@@ -400,3 +400,25 @@ test("the rfb's backlog event sends {t:kf} on the extension, a full update reque
     globalThis.window = saved;
   }
 });
+
+test("the feedback's rq counts pictures, not noVNC's queue entries (each update queues a frame and a flip)", async () => {
+  const { withH264 } = await load("local/desktop-rfb.js");
+  class Display { constructor() { this._renderQ = []; } _scanRenderQ() {} }
+  class StubRFB { constructor() { this._decoders = {}; this._display = new Display(); } }
+  StubRFB.messages = {};
+  const saved = globalThis.window;
+  globalThis.window = { console, VideoDecoder: class { configure() {} }, EncodedVideoChunk: class {} };
+  try {
+    const RFB = withH264(StubRFB, class {});
+    const rfb = new RFB();
+    const decoding = (x) => ({ ...frame(x), frame: { ready: false } });
+    // two pictures in flight at 60 fps (a hardware decoder's usual latency): noVNC queued frame, flip, frame,
+    // flip -- not a backlog (the host's BACKLOG_FRAMES is 3: four entries read as one and cut the bit rate)
+    rfb._display._renderQ.push(decoding(0), { type: "flip" }, decoding(0), { type: "flip" });
+    assert.equal(rfb.anxRenderQueue(), 2);
+    rfb._display._renderQ.push(decoding(0), { type: "flip" }, { type: "fill", x: 0, y: 0, width: 1, height: 1 });
+    assert.equal(rfb.anxRenderQueue(), 3, "a real backlog of three pictures still says so");
+  } finally {
+    globalThis.window = saved;
+  }
+});

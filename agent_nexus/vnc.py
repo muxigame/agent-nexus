@@ -1236,6 +1236,9 @@ class Session:
         self.feedback_seen = 0
         self.behind_reports = 0
         self.backlog_cut = False
+        #: bit-rate cuts between control steps this session, by reason ("viewer", "link"): in the session's
+        #: end line, and the first of each logged with what caused it (a smeared picture is then explained)
+        self.fast_cuts: dict[str, int] = {}
         self.decoder_fps = None
         self.keeping_up_at = 0.0
         #: when the viewer's last ``{"t":"kf"}`` was taken (KF_GAP), and whether one is put off to its end
@@ -1365,8 +1368,9 @@ class Session:
             if self.clip is not None:  # the paste folder goes with the session
                 self.clip.close()
             if self.stats.total_frames:
-                log.info("remote desktop session ended (%s): %s; last %s", ended, self.stats.summary(),
-                         self.stats.line(self.flow, self._bitrate()))
+                cuts = ", ".join(f"{k} {n}" for k, n in sorted(getattr(self, "fast_cuts", {}).items())) or "none"
+                log.info("remote desktop session ended (%s): %s; last %s; fast cuts: %s", ended, self.stats.summary(),
+                         self.stats.line(self.flow, self._bitrate()), cuts)
             self._release_held()
             self.injecting.shutdown(wait=False)
             if self.ahead is not None:
@@ -2232,10 +2236,23 @@ class Session:
             self.backlog_cut = True
             delivered = self._delivered()
             target = min(current, delivered) * 0.85 if delivered else current * 0.7
+            # never below the quality's start rate for a lagging viewer: what a light moment took in says nothing
+            # of the decoder, and a rate cut to it left the next big change starved (smeared until it refined);
+            # the frame rate hold (decoder_fps) does the rest
+            target = max(target, min(current, start_bitrate(self.quality, self.fb)))
         else:
             target = self._cut(current, self.flow.blocked > 0)
         self.target = max(MIN_BITRATE, target)
         self.raised_at = now  # no raise right after a cut: the next one waits a control step
+        cuts = getattr(self, "fast_cuts", None)
+        if cuts is not None:
+            cuts[reason] = cuts.get(reason, 0) + 1
+            if cuts[reason] == 1:  # the first of each reason, once per session
+                v = self.feedback.values
+                log.info("remote desktop: bit rate cut (%s): %.1f -> %.1f Mbit/s (viewer q %d, rq %d, dec %.1f ms, "
+                         "rx %.1f Mbit/s; rtt %.0f ms, min %.0f); later cuts are counted in the session's end line",
+                         reason, current / 1e6, self.target / 1e6, v["q"], v["rq"], v["dec"], v["rx"] * 8 / 1e6,
+                         self.flow.rtt_recent() * 1000, self.flow.rtt_min() * 1000)
         self._retune(now)
 
     def _retune(self, now: float) -> None:
