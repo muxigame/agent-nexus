@@ -135,12 +135,15 @@ test("a decoder backlog skips deltas until a key frame and asks for one ({\"t\":
   const { lane, keys, decoder, tick } = await setup();
   lane.receive(message(1, { key: true }));
   tick(1000);
-  for (let n = 2; n <= 5; n++) lane.receive(message(n));  // nothing comes out: the decoder falls behind
+  for (let n = 2; n <= 4; n++) lane.receive(message(n));  // nothing comes out: the decoder falls behind
+  const { BACKLOG_HOLD_MS } = await load("local/desktop-h264.js");
+  tick(BACKLOG_HOLD_MS);  // ... and stays behind (a burst that clears at once costs no key frame)
+  lane.receive(message(5));
   const live = decoder();
-  assert.equal(live.chunks.length, 3, "the key and two deltas; the third delta is behind the backlog");
+  assert.equal(live.chunks.length, 4, "the key and three deltas; the fourth delta is behind a lasting backlog");
   assert.equal(keys.length, 1);
   lane.receive(message(6));
-  assert.equal(live.chunks.length, 3, "skipped until a key frame");
+  assert.equal(live.chunks.length, 4, "skipped until a key frame");
   lane.receive(message(7, { key: true }));  // a key frame resets the decoder (flag 2): a fresh one takes it
   assert.equal(decoder().chunks.at(-1).type, "key");
 });

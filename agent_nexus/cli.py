@@ -1011,6 +1011,29 @@ def _self_check_optional(platform: str = sys.platform) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _tls_check() -> dict[str, Any]:
+    """Whether the default TLS context (websockets' wss to the gateway, urllib) trusts any CA here: certificates
+    loaded into ``ssl.create_default_context()`` (a CA file, Windows' store, the frozen runtime hook's fallback),
+    or a directory of hashed certificate links OpenSSL reads on demand. A frozen macOS build whose OpenSSL looked
+    only under the build machine's Python.framework had neither (0.8.48: SSLCertVerificationError)."""
+    import ssl
+    found = ssl.get_default_verify_paths()
+    result: dict[str, Any] = {"cafile": found.cafile, "capath": found.capath,
+                              "openssl_cafile": found.openssl_cafile, "openssl_capath": found.openssl_capath,
+                              "fallback": getattr(ssl.SSLContext.load_default_certs, "anx_cafile", None)}
+    try:
+        result["ca_certs"] = len(ssl.create_default_context().get_ca_certs())
+    except Exception as exc:  # noqa: BLE001 - reported, whatever it is
+        result["ca_certs"], result["error"] = 0, f"{type(exc).__name__}: {exc}"
+    hashed = 0
+    if found.capath:
+        with contextlib.suppress(OSError):
+            hashed = sum(1 for name in os.listdir(found.capath) if name[-2:-1] == "." and name[-1:].isdigit())
+    result["capath_certs"] = hashed
+    result["ok"] = result["ca_certs"] > 0 or hashed > 0
+    return result
+
+
 def cmd_self_check() -> int:
     """``anx self-check``: import what the program needs and print one JSON line. The installer runs it after
     unpacking a frozen build (and CI on every frozen build): a module the spec missed shows up here, not at the
@@ -1031,6 +1054,9 @@ def cmd_self_check() -> int:
                 chain.append(f"{type(seen).__name__}: {seen}")
                 seen = seen.__cause__ or seen.__context__
             result[key][name] = " <- ".join(chain)[:600]
+    result["tls"] = _tls_check()
+    if not result["tls"]["ok"]:
+        result["failed"]["tls"] = "no CA certificates for the default TLS context"
     result["ok"] = not result["failed"]
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return 0 if result["ok"] else 1

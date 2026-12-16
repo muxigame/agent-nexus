@@ -78,6 +78,8 @@ FIRST_FRAME_TIMEOUT = 0.5
 REOPEN_FRAME_TIMEOUT = 0.15
 #: in a temporary GDI fallback (UAC, lock screen): try duplicating again this often
 RETRY_SECONDS = 2.0
+#: the same "DXGI capture unavailable" reason is logged at most once in this long (DxgiScreen._pin)
+PIN_LOG_SECONDS = 600.0
 #: no first frame (displays off: the wake input lights them in a second or three): duplication is tried
 #: again this many times, RETRY_SECONDS apart, before the session stays on GDI (each try stalls the
 #: capture thread ~0.2 s for the device and REOPEN_FRAME_TIMEOUT for the frame)
@@ -628,6 +630,8 @@ class Power:
     DXGI's output rectangle and the input's virtual-screen metrics are both in physical pixels."""
 
     _woke_at = 0.0
+    #: what tick() last logged in this process (True: displays held, False: let go, None: nothing yet)
+    _said = None
     _lock = threading.Lock()
     _thread = threading.local()
 
@@ -668,8 +672,11 @@ class Power:
         display = idle is None or idle < DISPLAY_IDLE_SECONDS
         if display != self.display and self._hold(display):
             self.display = display
-            log.info("remote desktop: %s", "input again: displays held on" if display else
-                     f"no input for {idle:.0f} s: displays may sleep and lock as usual (the machine stays awake)")
+            with Power._lock:  # once per change in the process: a capture opened again and again says it once
+                said, Power._said = Power._said, display
+            if said != display:
+                log.info("remote desktop: %s", "input again: displays held on" if display else
+                         f"no input for {idle:.0f} s: displays may sleep and lock as usual (the machine stays awake)")
 
     def release(self) -> None:
         if self.held:
@@ -880,10 +887,17 @@ class DxgiScreen:
                 with contextlib.suppress(Exception):
                     item.close()
 
+    #: reason -> when it was last logged by _pin, for the process: a capture that cannot work is opened again
+    #: and again (vnc.Session._recapture), and the same line each time drowned the log (a disconnected RDP session)
+    _pinned_said: dict = {}
+
     def _pin(self, why) -> None:
         if not self.pinned:
             self.pinned = True
-            log.warning("remote desktop: DXGI capture unavailable (%s); GDI capture for this session", why)
+            now, said = time.monotonic(), type(self)._pinned_said
+            if now - said.get(str(why), -1e9) >= PIN_LOG_SECONDS:
+                said[str(why)] = now
+                log.warning("remote desktop: DXGI capture unavailable (%s); GDI capture for this session", why)
         spare, self.spare = self.spare, None
         if spare is not None:
             with contextlib.suppress(Exception):

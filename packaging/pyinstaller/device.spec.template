@@ -6,10 +6,11 @@ scripts/freeze.py fills the at-sign placeholders for each builtin whose manifest
 (device and the core lock different websockets and cyclopts), so it cannot share the core's ``_internal``.
 The same options as packaging/pyinstaller/anx.spec (onedir, console, optimize=1, no UPX, ``X utf8`` and ``u``).
 """
+import importlib.util
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
 
 PROJECT = Path(@PROJECT@)
 ENTRY = @ENTRY@
@@ -26,6 +27,10 @@ sys.path.insert(0, str(PROJECT))
 top = MODULE.split(".")[0]
 hiddenimports = [MODULE, *collect_submodules(top), *collect_submodules("mcpkit"), *collect_submodules("uvicorn")]
 datas = [*copy_metadata("fastmcp"), *copy_metadata("mcp"), *copy_metadata("opentelemetry-api")]
+# certifi's cacert.pem (when this builtin's environment has it): the runtime hook's last resort for the
+# default TLS context where the interpreter's compiled-in CA location does not exist (macOS)
+if importlib.util.find_spec("certifi") is not None:
+    datas += collect_data_files("certifi")
 binaries = []
 
 if WINDOWS:

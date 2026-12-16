@@ -164,9 +164,22 @@ def test_ci_runs_the_frozen_smoke_on_every_os():
     others, linux = steps["runner.os != 'Linux'"], steps["runner.os == 'Linux'"]
     assert "scripts/frozen_smoke.py build/frozen" in others and "/usr/bin:/bin" in others
     assert "--require-git" in others  # macOS has git on the system PATH
+    # macOS: self-check (in the smoke) must see a clean Mac -- the python.org build's OpenSSL folder hidden and no
+    # SSL_CERT_* -- or the runner's "Install Certificates" hides a frozen program that trusts no CA (0.8.48)
+    assert "Python.framework/Versions/*/etc/openssl" in others and "env -u SSL_CERT_FILE -u SSL_CERT_DIR" in others
     assert "/repo/scripts/frozen_smoke.py /repo/build/frozen" in linux and "--network none" in linux
     # the git check must not be skipped on Linux, where the library path leak would load our libssl
     assert "--require-git" in linux and "-slim" not in linux
+
+
+def test_release_macos_smoke_runs_as_on_a_clean_mac():
+    yaml = pytest.importorskip("yaml")
+    jobs = yaml.safe_load((REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))["jobs"]
+    smokes = [step["run"] for job in jobs.values() for step in job.get("steps", [])
+              if "frozen_smoke.py build/frozen --require-git" in step.get("run", "") and "/usr/sbin:/sbin" in step["run"]
+              and "docker" not in step["run"]]
+    assert smokes and all("Python.framework/Versions/*/etc/openssl" in run and "env -u SSL_CERT_FILE" in run
+                          for run in smokes)
 
 
 def test_sync_flags_follow_the_service_command():
@@ -203,3 +216,60 @@ def test_core_spec_collects_the_desktop_transport_modules():
                  "desktop_video", "rfb_splice"):
         assert importlib.util.find_spec(f"agent_nexus.{name}") is not None, name
         assert not name.startswith("builtins")  # the spec's filter leaves only agent_nexus.builtins out
+
+
+def _run_ca_hook(env: dict, setup: str = "", meipass: str | None = None) -> dict:
+    """The runtime hook as a frozen program runs it (sys.frozen), after ``setup``; -> what TLS then trusts."""
+    import os
+    import subprocess
+    code = (f"import sys, ssl, os, json; sys.frozen = True; sys._MEIPASS = {meipass!r}; {setup}\n"
+            f"exec(open({str(freeze.RUNTIME_HOOK)!r}).read())\n"
+            "print(json.dumps({'fallback': getattr(ssl.SSLContext.load_default_certs, 'anx_cafile', None),"
+            " 'ca_certs': len(ssl.create_default_context().get_ca_certs())}))")
+    base = {key: value for key, value in os.environ.items() if not key.startswith("SSL_CERT_")}
+    done = subprocess.run([sys.executable, "-c", code], env={**base, **env}, capture_output=True, text=True,
+                          timeout=60, check=True)
+    return json.loads(done.stdout)
+
+
+#: the interpreter's compiled-in CA locations missing, as on a Mac without python.org's own Python
+_NO_DEFAULT_CA = ("ssl.get_default_verify_paths = lambda: ssl.DefaultVerifyPaths(None, None, 'SSL_CERT_FILE', "
+                  "'/Library/Frameworks/Python.framework/Versions/3.12/etc/openssl/cert.pem', 'SSL_CERT_DIR', "
+                  "'/Library/Frameworks/Python.framework/Versions/3.12/etc/openssl/certs')")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows reads the system certificate store")
+def test_runtime_hook_adds_ca_certificates_when_the_compiled_in_ones_are_missing(tmp_path):
+    certifi = pytest.importorskip("certifi")
+    meipass = tmp_path / "_internal"
+    (meipass / "certifi").mkdir(parents=True)
+    (meipass / "certifi" / "cacert.pem").write_bytes(Path(certifi.where()).read_bytes())
+    after = _run_ca_hook({}, _NO_DEFAULT_CA, str(meipass))
+    assert after["fallback"] and Path(after["fallback"]).is_file() and after["ca_certs"] > 0
+    # no system bundle at all: the bundled certifi one
+    no_system = ("_isfile = os.path.isfile; "
+                 "os.path.isfile = lambda p: not str(p).startswith(('/etc/', '/private/')) and _isfile(p)")
+    after = _run_ca_hook({}, f"{_NO_DEFAULT_CA}; {no_system}", str(meipass))
+    assert after["fallback"] == str(meipass / "certifi" / "cacert.pem") and after["ca_certs"] > 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows reads the system certificate store")
+def test_runtime_hook_leaves_working_or_user_set_ca_locations_alone(tmp_path):
+    certifi = pytest.importorskip("certifi")
+    # the user's own SSL_CERT_FILE wins, even when the compiled-in location is missing
+    assert _run_ca_hook({"SSL_CERT_FILE": certifi.where()}, _NO_DEFAULT_CA)["fallback"] is None
+    # a compiled-in CA file that is there: nothing changes
+    there = ("ssl.get_default_verify_paths = lambda: ssl.DefaultVerifyPaths("
+             f"{certifi.where()!r}, None, 'SSL_CERT_FILE', {certifi.where()!r}, 'SSL_CERT_DIR', '/nonexistent')")
+    assert _run_ca_hook({}, there)["fallback"] is None
+    # not frozen (from source): the hook's TLS part does nothing
+    import subprocess
+    code = (f"import ssl, sys; {_NO_DEFAULT_CA}; exec(open({str(freeze.RUNTIME_HOOK)!r}).read()); "
+            "print(getattr(ssl.SSLContext.load_default_certs, 'anx_cafile', None))")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=True)
+    assert done.stdout.strip() == "None"
+
+
+def test_frozen_specs_bundle_certifi_for_the_ca_fallback():
+    assert 'collect_data_files("certifi")' in (REPO / "packaging" / "pyinstaller" / "anx.spec").read_text(encoding="utf-8")
+    assert 'collect_data_files("certifi")' in (REPO / "packaging" / "pyinstaller" / "device.spec.template").read_text(encoding="utf-8")

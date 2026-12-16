@@ -64,6 +64,31 @@ def test_self_check_fails_on_a_missing_required_module(monkeypatch, capsys):
     assert list(result["optional_missing"]) == ["another_missing_module"]
 
 
+def test_self_check_requires_ca_certificates_for_the_default_tls_context(monkeypatch, capsys):
+    """A frozen macOS 0.8.48 trusted no CA at all (its OpenSSL looked under the build machine's Python.framework):
+    the gateway's wss failed with SSLCertVerificationError. self-check -- run by CI's frozen smoke and by the
+    installer -- fails on that now."""
+    import ssl
+    monkeypatch.setattr(cli, "SELF_CHECK_REQUIRED", ("agent_nexus.paths",))
+    monkeypatch.setattr(cli, "_self_check_optional", lambda platform=sys.platform: ())
+    assert cli.main(["self-check"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["tls"]["ok"] is True and (result["tls"]["ca_certs"] > 0 or result["tls"]["capath_certs"] > 0)
+
+    missing = "/Library/Frameworks/Python.framework/Versions/3.12/etc/openssl"
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: ssl.DefaultVerifyPaths(
+        None, None, "SSL_CERT_FILE", missing + "/cert.pem", "SSL_CERT_DIR", missing + "/certs"))
+
+    class Empty:
+        def get_ca_certs(self):
+            return []
+    monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: Empty())
+    assert cli.main(["self-check"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False and "tls" in result["failed"]
+    assert result["tls"]["ca_certs"] == 0 and result["tls"]["openssl_cafile"] == missing + "/cert.pem"
+
+
 def test_self_check_shows_the_cause_under_a_wrapped_import_error(monkeypatch, capsys, tmp_path):
     """fastmcp re-raises a broken dependency as "server support is not installed": the cause is what matters."""
     (tmp_path / "anx_wrapped_mod.py").write_text(

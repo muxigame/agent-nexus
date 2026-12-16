@@ -159,11 +159,19 @@ jobs:
       - name: Freeze the core and the Python builtins
         timeout-minutes: 45
         run: uv run --no-project python scripts/freeze.py --out build/frozen
-      - name: Frozen smoke test (system PATH only)
+      - name: Frozen smoke test (system PATH only, as on a clean Mac)
         run: |
           set -eu
           py="$(uv python find "$PYTHON_VERSION")"
-          PATH="/usr/bin:/bin:/usr/sbin:/sbin" "$py" scripts/frozen_smoke.py build/frozen --require-git
+          # A user's Mac has no python.org Python whose "Install Certificates" filled its OpenSSL folder, the one a
+          # frozen OpenSSL from that Python looks in (0.8.48: no CA at all, SSLCertVerificationError): hidden
+          # here, and no SSL_CERT_*, so self-check proves the frozen program trusts CAs on a clean Mac too.
+          hidden=
+          for dir in /Library/Frameworks/Python.framework/Versions/*/etc/openssl; do
+            if [ -d "$dir" ]; then sudo mv "$dir" "$dir.anx-hidden"; hidden="$hidden $dir"; fi
+          done
+          trap 'for dir in $hidden; do sudo mv "$dir.anx-hidden" "$dir"; done' EXIT
+          env -u SSL_CERT_FILE -u SSL_CERT_DIR PATH="/usr/bin:/bin:/usr/sbin:/sbin" "$py" scripts/frozen_smoke.py build/frozen --require-git
       - name: App, disk image and signed updater bundle
         env:
           ANX_P2P_TOOLS: build/p2p

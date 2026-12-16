@@ -137,6 +137,11 @@ export const REFUSALS = {
   },
   no_display: { title: "这台设备没有图形桌面", hint: "无桌面的服务器只能用终端。" },
   no_desktop: { title: "这台设备现在没有可共享的桌面", hint: "Windows 的交互桌面不可用（服务模式或没有人登录）。" },
+  session_disconnected: {
+    transient: true,
+    title: "这台电脑的桌面会话已断开（远程桌面 RDP 断开后没有画面）",
+    hint: "在那台电脑上登录的远程桌面（mstsc）连接已关闭，Windows 不再画出这个会话的画面。重新用远程桌面连上它一次，或在那台电脑前登录，然后重试；会话重新连上后这里会自动恢复。",
+  },
   no_desktop_user: { title: "这台设备现在没有人登录桌面", hint: "登录界面和锁屏前的画面不能共享：在那台设备上登录桌面后重试。" },
   no_session_helper: { title: "桌面会话里没有运行会话助手", hint: "在那台设备上注销并重新登录一次桌面，然后重试。" },
   session_helper_timeout: { transient: true, title: "那台设备的会话助手没有响应", hint: "稍后重试；一直这样就在那台设备上重新登录一次桌面。" },

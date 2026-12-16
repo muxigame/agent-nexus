@@ -54,6 +54,9 @@ datas = [
     *copy_metadata("fastmcp"),
     *copy_metadata("mcp"),
     *copy_metadata("opentelemetry-api"),
+    # certifi's cacert.pem: httpx's default trust, and the runtime hook's last resort for the default TLS
+    # context on a machine where the interpreter's compiled-in CA location does not exist (macOS)
+    *collect_data_files("certifi"),
 ]
 binaries = []
 for package in ["av", *(["winpty"] if WINDOWS else []), *(["objc", "AppKit", "Foundation", "Quartz"] if MACOS else [])]:
