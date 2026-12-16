@@ -72,8 +72,18 @@ export function withH264(RFB, Parser) {
       return true;
     }
 
-    /** Pictures waiting in noVNC's render queue (decoded or not): the feedback's rq. */
-    anxRenderQueue() { return Array.isArray(this._display?._renderQ) ? this._display._renderQ.length : 0; }
+    /** Pictures waiting in noVNC's render queue (decoded or not): the feedback's rq. Pictures, not entries:
+     *  noVNC queues a 'flip' after every update while the queue is busy, so two pictures in flight (a
+     *  hardware decoder's ordinary latency at 60 fps) were four entries -- over the host's BACKLOG_FRAMES (3),
+     *  read as a viewer that does not keep up: the bit rate was cut to what the content needed and held there,
+     *  and the next change was encoded starved (smeared). */
+    anxRenderQueue() {
+      const queue = this._display?._renderQ;
+      if (!Array.isArray(queue)) return 0;
+      let pictures = 0;
+      for (const item of queue) if (item?.type === "frame") pictures++;
+      return pictures;
+    }
 
     /** A full update request: the server answers with a key frame. */
     anxRequestKeyFrame() {

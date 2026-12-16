@@ -152,6 +152,23 @@ def test_a_lagging_viewer_brings_the_rate_down_between_control_steps(clocked):
     assert not session.backlog_cut
 
 
+def test_a_lagging_viewer_on_a_light_moment_keeps_the_start_rate(clocked):
+    """A viewer that lags while the content is light (a few hundred kbit/s taken in): the cut stops at the
+    quality's start rate, not at 85 % of that trickle -- the next big change would be encoded starved."""
+    session, clock, advance = clocked
+    session.quality = 9
+    session.fb = (1920, 1080)
+    session.target = 50_000_000
+    session.encoder = Encoder(50_000_000)
+    advance(vnc.CONTROL_PERIOD)
+    lagging = {"rx": 40_000, "q": 5, "rq": 0, "dec": 4, "fps": 30}
+    session.feedback.update(lagging, now=clock[0])
+    advance(0.02)
+    session.feedback.update(lagging, now=clock[0])
+    advance(0.02)
+    assert session.backlog_cut
+    assert session.target == pytest.approx(vnc.start_bitrate(9, (1920, 1080)))
+
 def test_a_decoder_bound_viewer_gets_fewer_frames_not_starved_bits(clocked):
     """A decoder that cannot keep up at any bit rate (4:4:4 in software at 2560x1600, a throttled tab): one
     cut, then the frame rate comes down while the link stays calm -- the rate does not drain to the minimum."""
@@ -437,3 +454,22 @@ def test_the_console_websocket_negotiates_no_permessage_deflate():
     finally:
         server.should_exit = True
         thread.join(5)
+
+
+def test_fast_cuts_are_logged_once_per_reason_and_counted(clocked, caplog):
+    """A smeared picture must be explainable from the host's log: the first cut of each reason says what the
+    viewer reported, the later ones are counted for the session's end line."""
+    session, clock, advance = clocked
+    session.target = 20_000_000
+    session.encoder = Encoder(20_000_000)
+    advance(vnc.CONTROL_PERIOD)
+    caplog.set_level("INFO", logger=vnc.log.name)
+    for _ in range(2):
+        for _ in range(vnc.BEHIND_REPORTS):
+            session.feedback.update({"rx": 1_000_000, "q": 0, "rq": 4, "dec": 4, "fps": 60}, now=clock[0])
+            advance(0.02)
+        session.feedback.update({"rx": 1_000_000, "q": 0, "rq": 0, "fps": 60}, now=clock[0])  # caught up: re-armed
+        advance(vnc.FAST_LOWER_GAP)
+    assert session.fast_cuts == {"viewer": 2}
+    lines = [r.getMessage() for r in caplog.records if "bit rate cut (viewer)" in r.getMessage()]
+    assert len(lines) == 1 and "rq 4" in lines[0]
