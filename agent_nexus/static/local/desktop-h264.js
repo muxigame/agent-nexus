@@ -9,8 +9,22 @@
 //   * a decoder that keeps failing in hardware moves to software; one that keeps failing there gives up
 //     (the page then reconnects with JPEG);
 //   * a picture the decoder holds for too long counts as a failure (some decoders keep frames);
-//   * an update goes to the decoder whole, not cut at every slice (see Context.decode).
+//   * an update goes to the decoder whole, not cut at every slice (see Context.decode);
+//   * only the newest decoded picture is drawn: pictures that came out together (a decoder that
+//     caught up, a burst off the network) are not all painted in turn -- pruneRenderQueue drops the
+//     older ready ones from noVNC's render queue (desktop-rfb.js installs it), so the screen shows the
+//     present instead of replaying the backlog;
+//   * the host is told how the viewer keeps up (feedbackWindow: decode queue, decode time, dropped and
+//     skipped pictures; desktop.js sends it as {"t":"fb"} to a host whose hello offers "feedback");
+//   * with skipBacklog (a host whose hello offers "kf"): a decoder more than BACKLOG_MAX pictures behind
+//     is not fed further deltas -- they are skipped until the next key frame, which is asked for at once
+//     ({"t":"kf"}, events.backlog) -- so a stalled decoder catches up to the present instead of working
+//     through seconds of old pictures.
 
+/** pictures a decoder may hold before the deltas behind them are skipped (skipBacklog) */
+export const BACKLOG_MAX = 2;
+/** backlog key frames are asked for at most this often (the host throttles {"t":"kf"} to 300 ms too) */
+export const KF_GAP_MS = 300;
 const RESET_CONTEXT = 1;
 const RESET_ALL = 2;
 /** a decoded picture that has not come out after this long: the decoder is stuck */
@@ -42,6 +56,8 @@ class Context {
     this.pending = new Map();  // timestamp -> pending picture
     this.clock = 0;
     this.profile = null;
+    /** the profile the decoder was configured for (a key unit of another -- 4:2:0 <-> 4:4:4 -- reconfigures) */
+    this.configuredProfile = null;
     this.lastUsed = 0;
   }
 
@@ -58,6 +74,7 @@ class Context {
     decoder.configure({ codec, codedWidth: this.width, codedHeight: this.height, optimizeForLatency: true,
       hardwareAcceleration: this.owner.software ? "prefer-software" : "no-preference" });
     this.decoder = decoder;
+    this.configuredProfile = this.profile;
   }
 
   output(decoder, frame) {
@@ -71,13 +88,20 @@ class Context {
     this.pending.delete(frame.timestamp);
     this.owner.decoded++;
     this.owner.picture();
+    // the decode time: from when the decoder got to this picture (its submission, or the previous picture's
+    // output when it queued behind that one), not the time it waited in line
+    const now = this.owner.now();
+    this.owner.decodeTime(now - Math.max(pending.queued, this.owner.lastOutput ?? -Infinity));
+    this.owner.lastOutput = now;
     this.settle(pending, frame);
+    this.owner.sampleQueue();
   }
 
   settle(pending, frame) {
     this.pending.delete(pending.timestamp);
     if (!frame) this.owner.dropped++;
     if (frame && !pending.keep) { frame.close(); frame = null; }
+    pending.blank = !frame;  // drawn as nothing: never chosen over a real picture (pruneRenderQueue)
     pending.frame = frame || blankPicture();
     pending.ready = true;
     pending.resolve();
@@ -95,6 +119,12 @@ class Context {
     this.decoder = null;
     for (const pending of [...this.pending.values()]) this.settle(pending, null);
     if (decoder && decoder.state !== "closed") { try { decoder.close(); } catch { /* closed */ } }
+  }
+
+  /** Pictures this context's decoder holds: WebCodecs' decodeQueueSize where it has one, else ours. */
+  backlog() {
+    const size = this.decoder?.decodeQueueSize;
+    return Number.isFinite(size) ? size : this.pending.size;
   }
 
   stalled(now) {
@@ -121,9 +151,26 @@ class Context {
       return null;
     }
     if (!slices) return null;
+    if (key && this.configured() && !sameProfile(this.profile, this.configuredProfile)) {
+      // the host switched the profile at this size (4:2:0 <-> High 4:4:4): a decoder configured for the
+      // old one would be fed a stream it may not take (hardware rejects profile 244) -- configure afresh
+      this.release();
+    }
     if (!this.configured()) {
       if (!key || !this.profile) { this.owner.needKeyFrame(); return null; }
       try { this.configure(); } catch (error) { this.release(); this.owner.failed(error); return null; }
+    }
+    if (this.owner.skipBacklog) {
+      if (key) this.awaitKey = false;
+      else if (this.awaitKey) { this.owner.backlogSkipped++; return null; }
+      else if (this.backlog() > BACKLOG_MAX) {
+        // behind: this delta and the ones after it until a key frame are not decoded (they reference each
+        // other, so the chain restarts only at a key frame), and the host is asked for one now
+        this.awaitKey = true;
+        this.owner.backlogSkipped++;
+        this.owner.backlog();
+        return null;
+      }
     }
     const timestamp = ++this.clock;
     const pending = { timestamp, promise: null, resolve: null, frame: null, ready: false, keep: true,
@@ -138,6 +185,44 @@ class Context {
     }
     return pending;
   }
+}
+
+function sameProfile(a, b) {
+  return Boolean(a && b) && a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+}
+
+/** noVNC's render queue (Display._renderQ) without the decoded pictures that a newer ready picture of the
+ *  same rectangle covers: of a run of ready 'frame' actions at the head of the queue (nothing else between
+ *  them, so the order of other drawing is kept), only the last of each rectangle stays. Dropped pictures
+ *  are closed (a VideoFrame holds decoder memory). -> how many were dropped. A picture still decoding
+ *  ends the run: what comes after it waits for it, as before. */
+export function pruneRenderQueue(queue) {
+  let end = 0;
+  while (end < queue.length && queue[end].type === "frame" && queue[end].frame?.ready) end++;
+  if (end < 2) return 0;
+  // the newest real picture of each rectangle (a blank -- a picture the decoder dropped -- draws nothing:
+  // it never wins over a real one, older or not, or the screen would stay a step behind); a rectangle with
+  // blanks only keeps its last
+  const key = (a) => `${a.x},${a.y},${a.width},${a.height}`;
+  const newest = new Map();
+  for (let i = 0; i < end; i++) {
+    const a = queue[i];
+    const known = newest.get(key(a));
+    if (known === undefined || !a.frame.blank || queue[known].frame.blank) newest.set(key(a), i);
+  }
+  const kept = [];
+  let dropped = 0;
+  let removed = 0;
+  for (let i = 0; i < end; i++) {
+    const a = queue[i];
+    if (newest.get(key(a)) === i) { kept.push(a); continue; }
+    removed++;
+    if (a.frame.blank) continue;  // nothing to draw, nothing skipped
+    try { a.frame.frame?.close?.(); } catch { /* closed */ }
+    dropped++;
+  }
+  if (removed) queue.splice(0, end, ...kept);
+  return dropped;
 }
 
 export class SteadyH264Decoder {
@@ -164,6 +249,64 @@ export class SteadyH264Decoder {
     this.queueMax = 0;
     this.gapMax = 0;
     this.lastPicture = null;
+    /** decoded pictures not drawn because a newer one was ready (pruneRenderQueue); decode time in the
+     *  feedback window (sum, count) and the counters at its start */
+    this.skipped = 0;
+    this.decodeSum = 0;
+    this.decodeCount = 0;
+    this.feedbackMark = { dropped: 0, skipped: 0, decoded: 0, at: null };
+    /** the shortest decode queue seen in the feedback window (null: none seen yet), and when the decoder
+     *  last put out a picture */
+    this.queueLow = null;
+    this.lastOutput = null;
+    /** skip deltas behind a backlog until a key frame (set by the page for a host that takes {"t":"kf"});
+     *  deltas skipped so; when a backlog key frame was last asked for */
+    this.skipBacklog = false;
+    this.backlogSkipped = 0;
+    this.backlogAsked = -1e9;
+  }
+
+  /** A context fell behind (skipBacklog): ask for a key frame, at most once per KF_GAP_MS. */
+  backlog() {
+    const now = this.now();
+    if (now - this.backlogAsked < KF_GAP_MS) return;
+    this.backlogAsked = now;
+    (this.events.backlog || this.events.keyFrame)?.();
+  }
+
+  /** The decode queue's length now, for the window's low mark: a decoder that holds a frame or two, or a
+   *  burst off the network, raises it for a moment; the low mark is the backlog that stays. */
+  sampleQueue() {
+    const length = this.queueLength();
+    this.queueLow = this.queueLow === null ? length : Math.min(this.queueLow, length);
+  }
+
+  decodeTime(ms) {
+    if (!(ms >= 0)) return;
+    this.decodeSum += ms;
+    this.decodeCount++;
+  }
+
+  /** The host's feedback since the last call ({"t":"fb"} without rx and rq, which desktop.js adds): pictures
+   *  waiting in the decoder (q: the fewest seen since then, and now -- the backlog that stayed, not a
+   *  moment's burst or the frame a decoder holds), the mean decode time in ms (dec: from when the decoder got
+   *  to each picture), pictures dropped / skipped (drop, skip) and decoded a second (fps) since then. */
+  feedbackWindow() {
+    const now = this.now();
+    const mark = this.feedbackMark;
+    const seconds = mark.at === null ? 0 : (now - mark.at) / 1000;
+    const window = {
+      q: Math.min(this.queueLength(), this.queueLow ?? Infinity),
+      dec: this.decodeCount ? Math.round((this.decodeSum / this.decodeCount) * 10) / 10 : 0,
+      drop: this.dropped - mark.dropped,
+      skip: this.skipped - mark.skipped,
+      fps: seconds > 0 ? Math.round((this.decoded - mark.decoded) / seconds) : 0,
+    };
+    this.feedbackMark = { dropped: this.dropped, skipped: this.skipped, decoded: this.decoded, at: now };
+    this.decodeSum = 0;
+    this.decodeCount = 0;
+    this.queueLow = null;
+    return window;
   }
 
   /** Pictures sent to the decoder that have not come out yet, over every context. */
@@ -173,7 +316,7 @@ export class SteadyH264Decoder {
     return length;
   }
 
-  queued() { this.queueMax = Math.max(this.queueMax, this.queueLength()); }
+  queued() { this.queueMax = Math.max(this.queueMax, this.queueLength()); this.sampleQueue(); }
 
   picture() {
     const now = this.now();
@@ -209,6 +352,18 @@ export class SteadyH264Decoder {
       this.gaveUp = true;
       this.events.giveUp?.();
     }
+    this.needKeyFrame();
+  }
+
+  /** The host was asked for a stream this browser takes (4:4:4 that failed -> 4:2:0): start over -- every
+   *  context dropped, hardware first, failures and the give-up forgotten -- and ask for a key frame. */
+  recover() {
+    for (const context of this.contexts.values()) context.release();
+    this.contexts.clear();
+    this.gaveUp = false;
+    this.software = false;
+    this.failures = [];
+    this.keyAsked = -1e9;
     this.needKeyFrame();
   }
 

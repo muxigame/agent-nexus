@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ... import paths
 from ..adapters import trunc
 from . import fileops
 
@@ -287,7 +288,7 @@ class Toolbox:
         self.workdir = self.files.workdir
         self.roots = self.files.roots
         self.tmpdir = os.path.realpath(tmpdir) if tmpdir else ""
-        self.env = dict(env) if env is not None else dict(os.environ)
+        self.env = dict(env) if env is not None else paths.clean_env()
         self.run_as = run_as
         self.timeout_s = timeout_s
         self.delegate = other_account(run_as) if delegate is None else delegate
@@ -336,10 +337,6 @@ class Toolbox:
     async def _delegated(self, name: str, args: dict) -> dict:
         """One file tool call in a helper process as the run-as account."""
         from ..runner import _Proc
-        python = sys.executable
-        if WINDOWS and python.lower().endswith("pythonw.exe"):  # pragma: no cover - Windows
-            console = python[:-len("pythonw.exe")] + "python.exe"
-            python = console if os.path.isfile(console) else python
         request = json.dumps({"workdir": self.workdir, "roots": self.roots[1:], "deny": self.files.deny,
                               "name": name, "args": args}, ensure_ascii=False).encode("utf-8")
         loop = asyncio.get_running_loop()
@@ -355,8 +352,11 @@ class Toolbox:
                 exited.set_result(code)
 
         try:
-            script = await asyncio.to_thread(self._helper_script)
-            proc = _Proc([python, "-I", script], cwd=self.workdir, env=self.env, run_as=self.run_as, loop=loop,
+            if paths.is_frozen():
+                argv = [str(paths.anx_exe()), "__fileops"]  # no source to copy: the program's hidden verb
+            else:
+                argv = [paths.console_python(), "-I", await asyncio.to_thread(self._helper_script)]
+            proc = _Proc(argv, cwd=self.workdir, env=self.env, run_as=self.run_as, loop=loop,
                          on_line=on_line, on_exit=on_exit, stdin_data=request, keep_stdin=False)
         except (OSError, ValueError) as exc:
             return {"output": f"无法以执行账户运行文件工具：{exc}", "error": True}

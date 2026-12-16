@@ -1,4 +1,8 @@
-"""Verify all desktop products and optional complete release without launching them."""
+"""Verify all desktop products and optional complete release without launching them.
+
+The Windows runtime (embedded in the desktop exe), the portable client zip and the Ubuntu package's
+/usr/lib/agent-nexus are the frozen program (docs/design.md §9.5.1-9.5.2, :func:`verify_frozen_runtime`); the
+server zip and the wheels are source and are compared with this checkout."""
 from __future__ import annotations
 
 import argparse
@@ -31,6 +35,8 @@ UBUNTU_PACKAGE = "agent-nexus"
 UBUNTU_PRIVATE_PACKAGE = "agent-nexus-private"
 UBUNTU_LIB = "usr/lib/agent-nexus/"
 UBUNTU_LAUNCHER = "agent-nexus"
+#: The package's maintainer scripts (packaging/ubuntu/<name>, scripts/build_ubuntu.py SCRIPTS).
+UBUNTU_SCRIPTS = ("postinst", "prerm", "postrm")
 WECHAT_SOURCE = tuple("builtins/wechat-mcp/" + name for name in (
     "wecom_reader/native_send.js", "wecom_reader/native_sender.py",
     "wecom_reader/rich_text.py", "wecom_reader/db/message.py",
@@ -132,26 +138,57 @@ def verify_current_source(entries, root, *, wechat, wheel=False, readme=False):
             require(data == source.read_bytes(), "Packaged source is stale: " + relative)
 
 
+#: The frozen runtime (build_release.frozen_files): the program and the tools it must carry, Windows / Linux.
+FROZEN_CORE = "core/anx.exe"
+FROZEN_UV = "tools/uv.exe"
+LINUX_CORE = "core/anx"
+LINUX_UV = "tools/uv"
+DEFAULT_CONFIG = "default-config.json"
+#: Never in a frozen runtime: an environment to build, a project to sync, or the source it would run.
+FROZEN_FORBIDDEN_NAMES = {"pyvenv.cfg", "uv.lock", "anx.ps1", "anx.sh", CLIENT_CONFIG, "mcp-manager.json"}
+FROZEN_FORBIDDEN_DIRS = ("tools/python/", "tools/uv-cache/", "agent_nexus/", "mcpm/")
+
+
+def linux_x86_64(data):
+    return len(data) >= 20 and data[:4] == b"\x7fELF" and data[4:6] == b"\x02\x01" and data[18:20] == b"\x3e\x00"
+
+
+def verify_frozen_runtime(entries, config=DEFAULT_CONFIG, linux=False):
+    """The desktop runtime is the frozen program (docs/design.md §9.5.1): a native core, uv only for
+    user-installed plugins, its first configuration as default-config.json, and nothing to build or sync.
+    ``config``: the portable client zip is its own root, so it carries agent-nexus.json at the top instead.
+    ``linux``: the Ubuntu package's program folder (an x86_64 ELF core and uv, no Windows programs)."""
+    if linux:
+        require(linux_x86_64(entries.get(LINUX_CORE, b"")), "Ubuntu core is not a frozen Linux x86_64 executable")
+        require(linux_x86_64(entries.get(LINUX_UV, b"")), "Ubuntu uv is not Linux x86_64 ELF")
+        require(not any(name.endswith(".exe") for name in entries), "Ubuntu program carries a Windows executable")
+    else:
+        require(entries.get(FROZEN_CORE, b"").startswith(b"MZ"), "Runtime core is not a frozen PE executable")
+        require(entries.get(FROZEN_UV, b"").startswith(b"MZ"), "Windows runtime uv is not a PE executable")
+    for name in entries:
+        path = PurePosixPath(name)
+        require(name == config or path.name not in FROZEN_FORBIDDEN_NAMES
+                or (name.startswith("builtins/mcpkit/") and path.name != "uv.lock"), "Frozen runtime carries " + name)
+        require(not name.startswith(FROZEN_FORBIDDEN_DIRS), "Frozen runtime carries source or an environment: " + name)
+        # Python source only as mcpkit (the path dependency user-installed plugins get) or inside the frozen trees.
+        if path.suffix == ".py":
+            require(name.startswith(("builtins/mcpkit/", "core/_internal/")) or "/_internal/" in name,
+                    "Frozen runtime carries Python source: " + name)
+    if "bin/anx.exe" in entries:
+        require(entries["bin/anx.exe"].startswith(b"MZ"), "Runtime anx forwarder is not a PE executable")
+    require(config in entries, "Runtime must ship its initial configuration as " + config)
+    return json.loads(entries[config])
+
+
 def verify_runtime(entries, root, enrollment, token, *, private=False, linux=False):
     verify_manifest(entries)
     verify_privacy(entries, enrollment, token, private)
-    verify_current_source(entries, root, wechat=True, readme=True)
-    require(CLIENT_CONFIG in entries and "mcp-manager.json" not in entries,
-            "Runtime must ship its initial configuration as " + CLIENT_CONFIG)
-    config = json.loads(entries[CLIENT_CONFIG])
+    config = verify_frozen_runtime(entries, linux=linux)
     require(config.get("cloud", {}).get("enabled") is False,
             "Runtime initial cloud configuration must remain disabled")
     if linux:
-        require("tools/uv.exe" not in entries and "tools/uv" in entries,
-                "Ubuntu runtime must contain only Linux uv")
-        uv = entries["tools/uv"]
-        require(len(uv) >= 20 and uv[:4] == b"\x7fELF" and uv[4:6] == b"\x02\x01"
-                and uv[18:20] == b"\x3e\x00", "Ubuntu uv is not Linux x86_64 ELF")
         require(config.get("services", {}).get("device", {}).get("settings", {}).get("bash_path") == "/bin/bash",
                 "Ubuntu device plugin shell is not /bin/bash")
-    else:
-        require(entries.get("tools/uv.exe", b"").startswith(b"MZ"),
-                "Windows runtime uv is not a PE executable")
 
 
 def read_ar(data):
@@ -206,12 +243,13 @@ def read_tar(data):
                 require(member.mode == 0o755, "Unexpected directory permissions: " + name)
                 directories.add(name)
             elif member.issym():
-                # Only uv's cache links (relative, staying inside the bundled cache).
-                require("tools/uv-cache/" in name and not member.linkname.startswith("/"),
-                        "Unexpected symlink: " + name)
-                cache = name[:name.index("tools/uv-cache/") + len("tools/uv-cache")]
+                # Relative links that stay inside the program (a frozen onedir's libraries) or the archive
+                # (/usr/bin/anx -> ../lib/agent-nexus/core/anx; verify_deb pins that one).
+                require(bool(member.linkname) and not member.linkname.startswith("/"), "Unexpected symlink: " + name)
                 resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), member.linkname))
-                require(resolved.startswith(cache + "/"), "Symlink leaves the bundled cache: " + name)
+                require(resolved != ".." and not resolved.startswith("../"), "Symlink leaves the package: " + name)
+                if name.startswith(UBUNTU_LIB):
+                    require(resolved.startswith(UBUNTU_LIB), "Symlink leaves the program folder: " + name)
                 entries[name], modes[name] = b"symlink:" + member.linkname.encode(), SYMLINK_MODE
             else:
                 require(member.isfile(), "Tar links and special files are not supported")
@@ -224,6 +262,10 @@ def read_tar(data):
             if parent.as_posix() != ".":
                 require(parent.as_posix() in directories, "Required parent directory missing: " + parent.as_posix())
     return entries, modes
+
+
+#: The launcher's files in the program folder (not part of its SHA256.json).
+LAUNCHER_FILES = ("ubuntu_launcher.py", UBUNTU_LAUNCHER, "startup.html")
 
 
 def verify_launcher(entries, modes, root, prefix):
@@ -243,8 +285,14 @@ def verify_launcher(entries, modes, root, prefix):
 def verify_deb(data, root, enrollment, token, *, private, version):
     members = read_ar(data)
     control, control_modes = read_tar(members["control.tar.xz"])
-    require(set(control) == {"control", "md5sums"}, "Unexpected Debian control file set")
-    require(all(mode == 0o644 for mode in control_modes.values()), "Unexpected Debian control permissions")
+    require(set(control) == {"control", "md5sums", "conffiles", *UBUNTU_SCRIPTS}, "Unexpected Debian control file set")
+    for name, mode in control_modes.items():
+        require(mode == (0o755 if name in UBUNTU_SCRIPTS else 0o644), "Unexpected Debian control permissions")
+    for name in UBUNTU_SCRIPTS:
+        # what the package runs as root: exactly this checkout's maintainer scripts (LF line ends)
+        require(control[name] == (root / "packaging/ubuntu" / name).read_bytes().replace(b"\r\n", b"\n"),
+                "Debian maintainer script mismatch: " + name)
+    require(control["conffiles"] == b"/etc/xdg/autostart/agent-nexus-session.desktop\n", "Debian conffiles mismatch")
     fields = dict(line.split(": ", 1) for line in control["control"].decode().splitlines() if ": " in line and not line.startswith(" "))
     package = UBUNTU_PRIVATE_PACKAGE if private else UBUNTU_PACKAGE
     require(fields.get("Package") == package and fields.get("Version") == version
@@ -260,14 +308,20 @@ def verify_deb(data, root, enrollment, token, *, private, version):
     for name, expected in md5s.items():
         require(hashlib.md5(entries[name]).hexdigest() == expected, "Debian md5 mismatch: " + name)
     prefix = UBUNTU_LIB
-    runtime_prefix = prefix + "runtime/"
-    runtime = {name[len(runtime_prefix):]: value for name, value in entries.items() if name.startswith(runtime_prefix)}
+    # The program folder is the frozen program (scripts/build_ubuntu.py): its SHA256.json covers all of it but the
+    # launcher's own files.
+    runtime = {name[len(prefix):]: value for name, value in entries.items()
+               if name.startswith(prefix) and name[len(prefix):] not in LAUNCHER_FILES}
     verify_runtime(runtime, root, enrollment, token, private=private, linux=True)
-    verify_privacy(entries, enrollment, token, private, runtime_prefix + PRIVATE_PATH)
+    require(runtime.get("VERSION") == version.encode() + b"\n", "Ubuntu program VERSION differs from the package")
+    verify_privacy(entries, enrollment, token, private, prefix + PRIVATE_PATH)
     verify_launcher(entries, modes, root, prefix)
+    require(not any(name.startswith(prefix + "runtime/") for name in entries),
+            "Ubuntu package still carries the source runtime")
     required = {
         "usr/bin/" + UBUNTU_LAUNCHER: (f'#!/bin/sh\nexec /{UBUNTU_LIB}{UBUNTU_LAUNCHER} "$@"\n'.encode(), 0o755),
-        "usr/bin/anx": (f'#!/bin/sh\nexec /{UBUNTU_LIB}{UBUNTU_LAUNCHER} anx "$@"\n'.encode(), 0o755),
+        # the frozen core itself (its bootloader finds _internal through /proc/self/exe)
+        "usr/bin/anx": (b"symlink:../lib/agent-nexus/" + LINUX_CORE.encode(), SYMLINK_MODE),
         f"usr/share/applications/{UBUNTU_PACKAGE}.desktop": ((root / f"packaging/ubuntu/{UBUNTU_PACKAGE}.desktop").read_bytes(), 0o644),
         f"usr/share/icons/hicolor/128x128/apps/{UBUNTU_PACKAGE}.png": ((root / "agent_nexus/static/icon.png").read_bytes(), 0o644),
     }
@@ -275,10 +329,10 @@ def verify_deb(data, root, enrollment, token, *, private, version):
         require(entries.get(name) == expected and modes.get(name) == mode,
                 "Debian integration file mismatch: " + name)
     for name in runtime:
-        # The bundled CPython and package cache keep their executables executable.
-        allowed = ({0o755} if name == "tools/uv" else {0o644, 0o755, SYMLINK_MODE}
-                   if name.startswith(("tools/python/", "tools/uv-cache/")) else {0o644})
-        require(modes[runtime_prefix + name] in allowed, "Debian runtime permissions mismatch: " + name)
+        # The programs keep their executable bit (the frozen onedirs' libraries too); data files are 0644.
+        allowed = ({0o755} if name in (LINUX_CORE, LINUX_UV) else {0o644, 0o755, SYMLINK_MODE}
+                   if name.startswith(("core/", "builtins/", "tools/")) else {0o644})
+        require(modes[prefix + name] in allowed, "Debian program permissions mismatch: " + name)
     return {name[len(prefix):]: (digest(data), modes[name]) for name, data in entries.items() if name.startswith(prefix)}
 
 
@@ -291,14 +345,18 @@ def verify_portable(data, expected, root, enrollment, token, *, private):
     require(entries["start.sh"] == b'#!/bin/sh\nset -eu\ncd "$(dirname "$0")"\nexec /usr/bin/python3 "$PWD/ubuntu_launcher.py" "$@"\n'
             and modes["start.sh"] == 0o755, "Portable start script mismatch")
     verify_launcher(entries, modes, root, "")
-    verify_privacy(entries, enrollment, token, private, "runtime/" + PRIVATE_PATH)
+    verify_privacy(entries, enrollment, token, private, PRIVATE_PATH)
 
 
 def verify_source_package(data, root, enrollment, token, kind, desktop_sha256):
     entries = read_zip(data)
     verify_manifest(entries)
     verify_privacy(entries, enrollment, token)
-    verify_current_source(entries, root, wechat=kind == "client", readme=True)
+    if kind == "client":
+        # The portable Windows client is the frozen runtime plus the desktop exe (build_release.frozen_files).
+        verify_frozen_runtime(entries, CLIENT_CONFIG)
+    else:
+        verify_current_source(entries, root, wechat=False, readme=True)
     if kind == "client":
         require(DESKTOP_EXE in entries and digest(entries[DESKTOP_EXE]) == desktop_sha256,
                 "Client ZIP does not contain this build's public desktop executable")

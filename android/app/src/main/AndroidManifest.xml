@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Asked once (MainActivity.maybeAskBattery): lets the alarm and the watchdog start the
+         foreground service again from the background on Android 12+. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Optional: files outside the app's own folder (shared storage), granted in system settings. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
@@ -39,9 +41,16 @@
             </intent-filter>
         </activity>
 
+        <!-- The core runs in its own process (":core") and does not stop with the console's task
+             (stopWithTask="false" is the default, stated on purpose). On stock Android a foreground
+             service already survives its card; the separate process is a hedge for OEM recents
+             cleaning that ends the task's process (untested on MIUI/HyperOS, KeepAlive.java,
+             docs/design.md §11.6). Every component that (re)starts it runs there too. -->
         <service
             android:name=".CoreService"
             android:exported="false"
+            android:process=":core"
+            android:stopWithTask="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
@@ -61,11 +70,25 @@
 
         <receiver
             android:name=".BootReceiver"
-            android:exported="true">
+            android:exported="true"
+            android:process=":core">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!-- The restart alarm after the recents card was removed (only the app's own PendingIntent). -->
+        <receiver
+            android:name=".KeepAliveReceiver"
+            android:exported="false"
+            android:process=":core" />
+
+        <!-- The watchdog: a persisted periodic job (every 15 minutes, survives reboots). -->
+        <service
+            android:name=".KeepAliveJob"
+            android:exported="false"
+            android:process=":core"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>

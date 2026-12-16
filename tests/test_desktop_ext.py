@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import base64
 import io
 import json
@@ -381,6 +382,7 @@ def _session_env(monkeypatch, tmp_path, board):
     from agent_nexus import vnc
     screen_cls = _monitor_screen()
     monkeypatch.setattr(vnc, "Screen", screen_cls)
+    monkeypatch.setenv("ANX_DESKTOP_CAPTURE", "gdi")  # DXGI is the Windows default: use the fake Screen
     monkeypatch.setattr(vnc, "make_input", lambda screen: RecordingInput.made.append(RecordingInput(screen))
                         or RecordingInput.made[-1])
     monkeypatch.setattr(vnc, "h264_available", lambda: (False, "test"))
@@ -666,3 +668,87 @@ def test_the_screen_watch_follows_the_captured_monitor_by_its_origin(monkeypatch
     session.screen = SimpleNamespace(left=800, top=0, width=800, height=600)
     asyncio.run(tick(shifted))
     assert asked and asked[0] == 0
+
+
+def test_ext_hello_offers_the_video_features_and_takes_feedback_and_chroma(monkeypatch, tmp_path):
+    """hello.video (feedback, yuv444) -- the features list stays as it was for older viewers; a viewer's
+    {"t":"fb"} lands in the session's Feedback, {"t":"chroma"} asks for a new encoder at that chroma."""
+    from agent_nexus import desktop_clipboard as dc
+    real_clip_dir = dc.ClipDir
+    vnc, _ = _session_env(monkeypatch, tmp_path, FakeClipboard())
+    monkeypatch.setattr(dc, "ClipDir", lambda base=None: real_clip_dir(tmp_path / "clip"))
+    sessions = []
+
+    async def scenario():
+        async def serve(reader, writer):
+            session = vnc.Session(reader, writer, "host")
+            sessions.append(session)
+            with contextlib.suppress(BaseException):
+                await session.run()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+        await _handshake(reader, writer)
+        encodings = [0, vnc.DESKTOP_SIZE, vnc.ANX_EXT]
+        writer.write(struct.pack(">BxH", 2, len(encodings)) + struct.pack(f">{len(encodings)}i", *encodings))
+        seen = await _server_messages(reader, lambda k, p: k == 251 and p["t"] == "screens")
+        hello = seen[0][1]
+        assert hello["video"] == ["feedback", "yuv444", "kf", "stats"]
+        assert hello["features"] == ["screens", "clip-text", "clip-image", "clip-files"]
+        writer.write(_ext({"t": "fb", "rx": 250000, "q": 4, "rq": 1, "dec": 7.5, "drop": 0, "skip": 2, "fps": 58}))
+        writer.write(_ext({"t": "fb", "rx": "lots"}))  # not a report: ignored
+        writer.write(_ext({"t": "chroma", "mode": "444"}))
+        for _ in range(100):
+            if sessions[0].chroma == "444":
+                break
+            await asyncio.sleep(0.01)
+        session = sessions[0]
+        assert session.feedback.reports == 1 and session.feedback.rx == 250000 and session.feedback.q == 4
+        assert session.feedback.fresh() and session.feedback.behind(1 / 60)
+        assert session.chroma == "444"  # (the next _pace reopens the encoder: _apply_rate)
+        writer.close()
+        server.close()
+
+    asyncio.run(scenario())
+
+
+def test_kf_asks_for_a_key_frame_at_most_once_per_gap(monkeypatch):
+    """{"t":"kf"} (a viewer that skipped deltas behind a decoder backlog): a full picture now, but not more
+    than one per KF_GAP however often it is sent."""
+    from agent_nexus import vnc
+    clock = [100.0]
+    monkeypatch.setattr(vnc.time, "monotonic", lambda: clock[0])
+    session = vnc.Session(None, None, "host")
+    session.full = False
+    session._ext_message(b'{"t":"kf"}')
+    assert session.full and session.pending.is_set()
+    session.full = False
+    clock[0] += 0.1
+    session._ext_message(b'{"t":"kf"}')
+    assert not session.full, "throttled"
+    clock[0] += vnc.KF_GAP
+    session._ext_message(b'{"t":"kf"}')
+    assert session.full
+
+
+def test_stats_holds_a_lagging_viewer_at_30_fps_and_the_bit_rate(monkeypatch):
+    """{"t":"stats"}: a decode queue over STATS_QUEUE (or drawing over STATS_LAG late) caps the frame rate at
+    STATS_FPS and holds the bit rate (no raise right after); a viewer keeping up changes nothing; nonsense
+    numbers count as 0."""
+    from agent_nexus import vnc
+    clock = [500.0]
+    monkeypatch.setattr(vnc.time, "monotonic", lambda: clock[0])
+    session = vnc.Session(None, None, "host")
+    session._ext_message(b'{"t":"stats","decode_q":1,"render_lag":20,"decoded":60,"dropped":0}')
+    assert session.decoder_fps is None and session.feedback.reports == 1
+    session._ext_message(b'{"t":"stats","decode_q":"x","render_lag":true}')
+    assert session.decoder_fps is None
+    session._ext_message(b'{"t":"stats","decode_q":5,"render_lag":20,"decoded":60,"dropped":3}')
+    assert session.decoder_fps == vnc.STATS_FPS and session.raised_at == clock[0]
+    assert session.feedback.q == 5 and session.feedback.drop == 3
+    session.decoder_fps = 15  # already lower: stays lower
+    session._ext_message(b'{"t":"stats","decode_q":0,"render_lag":250}')
+    assert session.decoder_fps == 15
+    session.decoder_fps = None
+    session._ext_message(b'{"t":"stats","decode_q":0,"render_lag":250}')
+    assert session.decoder_fps == 30

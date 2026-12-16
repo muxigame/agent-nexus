@@ -7,7 +7,10 @@
 //! 3. Services are started with CREATE_BREAKAWAY_FROM_JOB and outlive the
 //!    manager, so look for what is still running from the root's program
 //!    folders (`.venv`, `runtime`, `plugins`, `builtins`, `tools`), plus other
-//!    copies of this very executable (a shell that has not noticed yet).
+//!    copies of this very executable (a shell that has not noticed yet). The
+//!    frozen core and builtins (`runtime\<tag>\core\anx.exe`,
+//!    `runtime\<tag>\builtins\device\bin\anx-device.exe`) are under `runtime`;
+//!    on macOS they run from the app bundle, which is searched too.
 //! 4. `taskkill /T /F` what is left, check again; exit code 3 with the list
 //!    when something survives.
 use std::path::Path;
@@ -69,8 +72,11 @@ fn residue(root: &Path) -> Vec<Residue> {
 #[cfg(not(target_os = "windows"))]
 fn residue(root: &Path) -> Vec<Residue> {
     let mut found = Vec::new();
-    for dir in PROGRAM_DIRS {
-        let pattern = root.join(dir).display().to_string();
+    // macOS: the frozen core and builtins run from the app bundle, not from the root
+    let bundled = crate::bootstrap::bundled_program_dir();
+    let patterns = PROGRAM_DIRS.iter().map(|dir| root.join(dir)).chain(bundled);
+    for pattern in patterns {
+        let pattern = pattern.display().to_string();
         if let Ok(out) = Command::new("pgrep").args(["-f", &pattern]).output() {
             for pid in String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
                 if pid != std::process::id() { found.push(Residue { pid, name: pattern.clone() }); }
@@ -160,12 +166,14 @@ mod tests {
         let script = residue_script(Path::new(r"D:\Data\O'Neil\AgentNexus\"), Path::new(r"C:\Apps\agent-nexus.exe"), 42);
         assert!(script.contains(r"'D:\Data\O''Neil\AgentNexus\.venv\'"));
         assert!(script.contains(r"'D:\Data\O''Neil\AgentNexus\runtime\'"));
+        // the frozen core (runtime\<tag>\core\anx.exe) and builtins are found by that folder, by path prefix
+        assert!(script.contains("$p.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase)"));
         assert!(script.contains(r"'D:\Data\O''Neil\AgentNexus\tools\'"));
         assert!(script.contains("$me=42"));
         // The root itself is not a program folder: a shell opened in it is not residue.
         assert!(!script.contains(r"'D:\Data\O''Neil\AgentNexus\'"));
-        assert_eq!(parse_residue("123\tpython.exe\r\n\nbad\n7\tuv.exe\n"),
-            vec![Residue { pid: 123, name: "python.exe".into() }, Residue { pid: 7, name: "uv.exe".into() }]);
+        assert_eq!(parse_residue("123\tanx.exe\r\n\nbad\n7\tanx-device.exe\n"),
+            vec![Residue { pid: 123, name: "anx.exe".into() }, Residue { pid: 7, name: "anx-device.exe".into() }]);
     }
 
     #[test]

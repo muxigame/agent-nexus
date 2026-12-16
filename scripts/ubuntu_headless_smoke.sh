@@ -5,7 +5,7 @@
 #
 # 1. A clean ubuntu:22.04 container installs it with --no-install-recommends: no GTK,
 #    WebKit or python3-gi may come with it, `agent-nexus` prints the headless commands,
-#    the bundled `anx` runs, and a bad invite fails with a message, not a traceback.
+#    the installed `anx` (the frozen core) runs, and a bad invite fails with a message, not a traceback.
 # 2. On the runner (real systemd): the package's postinst sets up the root system service
 #    (/var/lib/agent-nexus, 执行账户 = the installing user); a gateway from this checkout makes
 #    an invite, `sudo agent-nexus join` redeems it and restarts the service, and the gateway
@@ -30,6 +30,8 @@ docker run --rm -v "$(dirname "$deb"):/pkg:ro" -e DEB="/pkg/$(basename "$deb")" 
     grep -q "agent-nexus service enable" /tmp/help || { cat /tmp/help; exit 1; }
     su - anx -c "agent-nexus anx --help" >/tmp/anx 2>&1 || { cat /tmp/anx; exit 1; }
     grep -q "join" /tmp/anx || { cat /tmp/anx; exit 1; }
+    su - anx -c "anx --version" || exit 1
+    [ "$(readlink -f /usr/bin/anx)" = /usr/lib/agent-nexus/core/anx ] || { echo "error: /usr/bin/anx" >&2; exit 1; }
     set +e
     su - anx -c "agent-nexus join not-an-invite" >/tmp/join 2>&1
     rc=$?
@@ -42,7 +44,7 @@ docker run --rm -v "$(dirname "$deb"):/pkg:ro" -e DEB="/pkg/$(basename "$deb")" 
 echo "--- 2. the system service: set up by postinst, join a gateway"
 sudo apt-get update -qq
 # --reinstall: the offline check may have installed this version already (without the setup),
-# and only a real configure runs postinst.
+# and only a real configure runs postinst (and prerm's upgrade branch, which stops the service, runs first).
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --no-install-recommends "$deb" >/dev/null
 for _ in $(seq 1 300); do
     [ -f /var/lib/agent-nexus/.system ] && [ "$(systemctl is-active agent-nexus.service)" = "active" ] && break
@@ -54,6 +56,13 @@ if [ ! -f /var/lib/agent-nexus/.system ]; then
     exit 1
 fi
 systemctl is-enabled agent-nexus.service
+# the system service is the frozen program from /usr/lib/agent-nexus; nothing was copied into its root
+if sudo test -e /var/lib/agent-nexus/.venv || sudo test -e /var/lib/agent-nexus/agent_nexus; then
+    echo "error: a program copy or an environment in /var/lib/agent-nexus" >&2
+    exit 1
+fi
+pgrep -f '^/usr/lib/agent-nexus/core/anx --root /var/lib/agent-nexus serve' >/dev/null \
+    || { echo "error: the system service is not the frozen core" >&2; ps -ef | grep -i agent-nexus >&2; exit 1; }
 sudo python3 -c 'import json,sys; a=json.load(open("/var/lib/agent-nexus/agent-nexus.json")).get("accounts",{}); print("accounts:", a); sys.exit(0 if a.get("default")==sys.argv[1] else 1)' "$(id -un)"
 work="$(mktemp -d)"
 port=18440

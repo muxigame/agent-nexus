@@ -43,6 +43,10 @@ def tar_bytes(entries, fmt=tarfile.GNU_FORMAT, omit_parent=False):
             archive.addfile(member)
         for name, (data, mode) in entries.items():
             member = tarfile.TarInfo(name)
+            if mode is None or mode == v.SYMLINK_MODE:  # a symlink: data is its target (or read_tar's b"symlink:" form)
+                member.type, member.linkname, member.mode = tarfile.SYMTYPE, data.removeprefix(b"symlink:").decode(), 0o777
+                archive.addfile(member)
+                continue
             member.size, member.mode = len(data), mode
             archive.addfile(member, io.BytesIO(data))
     return buffer.getvalue()
@@ -84,6 +88,8 @@ class VerificationTests(unittest.TestCase):
             "desktop/dist/index.html": b"startup",
             "agent_nexus/static/icon.png": b"icon",
             "builtins/mcpkit/src/mcpkit/__init__.py": b"mcpkit",
+            "packaging/ubuntu/postinst": b"#!/bin/sh\nexit 0\n", "packaging/ubuntu/prerm": b"#!/bin/sh\nexit 0\n",
+            "packaging/ubuntu/postrm": b"#!/bin/sh\nexit 0\n",
         })
         for name, data in self.source.items():
             path = self.root / name
@@ -92,33 +98,61 @@ class VerificationTests(unittest.TestCase):
         self.runtime = {name: self.source[name] for name in (*v.CORE_SOURCE, *v.WECHAT_SOURCE, "README.md")}
         self.runtime["agent-nexus.json"] = b'{"cloud":{"enabled":false},"services":{"device":{"settings":{"bash_path":"/bin/bash"}}}}'
         self.runtime["tools/uv.exe"] = b"MZ-fixture-uv"
+        # The Windows runtime: the frozen program (build_release.frozen_files).
+        self.frozen = {
+            "core/anx.exe": b"MZ-fixture-core", "core/_internal/python313.dll": b"MZ-dll",
+            "core/_internal/base_library.zip": b"zip", "builtins/device/bin/anx-device.exe": b"MZ-device",
+            "builtins/device/mcp-service.json": b'{"command":["{dir}/bin/anx-device.exe"]}',
+            "builtins/mcpkit/pyproject.toml": b"[project]", "builtins/mcpkit/src/mcpkit/__init__.py": b"mcpkit",
+            "tools/uv.exe": b"MZ-fixture-uv", "bin/anx.exe": b"MZ-forwarder",
+            "default-config.json": b'{"cloud":{"enabled":false}}',
+        }
+
+    ELF = b"\x7fELF\x02\x01" + b"\0" * 12 + b"\x3e\x00"
 
     def linux_entries(self, private=False):
-        runtime = dict(self.runtime)
-        runtime.pop("tools/uv.exe")
-        runtime["tools/uv"] = b"\x7fELF\x02\x01" + b"\0" * 12 + b"\x3e\x00"
+        """The Ubuntu package as scripts/build_ubuntu.py writes it: the frozen program under /usr/lib/agent-nexus."""
+        program = {"core/anx": (self.ELF + b"core", 0o755), "core/_internal/libpython3.13.so.1.0": (self.ELF, 0o755),
+                   "core/_internal/libx.so.1": (b"libx.so.1.2", None),
+                   "core/_internal/libx.so.1.2": (self.ELF + b"x", 0o755),
+                   "core/_internal/base_library.zip": (b"zip", 0o644),
+                   "builtins/device/bin/anx-device": (self.ELF + b"device", 0o755),
+                   "builtins/device/mcp-service.json": (b'{"command":["{dir}/bin/anx-device"]}', 0o644),
+                   "builtins/mcpkit/src/mcpkit/__init__.py": (b"mcpkit", 0o644),
+                   "tools/uv": (self.ELF, 0o755),
+                   "default-config.json": (b'{"cloud":{"enabled":false},"services":{"device":{"settings":'
+                                           b'{"bash_path":"/bin/bash"}}}}', 0o644),
+                   "VERSION": (b"0.1.4\n", 0o644)}
         if private:
-            runtime[v.PRIVATE_PATH] = self.enrollment
-            runtime[v.PRIVATE_ALLOW_PATH] = v.expected_endpoint_allow(self.enrollment)
-        runtime["SHA256.json"] = json.dumps({p: v.digest(d) for p, d in runtime.items()}).encode()
+            program[v.PRIVATE_PATH] = (self.enrollment, 0o644)
+            program[v.PRIVATE_ALLOW_PATH] = (v.expected_endpoint_allow(self.enrollment), 0o644)
+        manifest = {name: v.digest(b"symlink:" + data if mode is None else data) for name, (data, mode) in program.items()}
+        program["SHA256.json"] = (json.dumps(manifest).encode(), 0o644)
         prefix = "usr/lib/agent-nexus/"
-        entries = {prefix + "runtime/" + name: (data, 0o755 if name == "tools/uv" else 0o644) for name, data in runtime.items()}
+        entries = {prefix + name: value for name, value in program.items()}
         for name, src in (("ubuntu_launcher.py", "packaging/ubuntu/ubuntu_launcher.py"), ("agent-nexus", "packaging/ubuntu/agent-nexus"), ("startup.html", "desktop/dist/index.html")):
             entries[prefix + name] = self.source[src], 0o644 if name == "startup.html" else 0o755
         entries.update({
             "usr/bin/agent-nexus": (b'#!/bin/sh\nexec /usr/lib/agent-nexus/agent-nexus "$@"\n', 0o755),
-            "usr/bin/anx": (b'#!/bin/sh\nexec /usr/lib/agent-nexus/agent-nexus anx "$@"\n', 0o755),
+            "usr/bin/anx": (b"../lib/agent-nexus/core/anx", None),
             "usr/share/applications/agent-nexus.desktop": (self.source["packaging/ubuntu/agent-nexus.desktop"], 0o644),
             "usr/share/icons/hicolor/128x128/apps/agent-nexus.png": (b"icon", 0o644),
         })
         return entries
 
-    def linux_packages(self, private=False):
-        entries = self.linux_entries(private)
-        name = "agent-nexus-private" if private else "agent-nexus"
+    def linux_control(self, name, entries):
         control = {"control": (f"Package: {name}\nVersion: 0.1.4\nArchitecture: amd64\n".encode(), 0o644),
-                   "md5sums": ("".join(hashlib.md5(data).hexdigest() + "  " + path + "\n" for path, (data, _) in entries.items()).encode(), 0o644)}
-        deb = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n") + ar_member("control.tar.xz", tar_bytes(control)) + ar_member("data.tar.xz", tar_bytes(entries))
+                   "md5sums": ("".join(hashlib.md5(data).hexdigest() + "  " + path + "\n"
+                                       for path, (data, mode) in entries.items() if mode is not None).encode(), 0o644),
+                   "conffiles": (b"/etc/xdg/autostart/agent-nexus-session.desktop\n", 0o644)}
+        for script in v.UBUNTU_SCRIPTS:
+            control[script] = (self.source["packaging/ubuntu/" + script], 0o755)
+        return control
+
+    def linux_packages(self, private=False, entries=None):
+        entries = self.linux_entries(private) if entries is None else entries
+        name = "agent-nexus-private" if private else "agent-nexus"
+        deb = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n") + ar_member("control.tar.xz", tar_bytes(self.linux_control(name, entries))) + ar_member("data.tar.xz", tar_bytes(entries))
         prefix = "usr/lib/agent-nexus/"
         portable = {name[len(prefix):]: value for name, value in entries.items() if name.startswith(prefix)}
         portable["start.sh"] = (b'#!/bin/sh\nset -eu\ncd "$(dirname "$0")"\nexec /usr/bin/python3 "$PWD/ubuntu_launcher.py" "$@"\n', 0o755)
@@ -126,7 +160,7 @@ class VerificationTests(unittest.TestCase):
 
     def make_complete(self):
         for private in (False, True):
-            runtime = dict(self.runtime)
+            runtime = dict(self.frozen)
             if private:
                 runtime[v.PRIVATE_PATH] = self.enrollment
                 runtime[v.PRIVATE_ALLOW_PATH] = v.expected_endpoint_allow(self.enrollment)
@@ -140,7 +174,8 @@ class VerificationTests(unittest.TestCase):
             (self.out / "ubuntu").mkdir(exist_ok=True)
             (self.out / "ubuntu" / f"{name}_0.1.4_amd64.deb").write_bytes(deb)
             (self.out / "ubuntu" / f"{name}_0.1.4_linux-amd64.tar.xz").write_bytes(portable)
-        client = dict(self.runtime, **{"agent-nexus.exe": (self.out / "agent-nexus.exe").read_bytes()})
+        client = {("agent-nexus.json" if name == "default-config.json" else name): data for name, data in self.frozen.items()}
+        client["agent-nexus.exe"] = (self.out / "agent-nexus.exe").read_bytes()
         (self.out / "agent-nexus-client.zip").write_bytes(zip_bytes(client))
         server = {name: data for name, data in self.runtime.items() if not name.startswith(("builtins/", "tools/"))}
         (self.out / "agent-nexus-server.zip").write_bytes(zip_bytes(server))
@@ -164,28 +199,60 @@ class VerificationTests(unittest.TestCase):
         self.assertNotIn(self.token, (self.out / "client-artifacts.json").read_bytes())
 
     def test_valid_private_runtime(self):
-        entries = v.read_zip(zip_bytes(dict(self.runtime, **{v.PRIVATE_PATH: self.enrollment,
+        entries = v.read_zip(zip_bytes(dict(self.frozen, **{v.PRIVATE_PATH: self.enrollment,
                                                             v.PRIVATE_ALLOW_PATH: b"wss://hub.example.test\n"})))
         v.verify_runtime(entries, self.root, self.enrollment, self.token, private=True)
 
     def test_reject_private_runtime_without_or_with_altered_endpoint_allow(self):
         for allow in (None, b"wss://other.example.test\n"):
-            runtime = dict(self.runtime, **{v.PRIVATE_PATH: self.enrollment})
+            runtime = dict(self.frozen, **{v.PRIVATE_PATH: self.enrollment})
             if allow is not None:
                 runtime[v.PRIVATE_ALLOW_PATH] = allow
             with self.subTest(allow=allow), self.assertRaisesRegex(ValueError, "allow-list"):
                 v.verify_runtime(v.read_zip(zip_bytes(runtime)), self.root, self.enrollment, self.token, private=True)
 
+    # The source packages (the server zip, the manager wheel) are compared with this checkout.
     def test_wechat_source_is_optional_when_plugin_checkout_is_absent(self):
         import shutil
         shutil.rmtree(self.root / "builtins/wechat-mcp")
-        runtime = {name: data for name, data in self.runtime.items() if not name.startswith("builtins/wechat-mcp/")}
-        v.verify_runtime(v.read_zip(zip_bytes(runtime)), self.root, self.enrollment, self.token)
+        source = {name: data for name, data in self.runtime.items() if not name.startswith("builtins/wechat-mcp/")}
+        v.verify_current_source(source, self.root, wechat=True, readme=True)
 
     def test_reject_stale_source_even_with_valid_hash(self):
-        runtime = dict(self.runtime, **{"agent_nexus/agent.py": b"old"})
         with self.assertRaisesRegex(ValueError, "stale"):
-            v.verify_runtime(v.read_zip(zip_bytes(runtime)), self.root, self.enrollment, self.token)
+            v.verify_current_source(dict(self.runtime, **{"agent_nexus/agent.py": b"old"}), self.root, wechat=True,
+                                    readme=True)
+
+    def test_the_ubuntu_program_folder_is_frozen(self):
+        prefix = "usr/lib/agent-nexus/"
+        program = {name[len(prefix):]: data for name, (data, mode) in self.linux_entries().items()
+                   if name.startswith(prefix) and mode is not None and name[len(prefix):] not in v.LAUNCHER_FILES}
+        program.pop("SHA256.json")
+        program["SHA256.json"] = json.dumps({name: v.digest(data) for name, data in program.items()}).encode()
+        v.verify_runtime(program, self.root, self.enrollment, self.token, linux=True)
+        for change, message in (({"default-config.json": b'{"cloud":{"enabled":false}}'}, "/bin/bash"),
+                                ({"tools/uv": b"MZ"}, "Linux x86_64"), ({"agent-nexus.json": b"{}"}, "carries")):
+            changed = {name: data for name, data in program.items() if name != "SHA256.json"} | change
+            changed["SHA256.json"] = json.dumps({name: v.digest(data) for name, data in changed.items()}).encode()
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                v.verify_runtime(changed, self.root, self.enrollment, self.token, linux=True)
+
+    def test_the_windows_runtime_is_frozen_with_nothing_to_build_or_sync(self):
+        v.verify_runtime(v.read_zip(zip_bytes(self.frozen)), self.root, self.enrollment, self.token)
+        for change, message in (
+                ({"core/anx.exe": b"#!/bin/sh"}, "frozen PE"),
+                ({"tools/python/python.exe": b"MZ"}, "environment"),
+                ({"tools/uv-cache/x": b"x"}, "environment"),
+                ({"core/pyvenv.cfg": b"home = C:/x"}, "carries"),
+                ({"uv.lock": b"lock"}, "carries"),
+                ({"builtins/mcpkit/uv.lock": b"lock"}, "carries"),
+                ({"anx.ps1": b"uv run"}, "carries"),
+                ({"agent_nexus/agent.py": b"source"}, "source"),
+                ({"builtins/device/device.py": b"source"}, "Python source"),
+                ({"agent-nexus.json": b"{}"}, "carries"),
+                ({"default-config.json": b'{"cloud":{"enabled":true}}'}, "cloud")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
+                v.verify_runtime(v.read_zip(zip_bytes(dict(self.frozen, **change))), self.root, self.enrollment, self.token)
 
     def test_reject_extra_manifest_file(self):
         entries = v.read_zip(zip_bytes(self.runtime))
@@ -210,7 +277,8 @@ class VerificationTests(unittest.TestCase):
         self.assertNotIn(self.token.decode(), str(caught.exception))
 
     def test_reject_old_client_executable(self):
-        client = dict(self.runtime, **{"agent-nexus.exe": b"MZ-old"})
+        client = {("agent-nexus.json" if name == "default-config.json" else name): data for name, data in self.frozen.items()}
+        client["agent-nexus.exe"] = b"MZ-old"
         with self.assertRaisesRegex(ValueError, "this build"):
             v.verify_source_package(zip_bytes(client), self.root, self.enrollment, self.token, "client", v.digest(b"MZ-new"))
 
@@ -231,9 +299,50 @@ class VerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differ"):
             v.verify_portable(corrupted, expected, self.root, self.enrollment, self.token, private=False)
 
+    def test_deb_is_the_frozen_program(self):
+        deb, portable = self.linux_packages()
+        expected = v.verify_deb(deb, self.root, self.enrollment, self.token, private=False, version="0.1.4")
+        self.assertIn("core/anx", expected)
+        v.verify_portable(portable, expected, self.root, self.enrollment, self.token, private=False)
+        deb, portable = self.linux_packages(private=True)
+        expected = v.verify_deb(deb, self.root, self.enrollment, self.token, private=True, version="0.1.4")
+        v.verify_portable(portable, expected, self.root, self.enrollment, self.token, private=True)
+
+    def rebuilt(self, change):
+        entries = self.linux_entries()
+        change(entries)
+        prefix = "usr/lib/agent-nexus/"
+        program = {name[len(prefix):]: value for name, value in entries.items() if name.startswith(prefix)
+                   and name[len(prefix):] not in (*v.LAUNCHER_FILES, "SHA256.json")}
+        manifest = {name: v.digest(b"symlink:" + data if mode is None else data) for name, (data, mode) in program.items()}
+        entries[prefix + "SHA256.json"] = (json.dumps(manifest).encode(), 0o644)
+        return self.linux_packages(entries=entries)[0]
+
+    def test_deb_rejects_source_windows_programs_and_escaping_links(self):
+        prefix = "usr/lib/agent-nexus/"
+        cases = (
+            ("runtime/agent_nexus", lambda e: e.update({prefix + "runtime/agent_nexus/cli.py": (b"x", 0o644)})),
+            ("source or an environment", lambda e: e.update({prefix + "agent_nexus/cli.py": (b"x", 0o644)})),
+            ("pyvenv.cfg", lambda e: e.update({prefix + "core/pyvenv.cfg": (b"home = /usr", 0o644)})),
+            ("Windows executable", lambda e: e.update({prefix + "tools/uv.exe": (b"MZ", 0o755)})),
+            ("not a frozen Linux", lambda e: e.update({prefix + "core/anx": (b"#!/bin/sh\n", 0o755)})),
+            ("leaves the program", lambda e: e.update({prefix + "core/_internal/evil": (b"../../../bin/sh", None)})),
+            ("leaves the package", lambda e: e.update({prefix + "core/_internal/evil": (b"../../../../../../../etc", None)})),
+            ("integration file", lambda e: e.update({"usr/bin/anx": (b"#!/bin/sh\nexec agent-nexus anx\n", 0o755)})),
+        )
+        for message, change in cases:
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                v.verify_deb(self.rebuilt(change), self.root, self.enrollment, self.token, private=False,
+                             version="0.1.4")
+
+    def test_deb_maintainer_scripts_are_this_checkouts(self):
+        (self.root / "packaging/ubuntu/prerm").write_bytes(b"#!/bin/sh\nsystemctl stop x\n")
+        deb, _portable = self.linux_packages()
+        with self.assertRaisesRegex(ValueError, "maintainer script"):
+            v.verify_deb(deb, self.root, self.enrollment, self.token, private=False, version="0.1.4")
 
     def public_desktop(self, runtime=None, signature=None):
-        archive = zip_bytes(runtime or self.runtime)
+        archive = zip_bytes(runtime or self.frozen)
         (self.out / "agent-nexus-runtime.zip").write_bytes(archive)
         (self.out / "agent-nexus.exe").write_bytes(b"MZ-fixture-desktop .private/enrollment.json named in code " + archive)
         setup = self.out / "agent-nexus_0.2.0_x64-setup.exe"
@@ -253,7 +362,7 @@ class VerificationTests(unittest.TestCase):
         self.assertTrue(all(product["private"] is False for product in report["products"]))
 
     def test_public_desktop_rejects_a_private_payload(self):
-        runtime = dict(self.runtime, **{v.PRIVATE_PATH: self.enrollment})
+        runtime = dict(self.frozen, **{v.PRIVATE_PATH: self.enrollment})
         self.public_desktop(runtime)
         with self.assertRaisesRegex(ValueError, "private enrollment payload"):
             v.verify_public_desktop(self.root, self.out, version="0.2.0")

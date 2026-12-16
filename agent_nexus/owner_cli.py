@@ -2,7 +2,8 @@
 
 Windows gets ``<install dir>\\bin\\anx.exe`` on PATH from its installer (desktop/src-tauri/src/cli_path.rs), the deb
 ships ``/usr/bin/anx``. macOS has no installer: the client writes ``<root>/bin/anx`` at every start (a small sh
-script that reads ``runtime/current`` on each run, so an update never leaves it stale), and the console's
+script that execs the frozen core inside the app bundle, which the app runs in place; the next start follows a
+moved or updated app), and the console's
 "在终端中使用 anx" links it into a folder of this user's own, like VS Code's "install 'code' command":
 
 1. ``~/.local/bin`` or ``~/bin`` when the login shell's PATH already lists it (a GUI app only has launchd's PATH,
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agents import anx_shim
+from . import paths
 
 #: Other places an ``anx`` may already be found first on PATH (reported as ``foreign``, never written).
 SYSTEM_DIR = Path("/usr/local/bin")
@@ -48,7 +50,7 @@ def script_path(root: Path) -> Path:
 def write_script(root: Path) -> Path | None:
     """``<root>/bin/anx`` (idempotent); None when it could not be written."""
     path = script_path(root)
-    text = anx_shim.owner_script(Path(root))
+    text = anx_shim.owner_script(Path(root), bundled_program())
     try:
         if not path.is_file() or path.read_text(encoding="utf-8") != text:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,9 +63,18 @@ def write_script(root: Path) -> Path | None:
         return None
 
 
+def bundled_program() -> Path | None:
+    """The frozen core the app bundle carries (``Agent Nexus.app/Contents/Resources/runtime/core/anx``), when this
+    is it; None from source, or for a frozen core unpacked into ``<root>/runtime/<tag>`` (the script then only
+    explains: it runs nothing but the bundle's core)."""
+    if not paths.is_frozen() or paths.runtime_root(paths.app_dir()) is not None:
+        return None
+    return paths.anx_exe()
+
+
 def login_path(env: dict | None = None, runner: Callable[..., Any] | None = None) -> list[str]:
     """The login shell's PATH (a GUI app's own PATH is launchd's, without the user's additions)."""
-    env = dict(os.environ if env is None else env)
+    env = paths.clean_env(env)
     shell = env.get("SHELL") or "/bin/zsh"
     runner = runner or subprocess.run
     try:

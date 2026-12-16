@@ -1,0 +1,23 @@
+#!/bin/sh
+# remove: the unit file is gone, so systemd forgets it. purge: also the system service's data root
+# (/var/lib/agent-nexus: its configuration, secrets, plugins and their data), as `apt purge` asks.
+# Per-user roots (~/.local/share/agent-nexus) belong to their users and are never touched.
+set -e
+case "$1" in
+    remove|purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+# The public and private editions replace each other and share that root: purging the one that was replaced (left
+# in "rc" state) must not wipe the data the installed edition is using. Kept whenever either package is installed
+# or a frozen program is still in place.
+other_installed() {
+    [ -e /usr/lib/agent-nexus/core/anx ] && return 0
+    dpkg-query -W -f='${db:Status-Abbrev}\n' agent-nexus agent-nexus-private 2>/dev/null | grep -q '^ii'
+}
+if [ "$1" = "purge" ] && [ -d /var/lib/agent-nexus ] && [ ! -L /var/lib/agent-nexus ] && ! other_installed; then
+    rm -rf /var/lib/agent-nexus
+fi
+exit 0

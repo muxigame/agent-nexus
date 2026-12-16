@@ -44,9 +44,8 @@ log = logging.getLogger(__name__)
 # about 25 s. Reconnects replace the old peer at once regardless.
 WS_PING_INTERVAL_S = 10.0
 WS_PING_TIMEOUT_S = 15.0
-#: ``service`` field of ``/healthz``; release probes accept the legacy value too.
+#: ``service`` field of ``/healthz``; release probes accept the legacy value (``workspace-cloud``) too.
 HEALTH_SERVICE = "agent-nexus-gateway"
-LEGACY_HEALTH_SERVICE = "workspace-cloud"
 #: Top-level gateway.json/cloud.json keys this gateway reads or knows about.
 #: Anything else is reported by --check-config as a warning, never an error
 #: (design §4.3): an older or newer config must not block an upgrade.
@@ -476,6 +475,12 @@ def build_cloud_app(config: dict, root: Path):
     facade.p2p = p2p
     app.state.p2p = p2p
     p2p.relay_check = facade.devices.relays.check
+
+    def _relay_tier_of(relay_id: str) -> str:
+        from .relay_policy import relay_tier
+        relays = facade.devices.relays
+        return relay_tier(hub.peers.get(relay_id), relays.setting(relay_id))
+    p2p.relay_tier_of = _relay_tier_of
     # Where devices roughly are (the 设备 page's map): ip2region, offline, on the gateway only.
     from .geoip import GeoLocator
     facade.devices.locator = GeoLocator(state_db_path(config, root).parent,

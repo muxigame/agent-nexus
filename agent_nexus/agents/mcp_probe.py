@@ -47,7 +47,6 @@ CODEX_METHODS = ("app/list", "mcpServerStatus/list")
 #: address (an open-source gateway runs under any domain, and a connector is named by whoever adds it). The legacy
 #: names count too: an account connector keeps the tool list it was registered with.
 SIGNATURES = (("device_list", "use_device"), ("workspace_list", "set_workspace"))
-SIGNATURE = SIGNATURES[0]
 #: ...plus one of the gateway's MCP-federation tools, so a look-alike device tool server does not count.
 SIGNATURE_EXTRA = ("mcplist", "toolsearch", "tooluse", "mail_send")
 
@@ -211,15 +210,6 @@ def nexus_entries(kind: str, home: Path, env: dict, gateway_host: str, local_url
         if (gateway or any(marker in text for marker in registry._NEXUS_MARKERS)) and name not in found["config"]:
             found["config"].append(name)
     return found
-
-
-def config_mtime(kind: str, home: Path, env: dict) -> float:
-    from .mcp_link import config_path
-    path = config_path(kind, Path(home), env)
-    try:
-        return path.stat().st_mtime if path else 0.0
-    except OSError:
-        return 0.0
 
 
 # -- active probes (never on chat open) --------------------------------------------------------------------------

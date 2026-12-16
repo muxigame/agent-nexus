@@ -196,9 +196,9 @@ def test_the_app_keeps_the_update_notice_and_network_report_going_while_the_core
     # A single blocking waitFor() would never reach the notification while the core runs.
     assert "process.waitFor()" not in service and "process.waitFor(3, TimeUnit.SECONDS)" in service
     loop = service[service.index("process.waitFor(3, TimeUnit.SECONDS)"):]
-    assert "notifyUpdate();" in loop[:300]
-    helper = service[service.index("private void notifyUpdate()"):]
-    assert "Updates.reportNetwork(this)" in helper[:400] and "Updates.notifyIfPending(this)" in helper[:400]
+    assert "notifyUpdate(context);" in loop[:300]
+    helper = service[service.index("private static void notifyUpdate(Context context)"):]
+    assert "Updates.reportNetwork(context)" in helper[:400] and "Updates.notifyIfPending(context)" in helper[:400]
     updates = (java / "Updates.java").read_text(encoding="utf-8")
     assert f'"{linux_update.ANDROID_NETWORK.as_posix()}"' in updates and "isActiveNetworkMetered" in updates
     assert 'optString("asked_at"' in updates
@@ -283,3 +283,34 @@ def test_an_apk_is_opened_like_a_zip(tmp_path):
         archive.writestr("assets/runtime.zip", _runtime_zip(True))
     (tmp_path / "agent-nexus_1.0.0_arm64.apk").write_bytes(apk.getvalue())
     assert any(".private" in finding for finding in payload.check_paths([tmp_path]))
+
+
+def test_the_android_core_survives_its_task_and_honours_the_owner_stop():
+    manifest = (ROOT / "android/app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+    service = manifest[manifest.index('android:name=".CoreService"'):]
+    service = service[:service.index(">")]
+    assert 'android:process=":core"' in service and 'android:stopWithTask="false"' in service
+    for component in (".KeepAliveReceiver", ".KeepAliveJob", ".BootReceiver"):
+        block = manifest[manifest.index(f'android:name="{component}"'):]
+        assert 'android:process=":core"' in block[:block.index(">")], component
+    assert "android.permission.BIND_JOB_SERVICE" in manifest
+    assert "SCHEDULE_EXACT_ALARM" not in manifest and "USE_EXACT_ALARM" not in manifest
+    java = ROOT / "android/app/src/main/java/io/github/muxigame/agentnexus"
+    # The console window runs in another process: no reads of the service's static state.
+    activity = (java / "MainActivity.java").read_text(encoding="utf-8")
+    assert "CoreService.status" not in activity and "KeepAlive.status(this)" in activity
+    core = (java / "CoreService.java").read_text(encoding="utf-8")
+    assert "public void onTaskRemoved(" in core and "KeepAlive.scheduleRestart" in core
+    # The restart alarm is kept ahead while the core runs (a recents clean may kill the process
+    # before onTaskRemoved), and the supervisor belongs to the process, not one service instance.
+    assert "KeepAlive.armWatch(context)" in core and "private static Thread worker;" in core
+    # The alarms and the watchdog retry a service that runs only in the background.
+    for name in ("KeepAliveReceiver.java", "KeepAliveJob.java"):
+        assert "CoreService.foreground" in (java / name).read_text(encoding="utf-8"), name
+    # Automatic starts go through startIfWanted, which refuses after the owner's stop.
+    for name in ("BootReceiver.java", "KeepAliveReceiver.java", "KeepAliveJob.java"):
+        source = (java / name).read_text(encoding="utf-8")
+        assert "CoreService.startIfWanted(" in source and "CoreService.start(" not in source, name
+    keepalive = (java / "KeepAlive.java").read_text(encoding="utf-8")
+    assert keepalive.count("if (stoppedByOwner(context)) return;") >= 2  # the alarm and the watchdog
+    assert "TEMP.incrementAndGet()" in keepalive  # one temp file per write, not per process

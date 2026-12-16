@@ -11,8 +11,14 @@ import os
 import sys
 import time
 
-#: below the best quality the picture is sent at no more than about 1920x1200
+#: below 自动 (quality 8) the picture is sent at no more than about 1920x1200
 MAX_SCALED_PIXELS = 1920 * 1200
+#: 自动 (quality 8) sends the screen's own pixels up to this many (2560x1600, a 1440p / 1600p monitor at its
+#: native size: no scaled text); only a larger screen (4K, a wide 5K) is scaled down to about this
+MAX_AUTO_PIXELS = 2560 * 1600
+#: the swscale filter for a picture that is scaled down: area averaging (each target pixel the mean of the
+#: source pixels it covers) keeps thin text readable where bilinear (4 taps, whatever the factor) aliases it
+SCALE_FILTER = "AREA"
 #: the rate-control (VBV) buffer, in seconds of the bit rate (x264 and NVENC; NVENC's FFmpeg default is 2
 #: s). Not the plan's 1.5 frames: measured on roc-desktop (NVENC, 2560x1440 small text, 8 Mbit/s, 60 fps,
 #: the decoded picture against the source) a 1.5-frame buffer gives the frame after a big change 19 dB
@@ -174,6 +180,12 @@ class H264Encoder:
     #: these follow a new ``bit_rate`` (and VBV buffer) on the next frame (FFmpeg reconfigures them);
     #: the others reopen. VideoToolbox: FFmpeg has no run-time reconfiguration for it, so it reopens.
     DYNAMIC_BITRATE = frozenset({"h264_nvenc", "libx264"})
+    #: of those, the ones whose in-place change costs a key frame (FFmpeg forces an IDR on any NVENC
+    #: rate-control reconfiguration): the session spaces such changes out (vnc.IDR_RAISE_GAP)
+    RECONFIG_IDR = frozenset({"h264_nvenc"})
+    #: encoders that can encode full-chroma 4:4:4 (``chroma="444"``; High 4:4:4 Predictive, profile_idc 244)
+    #: and the options that ask for it; the others stay at 4:2:0 whatever is asked
+    CHROMA444 = {"libx264": {"profile": "high444"}, "h264_nvenc": {"profile": "high444p"}}
     #: encoders whose rate control gets the VBV buffer (``rc_buffer_size``)
     VBV = frozenset({"h264_nvenc", "libx264"})
     #: ... and those that start with FIRST_VBV_SECONDS of it (see there)
@@ -197,7 +209,7 @@ class H264Encoder:
     #: opens and probes fine but fails later would otherwise be chosen again by every new encoder)
     _failed_formats: set = set()
 
-    def __init__(self, width: int, height: int, bitrate: int, fps: int = 60):
+    def __init__(self, width: int, height: int, bitrate: int, fps: int = 60, chroma: str = "420"):
         import av
         self.av = av
         self.width, self.height = width - width % 2, height - height % 2
@@ -206,6 +218,8 @@ class H264Encoder:
         self.context = None
         self.name = None
         self.holds = True
+        #: the chroma actually encoded: "444" only when asked and the encoder that opened can (CHROMA444)
+        self.chroma = "420"
         self._name = None
         self._source = None  # the reused BGRA frame
         self.rgb_input = self.RGB_FORMATS if os.environ.get("ANX_DESKTOP_RGB_INPUT", "").strip() == "1" else {}
@@ -220,6 +234,8 @@ class H264Encoder:
             names.remove(known)
             names.insert(0, known)
         for name in names:
+            if chroma == "444" and self._open_444(name):
+                break
             try:
                 if name == known and variant is not None:
                     pix_fmt, dropped, holds = variant
@@ -243,6 +259,24 @@ class H264Encoder:
             raise RuntimeError("no H.264 encoder: " + ", ".join(errors))
         self.started = time.monotonic()
         self.pts = -1
+
+    def _open_444(self, name: str) -> bool:
+        """``name`` at 4:4:4 (yuv444p and its High 4:4:4 profile), probed; False (nothing open) when it cannot.
+        Not remembered as the working variant: the next 4:2:0 session opens as before."""
+        if name not in self.CHROMA444 or (name, "yuv444p") in self._failed_formats:
+            return False
+        extra = self.CHROMA444[name]
+        try:
+            self.context = self._open(name, "yuv444p", frozenset(), extra)
+            holds = self._probe() or name in self.FORCED_HOLDS
+            self.close()
+            self.context = self._open(name, "yuv444p", frozenset(), extra)
+        except Exception:
+            self.close()
+            type(self)._failed_formats.add((name, "yuv444p"))
+            return False
+        self.name, self.holds, self.chroma = name, holds, "444"
+        return True
 
     def _variants(self, name: str):
         """(pixel format, options left out) to try for ``name``: the best first, then the plain one."""
@@ -293,7 +327,7 @@ class H264Encoder:
         if name and pix_fmt and pix_fmt != ("yuv420p" if name == "libx264" else "nv12"):
             cls._failed_formats.add((name, pix_fmt))
 
-    def _open(self, name: str, pix_fmt: str | None = None, dropped: frozenset = frozenset()):
+    def _open(self, name: str, pix_fmt: str | None = None, dropped: frozenset = frozenset(), extra: dict | None = None):
         self._name = name  # the one being opened (self.name is set once one worked)
         context = self.av.CodecContext.create(name, "w")
         context.width, context.height = self.width, self.height
@@ -309,7 +343,8 @@ class H264Encoder:
         # no periodic key frames: the stream is reliable, a viewer that needs one asks (a full request)
         context.gop_size = 100000
         context.max_b_frames = 0
-        context.options = {key: value for key, value in self.OPTIONS.get(name, {}).items() if key not in dropped}
+        options = {key: value for key, value in self.OPTIONS.get(name, {}).items() if key not in dropped}
+        context.options = {**options, **(extra or {})}
         context.open()
         return context
 
@@ -348,7 +383,7 @@ class H264Encoder:
         if rgb and (width, height) == (self.width, self.height) and source.format.name == layout:
             return source
         return source.reformat(width=self.width, height=self.height, format=self.context.pix_fmt,
-                               interpolation="BILINEAR" if (width, height) != (self.width, self.height) else None)
+                               interpolation=SCALE_FILTER if (width, height) != (self.width, self.height) else None)
 
     def encode(self, raw: bytes, size: tuple[int, int], keyframe: bool = False) -> bytes:
         frame = self._frame(raw, size)
@@ -421,9 +456,11 @@ def h264_available() -> tuple[bool, str]:
 
 
 def encoded_size(width: int, height: int, quality: int) -> tuple[int, int]:
-    """The size the picture is sent at: the screen's, down to about 1920x1200 below the best quality
-    (a 4K screen is four times the bits, and the viewer scales it down to its window anyway)."""
-    if quality < 9 and width * height > MAX_SCALED_PIXELS:
-        factor = (MAX_SCALED_PIXELS / (width * height)) ** 0.5
+    """The size the picture is sent at: 原画 (9) the screen's own; 自动 (8) the screen's own up to
+    MAX_AUTO_PIXELS (2560x1600), a larger one scaled down to about that; the lower qualities down to about
+    MAX_SCALED_PIXELS (1920x1200: a 4K screen is four times the bits, and the viewer scales it anyway)."""
+    limit = None if quality >= 9 else MAX_AUTO_PIXELS if quality == 8 else MAX_SCALED_PIXELS
+    if limit is not None and width * height > limit:
+        factor = (limit / (width * height)) ** 0.5
         width, height = round(width * factor), round(height * factor)
     return max(2, width - width % 2), max(2, height - height % 2)

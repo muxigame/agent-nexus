@@ -19,6 +19,7 @@ ultralytics is AGPL-3.0.
 from __future__ import annotations
 
 import hashlib
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -130,6 +131,9 @@ class IconFinder:
             if importlib.util.find_spec(name) is None
         ]
         if missing:
+            if getattr(sys, "frozen", False):
+                # The installed (frozen) build leaves the torch stack out on purpose: there is nothing to sync.
+                return False, "此版本不包含视觉识别组件（vision）"
             return False, ("the vision extra is not installed (missing "
                            f"{', '.join(missing)}); run: uv sync --extra vision")
         return True, ""

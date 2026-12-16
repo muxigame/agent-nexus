@@ -517,7 +517,7 @@ class LocalGateway:
                     raise ConfigError(f"extra MCP {name} needs url or command array")
                 options = {"command": command[0], "args": command[1:],
                            "cwd": str((self.root / entry.get("cwd", ".")).resolve()),
-                           "env": {**os.environ, **entry.get("env", {})}}
+                           "env": {**paths.clean_env(), **entry.get("env", {})}}
                 targets[name] = lambda options=options: StdioTransport(**options)
         return targets
 

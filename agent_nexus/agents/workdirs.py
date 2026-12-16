@@ -12,8 +12,7 @@
   one of ``extra_exact`` (the folders this device already ran a CLI in: recent folders, recorded session folders).
   The work folder is the CLI's own sandbox and project boundary, so both checks apply (drive roots are browse roots,
   never a work folder themselves).
-* :class:`Recent` keeps recently used directories in ``<root>/.anx/agents/recent.json``;
-  :func:`frequent_cwds` ranks the working directories found in discovered sessions.
+* :class:`Recent` keeps recently used directories in ``<root>/.anx/agents/recent.json``.
 
 Functions return dicts and never raise; errors are ``{"error": "...", "code": "..."}``.
 """
@@ -26,7 +25,6 @@ import string
 import sys
 import threading
 import time
-from collections import Counter
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -312,32 +310,6 @@ def list_dirs(path: str | os.PathLike | None, roots: Iterable[Any], *, hidden: b
             parent = owner["path"]
     return {"path": shown, "parent": parent, "root": {"name": owner["name"], "path": owner["path"], "kind": owner["kind"]},
             "dirs": dirs, "roots": public_roots, "hidden": hidden_count, "truncated": truncated}
-
-
-def frequent_cwds(sessions: Iterable[Mapping], *, kind: str | None = None, limit: int = 8) -> list[dict]:
-    """The working directories of discovered sessions, most used first (ties: most recent):
-    ``[{path, count, updated_at, kinds}]``."""
-    counts: Counter = Counter()
-    latest: dict[str, float] = {}
-    shown: dict[str, str] = {}
-    kinds: dict[str, list[str]] = {}
-    for session in sessions or ():
-        cwd = session.get("cwd")
-        if not cwd or (kind and session.get("kind") != kind):
-            continue
-        key = _norm(str(cwd))
-        counts[key] += 1
-        shown.setdefault(key, str(cwd))
-        try:
-            updated = float(session.get("updated_at") or 0)
-        except (TypeError, ValueError):
-            updated = 0.0
-        latest[key] = max(latest.get(key, 0.0), updated)
-        if session.get("kind") and session["kind"] not in kinds.setdefault(key, []):
-            kinds[key].append(session["kind"])
-    ranked = sorted(counts, key=lambda k: (-counts[k], -latest.get(k, 0.0)))
-    return [{"path": shown[k], "count": counts[k], "updated_at": latest.get(k) or None, "kinds": kinds.get(k, [])}
-            for k in ranked[:limit]]
 
 
 class Recent:

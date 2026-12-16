@@ -216,11 +216,6 @@ class ConnectorHost:
                 live.error = f"需要登录：请在控制台的连接器页登录 {name}"
         return live
 
-    def auth_state(self, entry: dict) -> str:
-        if not entry.get("enabled", True):
-            return "disabled"
-        return self._live(entry["name"], entry).state
-
     @property
     def catalog(self) -> dict:
         mcps = {}

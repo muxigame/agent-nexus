@@ -1,0 +1,22 @@
+[package]
+name = "anx-forwarder"
+# The program's own version is the desktop's (build.rs reads desktop/src-tauri/Cargo.toml into the version resource).
+version = "0.0.0"
+description = "anx on PATH for Windows: runs the installed frozen core (runtime\\<tag>\\core\\anx.exe)"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[[bin]]
+name = "anx"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1

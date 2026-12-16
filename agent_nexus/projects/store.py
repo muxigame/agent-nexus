@@ -265,10 +265,6 @@ class ProjectStore:
             row = db.execute("SELECT rev FROM projects WHERE id = ?", (project_id,)).fetchone()
         return row[0] if row else 0
 
-    def touch_project(self, project_id: str) -> None:
-        with self.tx() as db:
-            db.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (self.clock(), project_id))
-
     def delete_project(self, project_id: str) -> bool:
         """Every row of the project, explicitly (no cascades); ``project_device_todo`` is not the project's."""
         with self.tx() as db:
@@ -400,11 +396,6 @@ class ProjectStore:
             db.execute("DELETE FROM project_deliveries WHERE member_id = ?", (member_id,))
             db.execute("DELETE FROM project_members WHERE id = ?", (member_id,))
 
-    def device_turns(self, device_id: str) -> int:
-        """Project turns in progress on a device (members with a turn lease), §7.3."""
-        return self._one("SELECT COUNT(*) FROM project_members WHERE device_id = ? AND turn_lease IS NOT NULL "
-                         "AND state = 'active'", (device_id,))[0]
-
     # -- messages -------------------------------------------------------------------------------------------------
     @staticmethod
     def _message(row: sqlite3.Row | None) -> dict | None:
@@ -467,9 +458,6 @@ class ProjectStore:
     def newest_message_id(self, project_id: str) -> str | None:
         row = self._one("SELECT MAX(id) FROM project_messages WHERE project_id = ?", (project_id,))
         return row[0] if row else None
-
-    def message_count(self, project_id: str) -> int:
-        return self._one("SELECT COUNT(*) FROM project_messages WHERE project_id = ?", (project_id,))[0]
 
     def messages_since(self, project_id: str, after: str | None, kinds: tuple[str, ...]) -> tuple[int, int]:
         """(count, characters) of messages of ``kinds`` newer than ``after``."""
@@ -717,10 +705,6 @@ class ProjectStore:
         return self._one("SELECT COUNT(*) FROM project_doc_revs r JOIN project_docs d ON d.id = r.doc_id "
                          "WHERE d.project_id = ? AND r.author = ? AND r.created_at >= ?",
                          (project_id, author, since))[0]
-
-    def rename_doc(self, doc_id: str, title: str) -> None:
-        with self.tx() as db:
-            db.execute("UPDATE project_docs SET title = ?, updated_at = ? WHERE id = ?", (title, self.clock(), doc_id))
 
     def delete_doc(self, project_id: str, doc_id: str) -> bool:
         with self.tx() as db:

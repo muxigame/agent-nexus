@@ -81,6 +81,8 @@ class Peer:
     #: ``links_report``'s ``relay`` (relay/2): its own relay.mode, NAT type, memory, and as a relay
     #: its current streams and members (relay_policy.py)
     relay_facts: dict | None = None
+    #: ``links_report``'s ``lanes`` (lane-metrics/1): its desktop sessions as a viewer, per host (lane_rollout.py)
+    lanes: list = field(default_factory=list)
     _closed: bool = field(default=False, init=False, repr=False)
     _socket_close_task: asyncio.Task | None = field(default=None, init=False, repr=False)
 

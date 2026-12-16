@@ -9,14 +9,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
+import secrets
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
+from . import paths
 from .federation import RoutingError
+
+log = logging.getLogger(__name__)
 
 
 class RemoteError(RoutingError):
@@ -265,74 +270,336 @@ def desktop_close_reason(error, code=None) -> str:
     return text.encode("utf-8")[:CLOSE_REASON_BYTES].decode("utf-8", "ignore").rstrip()
 
 
-async def p2p_desktop(local, port: int, ticket: str, screen: int | None = None) -> None:
+async def p2p_desktop(local, port, ticket: str, screen: int | None = None) -> None:
     """Bridge noVNC (a local WebSocket carrying raw RFB) to the other device's VNC over the tunnel.
 
-    ``screen``: the monitor the viewer asked for (the WebSocket's ``?screen=``), carried in the stream's
-    hello to the host (``vnc.screen_index``; a host before it ignores it)."""
-    from starlette.websockets import WebSocketDisconnect
-
+    ``port``: a tunnel port or a remote_hub.Path. ``screen``: the monitor the viewer asked for (the
+    WebSocket's ``?screen=``), carried in the stream's hello to the host (``vnc.screen_index``; a host
+    before it ignores it). A session that should move between paths: :class:`DesktopSession`."""
     from . import remote_hub as rh
+    await DesktopSession(rh.as_path(port), ticket, screen=screen).run(local)
 
-    extra = {"screen": screen} if screen is not None else {}
-    reader, writer = await rh.as_path(port).open("desktop", ticket, **extra)
-    try:
-        kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
-        if kind != rh.READY:
-            body = json.loads(payload) if kind == rh.ERROR else {}
-            await local.close(code=4404, reason=desktop_close_reason(body.get("error", "remote desktop refused"),
-                                                                    body.get("code")))
-            return
 
-        async def down():
-            while True:
-                data = await reader.read(256 * 1024)
-                if not data:
-                    return
-                await local.send_bytes(data)
+class DesktopSession:
+    """One remote desktop viewer session: the browser's WebSocket bridged to the host's VNC.
 
-        async def up():
-            while True:
-                message = await local.receive()
-                if message.get("type") == "websocket.disconnect":
-                    return
-                if message.get("bytes") is not None:
-                    writer.write(message["bytes"])
-                    await writer.drain()
+    On a path whose target has ``resume/1`` (``path.resume``) the session is resumable (resume.py): it
+    can move to another path without the browser noticing -- :meth:`migrate` (relayed -> direct once
+    the punch is through, web.p2p_link) -- and a transport that drops is re-dialed through
+    ``redial()`` (a coroutine giving a new path, e.g. through the next relay) for up to REDIAL_S.
+    ``fresh_ticket()``: a coroutine giving a new single-use desktop ticket for each move.
+    ``on_route(path)``: called after every move.
 
-        tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
+    ``lane_mode`` (``remote.udp_lane``: off / lan / on): a host whose hello offers the UDP media lane gets
+    asked for it (lane.py); its frames go into the browser's stream (rfb_splice.py), or onto the browser's
+    video socket once it attaches one (:meth:`attach_video`, desktop_video.py). Off: bytes are piped as
+    before.
+
+    ``telemetry`` (lane_metrics.SessionTelemetry): what this session measures for ``links_report`` -- pictures
+    per source, the lane's state and freezes, frame ages, fallbacks (only where the splice runs). ``measure``:
+    run the splice without a lane too (``remote.udp_lane`` auto at stage off: the inline video's baseline)."""
+
+    REDIAL_S = 14.0
+
+    def __init__(self, path, ticket: str, *, screen: int | None = None, fresh_ticket=None, redial=None,
+                 on_route=None, lane_mode: str = "off", lane_reflectors=(), lane_options: dict | None = None,
+                 telemetry=None, measure: bool = False):
+        self.telemetry = telemetry
+        self.measure = bool(measure and telemetry is not None)
+        self.path = path
+        self.ticket = ticket
+        self.lane_mode = lane_mode if lane_mode in ("lan", "on") else "off"
+        self.lane_reflectors = list(lane_reflectors or [])
+        self.lane_options = dict(lane_options or {})
+        self.lane = None
+        self.splice = None
+        #: the browser's video socket (desktop_video.py): its sid (in the hello the browser gets, when the
+        #: session runs a lane) and the sink attached now
+        self.video_sid = secrets.token_urlsafe(16)
+        self.video = None
+        self.screen = screen
+        self.fresh_ticket = fresh_ticket
+        self.redial = redial
+        self.on_route = on_route
+        self.stream = None
+        self.moving: asyncio.Lock | None = None
+        self.redialing: asyncio.Task | None = None
+
+    @property
+    def resumable(self) -> bool:
+        return self.stream is not None and self.fresh_ticket is not None
+
+    async def run(self, local) -> None:
+        from starlette.websockets import WebSocketDisconnect
+
+        from . import remote_hub as rh
+        from . import resume as resume_mod
+
+        self.moving = asyncio.Lock()
+        extra = {"screen": self.screen} if self.screen is not None else {}
+        if getattr(self.path, "resume", False):
+            extra["resume"] = 1
+        reader, writer = await self.path.open("desktop", self.ticket, **extra)
         try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
+            if kind == rh.READY and extra.get("resume"):
+                body = json.loads(payload)
+                if body.get("resume") == 1 and resume_mod.valid_sid(body.get("sid")):
+                    self.stream = resume_mod.ResumableStream(reader, writer, body["sid"], "caller",
+                                                             on_detach=self._detached)
+                    reader, writer = self.stream.reader, self.stream.writer
+                    kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
+            if kind != rh.READY:
+                body = json.loads(payload) if kind == rh.ERROR else {}
+                await local.close(code=4404, reason=desktop_close_reason(body.get("error", "remote desktop refused"),
+                                                                        body.get("code")))
+                return
+
+            stream = self.stream
+            splice = self._lane_splice(local, lambda: stream.writer if stream is not None else writer) \
+                if self.lane_mode != "off" or self.measure else None
+            sending = asyncio.Lock()
+
+            async def down():
+                while True:
+                    data = await reader.read(256 * 1024)
+                    if not data:
+                        return
+                    if splice is None:
+                        await local.send_bytes(data)
+                        continue
+                    async with sending:  # lane frames go in between whole messages only
+                        for chunk in splice.down(data):
+                            await local.send_bytes(chunk)
+
+            async def up():
+                while True:
+                    message = await local.receive()
+                    if message.get("type") == "websocket.disconnect":
+                        return
+                    if message.get("bytes") is not None:
+                        data = message["bytes"] if splice is None else splice.up(message["bytes"])
+                        if data:
+                            writer.write(data)
+                            await writer.drain()
+
+            tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
+            frames = [asyncio.create_task(self._lane_frames(local, splice, sending))] \
+                if splice is not None and self.lane_mode != "off" else []
+            try:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                tasks += frames
+                for task in tasks:
+                    task.cancel()
+                for task in tasks:
+                    with contextlib.suppress(BaseException):
+                        await task
+        except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+            pass
         finally:
-            for task in tasks:
-                task.cancel()
-            for task in tasks:
-                with contextlib.suppress(BaseException):
-                    await task
-    except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
-        pass
-    finally:
-        with contextlib.suppress(Exception):
-            writer.close()
-        with contextlib.suppress(Exception, WebSocketDisconnect):
-            await local.close()
+            if self.redialing is not None:
+                self.redialing.cancel()
+            if self.video is not None:
+                self.video.close()
+                self.video = None
+            if self.lane is not None:
+                self.lane.close()
+            with contextlib.suppress(Exception):
+                writer.close()
+            with contextlib.suppress(Exception, WebSocketDisconnect):
+                await local.close()
+
+    def _lane_splice(self, local, current_writer):
+        """The RFB splice for the UDP lane, and the lane once the host's hello offers it."""
+        from . import lane as lane_mod
+        from . import lane_wire
+        from . import rfb_splice
+
+        digest = lane_wire.ticket_digest(self.ticket)  # the ticket that opened the session (the host's salt)
+        splice = None
+
+        def post(message: dict) -> None:
+            if splice is not None and splice.can_post:
+                current_writer().write(rfb_splice.ext_message(message))
+
+        def hello(video: list):
+            if "lane" in video and self.lane is None and splice.can_post and self.lane_mode != "off":
+                options = dict(self.lane_options)
+                telemetry = self.telemetry
+                if telemetry is not None:
+                    outer = options.get("on_change")
+
+                    def on_change() -> None:
+                        telemetry.lane_changed()
+                        if outer is not None:
+                            outer()
+                    options["on_change"] = on_change
+                self.lane = lane_mod.ViewerLane(self.lane_mode, digest, post, reflectors=self.lane_reflectors,
+                                                **options)
+                if telemetry is not None:
+                    telemetry.attach_lane(self.lane)
+                self.lane.start()
+            if self.lane is not None:
+                # the browser may take the lane's frames on a socket of their own (desktop_video.py)
+                return {"lane_ws": self.video_sid}
+            return None
+
+        def lane_message(message: dict) -> None:
+            if self.lane is not None:
+                self.lane.on_message(message)
+
+        def request_key() -> None:
+            if self.lane is not None:
+                self.lane.request_key()
+
+        splice = rfb_splice.Splice(on_lane=lane_message, on_hello=hello, request_key=request_key)
+        if self.telemetry is not None:
+            splice.on_picture = self.telemetry.picture
+        self.splice = splice
+        return splice
+
+    def lane_recheck(self) -> None:
+        """The direct tunnel to the host just got through: a lane on a cloud relay's forwarder checks the
+        direct pairs again at once (lane.ViewerLane.recheck), so its video moves off the relay too."""
+        if self.lane is not None:
+            self.lane.recheck()
+
+    def request_lane_key(self) -> None:
+        """A key frame over the lane now (its PLI; the lane throttles)."""
+        if self.lane is not None:
+            self.lane.request_key()
+
+    def video_drawn(self, items) -> None:
+        """The browser's video socket says when it drew which frames (desktop_video ``{"t":"drawn"}``)."""
+        if self.telemetry is not None:
+            self.telemetry.drawn(items)
+
+    def attach_video(self, sink) -> bool:
+        """The browser's video socket (desktop_video.VideoSink) takes the lane's frames from the next key
+        frame on, in place of the RFB stream (and of a socket attached before). False: this session runs no
+        lane (the browser then keeps getting the video inline)."""
+        splice = self.splice
+        if splice is None or splice.passthrough or self.lane is None:
+            return False
+        old, self.video = self.video, sink
+        if old is not None and old is not sink:
+            old.close()
+        splice.set_sink(sink.offer)
+        return True
+
+    def detach_video(self, sink) -> None:
+        """The video socket closed: the lane's frames go into the RFB stream again, from a key frame."""
+        if self.video is not sink:
+            return
+        self.video = None
+        if self.splice is not None:
+            self.splice.set_sink(None)
+
+    async def _lane_frames(self, local, splice, sending: asyncio.Lock) -> None:
+        """The lane's frames into the browser's stream, between whole messages (never ends the session)."""
+        while self.lane is None:
+            await asyncio.sleep(0.2)
+            if splice.passthrough:
+                return
+        async for frame in self.lane.frames():
+            if self.telemetry is not None:
+                link = self.lane.link if self.lane is not None else None
+                self.telemetry.lane_frame(frame, link.rtt if link is not None else 0.0)
+            async with sending:
+                data = splice.frame(frame)
+                if data is not None:
+                    await local.send_bytes(data)
+
+    async def migrate(self, path) -> bool:
+        """Move the session onto ``path`` (resume.py): a fresh ticket, the resume handshake, the replay.
+        False -- the session stays where it is -- when it is not resumable, the target refuses or the
+        path does not answer."""
+        from . import remote_hub as rh
+        from . import resume as resume_mod
+
+        stream = self.stream
+        if stream is None or self.fresh_ticket is None or self.moving is None or not getattr(path, "resume", False):
+            return False
+        async with self.moving:
+            if not stream.can_migrate():
+                return False
+            try:
+                ticket = await self.fresh_ticket()
+            except Exception as exc:  # noqa: BLE001
+                log.info("remote desktop: no ticket to move the session (%s)", exc)
+                return False
+            if not stream.can_migrate():
+                return False
+            stream.freeze()
+            reader = writer = None
+            try:
+                rx = stream.rx
+                reader, writer = await path.open("resume", ticket, sid=stream.sid, rx=rx,
+                                                 proof=resume_mod.proof(self.ticket, stream.sid, rx))
+                kind, payload = await asyncio.wait_for(rh.read_frame(reader), 10)
+                body = json.loads(payload) if kind in (rh.READY, rh.ERROR) else {}
+                if kind != rh.READY:
+                    raise ConnectionError(body.get("error") or "resume refused")
+                peer_rx = body.get("rx")
+                if not stream.can_resume(peer_rx):
+                    raise ConnectionError("the host's position is outside the replay buffer")
+                stream.swap(reader, writer, peer_rx)
+            except BaseException as exc:  # noqa: BLE001 -- the session carries on where it was
+                log.info("remote desktop: the session did not move to %s (%s)", path.label or path.port,
+                         str(exc) or type(exc).__name__)
+                if writer is not None:
+                    with contextlib.suppress(Exception):
+                        writer.close()
+                    cancel = getattr(reader, "cancel", None)
+                    if callable(cancel):
+                        cancel()
+                stream.thaw()
+                if not isinstance(exc, Exception):
+                    raise
+                return False
+            self.ticket = ticket
+            self.path = path
+            log.info("remote desktop: session %s moved to %s", stream.sid[:8],
+                     "a relay (" + path.label + ")" if path.relayed else "the direct tunnel")
+        if self.on_route is not None:
+            with contextlib.suppress(Exception):
+                self.on_route(path)
+        return True
+
+    def _detached(self, stream) -> None:
+        if self.redial is None or self.fresh_ticket is None:
+            return  # nobody re-dials: the host's wait runs out, as does ours (resume.DETACH_WAIT_S)
+        if self.redialing is None or self.redialing.done():
+            self.redialing = asyncio.get_running_loop().create_task(self._redial(stream))
+
+    async def _redial(self, stream) -> None:
+        """The transport dropped: a new path (redial()), the session moved onto it, for up to REDIAL_S."""
+        import time
+        deadline = time.monotonic() + self.REDIAL_S
+        failed = self.path
+        while time.monotonic() < deadline and stream.state == "detached":
+            try:
+                path = await asyncio.wait_for(self.redial(failed), max(0.1, deadline - time.monotonic()))
+                if path is not None and await asyncio.wait_for(self.migrate(path),
+                                                               max(0.1, deadline - time.monotonic())):
+                    return
+                failed = path or failed
+            except Exception as exc:  # noqa: BLE001
+                log.info("remote desktop: re-dial failed (%s)", exc)
+            await asyncio.sleep(1.0)
+        if stream.state == "detached":
+            stream.abort()
 
 
 # --------------------------------------------------------------------------- 在本机终端中打开
-
-def _console_python() -> str:
-    """The runtime's python.exe, not pythonw.exe: the new window needs a console."""
-    exe = Path(sys.executable)
-    if exe.name.lower() == "pythonw.exe" and (exe.parent / "python.exe").is_file():
-        return str(exe.parent / "python.exe")
-    return str(exe)
-
 
 def external_command(root: Path, device_id: str, shell: str | None = None, console: str | None = None) -> list[str]:
     """``anx term <device>``; with ``console`` (this client's own console, http://127.0.0.1:<port>)
     it goes through the client -- its route (direct / relay) and its credential, which the user's
     own process cannot read on Windows (the system service keeps it)."""
-    command = [_console_python(), "-m", "agent_nexus.cli", "--root", str(root), "term", device_id]
+    # python.exe, not pythonw.exe (paths.console_python): the new window needs a console
+    command = [*paths.self_argv(), "--root", str(root), "term", device_id]
     if shell:
         command += ["--shell", shell]
     if console:
@@ -369,13 +636,13 @@ def open_external(root: Path, device_id: str, *, shell: str | None = None, title
             cwd = env.get("USERPROFILE") or None
             winsession.open_window(int(session["uid"]), argv, cwd, env)
             return {"opened": opened}
-        env = {**os.environ, "PYTHONUTF8": "1"}
+        env = {**paths.clean_env(), "PYTHONUTF8": "1"}
         env.pop("VIRTUAL_ENV", None)
         argv, opened = _windows_terminal_argv(env, title, command)
         subprocess.Popen(argv, env=env, close_fds=True,
                          creationflags=subprocess.CREATE_NEW_CONSOLE if opened == "console" else 0)
         return {"opened": opened}
-    env = {**os.environ, "PYTHONUTF8": "1"}
+    env = {**paths.clean_env(), "PYTHONUTF8": "1"}
     env.pop("VIRTUAL_ENV", None)
     if sys.platform == "darwin":
         script = " ".join(_sh_quote(part) for part in command)

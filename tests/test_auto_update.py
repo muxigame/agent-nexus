@@ -483,3 +483,96 @@ def test_a_task_that_cannot_be_created_is_an_error(tmp_path, monkeypatch):
         assert "Access is denied" in str(exc)
     else:
         raise AssertionError("a refused schtasks was reported as installed")
+
+
+def test_only_an_installed_package_is_updated_through_apt(monkeypatch):
+    import subprocess
+    monkeypatch.setattr(linux_update.shutil, "which", lambda name: "/usr/bin/" + name)
+    seen = []
+
+    def query(command, **kwargs):
+        seen.append(command)
+        return subprocess.CompletedProcess(command, 1, state, "dpkg-query: no packages found matching x\n")
+
+    monkeypatch.setattr(linux_update.subprocess, "run", query)
+    for state, installed in (("agent-nexus ii \n", True), ("agent-nexus-private ii \n", True),
+                             ("agent-nexus rc \n", False), ("", False), ("someone-else ii \n", False)):
+        assert linux_update.package_installed() is installed, state
+    assert seen[0][:2] == ["dpkg-query", "-W"] and seen[0][-2:] == ["agent-nexus", "agent-nexus-private"]
+    monkeypatch.setattr(linux_update.shutil, "which", lambda name: None)
+    assert linux_update.package_installed() is False
+
+
+def test_the_system_service_runs_apt_in_its_own_unit(tmp_path, monkeypatch):
+    """prerm stops agent-nexus.service on an upgrade: apt, started by the core, must not be in its cgroup."""
+    import subprocess
+    package = tmp_path / "agent-nexus_9.9.9_amd64.deb"
+    package.write_bytes(b"deb")
+    (tmp_path / ".anx").mkdir()
+    linux_update._write(tmp_path, {"available": True, "version": "9.9.9", "deb": {"url": "https://x/y.deb"}})
+    monkeypatch.setattr(linux_update, "WINDOWS", False)
+    monkeypatch.setattr(linux_update, "ANDROID", False)
+    monkeypatch.setattr(linux_update, "_download", lambda deb: package)
+    monkeypatch.setattr(linux_update, "_privileged", lambda unattended: [])
+    monkeypatch.setattr(linux_update, "_systemd", lambda: True)
+    monkeypatch.setattr(linux_update, "_restart", lambda: "system")
+    runs = []
+    monkeypatch.setattr(linux_update.subprocess, "run",
+                        lambda command, **kwargs: runs.append(command) or subprocess.CompletedProcess(command, 0, "", ""))
+    assert linux_update.apply(tmp_path, unattended=True)["installed"] is True
+    command = runs[0]
+    assert command[0] == "systemd-run" and "--unit=agent-nexus-update" in command and "--collect" in command
+    assert "--wait" in command and command[-5:] == ["apt-get", "install", "-y", "--no-install-recommends", str(package)]
+    # apt's output goes to a file, not through pipes the core reads: prerm stops the core, and dpkg must not die of
+    # SIGPIPE half-way
+    log = tmp_path / ".anx" / "logs" / linux_update.APT_LOG
+    assert "--pipe" not in command and f"--property=StandardOutput=append:{log}" in command and log.is_file()
+    # without systemd (a container) apt runs directly, its output into the same file
+    monkeypatch.setattr(linux_update, "_systemd", lambda: False)
+    linux_update._write(tmp_path, {"available": True, "version": "9.9.9", "deb": {"url": "https://x/y.deb"}})
+    seen = {}
+    monkeypatch.setattr(linux_update.subprocess, "run", lambda command, **kwargs: seen.update(kwargs, command=command)
+                        or subprocess.CompletedProcess(command, 0))
+    linux_update.apply(tmp_path, unattended=True)
+    assert seen["command"][0] == "apt-get" and "capture_output" not in seen
+    assert seen["stdout"].name == str(log)
+
+
+def test_a_desktop_update_restarts_through_a_watcher_started_before_apt(tmp_path, monkeypatch):
+    """prerm stops this user's desktop core (it runs the program dpkg replaces): the restart is set up before apt,
+    outside the core, and waits for dpkg to report the new version configured."""
+    import subprocess
+    package = tmp_path / "agent-nexus_9.9.9_amd64.deb"
+    package.write_bytes(b"deb")
+    linux_update._write(tmp_path, {"available": True, "version": "9.9.9", "deb": {"url": "https://x/y.deb"}})
+    monkeypatch.setattr(linux_update, "WINDOWS", False)
+    monkeypatch.setattr(linux_update, "ANDROID", False)
+    monkeypatch.setattr(linux_update, "_download", lambda deb: package)
+    monkeypatch.setattr(linux_update, "_privileged", lambda unattended: ["sudo", "-n"])
+    monkeypatch.setattr(linux_update, "_systemd", lambda: True)
+    monkeypatch.setattr(linux_update, "_user_unit_active", lambda: False)
+    monkeypatch.setattr(linux_update, "_restart", lambda: (_ for _ in ()).throw(AssertionError("restart after apt")))
+    events = []
+    monkeypatch.setattr(linux_update.subprocess, "Popen", lambda command, **kwargs: events.append(("watcher", command)))
+    monkeypatch.setattr(linux_update.subprocess, "run", lambda command, **kwargs: events.append(("apt", command))
+                        or subprocess.CompletedProcess(command, 0, "", ""))
+    assert linux_update.apply(tmp_path)["restart"] == "desktop"
+    assert [kind for kind, _ in events] == ["watcher", "apt"]
+    assert events[1][1][:3] == ["sudo", "-n", "systemd-run"]
+    script = events[0][1][-1]
+    assert "grep -Eq '^ii +9\\.9\\.9$'" in script and "nohup agent-nexus" in script
+
+
+def test_the_desktop_restart_stops_the_launcher_and_this_roots_frozen_core(monkeypatch):
+    import subprocess
+    monkeypatch.setattr(linux_update.os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setenv("ANX_ROOT", "/home/me/.local/share/agent-nexus")
+    monkeypatch.setattr(linux_update.subprocess, "run",
+                        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "inactive\n", ""))
+    started = []
+    monkeypatch.setattr(linux_update.subprocess, "Popen", lambda command, **kwargs: started.append(command))
+    assert linux_update._restart() == "desktop"
+    script = started[0][-1]
+    assert "pkill -f '/usr/lib/agent\\-nexus/ubuntu_launcher\\.py'" in script
+    assert "pkill -f '^/usr/lib/agent\\-nexus/core/anx --root /home/me/\\.local/share/agent\\-nexus serve'" in script
+    assert script.endswith("nohup agent-nexus >/dev/null 2>&1 &")

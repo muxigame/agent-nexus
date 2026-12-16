@@ -36,7 +36,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Callable
 
-from .. import integrate
+from .. import integrate, paths
 from . import mcp_probe, registry
 
 log = logging.getLogger(__name__)
@@ -452,20 +452,13 @@ def write(kind: str, url: str, *, remove: bool = False, home: Path | None = None
 
 # -- running as the CLI's user ---------------------------------------------------------------------------------
 
-def _python() -> str:
-    python = sys.executable
-    if os.name == "nt" and python.lower().endswith("pythonw.exe"):
-        console = python[:-len("pythonw.exe")] + "python.exe"
-        python = console if os.path.isfile(console) else python
-    return python
-
-
 def run_child(account: Any, args: list[str], *, stdin: bytes | None = None,
               runner: Callable[..., tuple[int | None, str, str]] | None = None) -> dict:
-    """``python -I -m agent_nexus.cli <args>`` as ``account``, answering one JSON line (the last of stdout).
+    """``python -I -m agent_nexus.cli <args>`` (frozen: ``anx <args>``, paths.self_argv) as ``account``, answering
+    one JSON line (the last of stdout).
 
     Shared by the link writes and the CLI config editor (cli_config): text only ever goes over stdin."""
-    argv = [_python(), "-I", "-m", "agent_nexus.cli", *args]
+    argv = [*paths.self_argv("-I"), *args]
     env = account.env()
     runner = runner or mcp_probe.run_user
     kwargs = {"stdin": stdin} if stdin is not None else {}

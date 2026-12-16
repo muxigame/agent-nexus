@@ -1,8 +1,10 @@
 """Ubuntu launcher: the GTK desktop shell, or headless commands on a server.
 
-The desktop shell uses distro GTK/WebKit (Recommends of the package); the
-manager itself runs from the bundled, offline uv environment and needs no
-display. Without a display (or without python3-gi) ``agent-nexus`` prints the
+The desktop shell uses distro GTK/WebKit (Recommends of the package) on the
+distro's python3, standard library and gi only; the manager is the frozen
+program the package installs beside this file (core/anx, builtins/, tools/ under
+/usr/lib/agent-nexus): no source, no environment to build, no uv sync, and no
+display needed. This launcher only starts it with ``--root``. Without a display (or without python3-gi) ``agent-nexus`` prints the
 headless commands instead of failing:
 
     agent-nexus join <invite>          join a gateway with an invite code
@@ -42,7 +44,13 @@ HERE = Path(__file__).resolve().parent
 SYSTEM_ROOT = Path(os.environ.get("ANX_SYSTEM_ROOT") or "/var/lib/agent-nexus")
 SYSTEM_UNIT_FILE = Path(os.environ.get("ANX_SYSTEM_UNIT_FILE") or "/usr/lib/systemd/system/agent-nexus.service")
 SYSTEM_MARKER = ".system"
-SOURCE = HERE / "runtime"
+#: The frozen program the package installs beside this launcher (scripts/build_ubuntu.py): core/anx and its
+#: _internal, builtins/<name>/bin/anx-<name>, tools/. The launcher only starts it; it never copies or builds one.
+CORE = HERE / "core" / "anx"
+TOOLS = HERE / "tools"
+#: A new root's first configuration (never agent-nexus.json here: that would make the program folder a data root).
+DEFAULT_CONFIG = HERE / "default-config.json"
+VERSION_FILE = HERE / "VERSION"
 CONFIG_NAMES = ("agent-nexus.json", "mcp-manager.json")
 UNIT = "agent-nexus.service"
 APPLICATION_ID = "io.github.muxigame.agentnexus.ubuntu"
@@ -123,9 +131,162 @@ def _remove(path):
         shutil.rmtree(path)
 
 
+#: What the package's versions before the frozen program copied into the data root (the program's source, the
+#: environment uv built for it, uv with its CPython and cache, the copy's markers and launchers). The first start of a
+#: frozen version removes exactly these, plus the files the copy's own SHA256.json listed; nothing else in the root.
+FLAT_COPY = ("agent_nexus", "mcpm", ".venv", "builtins", "tools/uv", "tools/python", "tools/uv-cache",
+             "pyproject.toml", "uv.lock", "SHA256.json", ".installed-version", ".bundled-version", "anx.ps1", "anx.sh")
+#: The user's state: never removed, whatever an old manifest names.
+KEPT = (*CONFIG_NAMES, "secrets", "plugins", "plugin-data", ".anx", "wheels", ".private", SYSTEM_MARKER,
+        "migrated-from")
+#: Only a root holding one of these carries an old program copy: the markers the copying launcher always wrote. Not
+#: the program's own files: a development checkout (``ANX_ROOT`` pointing at it) has those, and is never touched.
+FLAT_MARKERS = (".installed-version", ".bundled-version")
+
+
+def _contained(root, name):
+    """``root/name`` for a relative ``name`` that stays inside ``root`` through real folders and is not the user's
+    state (:data:`KEPT`), else None."""
+    if not isinstance(name, str) or not name or "\\" in name or name.startswith("/"):
+        return None
+    parts = name.split("/")
+    if any(part in ("", ".", "..") for part in parts) or parts[0] in KEPT:
+        return None
+    path = Path(root)
+    for part in parts[:-1]:
+        path = path / part
+        if path.is_symlink() or not path.is_dir():
+            return None  # a link out of the root, or nothing there
+    return path / parts[-1]
+
+
+def core_running(root):
+    """A manager answers on this root's port for this root (an old core still running from its copy)."""
+    try:
+        info = api("/api/ping")
+        return Path(info.get("root", "")).resolve() == Path(root).resolve()
+    except Exception:
+        return False
+
+
+def retire_flat_copy(root, running=None):
+    """Remove an earlier version's program copy from ``root`` (:data:`FLAT_COPY`), keeping the configuration,
+    secrets, plugins, plugin data, ``.anx`` and wheels. Not while a core still runs from it (``running``, default
+    :func:`core_running`): the next start does it. Returns the removed names."""
+    root = Path(root)
+    if not any((root / marker).is_file() for marker in FLAT_MARKERS) or (root / ".git").exists():
+        return []  # no copy the package made; a git checkout is someone's source, never removed
+    if core_running(root) if running is None else running:
+        return []
+    listed = []
+    try:
+        manifest = json.loads((root / "SHA256.json").read_text(encoding="utf-8"))
+        listed = [name for name in manifest if isinstance(name, str)] if isinstance(manifest, dict) else []
+    except (OSError, ValueError):
+        pass
+    removed = []
+    # a builtin's own state (the device plugin's watchers and audit log) lived in its folder of the copy; the frozen
+    # plugin keeps it under plugin-data/<name> (builtins/device settings.state_root)
+    builtins = _contained(root, "builtins")
+    if builtins is not None and builtins.is_dir() and not builtins.is_symlink():
+        for state in sorted(builtins.glob("*/logs")):
+            if not state.is_dir() or state.is_symlink():
+                continue
+            target = root / "plugin-data" / state.parent.name / "logs"
+            if target.exists() or target.is_symlink():
+                # the frozen plugin already started (a retire put off while the old core ran): the old state is set
+                # aside beside it, never removed with the copy
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                target = target.with_name(f"logs.migrated-{stamp}")
+                n = 1
+                while target.exists() or target.is_symlink():
+                    n += 1
+                    target = target.with_name(f"logs.migrated-{stamp}-{n}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(state), str(target))
+    for name in [*listed, *FLAT_COPY]:
+        path = _contained(root, name)
+        if path is not None and (path.is_symlink() or path.exists()):
+            _remove(path)
+            removed.append(name)
+    # the folders the listed files leave empty (config/, schemas/, third_party/...), deepest first, then tools/
+    folders = {"/".join(name.split("/")[:depth]) for name in listed if isinstance(name, str)
+               for depth in range(1, name.count("/") + 1)} | {"tools"}
+    for name in sorted(folders, key=lambda item: item.count("/"), reverse=True):
+        path = _contained(root, name)
+        if path is not None and path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
+            path.rmdir()
+    return removed
+
+
+def current_core_running():
+    """This package's own program answers for this root (not an older version: :func:`stale_core`)."""
+    try:
+        info = api("/api/ping")
+    except Exception:
+        return False
+    return Path(info.get("root", "")).resolve() == ROOT.resolve() and not stale_core(info)
+
+
+def installed_version():
+    """The version of the program this launcher came with (scripts/build_ubuntu.py writes VERSION)."""
+    try:
+        return VERSION_FILE.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def stale_core(info):
+    """A manager that answers for this root but is not this package's program: an older version (from source, or
+    another frozen version) still running after an upgrade."""
+    if not info.get("frozen"):
+        return True
+    ours, theirs = installed_version(), info.get("anx") or info.get("mcpm")
+    return bool(ours and theirs and theirs != ours)
+
+
+def stop_core(timeout=60):
+    """Stop the manager answering for this root: its user unit when that is how it runs, else through its API.
+    Returns once nothing answers (or ``timeout``)."""
+    subprocess.run(["systemctl", "--user", "stop", UNIT], capture_output=True)
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener.open(urllib.request.Request(base_url() + "/api/manager/shutdown", data=b"", method="POST",
+                                           headers={"X-ANX": "1", "X-MCPM": "1"}), timeout=5).read()
+    except Exception:
+        pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and core_running(ROOT):
+        time.sleep(1)
+
+
+def _install_private():
+    """A private package's enrollment (``.private/``) into the root: owner-only, as the core expects it."""
+    source = HERE / ".private"
+    if not source.is_dir():
+        return
+    target = ROOT / ".private"
+    target.mkdir(mode=0o700, exist_ok=True)
+    target.chmod(0o700)
+    for path in sorted(source.iterdir()):
+        if not path.is_file() or path.is_symlink():
+            continue
+        destination = target / path.name
+        data = path.read_bytes()
+        if destination.is_file() and not destination.is_symlink() and destination.read_bytes() == data:
+            continue
+        temporary = destination.with_name(destination.name + ".tmp")
+        temporary.write_bytes(data)
+        temporary.chmod(0o600)
+        temporary.replace(destination)
+
+
 def prepare():
+    """Make the root ready for the installed program: its folder, a first configuration, a private package's
+    enrollment, and an earlier version's program copy gone (:func:`retire_flat_copy`). Nothing is copied, built or
+    synced: the frozen program runs where the package put it."""
     if _is_system_root(ROOT) and not _is_root():
-        return  # the system service keeps its runtime itself; nothing to write as a user
+        return  # the system service keeps its root itself; nothing to write as a user
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     if _is_system_root(ROOT):
         # Readable by the accounts it runs things as (plugins, the session helper); what is
@@ -134,104 +295,21 @@ def prepare():
         for private in ("secrets", ".anx", ".private"):
             if (ROOT / private).is_dir() and (ROOT / private).stat().st_mode & 0o077 not in (0, 0o011):
                 (ROOT / private).chmod(0o700)
-    version = hashlib.sha256((SOURCE / "SHA256.json").read_bytes()).hexdigest()
-    if (ROOT / ".installed-version").exists() and (ROOT / ".installed-version").read_text() == version and (ROOT / "tools/uv").is_file() and (ROOT / "agent_nexus/cli.py").is_file():
-        return
-    for source in _walk(SOURCE):
-        relative = source.relative_to(SOURCE)
-        target = ROOT / relative
-        if source.is_symlink():
-            # uv's cache links (relative, inside the bundled cache).
-            link = os.readlink(source)
-            if target.is_symlink() and os.readlink(target) == link:
-                continue
-            _remove(target)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.symlink(link, target)
-        elif source.is_dir():
-            if target.is_symlink() or target.is_file():
-                _remove(target)
-            target.mkdir(parents=True, exist_ok=True)
-        elif relative.as_posix() not in CONFIG_NAMES or not _has_config(ROOT):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            mode = source.stat().st_mode & 0o777
-            if target.is_file() and target.read_bytes() == source.read_bytes():
-                if target.stat().st_mode & 0o777 != mode:
-                    target.chmod(mode)
-                continue  # uv may already be executing.
-            temporary = target.with_name(target.name + ".bundle.tmp")
-            shutil.copyfile(source, temporary)
-            temporary.chmod(mode)  # the bundled CPython and cached packages keep their executables
-            temporary.replace(target)
-            if relative.parts[0] == ".private":
-                target.parent.chmod(0o700)
-                target.chmod(0o600)
-    (ROOT / "tools/uv").chmod(0o755)
-    presync()
-    (ROOT / ".installed-version").write_text(version)
+    retire_flat_copy(ROOT)
+    if not _has_config(ROOT) and DEFAULT_CONFIG.is_file():
+        target = ROOT / CONFIG_NAMES[0]
+        temporary = target.with_name(target.name + ".tmp")
+        shutil.copyfile(DEFAULT_CONFIG, temporary)
+        temporary.chmod(0o644)
+        temporary.replace(target)
+    _install_private()
 
 
-#: Flags of `uv run` that also select what `uv sync` installs (as scripts/offline_runtime.py).
-VALUE_FLAGS = {"--extra", "--group", "--only-group", "--no-group"}
-SWITCH_FLAGS = {"--no-dev", "--all-extras", "--all-groups", "--no-default-groups"}
-
-
-def sync_flags(command):
-    """The install selection of a `uv run ...` service command, or None if it is not one."""
-    if len(command) < 2 or Path(command[0]).stem != "uv" or command[1] != "run":
-        return None
-    flags, rest = [], list(command[2:])
-    while rest and rest[0].startswith("--"):
-        flag = rest.pop(0)
-        if flag in VALUE_FLAGS and rest:
-            flags += [flag, rest.pop(0)]
-        elif flag in SWITCH_FLAGS:
-            flags.append(flag)
-        elif flag in {"--python", "--project", "--directory", "--with", "--package"} and rest:
-            rest.pop(0)
-    return flags
-
-
-def runtime_projects():
-    """(label, project, sync flags): the manager as serve() runs it, then each `uv run` builtin."""
-    found = [("agent-nexus", ROOT, ["--no-dev"])]
-    for spec in sorted((ROOT / "builtins").glob("*/mcp-service.json")):
-        try:
-            service = json.loads(spec.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            continue
-        flags = sync_flags([str(part) for part in service.get("command", [])])
-        project = spec.parent / service.get("cwd", ".")
-        if flags is not None and (project / "pyproject.toml").is_file() and (project / "uv.lock").is_file():
-            found.append((spec.parent.name, project, flags))
-    return found
-
-
-def presync():
-    """Build every Python environment of the runtime from the bundled CPython and cache, offline.
-
-    The Windows installer does the same (desktop bootstrap ``--prepare-runtime``).
-    Afterwards ``uv run`` finds each environment complete and never builds:
-    building the packaged projects would resolve their build backend through the
-    package index, whose cached answer is only fresh for minutes, i.e. online.
-    """
-    if not (ROOT / "tools/uv-cache").is_dir():
-        return  # a package without the offline runtime installs online on first run
-    env = {**os.environ, **runtime_env(), "UV_OFFLINE": "1"}
-    for key in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"):
-        env.pop(key, None)
-    uv = str(ROOT / "tools/uv")
-    for label, project, flags in runtime_projects():
-        # Without the dev groups (the bundled cache holds none: scripts/offline_runtime.py), and with the
-        # bytecode compiled now, so the first start does not compile every module on import.
-        flags = flags if "--no-dev" in flags else [*flags, "--no-dev"]
-        result = subprocess.run([uv, "sync", "--frozen", "--compile-bytecode", "--python", "3.12", "--project",
-                                 str(project), *flags],
-                                cwd=str(project), env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        if result.returncode:
-            tail = "\n".join(result.stderr.strip().splitlines()[-12:])
-            raise RuntimeError("%s 的依赖安装失败（%s）：\n%s" % (label, result.returncode, tail))
+def core():
+    """The frozen ``anx`` the package installed (HeadlessError when it is missing)."""
+    if not CORE.is_file():
+        raise HeadlessError("找不到程序 %s：请重新安装 agent-nexus 软件包" % CORE)
+    return str(CORE)
 
 
 def menu_signature(services, system):
@@ -255,21 +333,6 @@ def api(path, method="GET"):
         return json.load(response)
 
 
-def runtime_env():
-    """Point uv at the CPython and package cache the package ships, so nothing is downloaded.
-
-    The same settings agent_nexus.logs.use_bundled_runtime gives managed services;
-    an explicit setting from the user wins.
-    """
-    env = {}
-    if (ROOT / "tools/python").is_dir():
-        env["UV_PYTHON_INSTALL_DIR"] = str(ROOT / "tools/python")
-        env["UV_PYTHON_PREFERENCE"] = "managed"
-    if (ROOT / "tools/uv-cache").is_dir():
-        env["UV_CACHE_DIR"] = str(ROOT / "tools/uv-cache")
-    return env
-
-
 def serve():
     if system_superseded() and not _is_system_root(ROOT) and _legacy_root_path(ROOT):
         # The old per-user unit after the move to the system service: step aside for good.
@@ -285,12 +348,11 @@ def serve():
             except Exception as exc:
                 print("agent-nexus: could not retire %s: %s" % (legacy_root, exc), file=sys.stderr)
     prepare()
-    for key, value in runtime_env().items():
-        os.environ.setdefault(key, value)
+    program = core()
     os.environ["ANX_ROOT"] = str(ROOT)
     os.environ.pop("MCPM_ROOT", None)
-    os.environ["PATH"] = str(ROOT / "tools") + os.pathsep + os.environ.get("PATH", "")
-    os.environ["PYTHONUTF8"] = "1"
+    # The bundled tools (rg, the P2P agent, uv for user-installed plugins) for what the core and its plugins run.
+    os.environ["PATH"] = str(TOOLS) + os.pathsep + os.environ.get("PATH", "")
     os.chdir(ROOT)
     if "1" in (os.environ.get("ANX_LOG_STDIO"), os.environ.get("MCPM_LOG_STDIO")):
         log = STARTUP_LOG
@@ -298,11 +360,7 @@ def serve():
         with log.open("ab", buffering=0) as output:
             os.dup2(output.fileno(), 1)
             os.dup2(output.fileno(), 2)
-    uv = str(ROOT / "tools/uv")
-    # The manager ships with the package; with the bundled cache it never needs the network.
-    offline = ["--offline"] if (ROOT / "tools/uv-cache").is_dir() else []
-    os.execv(uv, [uv, "run", *offline, "--no-dev", "--python", "3.12", "--project", str(ROOT),
-                     "anx", "--root", str(ROOT), "serve"])
+    os.execv(program, [program, "--root", str(ROOT), "serve"])
 
 
 def unit_path():
@@ -417,7 +475,7 @@ def enable_linger():
 
 
 def wait_ready(timeout=300):
-    """Wait for the manager the unit started (the first start installs the bundled runtime)."""
+    """Wait for the manager the unit started."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -521,13 +579,11 @@ def session():
         return 0  # a per-user manager shares its own display itself
     if _is_root():
         raise HeadlessError("agent-nexus session 在桌面会话里以登录用户运行，不要用 root")
-    python = ROOT / ".venv/bin/python"
-    if not python.exists():
-        raise HeadlessError("系统服务的运行环境还没准备好（%s）" % python)
+    program = core()
     env = {key: value for key, value in os.environ.items() if key not in ("VIRTUAL_ENV", "MCPM_ROOT", "PYTHONHOME")}
-    env.update(ANX_ROOT=str(ROOT), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+    env.update(ANX_ROOT=str(ROOT))
     os.chdir(ROOT)
-    os.execve(str(python), [str(python), "-m", "agent_nexus.session_helper"], env)
+    os.execve(program, [program, "session-helper"], env)
 
 
 def _wait_dpkg(timeout=900):
@@ -662,6 +718,7 @@ def setup_system(install_user=None):
         raise HeadlessError("没有安装系统服务单元 %s" % SYSTEM_UNIT_FILE)
     _wait_dpkg()
     ROOT, STARTUP_LOG = SYSTEM_ROOT, SYSTEM_ROOT / ".anx/logs/startup.log"
+    was_set_up = (SYSTEM_ROOT / SYSTEM_MARKER).is_file()
     SYSTEM_ROOT.mkdir(parents=True, exist_ok=True, mode=0o755)
     legacy = _legacy_roots()
     for root, owner in legacy:
@@ -678,6 +735,10 @@ def setup_system(install_user=None):
     (SYSTEM_ROOT / SYSTEM_MARKER).write_text("1\n")
     subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
     subprocess.run(["systemctl", "enable", UNIT], capture_output=True)
+    if was_set_up and current_core_running():
+        # an update: postinst already started this package's program, and nothing above changed what it reads
+        print("agent-nexus: system service %s is running (root %s)" % (UNIT, SYSTEM_ROOT))
+        return 0
     result = subprocess.run(["systemctl", "restart", UNIT], capture_output=True, text=True)
     if result.returncode:
         raise HeadlessError("systemctl restart %s 失败：%s" % (UNIT, result.stderr.strip()))
@@ -686,36 +747,28 @@ def setup_system(install_user=None):
 
 
 def anx(arguments):
-    """``anx --root ROOT <arguments>`` from the bundled environment (offline)."""
+    """``anx --root ROOT <arguments>`` with the installed program."""
     prepare()
+    program = core()
     env = dict(os.environ)
-    for key, value in runtime_env().items():
-        env.setdefault(key, value)
-    env.update(ANX_ROOT=str(ROOT), PYTHONUTF8="1")
+    env["ANX_ROOT"] = str(ROOT)
     env.pop("MCPM_ROOT", None)
-    offline = ["--offline"] if (ROOT / "tools/uv-cache").is_dir() else []
-    command = [str(ROOT / "tools/uv"), "run", "-q", *offline, "--no-dev", "--python", "3.12", "--project", str(ROOT),
-               "anx", "--root", str(ROOT), *arguments]
-    return subprocess.call(command, env=env, cwd=str(ROOT))
+    return subprocess.call([program, "--root", str(ROOT), *arguments], env=env, cwd=str(ROOT))
 
 
-#: anx commands that only talk to the running client on loopback: no sudo, no `uv run` (which may want to sync a
-#: venv this user cannot write), nothing written to the root
+#: anx commands that only talk to the running client on loopback: no sudo, nothing written to the root
 DEVICE_COMMANDS = ("devices", "exec", "wait", "kill", "cp")
 
 
 def device_cli(arguments):
-    """``anx devices|exec|wait|kill|cp ...`` as the calling user, straight from the installed venv."""
-    python = ROOT / ".venv/bin/python"
-    if not python.exists():
-        return anx(arguments)
+    """``anx devices|exec|wait|kill|cp ...`` as the calling user, with the installed program."""
+    program = core()
     env = dict(os.environ)
     env.pop("ANX_ROOT", None)
     env.pop("MCPM_ROOT", None)
-    command = [str(python), "-P", "-m", "agent_nexus.cli", "--root", str(ROOT), *arguments]
     # Replace this process instead of waiting on a child: a terminal Ctrl+C reaches the whole process group, and
     # subprocess.call would SIGKILL anx 0.25 s later, before its exec_kill could stop the remote command.
-    os.execve(str(python), command, env)
+    os.execve(program, [program, "--root", str(ROOT), *arguments], env)
     return 0  # not reached
 
 
@@ -1500,8 +1553,7 @@ def create_desktop_application():
             if not self.connected and self.startup_payload is not None:
                 self.apply_progress(self.startup_payload)
             elif self.fell_back and (view.get_uri() or "").startswith(STARTUP_BASE):
-                payload = json.dumps({"message": "正在重新连接 Agent Nexus 核心服务…", "stage": 4, "logs": "",
-                                      "error": False, "elapsed": 0, "detail": False, "root": str(ROOT)})
+                payload = json.dumps({"message": "正在重新连接 Agent Nexus 核心服务…", "logs": "", "error": False})
                 view.run_javascript("window.updateStartup && window.updateStartup(%s);" % payload, None, None, None)
 
         def start_bootstrap(self):
@@ -1519,9 +1571,8 @@ def create_desktop_application():
             self.starting = False
             return False
 
-        def progress(self, message, stage=0, logs="", error=False, elapsed=0):
-            payload = json.dumps({"message": message, "stage": stage, "logs": logs, "error": error,
-                                  "elapsed": elapsed, "root": str(ROOT)})
+        def progress(self, message, logs="", error=False):
+            payload = json.dumps({"message": message, "logs": logs, "error": error})
             # Queue application state, never a bound method of a disposable view.
             GLib.idle_add(self.apply_progress, payload)
 
@@ -1539,8 +1590,7 @@ def create_desktop_application():
             try:
                 if system_mode():
                     return self.attach_system(started)
-                self.progress("正在准备本机程序…", 1)
-                prepare()
+                self.progress("正在准备本机程序…")
                 info = None
                 try:
                     info = api("/api/ping")
@@ -1549,8 +1599,14 @@ def create_desktop_application():
                 if info and info.get("mcpm"):
                     if Path(info["root"]).resolve() != ROOT:
                         raise RuntimeError("管理器端口被另一个实例占用，请修改本实例的端口。")
-                    GLib.idle_add(self.ready)
-                    return
+                    if not stale_core(info):
+                        GLib.idle_add(self.ready)
+                        return
+                    # an older version still runs (from source, or another frozen build) after an upgrade: stop it,
+                    # and the unit below starts this package's program
+                    self.progress("正在停止旧版本的核心服务…")
+                    stop_core()
+                prepare()
                 if self.closing:
                     return
                 install_unit()
@@ -1567,10 +1623,10 @@ def create_desktop_application():
                     state = subprocess.run(["systemctl", "--user", "is-active", UNIT], capture_output=True, text=True).stdout.strip()
                     if state in ("failed", "inactive"):
                         raise RuntimeError("启动进程已退出。\n" + logs)
-                    self.progress("正在准备 Python、安装依赖和启动服务…", 3, logs, elapsed=int(time.monotonic() - started))
+                    self.progress("正在启动核心服务…", logs)
                     time.sleep(1)
             except Exception as exc:
-                self.progress("启动失败", logs=str(exc), error=True, elapsed=int(time.monotonic() - started))
+                self.progress("启动失败", logs=str(exc), error=True)
             finally:
                 self.start_lock.release()
 
@@ -1595,7 +1651,7 @@ def create_desktop_application():
                 if state in ("failed", "inactive") and waited > 20:
                     raise RuntimeError("核心服务 %s 没有运行（%s）。在终端执行：sudo systemctl restart %s"
                                        % (UNIT, state, UNIT))
-                self.progress("正在连接核心服务（系统服务 %s）…" % UNIT, 3, elapsed=waited)
+                self.progress("正在连接核心服务（系统服务 %s）…" % UNIT)
                 time.sleep(1)
 
         def ready(self):

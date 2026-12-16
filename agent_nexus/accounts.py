@@ -48,7 +48,7 @@ class Account:
     def env(self, base: dict | None = None) -> dict:
         if self.session is not None:
             return self._windows_env(base)
-        env = dict(base if base is not None else os.environ)
+        env = paths.clean_env(base)
         for key in ("SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND", "MAIL", "XAUTHORITY"):
             env.pop(key, None)
         env.update(HOME=self.home, USER=self.name, LOGNAME=self.name, SHELL=self.shell)
@@ -61,7 +61,7 @@ class Account:
 
     def _windows_env(self, base: dict | None) -> dict:
         """The user's environment, with what the core passes to its plugins (ANX_ROOT, tools on PATH)."""
-        base = dict(base if base is not None else os.environ)
+        base = paths.clean_env(base)
         env = dict(self.profile_env)
         upper = {key.upper() for key in env}
         for key, value in base.items():

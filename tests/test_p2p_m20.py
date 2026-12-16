@@ -66,7 +66,7 @@ def test_a_ticket_comes_from_the_target_device(tmp_path, monkeypatch):
         thread.start()
         try:
             result = hub_call(a, "remote_ticket", {"device_id": "pc-b", "service": "terminal"})["result"]
-            assert result == {"ticket": "t-123", "server_id": "pc-b", "expires_in": 60}
+            assert result == {"ticket": "t-123", "server_id": "pc-b", "expires_in": 60, "features": []}
         finally:
             thread.join(5)
             for ws in (a, b):
@@ -175,6 +175,7 @@ def test_vnc_serves_rfb_with_jpeg_updates_of_changed_areas(monkeypatch):
     from agent_nexus import vnc
     monkeypatch.setattr(vnc, "Screen", FakeScreen)
     monkeypatch.setattr(vnc, "make_input", lambda screen: None)
+    monkeypatch.setenv("ANX_DESKTOP_CAPTURE", "gdi")  # DXGI is the Windows default: use the fake Screen
 
     async def scenario():
         server_side: list = []

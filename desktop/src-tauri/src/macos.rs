@@ -4,24 +4,17 @@
 //! the Mac, can switch them on. What this file does is ask: the status, macOS's own request dialogs, and
 //! opening the two panes.
 //!
-//! Who calls it:
-//! - the core, through the argv verb `--mac-permissions=<op>` (verbs.rs; forwarded to the running shell by
+//! Who calls it: the core, through the argv verb `--mac-permissions=<op>` (verbs.rs; forwarded to the running shell by
 //!   the single-instance plugin): the first refused remote session in an app version asks once
-//!   (agent_nexus/vnc_mac.py `request_once`), and `POST /api/desktop/permissions` runs the console's button;
-//! - the console in the app window, through the [`macos_permissions`] command, allowed exactly like
-//!   window_shell.rs: an ACL manifest entry (build.rs), granted at runtime to the loopback console origin only
-//!   ([`crate::window_shell::allow_console`]) and checked again against the console's current address.
+//!   (agent_nexus/vnc_mac.py `request_once`), and `POST /api/desktop/permissions` runs the console's button.
+//!   There is no Tauri command for it: the console asks the core over HTTP, the core runs the verb.
 //!
 //! The system calls are plain `extern "C"` declarations of CoreGraphics / ApplicationServices / CoreFoundation
 //! (no crate), compiled on macOS only; elsewhere every operation answers `{"supported": false}`.
-// Off macOS only the parsing and the command's checks run (and the tests use the rest with a fake).
+// Off macOS only the parsing runs (and the tests use the rest with a fake).
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use serde_json::{json, Value};
-use tauri::{AppHandle, Webview};
 
-/// The command, and the permission the ACL manifest generates for it.
-pub const COMMAND: &str = "macos_permissions";
-pub const PERMISSION: &str = "allow-macos-permissions";
 /// The 系统设置 panes (agent_nexus/vnc_mac.py PANES).
 pub const SCREEN_PANE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 pub const ACCESSIBILITY_PANE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
@@ -88,19 +81,6 @@ pub fn perform(op: Op) -> Value {
     { run(&system::System, op) }
     #[cfg(not(target_os = "macos"))]
     { let _ = op; json!({ "supported": false }) }
-}
-
-/// The console's 授予屏幕录制/辅助功能权限 button in the app window (`window.__ANX_DESKTOP__.permissions(op)`).
-/// The same checks as window_shell.rs: only the console window, only the startup page or the current console.
-#[tauri::command]
-pub fn macos_permissions(app: AppHandle, webview: Webview, op: String) -> Result<Value, String> {
-    use crate::console_window::LABEL;
-    if webview.label() != LABEL { return Err("not the console window".into()); }
-    let page = webview.url().map_err(|error| error.to_string())?;
-    if !crate::window_shell::may_call(&page, crate::console_window::console_target(&app).as_ref()) {
-        return Err("not the current console".into());
-    }
-    Ok(perform(Op::parse(&op)?))
 }
 
 #[cfg(target_os = "macos")]

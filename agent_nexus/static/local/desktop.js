@@ -16,14 +16,17 @@ import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from 
 import { osMark } from "/ui/os-icons.js";
 import { ENCODING_H264, withH264 } from "/local/desktop-rfb.js";
 import { closeOutcome, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, statsText, statsTitle, STUCK_MS } from "/local/desktop-protocol.js";
-import { ExtState, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, classifyPaste, clipPath, draggedOut, filesChipText,
-  isPasteKey, pasteChord, screenTabs, shortStatus, soloFeatures, soloURL } from "/local/desktop-ext.js";
+import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath, draggedOut,
+  feedbackMessage, filesChipText, h264444Codec, isPasteKey, pasteChord, screenTabs, shortStatus, soloFeatures, soloURL } from "/local/desktop-ext.js";
+import { laneVideoSid, openLaneVideo, videoSocketURL } from "/local/desktop-video.js";
+/** how often a relayed session asks whether it moved to the direct tunnel (ms) */
+const ROUTE_POLL_MS = 2000;
 
 export { ENCODING_H264 };
 /** the quality levels offered (noVNC 0..9; the server maps them to a bit-rate ceiling and a size) */
 export const QUALITIES = [
-  [8, "自动", "清晰优先，网速不够时自动降低码率；大屏缩到约 1080p"],
-  [9, "原画", "原始分辨率、最高码率（需要好网络）"],
+  [8, "自动", "清晰优先：原始分辨率（2560×1600 以内），码率随网速自动升降（最高 30 Mbps）；更大的屏幕缩到约 1600p"],
+  [9, "原画", "原始分辨率、码率最高 50 Mbps（需要好网络）"],
   [6, "均衡", "码率上限 8 Mbps"],
   [3, "省流", "码率上限 4 Mbps"],
   [1, "极省", "码率上限 2 Mbps，适合很差的网络"],
@@ -39,6 +42,20 @@ export async function canDecodeH264() {
   for (const hardwareAcceleration of ["prefer-hardware", "no-preference"]) {
     try {
       const result = await VideoDecoder.isConfigSupported({ codec: "avc1.42401f", codedWidth: 1920, codedHeight: 1080,
+        optimizeForLatency: true, hardwareAcceleration });
+      if (result.supported) return true;
+    } catch { /* try the next */ }
+  }
+  return false;
+}
+
+/** WebCodecs can decode H.264 High 4:4:4 Predictive (profile_idc 244: "avc1.f4...") here -- full-color text
+ *  for 文字锐利 (4:4:4); usually only in software. Probed at the picture's own size (at least 2560x1600). A yes is not a promise: a 4:4:4 stream that then fails goes back to 4:2:0 (desktop.js giveUp). */
+export async function canDecodeH264444(width = 2560, height = 1600) {
+  if (!("VideoDecoder" in window)) return false;
+  for (const hardwareAcceleration of ["no-preference", "prefer-software"]) {
+    try {
+      const result = await VideoDecoder.isConfigSupported({ codec: h264444Codec(width, height), codedWidth: width, codedHeight: height,
         optimizeForLatency: true, hardwareAcceleration });
       if (result.supported) return true;
     } catch { /* try the next */ }
@@ -110,6 +127,8 @@ export async function desktopPage(ctx, { params, query }) {
     .catch((error) => ({ failed: error }));
   const h264Check = canDecodeH264();
   const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, clip: true, ...loadPrefs(deviceId) };
+  /** 文字锐利 (4:4:4): asked only when this browser decodes it (canDecodeH264444) and the host offers it */
+  let decode444 = null;
   /** 自动 (8) needs a device of this release (desktop/2: flow control, adaptive rate, scaling); an older
    *  one would take 8 as a fixed 14 Mbps at full size, so it gets 均衡 (6), as the old viewer sent. */
   const sentQuality = () => (prefs.quality === DEFAULT_QUALITY && !device?.desktop_auto ? 6 : prefs.quality);
@@ -144,6 +163,8 @@ export async function desktopPage(ctx, { params, query }) {
   let connecting = 0;
   let retryTimer = null;
   let statsTimer = null;
+  /** the UDP lane's video socket on the current connection (desktop-video.js openLaneVideo), or null: inline */
+  let laneVideo = null;
   /** the extension on the current connection (desktop-ext.js): hello, the monitors */
   let ext = new ExtState(null);
   /** the monitor to show: the one asked for (?screen=), else the last one on this device; null = the host's main one */
@@ -243,6 +264,42 @@ export async function desktopPage(ctx, { params, query }) {
     for (const [keysym, code] of [...chord].reverse()) rfb?.sendKey(keysym, code, false);
   }
 
+  /** 文字锐利 (4:4:4): off by default (4:2:0 halves the color resolution -- colored text on a colored
+   *  background blurs -- but costs a third fewer bits and decodes in hardware) */
+  let chromaMode = null;  // what the host says it encodes ({"t":"chroma"}), null: not asked / not known
+  let chromaAsked = false;  // "444" sent on this connection and not taken back (chromaRequest)
+  let probedSize = "";  // the picture size decode444 was probed at
+  const chromaSwitch = el("input", { type: "checkbox", role: "switch", checked: prefs.yuv444 === true,
+    onchange: () => { prefs.yuv444 = chromaSwitch.checked; savePrefs(deviceId, prefs); sendChroma(); drawChroma(); } });
+  const chromaHint = el("div", { class: "desk-cc-hint" });
+  function drawChroma() {
+    chromaHint.textContent = !prefs.yuv444 ? "全彩色度（4:4:4）：彩色文字更锐利，码率约高三分之一，多数电脑只能软解"
+      : decode444 === false ? "这台电脑的浏览器解不了 4:4:4，仍为 4:2:0"
+        : connected && ext.hello && !ext.has("yuv444") ? "对方版本较旧，不支持 4:4:4"
+          : chromaMode === "420" ? "对方的编码器不支持 4:4:4，仍为 4:2:0"
+            : chromaMode === "444" ? "已启用 4:4:4" : "连接后启用";
+  }
+  drawChroma();
+  /** Tell the host the chroma to encode: 4:4:4 when switched on, this browser decodes it (probed at the
+   *  picture's size), and the host offers it; back to 4:2:0 when switched off after it was asked -- decided
+   *  after the probe, on the switch as it is then (chromaRequest). */
+  async function sendChroma() {
+    const session = rfb;
+    if (!session || !connected || !h264 || !ext.has("yuv444")) return;
+    // the picture's size, and at least 2560x1600: the hello comes before 自动 / 原画 resize the picture
+    const width = Math.max(session._fbWidth || 0, 2560), height = Math.max(session._fbHeight || 0, 1600);
+    if (prefs.yuv444 && (decode444 === null || probedSize !== `${width}x${height}`)) {
+      probedSize = `${width}x${height}`;
+      decode444 = await canDecodeH264444(width, height);
+      if (session !== rfb || !connected) return;
+      drawChroma();
+    }
+    const mode = chromaRequest({ want: prefs.yuv444 === true, decodes: decode444, offered: ext.has("yuv444"), asked: chromaAsked });
+    if (!mode || !session.anxSendExt({ t: "chroma", mode })) return;
+    chromaAsked = mode === "444";
+    if (mode === "420") chromaMode = null;
+  }
+
   const clipSwitch = el("input", { type: "checkbox", role: "switch", checked: prefs.clip !== false,
     onchange: () => { prefs.clip = clipSwitch.checked; savePrefs(deviceId, prefs); drawClip(); } });
   const clipHint = el("div", { class: "desk-cc-hint" });
@@ -282,7 +339,8 @@ export async function desktopPage(ctx, { params, query }) {
   const row = (label, control) => el("label", { class: "desk-cc-row" }, el("span", { class: "desk-cc-label" }, label), control);
   const panel = el("div", { class: "desk-cc", id: `desk-cc-${deviceId}`, role: "dialog", "aria-label": "控制中心", hidden: true,
     onkeydown: (event) => { if (event.key === "Escape") { event.stopPropagation(); closePanel(true); } } },
-  group("画面", row("画质", quality), row("帧率", fpsSelect), el("div", { class: "desk-cc-row" }, el("span", { class: "desk-cc-label" }, "视图"), fitButton, fullButton)),
+  group("画面", row("画质", quality), row("帧率", fpsSelect), el("div", { class: "desk-cc-row" }, el("span", { class: "desk-cc-label" }, "视图"), fitButton, fullButton),
+    el("label", { class: "desk-cc-row desk-cc-switch" }, chromaSwitch, el("span", {}, "文字锐利（4:4:4）")), chromaHint),
   screensGroup,
   group("发送按键", keys),
   group("剪贴板", el("label", { class: "desk-cc-row desk-cc-switch" }, clipSwitch, el("span", {}, "剪贴板同步")), clipHint),
@@ -293,6 +351,7 @@ export async function desktopPage(ctx, { params, query }) {
   function openPanel() {
     drawDetails();
     drawClip();
+    drawChroma();
     drawScreenItems();
     panel.hidden = false;
     ccButton.setAttribute("aria-expanded", "true");
@@ -502,8 +561,9 @@ export async function desktopPage(ctx, { params, query }) {
     const now = performance.now();
     const bytes = rfb.anxBytes || 0;
     const updates = rfb.anxStats.updates;
-    const decoded = rfb.anxDecoder?.decoded ?? 0;
+    const decoded = (rfb.anxDecoder?.decoded ?? 0) + (laneVideo?.video.decoder.decoded ?? 0);
     rfb.anxDecoder?.watch();
+    laneVideo?.video.watch();
     if (sample) {
       const seconds = (now - sample.at) / 1000;
       const fps = Math.round(((h264 ? decoded - sample.decoded : updates - sample.updates)) / seconds);
@@ -538,13 +598,42 @@ export async function desktopPage(ctx, { params, query }) {
     const old = rfb;
     rfb = null;
     connected = false;
+    closeLaneVideo();
     pending.fail("连接已断开");
     try { old?.disconnect(); } catch { /* already closed */ }
     scheduleRetry(`对方 ${Math.round(STUCK_MS / 1000)} 秒没有任何数据（会话卡住），正在重新连接`);
   }
 
+  function closeLaneVideo() {
+    const old = laneVideo;
+    laneVideo = null;
+    old?.close();
+  }
+
+  /** The core runs the UDP lane for this session (hello.laneWs) and this browser decodes H.264: the lane's
+   *  frames on a socket of their own, drawn newest first (desktop-video.js). Anything that fails there leaves
+   *  the video inline -- the core moves the frames back into the RFB stream when the socket closes. */
+  function startLaneVideo(session) {
+    const sid = laneVideoSid(ext.hello, h264 && !jpegOnly);
+    if (!sid || session !== rfb || !session.anxDecoder || laneVideo?.sid === sid) return;
+    closeLaneVideo();
+    const handle = openLaneVideo(videoSocketURL(deviceId, sid), {
+      api: session.anxDecoder.api,
+      draw: (frame, width, height) => (session === rfb ? session.anxDrawVideo(frame, width, height) : true),
+      size: () => [session._fbWidth, session._fbHeight],
+      events: { giveUp: () => { if (laneVideo === handle) closeLaneVideo(); } },
+    }, {
+      onClose: () => { if (laneVideo === handle) laneVideo = null; },
+      onBytes: (n) => { session.anxBytes = (session.anxBytes || 0) + n; session.anxLastByte = performance.now(); },
+    });
+    handle.sid = sid;
+    laneVideo = handle;
+    session.anxEvents.inlineVideo = () => { if (session === rfb) laneVideo?.video.reset(); };
+  }
+
   function stop() {
     leaving = true;
+    closeLaneVideo();
     clearTimeout(retryTimer);
     clearInterval(statsTimer);
     pending.fail("连接已断开");
@@ -589,7 +678,12 @@ export async function desktopPage(ctx, { params, query }) {
     if (session !== rfb) return;
     for (const action of ext.receive(message)) {
       if (action.send) session.anxSendExt(action.send);
-      else if (action.do === "hello") drawClip();
+      else if (action.do === "hello") {
+        drawClip(); sendChroma();
+        if (session.anxDecoder) session.anxDecoder.skipBacklog = ext.has("kf");
+        startLaneVideo(session);
+      }
+      else if (action.do === "chroma") { chromaMode = action.mode; drawChroma(); }
       else if (action.do === "screens") {
         pendingScreen = null;
         if (ext.current !== null) screenIndex = ext.current;
@@ -747,6 +841,7 @@ export async function desktopPage(ctx, { params, query }) {
     clearTimeout(retryTimer);
     clearInterval(statsTimer);
     if (rfb) { const old = rfb; rfb = null; try { old.disconnect(); } catch { /* already closed */ } }
+    closeLaneVideo();
     pending.fail("连接已断开");
     connected = false;
     sample = null;
@@ -776,6 +871,8 @@ export async function desktopPage(ctx, { params, query }) {
     rfb = session;
     ext = new ExtState(screenIndex);
     pendingScreen = null;
+    chromaMode = null;
+    chromaAsked = false;
     session.anxH264 = h264;
     session.scaleViewport = prefs.fit;
     session.resizeSession = false;
@@ -788,6 +885,19 @@ export async function desktopPage(ctx, { params, query }) {
     session.anxEvents.software = () => toast("这台电脑的硬件解码出错，已改用软件解码", { type: "warn" });
     session.anxEvents.giveUp = () => {
       if (session !== rfb) return;
+      if (chromaAsked && connected) {
+        // 4:4:4 that this browser said it decodes but does not: back to 4:2:0, still H.264 (not JPEG), and
+        // the switch off (the next visit would only fail the same way); not asked again on this page
+        prefs.yuv444 = false;
+        chromaSwitch.checked = false;
+        savePrefs(deviceId, prefs);
+        decode444 = false;
+        sendChroma();
+        session.anxDecoder?.recover?.();
+        drawChroma();
+        toast("这台电脑的浏览器解不了 4:4:4 画面，已改回 4:2:0", { type: "warn" });
+        return;
+      }
       jpegOnly = true;
       toast("这台电脑解不了 H.264 画面，已改用 JPEG", { type: "warn" });
       connect();
@@ -805,19 +915,42 @@ export async function desktopPage(ctx, { params, query }) {
         session.anxBytes += event.data?.byteLength || 0;
         session.anxLastByte = performance.now();
       });
+      let reported = null;
+      let routeAsked = performance.now();
       statsTimer = setInterval(() => {
         readStats();
-        if (!firstPicture && session.anxStats.updates > 0) {
+        // a session that moves from a relay to the direct tunnel (resume/1) keeps its socket: the route
+        // badge follows what the core says the device's streams use now
+        if (session === rfb && link.relayed && performance.now() - routeAsked >= ROUTE_POLL_MS) {
+          routeAsked = performance.now();
+          fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/route`, { quiet: true }).then((now) => {
+            if (session !== rfb || !now || now.relayed !== false || !now.route) return;
+            link = { relayed: false, route: now.route };
+            drawStatus();
+          }).catch(() => {});
+        }
+        // the host's rate control hears how this viewer keeps up (a host whose hello offers "feedback")
+        if (session === rfb && h264 && session.anxDecoder && ext.has("feedback")) {
+          const now = performance.now();
+          // the source that draws now: the lane's video socket, else the inline decoder
+          const lane = laneVideo?.video.active() ? laneVideo.video : null;
+          const message = lane ? feedbackMessage(lane.feedbackWindow(), lane.renderQueue(), session.anxBytes || 0, now, reported)
+            : feedbackMessage(session.anxDecoder.feedbackWindow(), session.anxRenderQueue(), session.anxBytes || 0, now, reported);
+          reported = { bytes: session.anxBytes || 0, at: now };
+          session.anxSendExt(message);
+        }
+        if (!firstPicture && (session.anxStats.updates > 0 || session.anxStats.lanePictures > 0)) {
           firstPicture = true;
           hideOverlay();
           session.focus();
         }
-      }, 250);
+      }, FEEDBACK_MS);
       setTimeout(() => { if (session === rfb && connected) attempts = 0; }, 30000);
     });
     session.addEventListener("disconnect", (event) => {
       if (session !== rfb || leaving) return;
       clearInterval(statsTimer);
+      closeLaneVideo();
       connected = false;
       pending.fail("连接已断开");
       // 4404 + a reason (desktop-protocol.js closeOutcome): a host's refusal ("code:<x> <text>") says why

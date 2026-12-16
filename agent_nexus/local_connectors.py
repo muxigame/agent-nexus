@@ -163,7 +163,7 @@ def transport_for(root: Path, entry: dict):
     if "url" not in entry:
         command = entry["command"]
         return StdioTransport(command=command[0], args=command[1:], cwd=str((Path(root) / entry.get("cwd", ".")).resolve()),
-                              env={**os.environ, **entry.get("env", {})})
+                              env={**paths.clean_env(), **entry.get("env", {})})
     token = None
     headers = None
     if entry.get("token_env"):

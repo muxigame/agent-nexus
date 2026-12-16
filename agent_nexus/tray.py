@@ -33,6 +33,7 @@ from urllib.parse import quote
 import pystray
 from PIL import Image, ImageDraw
 
+from . import paths
 from .desktop import autostart_enabled, open_console, read_update, run_verb
 from .supervisor import Supervisor, SupervisorError
 
@@ -87,21 +88,6 @@ def summary(services: list[dict[str, Any]]) -> str:
     return text[:63]  # Windows rejects tooltips longer than 63 characters
 
 
-def badge(base: Image.Image, tone: str | None) -> Image.Image:
-    """``base`` with a status dot in the bottom-right corner."""
-    image = base.copy()
-    if tone is None:
-        return image
-    size = image.width
-    r = max(3, round(size * 0.2))
-    c = size - r - 2
-    ring = max(1, size // 24)
-    draw = ImageDraw.Draw(image)
-    draw.ellipse((c - r - ring, c - r - ring, c + r + ring, c + r + ring), fill=(255, 255, 255, 255))
-    draw.ellipse((c - r, c - r, c + r, c + r), fill=(*TONES[tone], 255))
-    return image
-
-
 def corner_radius(size: int) -> int:
     # Small enough that the two corner badges never touch, even at 16 px.
     return max(2, min(round(size * 0.2), (size - 8) // 4))
@@ -128,7 +114,7 @@ def compose(base: Image.Image, connected: bool, update_available: bool, tone: st
     never overlap; without an update the top-left corner is the base image."""
     image = base.copy()
     size = image.width
-    r, ring = corner_radius(size), max(1, size // 24)
+    r = corner_radius(size)
     draw = ImageDraw.Draw(image)
     colour = TONES[tone] if tone in ("bad", "warn") else (TONES["ok"] if connected else OFFLINE_GREY)
     c = size - r - 2
@@ -378,7 +364,7 @@ class Tray:
         if sys.platform == "win32":
             os.startfile(root)
         else:
-            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", root])
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", root], env=paths.clean_env())
 
     def _notify(self, message: str) -> None:
         if not pystray.Icon.HAS_NOTIFICATION:

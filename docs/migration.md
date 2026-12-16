@@ -26,6 +26,8 @@ anx migrate --export-legacy <新文件>
 - 复制：`secrets/**`（`workspace/*` 另复制一份到 `device/*`）、`.mcp-manager/state*.json` → `.anx/`、device 插件的 `watchers.sqlite3`（及 `-wal`）→ `plugin-data/device/`。不复制：`run/` pid 记录、`audit.jsonl`、`.private/`、runtime（`mcpm/`、`.venv`、`tools/`）、插件代码。
 - `--export-legacy <文件>`：把当前根的配置另存成旧格式（`plugins` → `services`、`device` → `workspace`、能表达的连接器 → `cloud.mcps`），供回滚后人工合并；目标文件必须不存在。
 - 首次启动新安装根、而旧安装根存在时，`anx serve` 会自动执行一次同样的迁移（桌面壳先写入随包配置的问题留给 M12）。
+- 换成冻结版（docs/design.md §9.5.1）时，桌面壳在启动新核心前按白名单清掉旧布局的程序文件：根目录的 `tools/python`、`tools/uv-cache`、`tools/uv(.exe)`、`.anx-env-ready`；macOS 在核心应答后还清掉以前解压进 `runtime/` 的运行目录和 `current`/`previous` 指针（Windows 的旧 `runtime/<tag>`（带 `.venv`）由版本清理删除，它不是冻结运行目录，不作为 `previous` 保留）。配置、`secrets/`、`plugins/`、`plugin-data/`、`.anx/` 永不删除；用户插件的 `.venv` 指向的 Python 已不存在时，启动该插件前删掉 `.venv` 由 uv 重建。
+- Ubuntu 换成冻结版（docs/design.md §9.5.2）时，启动器在第一次启动、旧核心已停止后按清单删掉旧版复制进根目录的程序：`agent_nexus/`、`mcpm/`、`.venv`、`builtins/`、`tools/{uv,python,uv-cache}`、`pyproject.toml`、`uv.lock`、`SHA256.json`、`.installed-version`、`.bundled-version`、`anx.ps1`、`anx.sh`，以及旧 `SHA256.json` 列出的其他文件；不跟随符号链接，不删配置、`secrets/`、`plugins/`、`plugin-data/`、`.anx/`、`wheels/`、`.private/`。只认旧启动器写的 `.installed-version`/`.bundled-version`，有 `.git` 的目录（开发检出）从不处理。旧副本里 device 的 `builtins/device/logs`（`watchers.sqlite3` 等）先移到 `plugin-data/device/logs`（已存在时移到 `plugin-data/device/logs.migrated-<时间>`）。冻结版的内置插件在所有平台上都把状态写在 `plugin-data/<名字>/`。
 
 迁移后的读取：registry、agent 和 mcpkit 0.2 都同时认 `plugins`/`services`、`plugin_paths`/`scan`、`connectors`/`cloud.mcps`，以及 `{"$secret"}` 引用。控制台写配置时沿用文件已有的段（迁移后的文件写 `plugins`）。
 

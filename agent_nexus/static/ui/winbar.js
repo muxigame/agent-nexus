@@ -26,8 +26,6 @@ export function desktopBridge(win = globalThis) {
   return bridge && typeof bridge === "object" && typeof bridge.call === "function" ? bridge : null;
 }
 
-export const HOMEPAGE = "https://github.com/muxigame/agent-nexus";
-
 /** Window actions the page may ask the shell for (the Tauri shell accepts exactly these; the Ubuntu launcher, whose
  *  header bar is native, only "menu_state"). */
 export const WINDOW_ACTIONS = ["state", "minimize", "toggle_maximize", "close", "start_dragging", "toggle_fullscreen",

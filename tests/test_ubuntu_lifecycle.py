@@ -436,7 +436,7 @@ def build_desktop(monkeypatch, tmp_path):
     def api(path, method="GET"):
         calls.append((path, method))
         if path == "/api/ping":
-            return {"mcpm": True, "root": str(module.ROOT)}
+            return {"mcpm": True, "frozen": True, "root": str(module.ROOT)}
         if path == "/api/services":
             return {"services": []}
         return {}

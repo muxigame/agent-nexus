@@ -252,9 +252,10 @@ def plugins_dir(root: Path) -> Path:
 
 
 def bundled_mcpkit(root: Path) -> Path | None:
-    """The runtime's mcpkit source: the installed root's, else this checkout's."""
-    here = Path(__file__).resolve().parents[1]
-    for candidate in (Path(root) / "builtins" / "mcpkit", here / "builtins" / "mcpkit", here.parent / "builtins" / "mcpkit"):
+    """The runtime's mcpkit source: the installed root's, else this program's (paths.builtins_dir: beside a frozen
+    ``core``, or this checkout's). Only a source tree serves: it is copied in as the plugin's path dependency."""
+    for candidate in (Path(root) / "builtins" / "mcpkit",
+                      *(base / "mcpkit" for base in paths.builtin_candidates())):
         if (candidate / "pyproject.toml").is_file():
             return candidate
     return None
@@ -269,7 +270,7 @@ def _run(argv: list[str], cwd: Path | None, log: Log, *, env: dict[str, str] | N
         log("$ " + " ".join(argv))
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
-        proc = subprocess.Popen([exe, *argv[1:]], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen([exe, *argv[1:]], cwd=cwd, env=paths.clean_env(env), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags)
     except OSError as exc:
         raise InstallError(f"无法运行 {argv[0]}：{exc}", "command_not_found") from None
@@ -303,7 +304,7 @@ def _run(argv: list[str], cwd: Path | None, log: Log, *, env: dict[str, str] | N
 def _git(args: list[str], cwd: Path | None, log: Log, quiet: bool = False) -> str:
     if not shutil.which("git"):
         raise InstallError("没有找到 git：先安装 Git for Windows，或改用文件夹 / 压缩包安装", "command_not_found")
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = {**paths.clean_env(), "GIT_TERMINAL_PROMPT": "0"}
     return _run(["git", *args], cwd, log, env=env, timeout=STEP_TIMEOUT_S, quiet=quiet)
 
 
@@ -1061,7 +1062,7 @@ class Installer:
                 remove_tree(child)
 
     def _step_env(self, name: str, target: Path) -> dict[str, str]:
-        env = dict(os.environ)
+        env = paths.clean_env()
         venv = env.pop("VIRTUAL_ENV", None)
         if venv:
             prefix = os.path.normcase(venv)

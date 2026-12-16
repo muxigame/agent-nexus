@@ -5,6 +5,12 @@ round trip to the relays, keeps the two nearest as its *home relays* (standing t
 in the Connector so the idle reaper leaves them alone) and asks each to warm a tunnel back to
 it, so that a stream relayed to it does not wait for a punch.
 
+Relay tiers (``relay-tier/1``: the gateway's device list gives each relay a ``relay_tier``): the
+home relays are the nearest **cloud** relays (configured relays, servers, public addresses); a
+**home**-tier relay (a PC behind a cone NAT) takes a slot only while fewer than two cloud relays
+answer, or when it is much nearer (``HOME_RATIO``) than the worst cloud relay kept. From an older
+gateway (no tiers) every relay counts alike, as before.
+
 Failures back off (1, 2, 4 ... 30 minutes per relay); the home relays are re-measured every
 ``REMEASURE_S`` and only replaced when another is clearly nearer (``SWITCH_RATIO``).
 """
@@ -26,7 +32,48 @@ FIRST_TICK_S = 20.0
 REMEASURE_S = 600.0
 WARM_EVERY_S = 300.0
 SWITCH_RATIO = 0.7  # a candidate replaces a home relay only below 70% of its round trip
+#: a home-tier relay takes a cloud relay's slot only below half its round trip, and keeps the slot
+#: while below 70% of it (no flapping around the threshold)
+HOME_RATIO, HOME_KEEP_RATIO = 0.5, 0.7
+CLOUD = "cloud"
 BACKOFF_MIN_S, BACKOFF_MAX_S = 60.0, 1800.0
+
+
+#: how long a stream waits for a direct tunnel when the relay it would take is a cloud relay with a
+#: live tunnel (``remote.fast_relay``; web.p2p_link): that relayed stream starts at once
+FAST_GRACE_S = 0.3
+
+
+def relay_order_key(preferred: list[str], linked: set[str], home=(), tiered: bool | None = None) \
+        -> Callable[[dict], tuple]:
+    """Sort key for relay rows of the device list (web.relay_candidates): the mesh's home relays first
+    (``home``, in its order: what it pinned and keeps warm -- a home-tier relay it chose over a cloud one
+    is tried before that cloud one), then cloud relays, then the mesh's order (``preferred``), then the
+    ones with a live tunnel (``linked``), then the id. ``tiered``: whether the gateway gives tiers at all
+    (as MeshManager._tiered) -- then a row without one ranks as a home-tier relay, as in the mesh; without
+    tiers every row ranks alike. None (not known): a row without a tier ranks alike with cloud ones."""
+    order = {r: i for i, r in enumerate(preferred)}
+    homes = {r: i for i, r in enumerate(home)}
+
+    def not_cloud(d: dict) -> bool:
+        tier = d.get("relay_tier")
+        if tiered is None:
+            return tier not in (None, CLOUD)
+        return bool(tiered) and tier != CLOUD
+    return lambda d: (homes.get(d.get("device_id"), len(homes)), not_cloud(d),
+                      order.get(d.get("device_id"), len(order)), d.get("device_id") not in linked,
+                      str(d.get("device_id")))
+
+
+def fast_grace(first: list[dict], linked: set[str], default: float, home=()) -> float:
+    """FAST_GRACE_S when the first relay candidate is a cloud relay, or one of the mesh's home relays
+    (``home``: a home-tier relay there was chosen over the cloud ones as much nearer), with a live tunnel,
+    else ``default``. From a gateway without tiers: never."""
+    tier = first[0].get("relay_tier") if first else None
+    if first and (tier == CLOUD or (tier is not None and first[0].get("device_id") in home)) \
+            and first[0].get("device_id") in linked:
+        return FAST_GRACE_S
+    return default
 
 
 #: a ping queued behind a big transfer on a slow uplink takes seconds; that is a busy tunnel,
@@ -68,6 +115,8 @@ class MeshManager:
         self.measured_at = float("-inf")  # never: monotonic() starts near 0 on a freshly booted machine
         self.warmed: dict[str, float] = {}
         self.pinned: set[str] = set()
+        #: relay -> its tier from the last device list ("cloud" / "home"; None from an older gateway)
+        self.tiers: dict[str, str | None] = {}
         self.task: asyncio.Task | None = None
         self.last_tick = 0.0
 
@@ -151,8 +200,11 @@ class MeshManager:
         self.last_tick = time.time()
         me = self.me()
         devices = await self.list_devices()
-        relays = [d["device_id"] for d in devices
-                  if d.get("relay") and d.get("online") and d.get("device_id") and d["device_id"] != me]
+        rows = [d for d in devices
+                if d.get("relay") and d.get("online") and d.get("device_id") and d["device_id"] != me]
+        relays = [d["device_id"] for d in rows]
+        self.tiers = {d["device_id"]: d.get("relay_tier") if d.get("relay_tier") in (CLOUD, "home") else None
+                      for d in rows}
         if self.is_relay:
             # relays keep standing tunnels to all the other relays
             for relay in relays:
@@ -188,19 +240,55 @@ class MeshManager:
                     log.info("mesh: warming %s failed: %s", relay, exc)
         log.info("mesh: home relays %s", ", ".join(f"{r} ({self.rtt[r]:.0f} ms)" for r in self.home) or "none")
 
-    def _choose(self, measured: list[str]) -> list[str]:
-        """The nearest HOME_RELAYS, keeping a current one unless another is clearly nearer."""
-        ranked = sorted(measured, key=lambda r: self.rtt[r])
-        keep = [h for h in self.home if h in measured]
-        for candidate in ranked:
-            if len(keep) < HOME_RELAYS:
-                if candidate not in keep:
-                    keep.append(candidate)
+    def _tiered(self) -> bool:
+        return any(tier is not None for tier in self.tiers.values())
+
+    def _cloud(self, relay: str) -> bool:
+        """A cloud relay, or any relay at all from a gateway without tiers."""
+        return not self._tiered() or self.tiers.get(relay) == CLOUD
+
+    def _order(self, relays: list[str]) -> list[str]:
+        """Cloud relays first, each tier nearest first."""
+        return sorted(relays, key=lambda r: (not self._cloud(r), self.rtt.get(r, float("inf")), r))
+
+    def _sticky(self, measured: list[str], keep: list[str], slots: int) -> list[str]:
+        """Fill ``slots`` from ``measured``, nearest first, keeping a current one unless another
+        is clearly nearer (``SWITCH_RATIO``)."""
+        keep = [h for h in keep if h in measured][:slots]
+        for candidate in sorted(measured, key=lambda r: self.rtt[r]):
+            if candidate in keep:
                 continue
+            if len(keep) < slots:
+                keep.append(candidate)
+                continue
+            if not keep:
+                break
             worst = max(keep, key=lambda r: self.rtt[r])
-            if candidate not in keep and self.rtt[candidate] < self.rtt[worst] * SWITCH_RATIO:
+            if self.rtt[candidate] < self.rtt[worst] * SWITCH_RATIO:
                 keep[keep.index(worst)] = candidate
-        return sorted(keep, key=lambda r: self.rtt[r])[:HOME_RELAYS]
+        return keep
+
+    def _choose(self, measured: list[str]) -> list[str]:
+        """The HOME_RELAYS to keep: the nearest cloud relays (tiers from the cached device list),
+        home-tier relays only for slots no cloud relay fills or when much nearer than the worst
+        cloud relay kept; a current one stays unless another is clearly nearer."""
+        cloud = [r for r in measured if self._cloud(r)]
+        home = [r for r in measured if not self._cloud(r)]
+        keep = self._sticky(cloud, list(self.home), HOME_RELAYS)
+        if home:
+            keep = keep + self._sticky(home, list(self.home), HOME_RELAYS - len(keep))
+            # a home-tier relay much nearer than the worst cloud relay kept takes its slot
+            for candidate in sorted(home, key=lambda r: self.rtt[r]):
+                if candidate in keep:
+                    continue
+                kept_cloud = [r for r in keep if self._cloud(r)]
+                if not kept_cloud:
+                    break
+                worst = max(kept_cloud, key=lambda r: self.rtt[r])
+                ratio = HOME_KEEP_RATIO if candidate in self.home else HOME_RATIO
+                if self.rtt[candidate] < self.rtt[worst] * ratio:
+                    keep[keep.index(worst)] = candidate
+        return self._order(keep)[:HOME_RELAYS]
 
     def _pin(self, wanted: set[str]) -> None:
         pin = getattr(self.connector, "pin", None)
@@ -215,14 +303,20 @@ class MeshManager:
 
     # -- for routing and the console
     def preferred(self) -> list[str]:
-        """Relays to try, nearest first: the home ones, then the other measured ones."""
-        rest = sorted((r for r in self.rtt if r not in self.home), key=lambda r: self.rtt[r])
-        return [*self.home, *rest]
+        """Relays to try: the home ones, then the other measured ones; cloud relays first, each
+        nearest first (from an older gateway: nearest first)."""
+        return [*self._order(list(self.home)), *self._order([r for r in self.rtt if r not in self.home])]
+
+    def preferred_cloud(self) -> str | None:
+        """The relay a stream will most likely take: the first preferred cloud relay, else the
+        first preferred one (remote_warm fetches its relay ticket ahead)."""
+        order = self.preferred()
+        return next((r for r in order if self._cloud(r)), order[0] if order else None)
 
     def status(self) -> dict:
         return {"role": "relay" if self.is_relay else "member",
-                "home": [{"device_id": r, "rtt_ms": round(self.rtt.get(r, 0)), "route": self.routes.get(r)}
-                         for r in self.home],
+                "home": [{"device_id": r, "rtt_ms": round(self.rtt.get(r, 0)), "route": self.routes.get(r),
+                          "tier": self.tiers.get(r)} for r in self.home],
                 "measured": {r: round(v) for r, v in self.rtt.items()},
                 "errors": dict(self.errors),
                 "backoff": {r: round(at - time.monotonic()) for r, (at, _) in self.backoff.items()},

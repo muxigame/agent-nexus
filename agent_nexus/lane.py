@@ -1,0 +1,1598 @@
+"""UDP media lane (``lane/1``): the endpoint, the host's sender, the viewer's receiver, congestion
+control, and one lane per desktop session on each side.
+
+The remote desktop's RFB stream (TCP: a direct tunnel or a relay, end to end encrypted) keeps the
+cursor, clipboard, input and the extension messages; with a lane up, the host's H.264 access units go
+over UDP straight between the two cores instead (``lane_wire`` packets). A lost packet then costs one
+retransmission or an FEC repair inside a frame deadline, never a TCP stall of everything behind it.
+
+Signaling rides the E2E stream as extension messages (vnc.py, rfb_splice.py), each with the lane
+negotiation's ``gen`` (messages of an older gen are ignored)::
+
+    viewer core -> host   {"t":"lane-hello","gen","pub","cands","mode"[,"relay":{ip,port,key}]}
+    host -> viewer core   {"t":"lane-offer","gen","sid","pub","cands"[,"relay":1]}  (or lane-close)
+    viewer core -> host   {"t":"lane-use","gen","pair"}   the checked pair to send on (again on a better one)
+    either way            {"t":"lane-close","gen","why"}
+    host -> viewer core   {"t":"lane-video","gen","on","frame"}  in the RFB stream where the video leaves
+                          it (on, from lane frame ``frame``) or comes back to it (off)
+
+The viewer *core* is the lane's viewer end (the browser keeps getting RFB: the core puts the lane's
+access units back into the stream it forwards, rfb_splice.py). Keys: X25519 per lane, HKDF with the
+desktop ticket's digest (lane_wire.keys). Fallback: no checked pair in CHECK_WINDOW, or SILENCE without
+an authenticated packet -- the video goes back into the RFB stream with a key frame, and the viewer
+asks again after RETRY_EVERY, at most RETRY_MAX times per session.
+
+Relay (``relay-udp/1``, udp_relay.py): with an allocation on a cloud relay's UDP forwarder the viewer adds the
+relay's address to its candidates and the allocation (address, key) to the hello; a host that knows relays
+adds the same candidate to its offer and says ``relay``: both ends then BIND there, and the relay pair (the
+lowest priority) carries the lane until a direct pair answers -- the viewer's ``lane-use`` moves it, the
+pseq continuing, and RELAY_RELEASE later the ends stop binding. An older host ignores ``relay``.
+
+The sender, receiver and rate controller are sans-IO (time passed in), so the impairment tests run
+them in simulated time; :class:`LaneLink` drives them with asyncio over a :class:`LaneEndpoint`.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+import math
+import secrets
+import socket
+import time
+import typing
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+
+from . import lane_punch as lp
+from . import lane_wire as lw
+
+log = logging.getLogger(__name__)
+
+FEATURE = "lane/1"
+MODES = ("off", "lan", "on")
+
+#: frame deadline: first arrival + clamp(srtt + 2 rttvar + 2 frame intervals + 10 ms, MIN, MAX) -- room for
+#: the frame's own spread, the gap detection and one retransmission
+DEADLINE_MIN, DEADLINE_MAX = 0.040, 0.150
+#: a missing pseq is NACKed once REORDER_DISTANCE later ones arrived and it is reorder_wait old
+REORDER_DISTANCE = 3
+REORDER_WAIT = 0.005
+REORDER_WAIT_MAX = 0.040
+FB_INTERVAL = 0.05
+FB_PACKETS = 32
+PLI_MIN = 0.150
+RTX_KEEP = 0.300
+RTX_BYTES = 4 << 20
+RTX_MAX = 2
+PACER_FACTOR = 1.25
+PACER_BURST = 0.008
+PACER_AGE = 0.150
+KEY_BOOST = 4.0
+SAFETY_IDR = 10.0
+KEY_GAP = 0.3
+KEEPALIVE = 0.25
+SILENCE = 2.0
+CHECK_WINDOW = lp.CHECK_WINDOW
+OFFER_WAIT = 5.0
+RETRY_EVERY = 30.0
+RETRY_MAX = 5
+#: a cloud relay's forwarder (udp_relay.py): BIND every REBIND (every REBIND_FAST while the relay pair in use
+#: has been quiet for REBIND_QUIET: a NAT that rebound is caught before SILENCE); a BIND's token is good for
+#: BIND_LIFE (unix seconds, room for clock skew); RELAY_RELEASE on a direct pair and the ends stop binding,
+#: so the allocation expires; the viewer waits at most RELAY_WAIT for one before it says hello without
+REBIND = 10.0
+REBIND_FAST = 0.5
+#: BIND this often until the relay pair is checked (a lost first BIND must not cost the CHECK_WINDOW)
+REBIND_CHECKING = 0.25
+REBIND_QUIET = 0.75
+BIND_LIFE = 60
+RELAY_RELEASE = 5.0
+RELAY_WAIT = 3.0
+_U32 = 0xFFFFFFFF
+
+
+def _before(a: int, b: int) -> bool:
+    """Frame number ``a`` is older than ``b`` (modulo 2**32)."""
+    return a != b and ((b - a) & _U32) < 1 << 31
+
+
+def mode_of(value) -> str:
+    return value if value in MODES else "off"
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+# --------------------------------------------------------------------------- congestion control
+
+@dataclass
+class FbSample:
+    """What one FB report says, from the sender's side: one-way delays of the sampled packets (ms, with
+    an unknown constant clock offset: only differences count), counters since the previous report."""
+    owd_ms: tuple = ()
+    recv_bytes: int = 0
+    recv_pkts: int = 0
+    lost_pkts: int = 0
+    span: float = FB_INTERVAL
+    jb_ms: float = 0.0
+    decode_ms: float = 0.0
+    sent_bps: float | None = None
+
+
+class RateController:
+    """Delay-based rate control (pure): queueing delay qd = owd - min(owd over OWD_WINDOW).
+
+    On each report, in order: DECREASE (qd >= 60 ms, or >= 25 ms and rising 3 reports, or loss > 10 %)
+    to 0.85 x the received rate and hold 300 ms; HOLD (the viewer's decode time over 0.8 frame intervals
+    or its jitter buffer over 120 ms: also a lower frame rate); INCREASE (qd < 15 ms and loss < 2 %) x1.08
+    every 200 ms, +0.3 Mbit/s a second near the last congested rate. Clamped to [MIN_RATE, min(MAX_RATE,
+    1.5 x received)] -- the received-rate ceiling only while the sender is not app-limited (a still screen
+    sends little, which says nothing about the link). Frame rate: 60 / 30 / 15 by rate."""
+
+    MIN_RATE = 300_000
+    MAX_RATE = 30_000_000
+    OWD_WINDOW = 10.0
+    RECV_WINDOW = 0.25
+    LOSS_WINDOW = 0.5
+    QD_DECREASE, QD_RISING, QD_INCREASE = 60.0, 25.0, 15.0
+    LOSS_DECREASE, LOSS_INCREASE = 0.10, 0.02
+    #: the loss rule needs this many packets in LOSS_WINDOW: one packet late from a slower pair at the start
+    #: (a relay's, while a direct probe already arrived) is not 33 % loss
+    LOSS_MIN_PACKETS = 20
+    HOLD_AFTER_DECREASE = 0.3
+    INCREASE_EVERY = 0.2
+    INCREASE_FACTOR = 1.08
+    ADDITIVE_BPS = 300_000
+    LADDER = (60, 30, 15)
+
+    def __init__(self, rate: float = 3_000_000, now: float = 0.0, interval: float = 1 / 60):
+        self.rate = _clamp(float(rate), self.MIN_RATE, self.MAX_RATE)
+        self.interval = interval
+        self.owd: deque = deque()  # (t, owd): increasing owd from the window's minimum
+        self.qd = 0.0
+        self.qds: deque = deque(maxlen=3)
+        self.hold_until = -math.inf
+        self.inc_at = now
+        self.congested: float | None = None
+        self.recv: deque = deque()  # (t, bytes, span)
+        self.losses: deque = deque()  # (t, received, lost) over LOSS_WINDOW
+        self.loss = 0.0  # smoothed
+        self.last_loss = 0.0
+        self.fps_cap = self.LADDER[0]
+        self.fps_at = now
+        self.held_at = -math.inf
+        self.app_limited = False
+        self.key_until = -math.inf
+        self.last = "start"
+        self.decreases = 0
+
+    def r_recv(self) -> float | None:
+        span = sum(s for _, _, s in self.recv)
+        return sum(b for _, b, _ in self.recv) * 8 / span if span > 0 else None
+
+    def fps(self) -> int:
+        base = 60 if self.rate >= 3_000_000 else 30 if self.rate >= 1_200_000 else 15
+        return min(base, self.fps_cap)
+
+    def fec_level(self) -> int:
+        """Parities per 10 fragments by smoothed loss: none below 1 %, 1 up to 3 %, 2 above."""
+        return 0 if self.loss < 0.01 else 1 if self.loss <= 0.03 else 2
+
+    def on_feedback(self, fb: FbSample, now: float) -> tuple[int, int]:
+        keyed = now < self.key_until  # a key frame's own burst queues briefly: no delay-based cut for it
+        if fb.owd_ms:
+            for value in fb.owd_ms:
+                while self.owd and self.owd[-1][1] >= value:
+                    self.owd.pop()
+                self.owd.append((now, value))
+            while self.owd and self.owd[0][0] < now - self.OWD_WINDOW and len(self.owd) > 1:
+                self.owd.popleft()
+            floor = self.owd[0][1]
+            self.qd = max(0.0, sum(fb.owd_ms) / len(fb.owd_ms) - floor)
+            if not keyed:
+                self.qds.append(self.qd)
+        self.losses.append((now, fb.recv_pkts, max(0, fb.lost_pkts)))
+        while len(self.losses) > 1 and self.losses[0][0] < now - self.LOSS_WINDOW:
+            self.losses.popleft()
+        total = sum(r + lo for _, r, lo in self.losses)
+        loss = sum(lo for _, _, lo in self.losses) / total if total > 0 else 0.0
+        self.last_loss = loss
+        self.loss = 0.8 * self.loss + 0.2 * loss
+        if fb.span > 0:
+            self.recv.append((now, fb.recv_bytes, fb.span))
+        while self.recv and self.recv[0][0] < now - self.RECV_WINDOW and len(self.recv) > 1:
+            self.recv.popleft()
+        received = self.r_recv()
+        self.app_limited = fb.sent_bps is not None and fb.sent_bps < 0.6 * self.rate
+        rising = len(self.qds) == 3 and self.qds[0] < self.qds[1] < self.qds[2]
+        decode_slow = fb.decode_ms > 0.8 * self.interval * 1000
+        delayed = not keyed and (self.qd >= self.QD_DECREASE or (self.qd >= self.QD_RISING and rising))
+        lossy = loss > self.LOSS_DECREASE and total >= self.LOSS_MIN_PACKETS
+        if now >= self.hold_until and (delayed or lossy):
+            # what got through says what the path carries -- unless the sender sent little (app-limited)
+            base = received if received and not self.app_limited else self.rate
+            self.congested = base
+            self.rate = 0.85 * min(base, self.rate)
+            self.hold_until = now + self.HOLD_AFTER_DECREASE
+            self.inc_at = now
+            self.last = "decrease"
+            self.decreases += 1
+        elif decode_slow or fb.jb_ms > 120:
+            self.last = "hold"
+            self.held_at = now
+            self.inc_at = now
+            if now - self.fps_at >= 0.5:
+                lower = [f for f in self.LADDER if f < self.fps()]
+                if lower:
+                    self.fps_cap = lower[0]
+                self.fps_at = now
+        elif self.qd < self.QD_INCREASE and loss < self.LOSS_INCREASE and now >= self.hold_until and not keyed:
+            if self.app_limited:
+                self.inc_at = now
+                self.last = "app-limited"
+            elif now - self.inc_at >= self.INCREASE_EVERY - 1e-6:
+                elapsed = min(1.0, now - self.inc_at)
+                if self.congested and abs(self.rate - self.congested) <= 0.15 * self.congested:
+                    self.rate += self.ADDITIVE_BPS * elapsed
+                else:
+                    self.rate *= self.INCREASE_FACTOR ** (elapsed / self.INCREASE_EVERY)
+                self.inc_at = now
+                self.last = "increase"
+        else:
+            self.last = "steady"
+        high = self.MAX_RATE
+        if received and not self.app_limited:
+            high = min(high, max(1.5 * received, self.MIN_RATE))
+        self.rate = _clamp(self.rate, self.MIN_RATE, high)
+        if self.fps_cap < self.LADDER[0] and now - self.held_at >= 2.0 and now - self.fps_at >= 2.0:
+            higher = [f for f in self.LADDER if f > self.fps_cap]
+            self.fps_cap = higher[-1] if higher else self.LADDER[0]
+            self.fps_at = now
+        return int(self.rate), self.fps()
+
+
+# --------------------------------------------------------------------------- the host's sender
+
+class _Sent:
+    __slots__ = ("at", "count", "deadline", "msg", "size")
+
+    def __init__(self, msg, deadline: float, at: float):
+        self.msg, self.deadline, self.count, self.at = msg, deadline, 0, at
+        self.size = len(msg.payload)
+
+
+class LaneSender:
+    """Host side (sans-IO): access units in (``submit``), paced datagrams out (``poll``), the viewer's
+    NACK / FB / PLI in (``on_message``).
+
+    Pacer: a token bucket at PACER_FACTOR x the rate with a PACER_BURST burst; a key frame may take two
+    frame intervals. Queue older than PACER_AGE: flushed, and a key frame asked for (``on_key``). The
+    retransmit buffer keeps RTX_KEEP / RTX_BYTES; a fragment is sent again at most RTX_MAX times and only
+    while ``now + rtt/2 < deadline`` (capture + DEADLINE_MAX + rtt/2: a later copy misses the viewer's
+    deadline anyway). Under more than 3 % loss the first retransmission goes twice."""
+
+    def __init__(self, cipher: lw.LaneCipher, *, gen: int = 0, rate: float = 3_000_000, fps: int = 60,
+                 now: float | None = None, on_key=None, on_rate=None):
+        now = time.monotonic() if now is None else now
+        self.cipher = cipher
+        self.gen = gen & 0xFF
+        self.ctl = RateController(rate, now, 1 / max(1, fps))
+        self.interval = 1 / max(1, fps)
+        self.queue: deque = deque()  # (enqueued at, msg, deadline, wire size)
+        self.queued = 0  # bytes in the queue
+        self.urgent: deque = deque()  # _Sent entries to send again
+        self.rtx: OrderedDict[int, _Sent] = OrderedDict()
+        self.rtx_bytes = 0
+        self.sent_at: OrderedDict[int, int] = OrderedDict()  # pseq -> ms (for one-way delays)
+        self.wire: deque = deque()  # (t, bytes) sent, for the app-limited test
+        self.frame = 0
+        self.tokens = 0.0
+        self.tok_at = now
+        self.boost = 0.0
+        self.boost_until = -math.inf
+        self.rtt = 0.05
+        self.last_key = now  # the first frame on the lane is a key frame (the switch asks for it)
+        self.last_key_frame: int | None = None
+        self.key_tx = 0.0
+        self.key_req = -math.inf
+        self.on_key = on_key
+        self.on_rate = on_rate
+        self.prev_fb: lw.Feedback | None = None
+        self.prev_fb_at = now
+        self.owd_base: int | None = None
+        self.stats = {"frames": 0, "packets": 0, "bytes": 0, "rtx": 0, "nacked": 0, "flushes": 0, "plis": 0,
+                      "keys": 0}
+
+    @property
+    def rate(self) -> int:
+        return int(self.ctl.rate)
+
+    @property
+    def fps(self) -> int:
+        return self.ctl.fps()
+
+    def set_rtt(self, rtt: float) -> None:
+        self.rtt = rtt
+
+    def media_rate(self) -> int:
+        """The encoder's bit rate: 0.9 x the lane's rate, less what the FEC parities add."""
+        return int(0.9 * self.ctl.rate / (1 + 0.1 * self.ctl.fec_level()))
+
+    def submit(self, au: bytes, key: bool, cap_ts_ms: int | None = None, now: float | None = None,
+               reset: bool | None = None) -> int:
+        """Queue one access unit; returns its frame number."""
+        now = time.monotonic() if now is None else now
+        cap_ts_ms = int(now * 1000) if cap_ts_ms is None else cap_ts_ms
+        frags = lw.fragment(au, self.frame, cap_ts_ms, key=key, reset=key if reset is None else reset, gen=self.gen)
+        level = self.ctl.fec_level()
+        group, parities = 10, level
+        if key:
+            group, parities = (8, max(1, level)) if level <= 1 else (10, level)
+        fec = lw.fec_for(frags, group, parities) if parities else []
+        deadline = now + DEADLINE_MAX + self.rtt / 2
+        for msg in (*frags, *fec):
+            size = len(msg.payload if isinstance(msg, lw.Media) else msg.parity) + 60
+            self.queue.append((now, msg, deadline, size))
+            self.queued += size
+        if key:
+            self.last_key = now
+            self.last_key_frame = self.frame
+            self.stats["keys"] += 1
+            size = sum(len(m.payload) for m in frags) * 8
+            # over two frame intervals, but never faster than KEY_BOOST x the rate (a thin link would only
+            # queue it): what the link needs to carry it is key_tx
+            self.boost = min(size / (2 * self.interval), KEY_BOOST * self.ctl.rate)
+            self.key_tx = size / max(self.boost, PACER_FACTOR * self.ctl.rate)
+            self.boost_until = now + self.key_tx
+            self.ctl.key_until = now + self.key_tx + self.rtt
+        number = self.frame
+        self.frame = (self.frame + 1) & _U32
+        self.stats["frames"] += 1
+        return number
+
+    def request_key(self, now: float, force: bool = False) -> None:
+        if force or now - self.key_req >= KEY_GAP:
+            self.key_req = now
+            if self.on_key is not None:
+                self.on_key()
+
+    def _pace_rate(self, now: float) -> float:
+        rate = PACER_FACTOR * self.ctl.rate
+        if now < self.boost_until or (self.queue and self.queue[0][1].flags & lw.F_KEY):
+            return max(rate, self.boost)
+        return rate
+
+    def backlog(self, now: float | None = None) -> float:
+        """Seconds the pacer needs for what is queued."""
+        now = time.monotonic() if now is None else now
+        queued = self.queued + sum(e.size + 60 for e in self.urgent)
+        return queued * 8 / self._pace_rate(now)
+
+    def poll(self, now: float) -> list[bytes]:
+        out: list[bytes] = []
+        if self.queue and now - self.queue[0][0] > PACER_AGE:
+            self._flush(now)
+        if now - self.last_key >= SAFETY_IDR:
+            self.request_key(now)
+        rate = self._pace_rate(now)
+        burst = max(rate / 8 * PACER_BURST, 2 * lw.MAX_PACKET)
+        self.tokens = min(burst, self.tokens + (now - self.tok_at) * rate / 8)
+        self.tok_at = now
+        while (self.urgent or self.queue) and self.tokens > 0:
+            if self.urgent:
+                entry = self.urgent.popleft()
+                if now + self.rtt / 2 >= entry.deadline:
+                    continue
+                msg = entry.msg.rtx()
+                self.stats["rtx"] += 1
+            else:
+                _, msg, deadline, size = self.queue.popleft()
+                self.queued -= size
+                entry = _Sent(msg, deadline, now) if isinstance(msg, lw.Media) else None
+            packet = self.cipher.seal_msg(msg)
+            pseq = self.cipher.next_pseq - 1
+            self.tokens -= len(packet)
+            self._sent(pseq, len(packet), now)
+            if entry is not None:
+                self.rtx[pseq] = entry
+                self.rtx_bytes += entry.size
+            out.append(packet)
+        while self.rtx:
+            pseq, entry = next(iter(self.rtx.items()))
+            if entry.at >= now - RTX_KEEP and self.rtx_bytes <= RTX_BYTES:
+                break
+            self.rtx.popitem(last=False)
+            self.rtx_bytes -= entry.size
+        return out
+
+    def _flush(self, now: float) -> None:
+        """The pacer-age flush: what waited longer than PACER_AGE goes, and a key frame is asked for --
+        except the packets of a key frame still queued (flushing those would only ask for the next one,
+        which a thin link cannot carry in time either: a loop of flushes) and the deltas after it, which
+        reference it (dropping those would leave the receiver a gap to freeze on until its PLI)."""
+        key_frame = next((m.frame for _, m, _, _ in reversed(self.queue) if m.flags & lw.F_KEY), None)
+        kept = deque() if key_frame is None else \
+            deque(item for item in self.queue if not _before(item[1].frame, key_frame))
+        if len(kept) == len(self.queue):
+            for i, (_, msg, deadline, size) in enumerate(kept):  # waited long, all of it needed: stays
+                kept[i] = (now, msg, deadline, size)
+            self.queue = kept
+            return
+        self.queue = kept
+        self.queued = sum(item[3] for item in kept)
+        self.stats["flushes"] += 1
+        if key_frame is None:
+            self.request_key(now, force=True)
+
+    def seal(self, msg, now: float) -> bytes:
+        """A control packet (PROBE / PONG / BYE) for the link. The checks have a pseq sequence of their own
+        (lane_wire.CHECK_TYPES): no send time is kept for them -- FB samples name the main sequence."""
+        packet = self.cipher.seal_msg(msg)
+        check = msg.ptype in lw.CHECK_TYPES
+        self._sent(None if check else self.cipher.next_pseq - 1, len(packet), now)
+        return packet
+
+    def _sent(self, pseq: int | None, size: int, now: float) -> None:
+        if pseq is not None:
+            self.sent_at[pseq & _U32] = int(now * 1000) & _U32
+            if len(self.sent_at) > 16384:
+                self.sent_at.popitem(last=False)
+        self.wire.append((now, size))
+        while self.wire and self.wire[0][0] < now - 0.5:
+            self.wire.popleft()
+        self.stats["packets"] += 1
+        self.stats["bytes"] += size
+
+    def next_wake(self, now: float) -> float:
+        wake = self.last_key + SAFETY_IDR
+        if self.urgent or self.queue:
+            wake = now if self.tokens > 0 else now + (-self.tokens) * 8 / self._pace_rate(now) + 0.0005
+            if self.queue:
+                wake = min(wake, self.queue[0][0] + PACER_AGE)
+        return wake
+
+    def on_message(self, msg, now: float) -> None:
+        if isinstance(msg, lw.Nack):
+            for pseq in msg.pseqs:
+                entry = self.rtx.get(pseq)
+                if entry is None or entry.count >= RTX_MAX or now + self.rtt / 2 >= entry.deadline:
+                    continue
+                copies = 2 if entry.count == 0 and self.ctl.loss > 0.03 else 1
+                for _ in range(copies):
+                    self.urgent.append(entry)
+                entry.count += copies
+                self.stats["nacked"] += 1
+        elif isinstance(msg, lw.Feedback):
+            self._feedback(msg, now)
+        elif isinstance(msg, lw.Pli):
+            self.stats["plis"] += 1
+            # a viewer that has not yet decoded the last key frame (its last frame is older) asked before it
+            # arrived: another key frame helps only if that one is likely lost (sent over a round trip and
+            # a deadline ago) -- else PLIs and key frames feed each other on a thin link
+            if self.last_key_frame is not None and _before(msg.last_frame, self.last_key_frame) \
+                    and now - self.last_key < self.rtt + self.ctl.qd / 1000 + self.key_tx + 0.05:
+                return
+            self.request_key(now)
+
+    def _feedback(self, fb: lw.Feedback, now: float) -> None:
+        prev = self.prev_fb
+        if prev is None:
+            d_bytes, d_pkts, d_lost = fb.recv_bytes, fb.recv_pkts, fb.lost_pkts
+        else:
+            d_bytes = (fb.recv_bytes - prev.recv_bytes) & _U32
+            d_pkts = (fb.recv_pkts - prev.recv_pkts) & _U32
+            d_lost = fb.lost_pkts - prev.lost_pkts
+            if d_lost > 1 << 31:
+                d_lost -= 1 << 32
+        span = max(0.001, now - self.prev_fb_at)
+        self.prev_fb, self.prev_fb_at = fb, now
+        owd = []
+        for pseq, arrival in fb.samples:
+            sent = self.sent_at.get(pseq)
+            if sent is None:
+                continue
+            delay = (arrival - sent) & _U32
+            if self.owd_base is None:
+                self.owd_base = delay
+            owd.append(float(((delay - self.owd_base + (1 << 31)) & _U32) - (1 << 31)))
+        sent_bps = sum(s for _, s in self.wire) * 8 / 0.5 if self.wire else 0.0
+        old = (self.rate, self.fps)
+        self.ctl.interval = self.interval
+        rate, fps = self.ctl.on_feedback(FbSample(tuple(owd), d_bytes, d_pkts, d_lost, span, fb.jb_ms,
+                                                  fb.decode_ms, sent_bps), now)
+        if (rate, fps) != old and self.on_rate is not None:
+            self.on_rate(rate, fps)
+
+
+# --------------------------------------------------------------------------- the viewer's receiver
+
+class _Missing:
+    __slots__ = ("at", "last", "nacks")
+
+    def __init__(self, at: float):
+        self.at, self.nacks, self.last = at, 0, -math.inf
+
+
+class _Meta:
+    __slots__ = ("deadline", "first", "key")
+
+    def __init__(self, first: float, deadline: float, key: bool | None):
+        self.first, self.deadline, self.key = first, deadline, key
+
+
+class LaneReceiver:
+    """Viewer side (sans-IO): sealed packets in (``on_packet``), whole decodable frames out (``out`` /
+    ``pop_frames``) and NACK / PLI / FB datagrams (``poll``).
+
+    Frames leave in order. One that misses its deadline (first arrival + clamp(srtt + 2 rttvar + a frame
+    interval, 40, 150) ms) is dropped, and so is every later delta until a key frame (no corrupt delta is
+    ever passed on); a PLI asks for it, again every max(rtt, 150 ms) until it comes. A missing pseq is
+    NACKed once it is reorder_wait old and REORDER_DISTANCE later packets arrived (or twice that old),
+    while the frame waiting for it can still make its deadline; a packet that turns up after its NACK
+    widens reorder_wait (up to REORDER_WAIT_MAX). FB every FB_INTERVAL or FB_PACKETS packets."""
+
+    def __init__(self, cipher: lw.LaneCipher | None = None, *, gen: int = 0, now: float | None = None,
+                 interval: float = 1 / 60):
+        now = time.monotonic() if now is None else now
+        self.cipher = cipher
+        self.gen = gen & 0xFF
+        self.interval = interval
+        self.reasm = lw.Reassembler(max_pending=128)
+        self.meta: dict[int, _Meta] = {}
+        self.ready: dict[int, lw.Frame] = {}
+        self.out: deque = deque()
+        self.next: int | None = None
+        self.top_frame: int | None = None
+        self.top_at = now
+        self.need_key = True
+        self.media_seen = False
+        self.top: int | None = None
+        self.first = 0
+        self.received = 0
+        self.missing: dict[int, _Missing] = {}
+        self.pseq_frame: dict[int, int] = {}  # pseq -> frame of the media / FEC packets received
+        self.recv_bytes = 0
+        self.samples: list = []
+        self.fb_at = now
+        self.since_fb = 0
+        self.srtt = 0.05
+        self.rttvar = 0.01
+        self.reorder_wait = REORDER_WAIT
+        self.pli_at = -math.inf
+        self.pli_force = False
+        self.key_wanted = False  # a frame was given up: PLIs until a key frame comes
+        self.pli_req = 0
+        self.last_frame = 0
+        self.jb: deque = deque(maxlen=32)
+        self.stats = {"delivered": 0, "dropped": 0, "missed": 0, "nacked": 0, "spurious": 0, "plis": 0,
+                      "recovered": 0, "keys": 0, "freezes": 0, "frozen_ms": 0}
+        #: when the picture froze (a frame given up while frames were flowing: every later delta is dropped
+        #: until a key frame); None while it flows (lane_metrics: the freeze count and the time frozen)
+        self.frozen_at: float | None = None
+
+    def set_rtt(self, srtt: float, rttvar: float) -> None:
+        self.srtt, self.rttvar = srtt, rttvar
+
+    def loss(self) -> float:
+        """The share of the lane's packets lost since the first media packet (0..1; FEC and retransmissions
+        may still have saved the frames)."""
+        expected = (self.top - self.first + 1) if self.top is not None and self.media_seen else 0
+        return max(0, expected - self.received) / expected if expected > 0 else 0.0
+
+    def _freeze(self, now: float) -> None:
+        if self.frozen_at is None and self.stats["delivered"] > 0:
+            self.frozen_at = now
+            self.stats["freezes"] += 1
+
+    def _thaw(self, now: float) -> None:
+        if self.frozen_at is not None:
+            self.stats["frozen_ms"] += int((now - self.frozen_at) * 1000)
+            self.frozen_at = None
+
+    def budget(self) -> float:
+        # the frame's own spread (paced over most of a frame interval), the gap detection and one
+        # retransmission round trip must fit: see DEADLINE_MIN
+        return _clamp(self.srtt + 2 * self.rttvar + 2 * self.interval + REORDER_WAIT * 2, DEADLINE_MIN, DEADLINE_MAX)
+
+    def pop_frames(self) -> list[lw.Frame]:
+        frames = list(self.out)
+        self.out.clear()
+        return frames
+
+    def request_key(self) -> None:
+        self.pli_force = True
+
+    # -- packets
+    def on_packet(self, pseq: int, msg, size: int, now: float) -> None:
+        if isinstance(msg, (lw.Media, lw.Fec)) and not self.media_seen and msg.gen == self.gen:
+            # count losses from the first media packet: the checks' probes to the peer's other candidates
+            # never come here and are no loss of this path
+            self.media_seen = True
+            self.top, self.first, self.received, self.missing = pseq - 1, pseq, 0, {}
+        self._count(pseq, size, now)
+        if not isinstance(msg, (lw.Media, lw.Fec)) or msg.gen != self.gen:
+            return
+        frame = msg.frame
+        self.pseq_frame[pseq] = frame
+        if len(self.pseq_frame) > 8192:
+            del self.pseq_frame[next(iter(self.pseq_frame))]
+        if self.next is not None and frame < self.next:
+            return
+        self._note(frame, msg, now)
+        done = self.reasm.push(msg)
+        if done is not None:
+            self.ready[frame] = done
+            self.stats["recovered"] += done.recovered
+            if self.meta.get(frame) is None:
+                self.meta[frame] = _Meta(now, now + self.budget(), done.key)
+        self._advance(now)
+
+    def _count(self, pseq: int, size: int, now: float) -> None:
+        self.received += 1
+        self.recv_bytes += size
+        self.since_fb += 1
+        self.samples.append((pseq & _U32, int(now * 1000) & _U32))
+        if len(self.samples) > lw.MAX_FB_SAMPLES:
+            del self.samples[:-lw.MAX_FB_SAMPLES]
+        if self.top is None:
+            self.top = self.first = pseq
+        elif pseq > self.top:
+            if pseq - self.top - 1 <= 1024:
+                for p in range(self.top + 1, pseq):
+                    self.missing[p] = _Missing(now)
+            self.top = pseq
+        else:
+            entry = self.missing.pop(pseq, None)
+            if entry is not None and entry.nacks:
+                self.stats["spurious"] += 1
+                self.reorder_wait = min(REORDER_WAIT_MAX, max(self.reorder_wait, 1.25 * (now - entry.at)))
+
+    def _note(self, frame: int, msg, now: float) -> None:
+        budget = self.budget()
+        if frame not in self.meta and frame not in self.ready:
+            self.meta[frame] = _Meta(now, now + budget, bool(msg.flags & lw.F_KEY))
+        if self.top_frame is not None and frame > self.top_frame + 1:
+            for gap in range(max(self.top_frame + 1, frame - 256), frame):
+                if gap not in self.meta and gap not in self.ready and (self.next is None or gap >= self.next):
+                    self.meta[gap] = _Meta(now, now + budget, None)  # wholly unseen so far
+        if self.top_frame is not None and frame == self.top_frame + 1:
+            gap = now - self.top_at
+            if 0 < gap < 0.2:
+                self.interval = _clamp(0.9 * self.interval + 0.1 * gap, 1 / 240, 0.1)
+        if self.top_frame is None or frame > self.top_frame:
+            self.top_frame = frame
+            self.top_at = now
+
+    def _drop_through(self, frame: int) -> None:
+        for f in [f for f in self.meta if f < frame]:
+            del self.meta[f]
+        for f in [f for f in self.ready if f < frame]:
+            del self.ready[f]
+        self.reasm.drop_before(frame)
+
+    def _advance(self, now: float) -> None:
+        while True:
+            if self.next is None or self.need_key:
+                keys = [f for f, fr in self.ready.items() if fr.key and (self.next is None or f >= self.next)]
+                if keys:
+                    first = min(keys)
+                    dropped = sum(1 for f in self.ready if f < first and (self.next is None or f >= self.next))
+                    self.stats["dropped"] += dropped
+                    self._drop_through(first)
+                    self.next = first
+                elif self.next is None:
+                    # nothing decodable yet: frames whose deadline passed are given up (a key frame is asked for)
+                    for f in [f for f, m in self.meta.items() if now >= m.deadline]:
+                        self.meta.pop(f, None)
+                        self.ready.pop(f, None)
+                        self.reasm.drop(f)
+                        self.stats["missed"] += 1
+                        self.key_wanted = True
+                    return
+            current = self.next
+            if current in self.ready:
+                frame = self.ready.pop(current)
+                meta = self.meta.pop(current, None)
+                if self.need_key and not frame.key:
+                    self.stats["dropped"] += 1
+                else:
+                    self.out.append(frame)
+                    self.need_key = False
+                    self.last_frame = current
+                    self.stats["delivered"] += 1
+                    if frame.key:
+                        self.stats["keys"] += 1
+                        self.key_wanted = False
+                        self._thaw(now)
+                    if meta is not None:
+                        self.jb.append((now - meta.first) * 1000)
+                self.next = current + 1
+                continue
+            meta = self.meta.get(current)
+            if meta is None:
+                return
+            if self.need_key and meta.key is False:
+                self.meta.pop(current, None)  # a delta while waiting for a key frame: useless anyway
+                self.reasm.drop(current)
+                self.stats["dropped"] += 1
+                self.next = current + 1
+                continue
+            if now >= meta.deadline:
+                self.meta.pop(current, None)
+                self.reasm.drop(current)
+                self.stats["missed"] += 1
+                self._freeze(now)
+                self.need_key = True
+                self.key_wanted = True
+                self.next = current + 1
+                continue
+            return
+
+    # -- output
+    def _seal(self, msg) -> bytes:
+        return self.cipher.seal_msg(msg)
+
+    def _pli_due(self, now: float) -> bool:
+        if self.pli_force:
+            return now - self.pli_at >= 0.05
+        return self.key_wanted and now - self.pli_at >= max(self.srtt, PLI_MIN)
+
+    def poll(self, now: float) -> list[bytes]:
+        self._advance(now)
+        out: list[bytes] = []
+        nacks = self._nacks(now)
+        if nacks:
+            packet = lw.Nack(tuple(nacks))
+            out += [self._seal(packet), self._seal(packet)]  # twice: a lost NACK costs a frame
+        if self._pli_due(now):
+            self.pli_at = now
+            self.pli_force = False
+            self.pli_req += 1
+            self.stats["plis"] += 1
+            out.append(self._seal(lw.Pli(self.pli_req & _U32, self.last_frame & _U32)))
+        if self.since_fb and (now - self.fb_at >= FB_INTERVAL or self.since_fb >= FB_PACKETS):
+            out.append(self._seal(self.feedback(now)))
+        return out
+
+    def feedback(self, now: float) -> lw.Feedback:
+        expected = (self.top - self.first + 1) if self.top is not None else 0
+        lost = max(0, expected - self.received)
+        jb = int(sum(self.jb) / len(self.jb)) if self.jb else 0
+        fb = lw.Feedback(jb, 0, self.recv_bytes & _U32, self.received & _U32, lost & _U32, tuple(self.samples))
+        self.samples = []
+        self.fb_at = now
+        self.since_fb = 0
+        return fb
+
+    def _waiting_deadline(self) -> float | None:
+        if self.next is None:
+            return min((m.deadline for m in self.meta.values()), default=None)
+        return min((m.deadline for f, m in self.meta.items() if f >= self.next and f not in self.ready), default=None)
+
+    def _nacks(self, now: float) -> list[int]:
+        if not self.missing:
+            return []
+        for pseq in [p for p, m in self.missing.items() if now - m.at > 1.0]:
+            del self.missing[pseq]
+        deadline = self._waiting_deadline()
+        if deadline is None or deadline - now <= self.srtt:
+            return []
+        out = []
+        top = self.top if self.top is not None else 0
+        for pseq in [p for p in self.missing if self._settled(p)]:
+            del self.missing[pseq]  # its frame is whole (FEC) or given up: a retransmission is no use
+        for pseq, entry in self.missing.items():
+            age = now - entry.at
+            if age < self.reorder_wait or (top - pseq < REORDER_DISTANCE and age < 2 * self.reorder_wait):
+                continue
+            if entry.nacks >= RTX_MAX or (entry.nacks and now - entry.last < max(1.5 * self.srtt, 0.02) + self.reorder_wait):
+                continue
+            entry.nacks += 1
+            entry.last = now
+            out.append(pseq)
+        self.stats["nacked"] += len(out)
+        return out
+
+    def _settled(self, pseq: int) -> bool:
+        """The frames on both sides of a missing pseq are done with (whole, or given up): so is it."""
+        below = next((self.pseq_frame[p] for p in range(pseq - 1, pseq - 9, -1) if p in self.pseq_frame), None)
+        above = next((self.pseq_frame[p] for p in range(pseq + 1, pseq + 9) if p in self.pseq_frame), None)
+        if below is None or above is None:
+            return False
+        return all(f in self.ready or (self.next is not None and f < self.next) for f in {below, above})
+
+    def next_wake(self, now: float) -> float:
+        wake = self.fb_at + FB_INTERVAL if self.since_fb else now + 0.1
+        deadline = self._waiting_deadline()
+        if deadline is not None:
+            wake = min(wake, deadline)
+        if self.missing:
+            first = next(iter(self.missing.values()))
+            wake = min(wake, max(now, first.at + self.reorder_wait))
+        if self.pli_force or self.key_wanted:
+            wake = min(wake, self.pli_at + (0.05 if self.pli_force else max(self.srtt, PLI_MIN)))
+        return max(now + 0.0005, wake)
+
+
+# --------------------------------------------------------------------------- the endpoint
+
+class _Proto(asyncio.DatagramProtocol):
+    def __init__(self, endpoint: LaneEndpoint):
+        self.endpoint = endpoint
+
+    def datagram_received(self, data, addr):
+        self.endpoint.received(data, addr)
+
+    def error_received(self, exc):  # ICMP unreachable for a dead candidate: nothing to do
+        pass
+
+
+class LaneEndpoint:
+    """One UDP socket (and one IPv6 socket when the system has it) per process, shared by every lane;
+    packets go to the lane registered for their (sid, direction). Also asks the gateway's reflector
+    what address its packets come from (``reflect``)."""
+
+    _shared: typing.ClassVar[dict] = {}  # event loop -> the endpoint (or the future of the one being made)
+
+    def __init__(self):
+        self.handlers: dict[tuple[int, int], object] = {}
+        self.transport = None
+        self.transport6 = None
+        self.port = 0
+        self.port6: int | None = None
+        self.reflects: dict[str, asyncio.Future] = {}
+        self.closed = False
+
+    @classmethod
+    async def get(cls) -> LaneEndpoint:
+        loop = asyncio.get_running_loop()
+        current = cls._shared.get(loop)
+        if isinstance(current, asyncio.Future):
+            return await asyncio.shield(current)
+        if current is not None and not current.closed:
+            return current
+        making = loop.create_future()
+        cls._shared = {k: v for k, v in cls._shared.items() if not k.is_closed()}
+        cls._shared[loop] = making
+        try:
+            endpoint = await cls.create()
+        except BaseException as exc:
+            cls._shared.pop(loop, None)
+            making.set_exception(exc if isinstance(exc, Exception) else ConnectionError("cancelled"))
+            making.exception()  # retrieved: nobody else may be waiting
+            raise
+        cls._shared[loop] = endpoint
+        making.set_result(endpoint)
+        return endpoint
+
+    @classmethod
+    async def create(cls, host: str = "0.0.0.0", port: int = 0, v6: bool = True) -> LaneEndpoint:
+        endpoint = cls()
+        loop = asyncio.get_running_loop()
+        endpoint.transport, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), local_addr=(host, port))
+        endpoint.port = endpoint.transport.get_extra_info("sockname")[1]
+        _buffers(endpoint.transport)
+        if v6 and socket.has_ipv6 and host in ("0.0.0.0", "::"):
+            try:
+                sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                with contextlib.suppress(OSError, AttributeError):
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                sock.bind(("::", 0))
+                endpoint.transport6, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), sock=sock)
+                endpoint.port6 = endpoint.transport6.get_extra_info("sockname")[1]
+                _buffers(endpoint.transport6)
+            except OSError:
+                endpoint.transport6 = None
+        return endpoint
+
+    def register(self, sid: int, direction: int, handler) -> None:
+        self.handlers[(sid, direction)] = handler
+
+    def unregister(self, sid: int, direction: int, handler=None) -> None:
+        if handler is None or self.handlers.get((sid, direction)) is handler:
+            self.handlers.pop((sid, direction), None)
+
+    def sendto(self, data: bytes, addr) -> None:
+        transport = self.transport6 if ":" in addr[0] else self.transport
+        if transport is None or self.closed:
+            return
+        try:
+            transport.sendto(data, (addr[0], addr[1]))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def received(self, data: bytes, addr) -> None:
+        if data[:1] == b"{":
+            self._reflected(data)
+            return
+        header = lw.parse_header(data)
+        if header is None:
+            return
+        handler = self.handlers.get((header.sid, header.dir))
+        if handler is not None:
+            try:
+                handler(data, (addr[0], addr[1]))
+            except Exception:
+                log.exception("lane: packet handler failed")
+
+    def _reflected(self, data: bytes) -> None:
+        try:
+            body = json.loads(data.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(body, dict):
+            return
+        future = self.reflects.get(str(body.get("nonce")))
+        ip, port = body.get("ip"), body.get("port")
+        if future is not None and not future.done() and isinstance(ip, str) and isinstance(port, int) \
+                and not isinstance(port, bool) and 0 < port < 65536:
+            future.set_result((ip, port))
+
+    async def reflect(self, addr, timeout: float = lp.REFLECT_TIMEOUT):
+        """(ip, port) the reflector at ``addr`` saw this socket's packets come from, or None."""
+        nonce = "lane." + secrets.token_hex(8)
+        future = asyncio.get_running_loop().create_future()
+        self.reflects[nonce] = future
+        try:
+            for _ in range(2):
+                self.sendto(b"MUXI-REFLECT/1 " + nonce.encode("ascii"), addr)
+                try:
+                    return await asyncio.wait_for(asyncio.shield(future), timeout / 2)
+                except TimeoutError:
+                    continue
+            return None
+        finally:
+            self.reflects.pop(nonce, None)
+
+    def close(self) -> None:
+        self.closed = True
+        for transport in (self.transport, self.transport6):
+            if transport is not None:
+                transport.close()
+
+
+def _buffers(transport) -> None:
+    sock = transport.get_extra_info("socket")
+    if sock is None:
+        return
+    for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.SOL_SOCKET, option, 2 << 20)
+
+
+# --------------------------------------------------------------------------- one lane, driven
+
+class LaneLink:
+    """One lane on one side, on asyncio: the checks, the keepalive (a PROBE on the pair in use every
+    KEEPALIVE: the round trip, and the NAT stays open), and the sender (host) or receiver (viewer).
+
+    States: ``checking`` -> ``ready`` (viewer: a pair checked; host: the viewer said ``lane-use``) ->
+    ``closed`` (``why``: no-pair, silent, bye, host, viewer, closed). ``on_change(link)`` after every
+    state or pair change; the viewer's ``on_use(pair)`` when it picks a (better) pair; ``on_frames(link)``
+    when frames are ready (viewer)."""
+
+    def __init__(self, endpoint: LaneEndpoint, role: str, sid: int, h2v: bytes, v2h: bytes, gen: int,
+                 remote: list, *, rate: float = 3_000_000, on_change=None, on_use=None, on_frames=None,
+                 on_key=None, on_rate=None, check_window: float = CHECK_WINDOW, silence: float = SILENCE,
+                 relay: lp.Relay | None = None):
+        now = time.monotonic()
+        self.endpoint = endpoint
+        self.role = role
+        self.sid = sid
+        self.gen = gen & 0xFF
+        self.cipher = lw.LaneCipher(sid, role, h2v, v2h)
+        self.sender = LaneSender(self.cipher, gen=gen, rate=rate, now=now, on_key=on_key, on_rate=on_rate) \
+            if role == lw.HOST else None
+        self.receiver = LaneReceiver(self.cipher, gen=gen, now=now) if role == lw.VIEWER else None
+        self.checker = lp.Checker(self._seal, gen, remote, now, window=check_window)
+        self.check_window = check_window
+        self.silence = silence
+        self.remote = list(remote)
+        self.state = "checking"
+        self.why = ""
+        self.dest = None
+        self.pair: int | None = None
+        self.pair_src: dict[int, tuple] = {}
+        self.started = now
+        self.last_rx = now
+        self.srtt: float | None = None
+        self.rttvar = 0.01
+        self.ka_token = secrets.randbits(32)
+        self.ka_at = -math.inf
+        #: host: the video follows the viewer's control packets to a new source address (NAT rebinding, a
+        #: move to another pair) only once that address answered a probe of ours (consent: an injected copy
+        #: of a viewer packet from another source cannot aim the video there) and only for a packet newer
+        #: than every control packet before it (a late one through the old path does not pull it back)
+        self.consent_token = secrets.randbits(32)
+        self.consent_pending: dict[tuple, tuple[int, float]] = {}
+        self.consented: set[tuple] = set()
+        self.ctl_top = -1
+        self.on_change, self.on_use, self.on_frames = on_change, on_use, on_frames
+        self.wake: asyncio.Event | None = None
+        self.task: asyncio.Task | None = None
+        self.rx_dir = self.cipher.rx_dir
+        #: the cloud relay's forwarder this lane may use (both ends BIND there), when the bind was last sent,
+        #: since when the lane is on another pair, and whether the ends stopped binding (released)
+        self.relay = relay
+        self.relay_pair = next((i for i, c in enumerate(self.checker.remote) if c.addr == relay.addr), None) \
+            if relay is not None else None
+        self.bind_at = -math.inf
+        self.off_relay_since: float | None = None
+        self.relay_released = False
+
+    @property
+    def on_relay(self) -> bool:
+        return self.relay is not None and self.dest is not None and tuple(self.dest) == self.relay.addr
+
+    def _relay_tick(self, now: float) -> float:
+        """BIND at the relay when due; the time of the next one (inf: no relay, or released)."""
+        relay = self.relay
+        if relay is None or self.state == "closed":
+            return math.inf
+        if self.state == "ready" and not self.on_relay:
+            if self.off_relay_since is None:
+                self.off_relay_since = now
+            if now - self.off_relay_since >= RELAY_RELEASE:
+                if not self.relay_released:
+                    self.relay_released = True
+                    log.info("lane %016x: on a direct pair; relay %s:%d released", self.sid, *relay.addr)
+                return math.inf
+        else:
+            self.off_relay_since = None
+            self.relay_released = False
+        quiet = self.state == "ready" and self.on_relay and now - self.last_rx >= REBIND_QUIET
+        # until the relay pair answered, the relay drops the checks through it: a lost BIND is retried soon
+        unchecked = self.relay_pair is not None and self.relay_pair not in self.checker.valid
+        checking = self.state != "ready" or (unchecked and self.checker.in_window(now))
+        interval = REBIND_CHECKING if checking else REBIND_FAST if quiet else REBIND
+        if now - self.bind_at >= interval:
+            self.bind_at = now
+            expiry = int(time.time()) + BIND_LIFE
+            self.endpoint.sendto(lw.pack_bind(relay.key, self.sid, self.cipher.tx_dir, expiry), relay.addr)
+        return self.bind_at + interval
+
+    def recheck(self) -> None:
+        """Check the better candidates densely again (lane_punch.Checker.kick)."""
+        if self.state == "closed":
+            return
+        self.checker.kick(time.monotonic())
+        if self.wake is not None:
+            self.wake.set()
+
+    def _seal(self, msg) -> bytes:
+        return self.sender.seal(msg, time.monotonic()) if self.sender is not None else self.cipher.seal_msg(msg)
+
+    @property
+    def rtt(self) -> float:
+        return self.srtt if self.srtt is not None else 0.05
+
+    def start(self) -> None:
+        self.wake = asyncio.Event()
+        self.endpoint.register(self.sid, self.rx_dir, self._datagram)
+        self.task = asyncio.get_running_loop().create_task(self._run())
+
+    def _changed(self) -> None:
+        if self.on_change is not None:
+            try:
+                self.on_change(self)
+            except Exception:
+                log.exception("lane: state callback failed")
+
+    def _rtt(self, sample: float) -> None:
+        if self.srtt is None:
+            self.srtt, self.rttvar = sample, sample / 2
+        else:
+            self.rttvar = 0.75 * self.rttvar + 0.25 * abs(sample - self.srtt)
+            self.srtt = 0.875 * self.srtt + 0.125 * sample
+        if self.sender is not None:
+            self.sender.set_rtt(self.srtt)
+        if self.receiver is not None:
+            self.receiver.set_rtt(self.srtt, self.rttvar)
+
+    def _datagram(self, data: bytes, addr) -> None:
+        if self.state == "closed":
+            return
+        opened = self.cipher.open_msg(data)
+        if opened is None:
+            return
+        pseq, msg = opened
+        now = time.monotonic()
+        self.last_rx = now
+        if self.receiver is not None and msg.ptype not in lw.CHECK_TYPES:
+            # the checks count in a sequence of their own: only the main one measures loss
+            self.receiver.on_packet(pseq, msg, len(data), now)
+        if isinstance(msg, lw.Probe):
+            self.endpoint.sendto(self._seal(lw.Pong(msg.gen, msg.pair, msg.token, msg.ts_us, 0)), addr)
+            if self.role == lw.HOST and msg.pair != lp.KEEPALIVE_PAIR and msg.gen == self.gen:
+                self.pair_src[msg.pair] = addr
+        elif isinstance(msg, lw.Pong):
+            if msg.token == self.consent_token and self.sender is not None:
+                self._consent(msg, addr, now)
+            elif msg.token == self.ka_token:
+                self._rtt(max(0.0, now - msg.echo_ts_us / 1e6))
+            elif self.checker.on_pong(msg, now) or msg.pair == self.pair:
+                valid = self.checker.valid.get(msg.pair)
+                if valid is not None:
+                    self._rtt(valid.rtt)
+                if self.role == lw.VIEWER:
+                    self._consider()
+        elif isinstance(msg, (lw.Nack, lw.Feedback, lw.Pli)) and self.sender is not None:
+            if self.state == "ready":
+                if tuple(addr) != tuple(self.dest or ()) and pseq > self.ctl_top:
+                    self._latch(tuple(addr), now)  # NAT rebinding, or the viewer moved to another pair
+                self.ctl_top = max(self.ctl_top, pseq)
+                self.sender.on_message(msg, now)
+        elif isinstance(msg, lw.Bye):
+            self.close("bye", bye=False)
+            return
+        if self.receiver is not None and self.receiver.out and self.on_frames is not None:
+            self.on_frames(self)
+        if self.wake is not None:
+            self.wake.set()
+
+    def _latch(self, addr: tuple, now: float) -> None:
+        """Host: send the video to ``addr`` if it is a checked address, else check it first (``_consent``)."""
+        if addr in self.consented or any(v.addr == addr for v in self.checker.valid.values()):
+            self.dest = addr
+            return
+        pending = self.consent_pending.get(addr)
+        if pending is not None and now - pending[1] < 0.1:
+            return
+        if pending is None and len(self.consent_pending) >= 4:
+            self.consent_pending.pop(next(iter(self.consent_pending)))
+        ts = int(now * 1e6) & 0xFFFFFFFFFFFFFFFF
+        self.consent_pending[addr] = (ts, now)
+        self.endpoint.sendto(self._seal(lw.Probe(self.gen, lp.KEEPALIVE_PAIR, self.consent_token, ts)), addr)
+
+    def _consent(self, pong, addr, now: float) -> None:
+        addr = tuple(addr)
+        pending = self.consent_pending.get(addr)
+        if pending is None or pong.echo_ts_us != pending[0] or now - pending[1] > 2.0:
+            return
+        del self.consent_pending[addr]
+        if len(self.consented) >= 8:
+            self.consented.clear()
+        self.consented.add(addr)
+        if self.state == "ready" and tuple(self.dest or ()) != addr:
+            log.info("lane %016x: video follows the viewer to %s:%d", self.sid, *addr)
+            self.dest = addr
+
+    def _consider(self) -> None:
+        best = self.checker.best()
+        if best is None or best == self.pair:
+            return
+        self.pair = best
+        self.dest = self.checker.valid[best].addr
+        first = self.state != "ready"
+        self.state = "ready"
+        self.last_rx = time.monotonic()
+        log.info("lane %016x: %s pair %s (%s %s:%d)", self.sid, "using" if first else "switching to", best,
+                 self.remote[best].kind, *self.dest)
+        if self.on_use is not None:
+            self.on_use(best)
+        self._changed()
+
+    def use(self, pair) -> bool:
+        """Host: send on the pair the viewer chose (where its checks on that pair came from)."""
+        if not isinstance(pair, int) or isinstance(pair, bool) or self.state == "closed":
+            return False
+        addr = self.pair_src.get(pair)
+        if addr is None:
+            return False
+        self.dest, self.pair = addr, pair
+        if self.state != "ready":
+            self.state = "ready"
+            self.last_rx = time.monotonic()
+            log.info("lane %016x: video to %s:%d (pair %d)", self.sid, *addr, pair)
+        self._changed()
+        if self.wake is not None:
+            self.wake.set()
+        return True
+
+    async def _run(self) -> None:
+        try:
+            while self.state != "closed":
+                now = time.monotonic()
+                wake = min(now + 0.25, self._relay_tick(now))  # the BIND first: the checks may go through it
+                for packet, addr in self.checker.poll(now):
+                    self.endpoint.sendto(packet, addr)
+                if self.state == "ready" and self.dest is not None:
+                    if now - self.ka_at >= KEEPALIVE:
+                        self.ka_at = now
+                        probe = lw.Probe(self.gen, lp.KEEPALIVE_PAIR, self.ka_token, int(now * 1e6))
+                        self.endpoint.sendto(self._seal(probe), self.dest)
+                    core = self.sender if self.sender is not None else self.receiver
+                    for packet in core.poll(now):
+                        self.endpoint.sendto(packet, self.dest)
+                    if self.receiver is not None and self.receiver.out and self.on_frames is not None:
+                        self.on_frames(self)
+                    wake = min(wake, core.next_wake(now), self.ka_at + KEEPALIVE)
+                    if now - self.last_rx >= self.silence:
+                        self.close("silent")
+                        return
+                    wake = min(wake, self.last_rx + self.silence)
+                else:
+                    limit = self.check_window + (0.5 if self.role == lw.HOST else 0.0)
+                    if now - self.started >= limit:
+                        self.close("no-pair")
+                        return
+                    wake = min(wake, self.started + limit)
+                checker_wake = self.checker.next_wake(now)
+                if checker_wake is not None:
+                    wake = min(wake, checker_wake)
+                self.wake.clear()
+                delay = max(0.0005, wake - time.monotonic())
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.wake.wait(), delay)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("lane %016x failed", self.sid)
+            self.close("error")
+
+    def close(self, why: str = "closed", bye: bool = True) -> None:
+        if self.state == "closed":
+            return
+        if bye and self.dest is not None:
+            with contextlib.suppress(Exception):
+                self.endpoint.sendto(self._seal(lw.Bye(0)), self.dest)
+        self.state = "closed"
+        self.why = why
+        self.endpoint.unregister(self.sid, self.rx_dir, self._datagram)
+        if self.task is not None and self.task is not _current_task():
+            self.task.cancel()
+        log.info("lane %016x closed (%s)", self.sid, why)
+        self._changed()
+
+    def summary(self) -> dict:
+        out = {"state": self.state, "why": self.why, "rtt_ms": round(self.rtt * 1000, 1),
+               "on_relay": self.on_relay}
+        if self.pair is not None and self.pair < len(self.remote):
+            out["candidate"] = self.remote[self.pair].kind
+        if self.sender is not None:
+            out.update(rate=self.sender.rate, fps=self.sender.fps, **self.sender.stats)
+        if self.receiver is not None:
+            out.update(self.receiver.stats)
+            out["loss"] = round(self.receiver.loss(), 4)
+        if self.relay is not None:
+            out["relay"] = "released" if self.relay_released else "in use" if self.on_relay else "bound"
+        return out
+
+
+def _current_task():
+    with contextlib.suppress(RuntimeError):
+        return asyncio.current_task()
+    return None
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _unb64(text) -> bytes | None:
+    if not isinstance(text, str) or len(text) > 64:
+        return None
+    try:
+        return base64.b64decode(text, validate=True)
+    except ValueError:
+        return None
+
+
+def _gen(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 255 else None
+
+
+def narrower(a: str, b: str) -> str:
+    """The narrower of two lane modes (off < lan < on)."""
+    return MODES[min(MODES.index(mode_of(a)), MODES.index(mode_of(b)))]
+
+
+# --------------------------------------------------------------------------- the host's lane
+
+class HostLane:
+    """The host end of a desktop session's lane (vnc.Session): answers ``lane-hello`` with an offer,
+    sends video once the viewer says ``lane-use``, tells the viewer ``lane-close`` when it gives up.
+
+    ``config``: what the remote hub put in the stream's request (``_lane``: ``digest`` of the desktop
+    ticket, ``mode``, ``reflectors``); ``post(message)`` sends an extension message (scheduled);
+    ``on_change()`` after the lane became usable or stopped being so; ``on_key()`` for a key frame."""
+
+    def __init__(self, config: dict, post, *, on_change=None, on_key=None, on_rate=None, endpoint=None,
+                 gather_fn=None, rate: float = 3_000_000, check_window: float = CHECK_WINDOW):
+        self.digest = bytes.fromhex(str(config.get("digest") or ""))
+        self.mode = mode_of(config.get("mode"))
+        self.reflectors = [r for r in (config.get("reflectors") or []) if isinstance(r, str)][:4]
+        self.post = post
+        self.on_change = on_change
+        self.on_key = on_key
+        self.on_rate = on_rate
+        self.endpoint = endpoint
+        self.gather_fn = gather_fn
+        self.rate = rate
+        self.check_window = check_window
+        self.link: LaneLink | None = None
+        self.gen = 0
+        self.hello_at = -math.inf
+        self.usable_was = False
+
+    @property
+    def usable(self) -> bool:
+        return self.link is not None and self.link.state == "ready"
+
+    @property
+    def sender(self) -> LaneSender | None:
+        return self.link.sender if self.link is not None else None
+
+    def submit(self, au: bytes, key: bool, cap_ts_ms: int | None = None) -> int | None:
+        link = self.link
+        if link is None or link.state != "ready":
+            return None
+        frame = link.sender.submit(au, key, cap_ts_ms)
+        if link.wake is not None:
+            link.wake.set()
+        return frame
+
+    def backlogged(self, interval: float) -> bool:
+        sender = self.sender
+        return sender is not None and self.usable and sender.backlog() > interval
+
+    async def on_message(self, message: dict) -> None:
+        kind = message.get("t")
+        if kind == "lane-hello":
+            await self._hello(message)
+        elif kind == "lane-use" and self.link is not None and message.get("gen") == self.gen:
+            self.link.use(message.get("pair"))
+        elif kind == "lane-close" and self.link is not None and message.get("gen") == self.gen:
+            self.link.close("viewer", bye=False)
+
+    async def _hello(self, message: dict) -> None:
+        gen = _gen(message.get("gen"))
+        if gen is None:
+            return
+        now = time.monotonic()
+        if self.mode == "off" or len(self.digest) != 32:
+            self.post({"t": "lane-close", "gen": gen, "why": "off"})
+            return
+        if now - self.hello_at < 1.0:
+            self.post({"t": "lane-close", "gen": gen, "why": "busy"})
+            return
+        self.hello_at = now
+        peer = _unb64(message.get("pub"))
+        mode = narrower(self.mode, message.get("mode") if message.get("mode") in MODES else "on")
+        remote = lp.parse_candidates(message.get("cands"), mode)
+        if peer is None or len(peer) != 32 or not remote or mode == "off":
+            self.post({"t": "lane-close", "gen": gen, "why": "bad-hello"})
+            return
+        if self.link is not None:
+            self.link.close("replaced")
+        # the viewer's allocation on a cloud relay (udp_relay.py): only where the lane may cross NATs
+        relay = lp.parse_relay(message.get("relay")) if mode == "on" else None
+        endpoint = self.endpoint or await LaneEndpoint.get()
+        gather = self.gather_fn or lp.gather
+        cands = await gather(endpoint, mode, self.reflectors)
+        if relay is not None:
+            cands = [c for c in cands if c.addr != relay.addr][:lp.MAX_CANDIDATES - 1] + [relay.candidate()]
+        private, public = lw.keypair()
+        keys = lw.derive(private, peer, self.digest)
+        if keys is None or not cands:
+            self.post({"t": "lane-close", "gen": gen, "why": "bad-key" if keys is None else "no-candidates"})
+            return
+        sid = secrets.randbits(64) or 1
+        self.gen = gen
+        self.link = LaneLink(endpoint, lw.HOST, sid, *keys, gen, remote, rate=self.rate, on_change=self._changed,
+                             on_key=self.on_key, on_rate=self.on_rate, check_window=self.check_window, relay=relay)
+        self.link.start()
+        log.info("lane %016x offered (%s; %d candidates here, %d there%s)", sid, mode, len(cands), len(remote),
+                 f"; relay {relay.ip}:{relay.port}" if relay is not None else "")
+        offer = {"t": "lane-offer", "gen": gen, "sid": f"{sid:016x}", "pub": _b64(public),
+                 "cands": [c.wire() for c in cands]}
+        if relay is not None:
+            offer["relay"] = 1
+        self.post(offer)
+
+    def _changed(self, link: LaneLink) -> None:
+        if link is not self.link:
+            return
+        if link.state == "closed" and link.why not in ("viewer", "replaced", "closed"):
+            self.post({"t": "lane-close", "gen": link.gen, "why": link.why})
+        usable = self.usable
+        if usable != self.usable_was or link.state == "ready":
+            self.usable_was = usable
+            if self.on_change is not None:
+                self.on_change()
+
+    def close(self) -> None:
+        if self.link is not None:
+            self.link.close("closed")
+
+
+# --------------------------------------------------------------------------- the viewer's lane
+
+class ViewerLane:
+    """The viewer core's end of a desktop session's lane (rfb_splice / remote.DesktopSession).
+
+    ``post(message)`` puts an extension message into the stream to the host. ``start()`` sends
+    ``lane-hello``; ``on_message`` takes the host's lane messages; ``frames()`` yields the lane's frames
+    (lane_wire.Frame, whole and decodable in order from a key frame). A lane that fails or falls silent
+    is closed, the host told, and asked for again after ``retry_every`` (at most ``retry_max`` hellos)."""
+
+    def __init__(self, mode: str, digest: bytes, post, *, reflectors=(), endpoint=None, gather_fn=None,
+                 retry_every: float = RETRY_EVERY, retry_max: int = RETRY_MAX, check_window: float = CHECK_WINDOW,
+                 on_change=None, relay_fn=None):
+        self.mode = mode_of(mode)
+        self.digest = digest
+        self.post = post
+        self.reflectors = list(reflectors or [])[:4]
+        self.endpoint = endpoint
+        self.gather_fn = gather_fn
+        self.retry_every = retry_every
+        self.retry_max = retry_max
+        self.check_window = check_window
+        self.on_change = on_change
+        self.gen = 0
+        self.attempts = 0
+        self.private = None
+        self.link: LaneLink | None = None
+        self.closed = False
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.tasks: set[asyncio.Task] = set()
+        self.offer_timer: asyncio.TimerHandle | None = None
+        #: the one pending re-ask: a lane that dies is reported by both ends (its own close and the host's
+        #: lane-close), and two hellos in flight make the host refuse the newer as busy and the viewer drop
+        #: the older -- the retries then run out with the path working
+        self.retry_timer: asyncio.TimerHandle | None = None
+        self.history: list[str] = []
+        #: ``relay_fn()``: a coroutine giving an allocation on a cloud relay's UDP forwarder ({ip, port, key};
+        #: None: none) -- asked with every hello in mode "on"; the allocation of the hello in flight
+        self.relay_fn = relay_fn
+        self.relay: lp.Relay | None = None
+
+    @property
+    def usable(self) -> bool:
+        return self.link is not None and self.link.state == "ready"
+
+    async def _relay(self) -> lp.Relay | None:
+        if self.relay_fn is None or self.mode != "on":
+            return None
+        try:
+            return lp.parse_relay(await asyncio.wait_for(self.relay_fn(), RELAY_WAIT))
+        except Exception as exc:  # noqa: BLE001 -- no relay: the direct candidates alone, as before
+            log.info("lane: no relay allocation (%s)", exc or type(exc).__name__)
+            return None
+
+    def _task(self, coroutine) -> None:
+        task = asyncio.get_running_loop().create_task(coroutine)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        task.add_done_callback(lambda t: t.cancelled() or t.exception() is None
+                               or log.warning("lane: %s", t.exception()))
+
+    def start(self) -> None:
+        self.retry_timer = None
+        if self.closed or self.mode == "off" or self.attempts >= self.retry_max:
+            return
+        self.attempts += 1
+        self._task(self._hello())
+
+    async def _hello(self) -> None:
+        endpoint = self.endpoint or await LaneEndpoint.get()
+        self.endpoint = endpoint
+        gather = self.gather_fn or lp.gather
+        cands, relay = await asyncio.gather(gather(endpoint, self.mode, self.reflectors), self._relay())
+        if self.closed:
+            return
+        if relay is not None:
+            cands = [c for c in cands if c.addr != relay.addr][:lp.MAX_CANDIDATES - 1] + [relay.candidate()]
+        self.relay = relay
+        if not cands:
+            self.history.append("no-candidates")
+            self._retry()
+            return
+        self.gen = self.gen % 255 + 1
+        self.private, public = lw.keypair()
+        hello = {"t": "lane-hello", "gen": self.gen, "v": 1, "pub": _b64(public), "mode": self.mode,
+                 "cands": [c.wire() for c in cands]}
+        if relay is not None:
+            hello["relay"] = relay.wire()
+        self.post(hello)
+        gen = self.gen
+        self.offer_timer = asyncio.get_running_loop().call_later(OFFER_WAIT, self._no_offer, gen)
+
+    def _no_offer(self, gen: int) -> None:
+        if gen == self.gen and self.link is None and not self.closed:
+            self.history.append("no-offer")
+            self._retry()
+
+    def _retry(self) -> None:
+        if self.closed or self.attempts >= self.retry_max or self.retry_timer is not None:
+            return
+        self.retry_timer = asyncio.get_running_loop().call_later(self.retry_every, self.start)
+
+    def on_message(self, message: dict) -> None:
+        kind = message.get("t")
+        if message.get("gen") != self.gen or self.closed:
+            return
+        if kind == "lane-offer" and self.link is None and self.private is not None:
+            if self.offer_timer is not None:
+                self.offer_timer.cancel()
+            peer = _unb64(message.get("pub"))
+            sid_text = message.get("sid")
+            try:
+                sid = int(sid_text, 16) if isinstance(sid_text, str) and len(sid_text) == 16 else None
+            except ValueError:
+                sid = None
+            remote = lp.parse_candidates(message.get("cands"), self.mode)
+            keys = lw.derive(self.private, peer, self.digest) if peer is not None and len(peer) == 32 else None
+            if sid is None or keys is None or not remote:
+                self.history.append("bad-offer")
+                self.post({"t": "lane-close", "gen": self.gen, "why": "bad-offer"})
+                self._retry()
+                return
+            # an older host ignores the relay: it never binds there, so neither does this end
+            relay = self.relay if message.get("relay") == 1 else None
+            self.link = LaneLink(self.endpoint, lw.VIEWER, sid, *keys, self.gen, remote, on_change=self._changed,
+                                 on_use=self._use, on_frames=self._frames, check_window=self.check_window,
+                                 relay=relay)
+            self.link.start()
+        elif kind == "lane-close":
+            self.history.append("host:" + str(message.get("why") or "")[:32])
+            if self.offer_timer is not None:
+                self.offer_timer.cancel()
+            if self.link is not None:
+                self.link.close("host", bye=False)
+            else:
+                self._retry()
+
+    def _use(self, pair: int) -> None:
+        self.post({"t": "lane-use", "gen": self.gen, "pair": pair})
+
+    def _frames(self, link: LaneLink) -> None:
+        if link is self.link:
+            for frame in link.receiver.pop_frames():
+                self.queue.put_nowait(frame)
+
+    def _changed(self, link: LaneLink) -> None:
+        if link is not self.link:
+            return
+        if link.state == "ready":
+            self.attempts = 0  # RETRY_MAX counts failures in a row: a lane that worked earns its retries back
+        if link.state == "closed":
+            self.history.append(link.why)
+            if link.why not in ("host", "closed"):
+                self.post({"t": "lane-close", "gen": link.gen, "why": link.why})
+            self.link = None
+            self._retry()
+        if self.on_change is not None:
+            self.on_change()
+
+    def recheck(self) -> None:
+        """Something may have opened a better path (the direct tunnel to the host got through): check the
+        better candidates densely again, so a lane on the relay moves to a direct pair at once."""
+        if self.link is not None:
+            self.link.recheck()
+
+    def request_key(self) -> None:
+        link = self.link
+        if link is not None and link.receiver is not None:
+            link.receiver.request_key()
+            if link.wake is not None:
+                link.wake.set()
+
+    async def frames(self):
+        while True:
+            yield await self.queue.get()
+
+    def close(self) -> None:
+        self.closed = True
+        if self.offer_timer is not None:
+            self.offer_timer.cancel()
+        if self.retry_timer is not None:
+            self.retry_timer.cancel()
+        if self.link is not None:
+            self.link.close("closed")
+        for task in list(self.tasks):
+            task.cancel()

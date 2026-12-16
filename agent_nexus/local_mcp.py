@@ -62,8 +62,6 @@ REASONS = {
     "no_device": "本机的设备插件没有运行（本机控制台 → 插件 → device）",
     "ready": "已就绪：与网关 MCP 相同的工具，调用方记为本设备",
 }
-#: States in which the endpoint answers at all (off: 404; exposed: 403 to everybody).
-SERVING = tuple(state for state in REASONS if state not in ("off", "exposed", "no_device"))
 
 
 def is_loopback(host: str | None) -> bool:

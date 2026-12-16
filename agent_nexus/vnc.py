@@ -11,8 +11,9 @@ Video: H.264 (RFB encoding 50, noVNC decodes it with WebCodecs -- in hardware) f
 encoder that works here: NVENC, Quick Sync, AMF, Media Foundation (Windows), VAAPI (Linux),
 then libx264 -- all low latency (no B-frames, zero-latency tuning, no periodic key frames), a
 frame only when the screen or the pointer changed (the encoder is in :mod:`agent_nexus.vnc_h264`). Fences pace the frames to what the link carries
-and the bit rate follows it (:class:`Flow`); below the best quality a large screen is scaled to
-about 1920x1200. A viewer without H.264 gets Tight/JPEG of the changed area, or
+and the bit rate follows it (:class:`Flow`), and the viewer's own reports (:class:`Feedback`: its decode
+backlog) between control steps; 自动 sends the native size up to 2560x1600, the lower qualities scale a
+large screen to about 1920x1200. 4:4:4 when the viewer asks and the encoder can. A viewer without H.264 gets Tight/JPEG of the changed area, or
 Raw. Input goes in with ``SendInput`` on Windows, Quartz events on macOS (``vnc_mac``, which also
 gates on the 屏幕录制 / 辅助功能 permissions) and XTEST on X11 (``python-xlib``); without an input
 backend the session is view-only.
@@ -23,6 +24,7 @@ import asyncio
 import contextlib
 import io
 import json
+import math
 import logging
 import os
 import struct
@@ -90,12 +92,12 @@ REPEAT_HZ = 0
 REPEAT_AFTER = 1.0
 REPEAT_MAX_BYTES = 2048
 #: 自动 goes above 60 fps (to a 90 Hz+ monitor's rate) only after the link was clean (:meth:`Session._clean`)
-#: for FAST_AFTER control steps (seconds) in a row, and back after FAST_DROP unclean ones: the encoder is
+#: for FAST_AFTER control steps in a row (CONTROL_PERIOD each: 3 s), and back after FAST_DROP unclean ones (2 s): the encoder is
 #: told the rate (``set_fps``: nothing to redo with the buffer in seconds, the default; a reconfiguration
 #: -- an IDR on NVENC -- with the buffer in frames, or a reopen on a fixed-rate encoder) -- not something to
 #: flip every second
-FAST_AFTER = 3
-FAST_DROP = 2
+FAST_AFTER = 6
+FAST_DROP = 4
 #: a round-trip sample older than this says nothing about the link now: no raising the bit rate on it
 FRESH_SAMPLE = 1.0
 #: RFB Fence (flow control, :class:`Flow`): pseudo-encoding, and the "request" flag
@@ -132,9 +134,59 @@ INPUT_SLOW = 0.25
 STATS_INTERVAL = 60.0
 MOTION_GAP = 1.0
 HITCH = 0.1
-#: the bit rate a session starts at and never goes below (bits/s); it climbs to the quality's ceiling
+#: the bit rate a session starts at (bits/s) below 自动; it climbs to the quality's ceiling
 START_BITRATE = 3_000_000
+#: 自动 and 原画 start here for a 1920x1080 picture, scaled with the picture's pixels (AUTO_START_SCALE: half
+#: to twice as much) -- a 1440p desktop starts near 11 Mbit/s instead of crawling up from 3 for seconds
+AUTO_START_BITRATE = 6_000_000
+AUTO_START_SCALE = (0.5, 2.0)
 MIN_BITRATE = 400_000
+#: the rate control's step (:meth:`Session._control`): every CONTROL_PERIOD seconds it follows the link --
+#: up by RAMP_PER_SECOND a second (multiplicative, compounded per step) while the viewer keeps up, down to
+#: what got through as soon as it does not
+CONTROL_PERIOD = 0.5
+RAMP_PER_SECOND = 1.5
+#: the viewer's feedback (``{"t":"fb"}``, every ~250 ms from a viewer of this release, :class:`Feedback`):
+#: a report older than FEEDBACK_FRESH says nothing (a background tab's timers fire about once a second, so
+#: well above that); BACKLOG_FRAMES pictures waiting in its decoder or render queue, or a decode slower than
+#: DECODE_SLOW frame intervals, on BEHIND_REPORTS reports in a row, is a viewer that does not keep up: the
+#: bit rate comes down at once, between two control steps -- once per backlog (a report that says it caught
+#: up re-arms it: a decoder's backlog does not drain within one report of a cut). Still behind for
+#: DECODER_BOUND_REPORTS more reports with the link calm (自动): the decoder is the limit, not the bits --
+#: the frame rate comes down instead (by DECODER_FPS_STEP, to DECODER_FPS_MIN at the least), and climbs
+#: back by 1 / DECODER_FPS_STEP after every DECODER_FPS_RECOVER seconds the viewer kept up
+FEEDBACK_FRESH = 2.5
+BACKLOG_FRAMES = 3
+BEHIND_REPORTS = 2
+DECODER_BOUND_REPORTS = 4
+DECODER_FPS_STEP = 0.75
+DECODER_FPS_MIN = 15
+DECODER_FPS_RECOVER = 10.0
+DECODE_SLOW = 2.0
+FAST_LOWER_GAP = 0.25
+#: a report's receive rate is a delivery sample only with at least this many pictures a second in it
+DELIVERY_FPS = 5
+#: a cut for round trips growing goes to what got through only when the sender was held up by the link (its
+#: byte window full) or sent near the target (at least LINK_LIMITED of it); content that needed less
+#: (a scroll at 2 of 20 Mbit/s) says nothing about the link: then 85 % of the current rate
+LINK_LIMITED = 0.7
+#: round trips this much (and 2 x the minimum) above the minimum: frames are queueing on the way -- the bit
+#: rate comes down at once too (at most every FAST_LOWER_GAP)
+QUEUE_DELAY = 0.15
+#: an encoder whose in-place rate change costs a key frame (NVENC: H264Encoder.RECONFIG_IDR) is changed
+#: at most this often: up every IDR_RAISE_GAP seconds, down every IDR_LOWER_GAP by IDR_LOWER_CHANGE x or
+#: more (the reopen encoders' rule: a key frame is several P frames, the last thing a congested link needs
+#: twice a second), a smaller cut after IDR_SMALL_LOWER_GAP
+IDR_RAISE_GAP = 2.0
+IDR_LOWER_GAP = 2.0
+IDR_LOWER_CHANGE = 1.5
+IDR_SMALL_LOWER_GAP = 5.0
+#: an encoder that must be reopened for a new rate (Media Foundation, Quick Sync, AMF, VAAPI,
+#: VideoToolbox): down at most every REOPEN_LOWER_GAP seconds (and by REOPEN_LOWER_CHANGE x), up at most every
+#: REOPEN_RAISE_GAP -- each reopen is a key frame and a hitch, never repeated in a burst
+REOPEN_LOWER_GAP = 5.0
+REOPEN_LOWER_CHANGE = 1.5
+REOPEN_RAISE_GAP = 15.0
 DEFAULT_QUALITY = 6
 #: Agent Nexus' own pseudo-encodings (private, negative, far from every registered one; an older host
 #: ignores them: SetEncodings only tests membership). The viewer asks for a frame rate by sending
@@ -144,6 +196,12 @@ DEFAULT_QUALITY = 6
 ANX_FPS_BASE = -0x414E5000
 ANX_FPS_MAX = 240
 ANX_KEEPALIVE = ANX_FPS_BASE + 1
+#: a viewer of this release (it sends the ``{"t":"fb"}`` reports and prunes its render queue) lists
+#: ANX_VIDEO: only such a viewer gets 自动's native size, high ceiling and fast ramp; an older one sending 8
+#: keeps the old 自动 (about 1920x1200, LEGACY_AUTO_BITRATE, LEGACY_RAMP_PER_SECOND), which it was built for
+ANX_VIDEO = ANX_FPS_BASE + 2
+LEGACY_AUTO_BITRATE = 14_000_000
+LEGACY_RAMP_PER_SECOND = 1.5 ** 0.5
 #: The Agent Nexus RFB extension (docs/design.md §22.6): a viewer that lists ANX_EXT in SetEncodings may
 #: exchange EXT_TYPE messages with the host, both ways -- u8 type 251, 3 bytes padding, u32 big-endian
 #: length, that many bytes of UTF-8 JSON (at most EXT_MAX; more is a protocol error, as is a 251 from a
@@ -159,9 +217,77 @@ EXT_MAX = 24 * 1024 * 1024
 EXT_VERSION = 1
 #: how often the monitor layout is looked at for a change (a monitor plugged in, a new arrangement)
 SCREENS_POLL = 2.0
-#: H.264 bitrate (bits/s) per noVNC quality level 0..9
+#: H.264 bitrate ceiling (bits/s) per noVNC quality level 0..9 (8: 自动, at the native size up to 2560x1600;
+#: 9: 原画) -- ceilings: the link decides how much of it is used (:meth:`Session._control`)
 H264_BITRATE = {0: 1_500_000, 1: 2_000_000, 2: 3_000_000, 3: 4_000_000, 4: 5_000_000, 5: 6_000_000,
-                6: 8_000_000, 7: 10_000_000, 8: 14_000_000, 9: 20_000_000}
+                6: 8_000_000, 7: 10_000_000, 8: 30_000_000, 9: 50_000_000}
+#: the quality the warm encoder (opened during the handshake) is sized for: 自动, what a viewer of this
+#: release asks for by default (an older viewer's 均衡 gets a new encoder, as before)
+WARM_QUALITY = 8
+#: video features a host of this release offers in its extension hello (``hello.video``; the ``features``
+#: list stays what it was): ``feedback`` -- it takes the viewer's ``{"t":"fb"}`` reports; ``yuv444`` -- it
+#: takes ``{"t":"chroma","mode":"444"}`` and answers with the chroma it encodes
+#: ``kf`` -- it takes ``{"t":"kf"}`` (a key frame now: a viewer that skipped deltas behind a decoder backlog;
+#: at most one per KF_GAP); ``stats`` -- it takes ``{"t":"stats"}`` (decode_q, render_lag ms, decoded,
+#: dropped: a viewer more than STATS_QUEUE pictures or STATS_LAG behind gets at most STATS_FPS and no raise)
+VIDEO_FEATURES = ("feedback", "yuv444", "kf", "stats")
+KF_GAP = 0.3
+STATS_QUEUE = 2
+STATS_LAG = 0.1
+STATS_FPS = 30
+
+
+def start_bitrate(quality: int, size: tuple[int, int]) -> int:
+    """The bit rate a session starts at: 自动 / 原画 AUTO_START_BITRATE scaled with the picture's pixels
+    (against 1920x1080, within AUTO_START_SCALE), the others START_BITRATE; never above the ceiling."""
+    cap = H264_BITRATE.get(quality, 8_000_000)
+    if quality < 8:
+        return min(cap, START_BITRATE)
+    pixels = max(0, size[0]) * max(0, size[1])
+    low, high = AUTO_START_SCALE
+    scale = min(high, max(low, pixels / (1920 * 1080))) if pixels else 1.0
+    return int(min(cap, AUTO_START_BITRATE * scale))
+
+
+class Feedback:
+    """The viewer's last report (``{"t":"fb"}``): ``rx`` bytes a second it received, ``q`` pictures in its
+    decoder, ``rq`` in its render queue, ``dec`` the mean decode time (ms), ``drop`` / ``skip`` pictures
+    dropped / not drawn since the previous report, ``fps`` pictures decoded a second; ``at`` when it came."""
+
+    FIELDS = ("rx", "q", "rq", "dec", "drop", "skip", "fps")
+
+    def __init__(self):
+        self.at = 0.0
+        self.reports = 0
+        self.values = dict.fromkeys(self.FIELDS, 0.0)
+
+    def update(self, message: dict, now: float | None = None) -> bool:
+        values = {}
+        for key in self.FIELDS:
+            value = message.get(key, 0)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1e12:
+                return False
+            values[key] = float(value)
+        self.values = values
+        self.at = time.monotonic() if now is None else now
+        self.reports += 1
+        return True
+
+    def fresh(self, now: float | None = None) -> bool:
+        return self.reports > 0 and (time.monotonic() if now is None else now) - self.at <= FEEDBACK_FRESH
+
+    def __getattr__(self, name):
+        values = self.__dict__.get("values")
+        if values is not None and name in values:
+            return values[name]
+        raise AttributeError(name)
+
+    def behind(self, interval: float) -> bool:
+        """The viewer does not keep up: pictures pile up in its decoder or render queue, or decoding one
+        takes longer than DECODE_SLOW frame intervals (and 50 ms)."""
+        v = self.values
+        slow = v["dec"] > 50 and v["dec"] > DECODE_SLOW * interval * 1000
+        return v["q"] >= BACKLOG_FRAMES or v["rq"] >= BACKLOG_FRAMES or slow
 
 
 def available() -> tuple[bool, str, str]:
@@ -205,7 +331,10 @@ def _backend(name: str):
     try:
         return importlib.import_module(f"{__package__ or 'agent_nexus'}.{name}")
     except ImportError as exc:
-        if getattr(exc, "name", None) != f"{__package__ or 'agent_nexus'}.{name}":
+        # From source a module that is not there is simply not shipped; a frozen build was meant to collect it,
+        # so its absence is a packaging mistake worth a line in the log.
+        from . import paths
+        if paths.is_frozen() or getattr(exc, "name", None) != f"{__package__ or 'agent_nexus'}.{name}":
             log.warning("remote desktop: %s does not load here (%s)", name, exc)
         return None
 
@@ -454,6 +583,22 @@ def _changed_hint(picture) -> tuple:
     return picture
 
 
+def _changed_box(image, previous, hint=None):
+    """The bounding box of what differs between two pictures of one size (None: nothing). ``hint`` -- the
+    backend's own dirty rectangle (DXGI's dirty and move rects): ``()`` nothing changed (no compare at all),
+    (l, t, r, b) only that part is compared, None the whole picture."""
+    from PIL import ImageChops
+    if hint == ():
+        return None
+    if hint:
+        left, top, right, bottom = (max(0, hint[0]), max(0, hint[1]), min(image.width, hint[2]), min(image.height, hint[3]))
+        if right <= left or bottom <= top:
+            return None
+        box = ImageChops.difference(image.crop((left, top, right, bottom)), previous.crop((left, top, right, bottom))).getbbox()
+        return None if box is None else (box[0] + left, box[1] + top, box[2] + left, box[3] + top)
+    return ImageChops.difference(image, previous).getbbox()
+
+
 def _windows_cursor(known=None):
     import ctypes
     from ctypes import wintypes
@@ -662,7 +807,7 @@ class WindowsInput:
 
 class X11Input:
     def __init__(self, screen: Screen):
-        from Xlib import X, XK, display  # python-xlib
+        from Xlib import X, display  # python-xlib
         from Xlib.ext import xtest
 
         self.X, self.xtest = X, xtest
@@ -766,6 +911,7 @@ class Flow:
         self.event = asyncio.Event()
         self.rtts: deque = deque()  # (time, rtt)
         self.acked: deque = deque()  # (time, size)
+        self.sent: deque = deque()  # (time, size) of the updates written (RATE_WINDOW)
         self.blocked = 0.0  # seconds spent waiting for answers since the last control step
         self.last_ack = time.monotonic()
 
@@ -776,6 +922,8 @@ class Flow:
             self.last_ack = now  # nothing was outstanding: no answer was late
         self.inflight.append((self.seq, size, now))
         self.bytes += size
+        if size:
+            self.sent.append((now, size))
         payload = b"%08x" % self.seq  # ASCII: noVNC echoes the payload as a string
         return struct.pack(">BxxxIB", 248, FENCE_REQUEST, len(payload)) + payload
 
@@ -807,6 +955,8 @@ class Flow:
             self.rtts.popleft()
         while self.acked and now - self.acked[0][0] > RATE_WINDOW:
             self.acked.popleft()
+        while self.sent and now - self.sent[0][0] > RATE_WINDOW:
+            self.sent.popleft()
 
     def fresh(self, age: float = FRESH_SAMPLE) -> bool:
         """The newest round trip was measured within ``age`` seconds."""
@@ -830,6 +980,16 @@ class Flow:
         if span < 0.3:
             return None
         return sum(size for _, size in list(self.acked)[1:]) / span
+
+    def sent_rate(self) -> float | None:
+        """Bytes per second written over the last RATE_WINDOW (None: too few updates)."""
+        self._prune()
+        if len(self.sent) < 4:
+            return None
+        span = self.sent[-1][0] - self.sent[0][0]
+        if span < 0.3:
+            return None
+        return sum(size for _, size in list(self.sent)[1:]) / span
 
     def budget(self) -> int:
         rate = self.rate()
@@ -971,6 +1131,15 @@ def _timer_resolution(platform: str | None = None, winmm=None):
                 winmm.timeEndPeriod(1)
 
 
+def _takes(factory, name: str) -> bool:
+    """Whether ``factory`` (H264Encoder, or a test's stand-in) takes the keyword ``name``."""
+    import inspect
+    try:
+        return name in inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _takes_fps(factory) -> bool:
     """Whether an encoder class takes the session's frame rate (``fps=``, for ``context.framerate`` and
     its rate-control buffer); an older one, or a test's fake, is opened without it."""
@@ -990,8 +1159,15 @@ def host_os(platform: str | None = None) -> str:
 
 class Session:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, name: str,
-                 screen: int | None = None):
+                 screen: int | None = None, lane: dict | None = None):
         self.reader, self.writer, self.name = reader, writer, name
+        #: the UDP media lane (lane.py, ``lane/1``): what the remote hub allows for this stream (the request's
+        #: ``_lane``: the ticket's digest, the mode, the reflectors; None: no lane), the host end once the
+        #: viewer core asked (``lane-hello``), and whether the video goes over it now
+        self.lane_config = lane if isinstance(lane, dict) and lane.get("mode") in ("lan", "on") else None
+        self.lane = None
+        self.on_lane = False
+        self.lane_fps: int | None = None
         # mss keeps per-thread handles: every capture call runs on this one thread (the capture thread:
         # it also sleeps to each capture's deadline and compares the picture, off the event loop).
         from concurrent.futures import ThreadPoolExecutor
@@ -1024,6 +1200,30 @@ class Session:
         self.control_at = time.monotonic()
         self.raised_at = 0.0
         self.reopened_at = 0.0
+        #: the last fast cut (:meth:`_fast_lower`) and the last in-place rate change of an encoder whose change
+        #: costs a key frame (NVENC: IDR_RAISE_GAP / IDR_LOWER_GAP)
+        self.lowered_at = 0.0
+        self.retuned_at = 0.0
+        #: the viewer's reports (``{"t":"fb"}``: decode backlog, receive rate; :class:`Feedback`): the last one
+        #: looked at (its ``reports`` count), how many in a row said it lags, whether that backlog was cut for
+        #: already, the frame rate a decoder-bound viewer is held to (None: not held) and since when it keeps up
+        self.feedback = Feedback()
+        self.feedback_seen = 0
+        self.behind_reports = 0
+        self.backlog_cut = False
+        self.decoder_fps = None
+        self.keeping_up_at = 0.0
+        #: when the viewer's last ``{"t":"kf"}`` was taken (KF_GAP)
+        self.kf_at = -1e9
+        #: the viewer listed ANX_VIDEO (this release's 自动)
+        self.video = False
+        #: the chroma the viewer asked for (``{"t":"chroma"}``: "444" when its decoder takes High 4:4:4), and
+        #: the one last told to it
+        self.chroma = "420"
+        self.chroma_told = None
+        self.chroma_reopen = False
+        #: the JPEG path: the capture's dirty rectangle for the last grab (``dirty_box``; None: unknown)
+        self.dirty_hint = None
         self.last_sent = 0.0
         #: the pacing slot of the last capture (a pipelined one counts as captured at its slot)
         self.last_capture = 0.0
@@ -1079,18 +1279,28 @@ class Session:
         self.clip = None
         self.screens_sent = None
 
+    def _resumed(self) -> None:
+        """The stream moved to another transport (resume.py): a key frame next, so the picture is current
+        at once on the new path whatever the replay carried."""
+        self.full = True
+        self.pending.set()
+
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
+        hooks = getattr(self.reader, "resume_hooks", None)  # a resumable stream (remote_hub, resume/1)
+        if isinstance(hooks, list):
+            hooks.append(self._resumed)
         self.screen = await loop.run_in_executor(self.capture, self._open_screen)
         self.input = make_input(self.screen)
-        self.fb = encoded_size(self.screen.width, self.screen.height, self.quality)
+        self.fb = encoded_size(self.screen.width, self.screen.height, self._profile())
         # the size laid out: a backend that changes its own width/height (DXGI <-> GDI, a mode change) or
         # a re-opened capture of another size is laid out again by the next _pace()
         self._known_screen = (self.screen.width, self.screen.height)
         if h264_available()[0]:
-            # Opening a hardware encoder takes a few hundred ms: meanwhile the handshake runs.
-            # at the start rate (a viewer of this release answers fences); one without them gets a reopen
-            self.warm = loop.run_in_executor(None, self._new_encoder, *self.fb, START_BITRATE)
+            # Opening a hardware encoder takes a few hundred ms: meanwhile the handshake runs. Sized and rated
+            # for 自动 (WARM_QUALITY), what a viewer of this release asks for; another size gets a new one.
+            warm = encoded_size(self.screen.width, self.screen.height, WARM_QUALITY)
+            self.warm = loop.run_in_executor(None, self._new_encoder, *warm, start_bitrate(WARM_QUALITY, warm))
             self.warm.add_done_callback(lambda f: f.cancelled() or f.exception())
         timers = _timer_resolution()
         timers.__enter__()  # 1 ms timers on Windows while the session lasts (asyncio sleeps, the pacing)
@@ -1118,6 +1328,11 @@ class Session:
                         await task
         finally:
             timers.__exit__(None, None, None)
+            if self.lane is not None:
+                with contextlib.suppress(Exception):
+                    if self.lane.link is not None:
+                        log.info("remote desktop UDP lane: %s", self.lane.link.summary())
+                    self.lane.close()
             if self.clip is not None:  # the paste folder goes with the session
                 self.clip.close()
             if self.stats.total_frames:
@@ -1177,14 +1392,28 @@ class Session:
     def _cap(self) -> int:
         """The quality's bit-rate ceiling, scaled with a frame rate the viewer chose (×fps/60, at most ×2:
         about the same bits per frame); 自动 keeps the quality's own."""
-        cap = H264_BITRATE.get(self.quality, 8_000_000)
+        cap = LEGACY_AUTO_BITRATE if self._legacy_auto() else H264_BITRATE.get(self.quality, 8_000_000)
         return int(cap * min(2.0, self.fps / 60)) if self.fps else cap
+
+    def _legacy_auto(self) -> bool:
+        """自动 (8) asked by a viewer without ANX_VIDEO (older: no feedback, no render-queue pruning)."""
+        return self.quality == 8 and not self.video
+
+    def _profile(self) -> int:
+        """The quality whose size and start rate apply: an older viewer's 自动 those of the lower qualities."""
+        return 7 if self._legacy_auto() else self.quality
+
+    def _start_target(self) -> int:
+        """The bit rate to start the current quality at (:func:`start_bitrate`, for the size it is sent at)."""
+        screen = self.screen
+        size = encoded_size(screen.width, screen.height, self._profile()) if screen is not None else self.fb
+        return min(self._cap(), start_bitrate(self._profile(), size))
 
     def _bitrate(self) -> int:
         """The bit rate to encode at: the quality's ceiling, held down to what the link carries
         when the viewer answers fences (without them there is nothing to measure)."""
         cap = self._cap()
-        return int(min(self.target, cap)) if self.flow.enabled else cap
+        return int(min(self.target, cap)) if self.flow.enabled or self.on_lane else cap
 
     def _screen_point(self, x: int, y: int) -> tuple[int, int]:
         """Viewer (framebuffer) coordinates -> screen pixels."""
@@ -1211,12 +1440,15 @@ class Session:
                 if fps != self.fps:  # a new frame rate: its pacing and bit-rate ceiling from the next frame
                     self.fps = fps
                     self._announce_fps()
-                    self.target = min(max(self.target, START_BITRATE), self._cap())
+                    self.target = min(max(self.target, self._start_target()), self._cap())
                     self.rerate = True  # applied before the next capture, never during an encode
                 levels = [v for v in values if QUALITY_BASE <= v <= QUALITY_BASE + 9]
+                profile, legacy = self._profile(), self._legacy_auto()
+                self.video = ANX_VIDEO in values
                 if levels and levels[0] - QUALITY_BASE != self.quality:
                     self.quality = levels[0] - QUALITY_BASE
-                    self.target = min(max(self.target, START_BITRATE), self._cap())
+                if (self._profile(), self._legacy_auto()) != (profile, legacy):
+                    self.target = min(max(self.target, self._start_target()), self._cap())
                     self.relayout = True
                     self.pending.set()
                 self.flow.enabled = FENCE in values
@@ -1319,6 +1551,94 @@ class Session:
                 self._request_screen(index)
         elif kind == "clip":
             self._spawn(self._clip_apply(message))
+        elif kind == "fb":
+            # the viewer's report: acted on before the next frame (_pace -> _control), not here
+            self.feedback.update(message)
+        elif kind == "kf":
+            now = time.monotonic()
+            if now - self.kf_at >= KF_GAP:
+                self.kf_at = now
+                self.full = True
+                self.pending.set()
+        elif kind == "stats":
+            self._stats_message(message)
+        elif isinstance(kind, str) and kind.startswith("lane-"):
+            if self.lane_config is not None:  # offered in the hello only then; otherwise ignored
+                self._spawn(self._lane_message(message))
+        elif kind == "chroma":
+            mode = "444" if message.get("mode") == "444" else "420"
+            if mode != self.chroma:
+                self.chroma = mode
+                self.chroma_reopen = True  # a new encoder (and key frame) before the next capture: _apply_rate
+                self.rerate = True
+                self.pending.set()
+
+    def _stats_message(self, message: dict) -> None:
+        """``{"t":"stats","decode_q","render_lag","decoded","dropped"}``: the viewer's decoder backlog. Into
+        the Feedback as an fb report would be (q, drop), and a viewer behind (more than STATS_QUEUE pictures
+        queued, or drawing STATS_LAG late) is held to STATS_FPS with the bit rate held (no raise for a control
+        step); one keeping up again is let go by _control as a decoder-bound one is (DECODER_FPS_RECOVER)."""
+        def number(key):
+            value = message.get(key, 0)
+            return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                and 0 <= value < 1e9 else 0.0
+        queue, lag = number("decode_q"), number("render_lag") / 1000
+        self.feedback.update({"q": queue, "drop": number("dropped"), "rx": self.feedback.values.get("rx", 0)})
+        if queue > STATS_QUEUE or lag > STATS_LAG:
+            now = time.monotonic()
+            self.decoder_fps = min(self.decoder_fps or STATS_FPS, STATS_FPS)
+            self.keeping_up_at = now
+            self.raised_at = now
+
+    # ------------------------------------------------------------ the UDP media lane (lane.py)
+
+    async def _lane_message(self, message: dict) -> None:
+        if self.lane is None:
+            from . import lane as lane_mod
+            self.lane = lane_mod.HostLane(self.lane_config, self._lane_post, on_change=self._lane_changed,
+                                          on_key=self._lane_key, rate=max(MIN_BITRATE, self._bitrate() / 0.9))
+        await self.lane.on_message(message)
+
+    def _lane_post(self, message: dict) -> None:
+        self._spawn(self._ext_send(message))
+
+    def _lane_key(self) -> None:
+        """The lane asks for a key frame (a PLI, a flushed pacer, the safety IDR)."""
+        self.full = True
+        self.pending.set()
+
+    def _lane_changed(self) -> None:
+        """The lane became usable or stopped being so: the frame loop comes round to switch the video
+        (:meth:`_lane_switch`), with a key frame on the new path."""
+        self.pending.set()
+        self.poke.set()
+
+    def _lane_switch(self) -> None:
+        """Before a frame: the video onto the lane (usable, H.264) or back into the RFB stream. The marker
+        goes into the RFB stream right here, in order with the frames (rfb_splice.py), and the next frame
+        is a key frame on its new path."""
+        lane = self.lane
+        want = lane is not None and lane.usable and self._want_h264() and self.ext
+        if want == self.on_lane:
+            return
+        self.on_lane = want
+        marker = {"t": "lane-video", "on": want, "gen": lane.gen if lane is not None else 0}
+        if want:
+            marker["frame"] = lane.sender.frame
+        data = json.dumps(marker, separators=(",", ":")).encode("utf-8")
+        self.writer.write(struct.pack(">B3xI", EXT_TYPE, len(data)) + data)
+        log.info("remote desktop: video %s", "over the UDP lane" if want else "back in the stream")
+        self.full = True
+        self.lane_fps = None
+
+    def _lane_control(self, now: float) -> None:
+        """While the video is on the lane, its rate controller sets the bit rate and frame rate."""
+        sender = self.lane.sender if self.lane is not None else None
+        if sender is None:
+            return
+        self.target = max(MIN_BITRATE, min(self._cap(), sender.media_rate()))
+        self.lane_fps = sender.fps
+        self._retune(now)
 
     def _request_screen(self, index: int) -> None:
         """Switch the capture to monitor ``index`` before the next capture (:meth:`_pace`)."""
@@ -1334,7 +1654,8 @@ class Session:
             await clip.start()
         except Exception as exc:
             log.warning("remote desktop: no clipboard (%s)", exc)
-        hello = {"t": "hello", "v": EXT_VERSION, "features": ["screens", *clip.features], "host_os": host_os()}
+        hello = {"t": "hello", "v": EXT_VERSION, "features": ["screens", *clip.features], "host_os": host_os(),
+                 "video": list(VIDEO_FEATURES) + (["lane"] if self.lane_config is not None else [])}
         if clip.dir_ok:
             hello["clip_dir"] = str(clip.clip_dir.path)
         await self._ext_send(hello)
@@ -1605,11 +1926,14 @@ class Session:
         has stayed clean (``fast``, decided in :meth:`_control` with hysteresis); never above the monitor."""
         hz = self._refresh_hz()
         bitrate = self.encoder.bitrate if self.encoder is not None else self._bitrate()
+        held = self.decoder_fps or ANX_FPS_MAX  # a decoder-bound viewer (_read_feedback)
+        if self.on_lane and self.lane_fps:
+            held = min(held, self.lane_fps)  # the lane's rate controller (60 / 30 / 15)
         if bitrate < 3_000_000:
-            return min(hz, 30 if bitrate >= 1_200_000 else 15)
+            return min(hz, held, 30 if bitrate >= 1_200_000 else 15)
         if hz >= 90 and self.fast:
-            return hz
-        return min(hz, round(1 / FRAME_INTERVAL))
+            return min(hz, held)
+        return min(hz, held, round(1 / FRAME_INTERVAL))
 
     def _encoder_fps(self) -> int:
         """The frame rate the encoder is told (``context.framerate``, its rate-control buffer): the one the
@@ -1623,7 +1947,7 @@ class Session:
             self.fast_steps = 0
             return
         self.fast_steps += 1
-        if self.fast_steps >= (FAST_AFTER if clean else FAST_DROP):
+        if self.fast_steps >= (FAST_AFTER if clean else FAST_DROP):  # steps of CONTROL_PERIOD
             self.fast, self.fast_steps = clean, 0
 
     def _announce_fps(self) -> None:
@@ -1634,8 +1958,11 @@ class Session:
             log.info("remote desktop: %s fps (the monitor: %d Hz)", self.fps or "自动", hz)
 
     def _new_encoder(self, width: int, height: int, bitrate: int):
-        """An H264Encoder, told the frame rate when it takes one (on a worker thread: opening one takes time)."""
+        """An H264Encoder, told the frame rate when it takes one, at 4:4:4 when the viewer asked for it and the
+        encoder takes it (on a worker thread: opening one takes time)."""
         if _takes_fps(H264Encoder):
+            if self.chroma == "444" and _takes(H264Encoder, "chroma"):
+                return H264Encoder(width, height, bitrate, fps=self._encoder_fps(), chroma="444")
             return H264Encoder(width, height, bitrate, fps=self._encoder_fps())
         return H264Encoder(width, height, bitrate)
 
@@ -1662,6 +1989,12 @@ class Session:
         wait = self._interval() - (time.monotonic() - self.last_capture)
         if wait > 0:
             await asyncio.sleep(wait)
+        # the lane's pre-encode skip: no capture while its pacer still holds more than a frame interval
+        # (the pacer flushes what is older than lane.PACER_AGE, so this never waits long)
+        for _ in range(20):
+            if not (self.on_lane and self.lane is not None and self.lane.backlogged(self._interval())):
+                break
+            await asyncio.sleep(min(0.01, self._interval() / 2))
         if self.switch_to is not None:
             await self._switch_screen()
         if self.relayout or (self.screen.width, self.screen.height) != self._screen_size:
@@ -1675,7 +2008,7 @@ class Session:
         """The quality (above or below "best") or the screen changed: maybe a new framebuffer size."""
         self.relayout = False
         self._known_screen = (self.screen.width, self.screen.height)
-        size = encoded_size(self.screen.width, self.screen.height, self.quality)
+        size = encoded_size(self.screen.width, self.screen.height, self._profile())
         if size == self.fb or DESKTOP_SIZE not in self.encodings:
             # the same size (or a viewer that cannot resize: scaled into the old one): the picture again,
             # at the new quality's rate -- on a still screen nothing else would show the change
@@ -1693,8 +2026,16 @@ class Session:
         await self._send([struct.pack(">HHHHi", 0, 0, *size, DESKTOP_SIZE)])
 
     def _apply_rate(self) -> None:
-        """The encoder at the rate _bitrate() says now (a fixed-rate encoder is reopened on the next frame)."""
+        """The encoder at the rate _bitrate() says now (a fixed-rate encoder is reopened on the next frame),
+        and at the chroma the viewer asked for (a new encoder for that)."""
         encoder = self.encoder
+        if self.chroma_reopen:
+            self.chroma_reopen = False
+            if encoder is not None and getattr(encoder, "chroma", "420") != self.chroma:
+                self.encoding.submit(encoder.close)
+                self.encoder = None
+                self.full = True
+                return
         if encoder is None or abs(self._bitrate() - encoder.bitrate) < encoder.bitrate * 0.15:
             return
         if not encoder.set_bitrate(self._bitrate()):
@@ -1703,41 +2044,165 @@ class Session:
             self.reopened_at = time.monotonic()
 
     def _control(self) -> None:
-        """Once a second: follow the link. Congested (the byte window full, or round trips growing):
-        down to what the viewer took in; clear: up again, step by step, to the quality's ceiling."""
+        """Before every frame: follow the link and the viewer.
+
+        Between steps (every frame): a viewer whose reports say it does not keep up (``Feedback.behind`` on
+        BEHIND_REPORTS new reports in a row: pictures piling up in its decoder or render queue, slow
+        decoding) -- the bit rate comes down at once, once per backlog, and the frame rate after it when the
+        backlog stays (:meth:`_read_feedback`); round trips growing (frames queueing on the way) -- down at
+        once too (:meth:`_fast_lower`).
+
+        Every CONTROL_PERIOD: congested (the byte window full, or round trips growing) -- down (:meth:`_cut`);
+        clear (and the viewer keeping up) -- up by RAMP_PER_SECOND a second, compounded per step, to the
+        quality's ceiling. The encoder follows (:meth:`_retune`). With the video on the UDP lane its rate
+        controller decides instead (:meth:`_lane_control`)."""
+        if self.on_lane:
+            self._lane_control(time.monotonic())
+            return
+        if not self.flow.enabled:
+            return
         now = time.monotonic()
+        self._read_feedback(now)
+        if now - self.lowered_at >= FAST_LOWER_GAP:
+            reason = self._lagging(now)
+            if reason:
+                self._fast_lower(now, reason)
         span = now - self.control_at
-        if span < 1.0 or not self.flow.enabled:
+        if span < CONTROL_PERIOD:
             return
         self.stats.blocked += self.flow.blocked
         blocked, self.flow.blocked = self.flow.blocked / span, 0.0
         self.control_at = now
         cap = self._cap()
-        rate = self.flow.rate()
         queued = self.flow.rtt_recent() - self.flow.rtt_min()
         target = self.target
         congested = blocked > 0.3 or queued > max(0.1, self.flow.rtt_min())
-        if congested and rate is not None:
-            target = min(target, rate * 8 * 0.85)
-        elif self.flow.fresh() and blocked < 0.05 and queued < max(0.04, self.flow.rtt_min() * 0.5) \
-                and now - self.raised_at > 2.0:  # (not before the first answer, nor on stale ones: an idle
-            # screen sent nothing to measure, and the link of a minute ago says nothing about now)
-            target *= 1.5
+        behind = self.feedback.fresh(now) and self.feedback.behind(self._interval())
+        if congested and self._delivered() is not None:
+            target = min(target, self._cut(min(target, cap), blocked > 0.3))
+        elif self.flow.fresh() and not behind and blocked < 0.05 \
+                and queued < max(0.04, self.flow.rtt_min() * 0.5) and now - self.raised_at >= CONTROL_PERIOD:
+            # (not before the first answer, nor on stale ones: an idle screen sent nothing to measure, and the
+            # link of a minute ago says nothing about now) -- RAMP_PER_SECOND a second, at most a second's worth
+            # (an older viewer's 自动: the old, slower climb -- it cannot say when its decoder falls behind)
+            ramp = LEGACY_RAMP_PER_SECOND if self._legacy_auto() else RAMP_PER_SECOND
+            target *= ramp ** min(1.0, now - self.raised_at)
             self.raised_at = now
         self.target = max(MIN_BITRATE, min(cap, target))
+        if self.decoder_fps is not None and not self.behind_reports and now - self.keeping_up_at >= DECODER_FPS_RECOVER:
+            # kept up for a while at the lower frame rate: try a step higher (held again if it lags again)
+            self.keeping_up_at = now
+            self.decoder_fps = round(self.decoder_fps / DECODER_FPS_STEP)
+            if self.decoder_fps >= self._refresh_hz():
+                self.decoder_fps = None
         self._follow_fast()
-        encoder = self.encoder
-        if encoder is None or abs(self._bitrate() - encoder.bitrate) < encoder.bitrate * 0.15:
+        self._retune(now)
+
+    def _read_feedback(self, now: float) -> None:
+        """A new report from the viewer (each looked at once): count the ones in a row that say it lags; one
+        that says it keeps up re-arms the backlog cut. A backlog that stays DECODER_BOUND_REPORTS reports after
+        its cut while the link is calm is a decoder that cannot keep up with the frames, whatever their bits:
+        自动 then sends fewer of them (``decoder_fps``)."""
+        feedback = self.feedback
+        if feedback.reports == self.feedback_seen:
             return
-        if encoder.set_bitrate(self._bitrate()):
+        self.feedback_seen = feedback.reports
+        if not feedback.behind(self._interval()):
+            if self.behind_reports or self.backlog_cut:
+                self.keeping_up_at = now
+            self.behind_reports, self.backlog_cut = 0, False
+            return
+        self.behind_reports += 1
+        if not self.backlog_cut or self.fps or self.behind_reports < BEHIND_REPORTS + DECODER_BOUND_REPORTS:
+            return
+        floor = self.flow.rtt_min()
+        if self.flow.rtt_recent() - floor > max(QUEUE_DELAY, 2 * floor):
+            return  # the link queues too: the bit-rate cuts deal with that
+        current = self._auto_fps()
+        lower = max(DECODER_FPS_MIN, int(current * DECODER_FPS_STEP))
+        if lower < current:
+            self.decoder_fps = lower
+            log.info("remote desktop: the viewer's decoder does not keep up; %d fps", lower)
+        self.behind_reports = BEHIND_REPORTS  # the next step only after DECODER_BOUND_REPORTS more
+        self.keeping_up_at = now
+
+    def _delivered(self) -> float | None:
+        """Bits a second that reached the viewer: its own report when fresh and the picture was moving in it
+        (DELIVERY_FPS pictures a second: a still screen's heartbeats say nothing about the link), else the
+        fence answers' rate (None: too few)."""
+        feedback = self.feedback
+        if feedback.fresh() and feedback.rx > 0 and feedback.fps >= DELIVERY_FPS:
+            return feedback.rx * 8
+        rate = self.flow.rate()
+        return None if rate is None else rate * 8
+
+    def _lagging(self, now: float) -> str | None:
+        """Why the rate must come down now: "viewer" -- its fresh reports say it does not keep up
+        (BEHIND_REPORTS in a row, a backlog not cut for yet); "link" -- frames queue on the way (round trips
+        well above the minimum, measured just now); None -- neither."""
+        if self.feedback.fresh(now) and self.behind_reports >= BEHIND_REPORTS and not self.backlog_cut:
+            return "viewer"
+        if not self.flow.fresh(0.5) or now - self.lowered_at < CONTROL_PERIOD:
+            return None  # (a queue on the way drains over a few round trips: one cut a step for it)
+        floor = self.flow.rtt_min()
+        return "link" if self.flow.rtt_recent() - floor > max(QUEUE_DELAY, 2 * floor) else None
+
+    def _cut(self, current: float, link_limited: bool) -> float:
+        """The rate after a cut for the link: 85 % of what got through when that measures the link (the
+        sender was held up, sent near ``current`` -- LINK_LIMITED -- or the link carried clearly less than was
+        sent), else 85 % of ``current`` (the content needed less: what got through says nothing of the link);
+        70 % of it when nothing got measured."""
+        delivered = self._delivered()
+        if not delivered:
+            return current * 0.7
+        sent = self.flow.sent_rate()
+        sent = None if sent is None else sent * 8
+        if link_limited or delivered >= current * LINK_LIMITED or (
+                sent is not None and (sent >= current * LINK_LIMITED or delivered < sent * 0.8)):
+            return min(current, delivered) * 0.85
+        return current * 0.85
+
+    def _fast_lower(self, now: float, reason: str = "link") -> None:
+        """Down at once, between control steps. The viewer lags ("viewer"): to 85 % of what it took in (the
+        current rate's when less), once for this backlog; frames queue on the way ("link"): :meth:`_cut`."""
+        self.lowered_at = now
+        current = min(self.target, self._cap())
+        if reason == "viewer":
+            self.backlog_cut = True
+            delivered = self._delivered()
+            target = min(current, delivered) * 0.85 if delivered else current * 0.7
+        else:
+            target = self._cut(current, self.flow.blocked > 0)
+        self.target = max(MIN_BITRATE, target)
+        self.raised_at = now  # no raise right after a cut: the next one waits a control step
+        self._retune(now)
+
+    def _retune(self, now: float) -> None:
+        """The encoder at the rate _bitrate() says now, within the limits of what a change costs: free (x264)
+        at once; a key frame (NVENC: RECONFIG_IDR) at most every IDR_RAISE_GAP up, every IDR_LOWER_GAP down by
+        IDR_LOWER_CHANGE x (a smaller cut after IDR_SMALL_LOWER_GAP); a reopen (the fixed-rate encoders)
+        promptly when the link got much thinner, rarely to climb."""
+        encoder = self.encoder
+        want = self._bitrate()
+        if encoder is None or abs(want - encoder.bitrate) < encoder.bitrate * 0.15:
+            return
+        lower = want < encoder.bitrate
+        change = max(want, encoder.bitrate) / max(1, min(want, encoder.bitrate))
+        if getattr(encoder, "name", None) in getattr(H264Encoder, "RECONFIG_IDR", ()):
+            gap = now - self.retuned_at
+            if lower and not ((change >= IDR_LOWER_CHANGE and gap >= IDR_LOWER_GAP) or gap >= IDR_SMALL_LOWER_GAP):
+                return
+            if not lower and gap < IDR_RAISE_GAP:
+                return
+        if encoder.set_bitrate(want):
+            self.retuned_at = now
             return
         # A fixed-rate encoder (Media Foundation, Quick Sync, AMF, VAAPI) has to be reopened -- a hitch and a
-        # key frame each time: promptly when the link got much thinner, rarely to climb.
-        lower = self._bitrate() < encoder.bitrate
-        change = max(self._bitrate(), encoder.bitrate) / max(1, min(self._bitrate(), encoder.bitrate))
-        at_cap = self._bitrate() >= cap
-        if (lower and change >= 1.5 and now - self.reopened_at > 5.0) or (
-                not lower and now - self.reopened_at > 15.0 and (change >= 2.0 or (at_cap and change >= 1.25))):
+        # key frame each time: never in a burst (REOPEN_LOWER_GAP / REOPEN_RAISE_GAP).
+        cap = self._cap()
+        at_cap = want >= cap
+        if (lower and change >= REOPEN_LOWER_CHANGE and now - self.reopened_at > REOPEN_LOWER_GAP) or (
+                not lower and now - self.reopened_at > REOPEN_RAISE_GAP and (change >= 2.0 or (at_cap and change >= 1.25))):
             encoder.close()
             self.encoder = None  # reopened at the new rate (with a key frame) on the next frame
             self.reopened_at = now
@@ -1765,9 +2230,18 @@ class Session:
                     return await self._grab_raw(wait)
                 self.looked_at = time.monotonic()
                 image = await self._bounded(loop.run_in_executor(self.capture, self.screen.grab), "screen capture")
+                self.dirty_hint = getattr(self.screen, "dirty_box", None)  # what the backend says changed
                 if image.size != self.fb:
                     from PIL import Image
-                    image = await asyncio.to_thread(image.resize, self.fb, Image.BILINEAR)
+                    hint, scale = self.dirty_hint, (self.fb[0] / image.width, self.fb[1] / image.height)
+                    if hint:  # in framebuffer pixels, wider by the filter's reach (Lanczos a=3: 3 pixels, and one
+                        # for the rounding), the far edges rounded up
+                        reach = 4
+                        self.dirty_hint = (max(0, math.floor(hint[0] * scale[0]) - reach),
+                                           max(0, math.floor(hint[1] * scale[1]) - reach),
+                                           min(self.fb[0], math.ceil(hint[2] * scale[0]) + reach),
+                                           min(self.fb[1], math.ceil(hint[3] * scale[1]) + reach))
+                    image = await asyncio.to_thread(image.resize, self.fb, Image.LANCZOS)
                 return image
             except _Stuck:
                 raise  # the capture thread does not come back: a new capture would queue behind it
@@ -1882,15 +2356,13 @@ class Session:
             and now - self.changed_at >= REPEAT_AFTER and now - self.repeat_at >= 1 / REPEAT_HZ
 
     async def _jpeg_update(self) -> None:
-        from PIL import ImageChops
-
         await self._pace()
         while True:
             image = await self._grab(raw=False)
             if self.full or self.previous is None or self.previous.size != image.size:
                 box = (0, 0, image.width, image.height)
             else:
-                box = await asyncio.to_thread(lambda: ImageChops.difference(image, self.previous).getbbox())
+                box = await asyncio.to_thread(_changed_box, image, self.previous, getattr(self, "dirty_hint", None))
             if box:
                 break
             if self.relayout:
@@ -1934,8 +2406,9 @@ class Session:
                 if setter is None or (encoder.width, encoder.height) != self.fb or not setter(self._encoder_fps()):
                     self.encoding.submit(encoder.close)
                     encoder = None
-            if encoder is not None and (encoder.width, encoder.height) != self.fb:
-                self.encoding.submit(encoder.close)
+            if encoder is not None and ((encoder.width, encoder.height) != self.fb
+                                        or (self.chroma == "444" and getattr(encoder, "chroma", "420") != "444")):
+                self.encoding.submit(encoder.close)  # another size, or 4:2:0 where 4:4:4 was asked for
                 encoder = None
         try:
             if encoder is not None and encoder.bitrate != self._bitrate() and not encoder.set_bitrate(self._bitrate()):
@@ -1949,10 +2422,15 @@ class Session:
             raise _NoH264() from None
         if "h264" not in self.announced:
             self.announced.add("h264")
-            log.info("remote desktop: H.264 with %s, %dx%d of %dx%d, %s fps (monitor %d Hz)", encoder.name, *self.fb,
-                     self.screen.width, self.screen.height, self.fps or "自动", self._refresh_hz())
+            log.info("remote desktop: H.264 with %s, %dx%d of %dx%d, %s fps (monitor %d Hz), 4:%s", encoder.name,
+                     *self.fb, self.screen.width, self.screen.height, self.fps or "自动", self._refresh_hz(),
+                     "4:4" if getattr(encoder, "chroma", "420") == "444" else "2:0")
         self.encoder = encoder
         self.full = True
+        chroma = getattr(encoder, "chroma", "420")
+        if self.ext and (self.chroma == "444" or self.chroma_told is not None) and chroma != self.chroma_told:
+            self.chroma_told = chroma  # the viewer asked for 4:4:4: what it gets (4:2:0 from an encoder without it)
+            self._spawn(self._ext_send({"t": "chroma", "mode": chroma}))
         return encoder
 
     async def _h264_update(self) -> None:
@@ -1960,6 +2438,7 @@ class Session:
         loop = asyncio.get_running_loop()
         await self._pace()
         encoder = await self._encoder()
+        self._lane_switch()
         wait, repeat = 0.0, False
         while True:
             raw, size, changed = await self._grab(raw=True, wait=wait)
@@ -2036,6 +2515,26 @@ class Session:
         if repeat and len(data) >= REPEAT_MAX_BYTES:
             self.repeat_ok = False  # not a cheap repeat (the encoder still refines): none until the next change
         if not data:  # the encoder kept this frame: the settle frames bring it out
+            if cursor:
+                await self._send([cursor])
+            self.pending.set()
+            return
+        if self.on_lane and self.lane is not None and self.lane.usable:
+            # over the UDP lane: the access unit with its size (rfb_splice puts it back into the browser's
+            # stream as this very rectangle); the pointer's shape stays in the RFB stream
+            self.lane.submit(struct.pack(">HH", encoder.width, encoder.height) + data, keyframe,
+                             int(started * 1000) & 0xFFFFFFFF)
+            if self.continuous:
+                self.pending.set()
+            if cursor:
+                await self._send([cursor])
+            self.last_sent = time.monotonic()
+            self.stats.frame(len(data), self._interval())
+            return
+        if self.on_lane:
+            # the lane closed while this frame was encoded: it references lane frames the stream's decoder
+            # never saw. Dropped; _lane_switch puts the "off" marker in first and a key frame follows.
+            self.full = True
             if cursor:
                 await self._send([cursor])
             self.pending.set()
@@ -2149,8 +2648,10 @@ class DesktopService:
         writer.write(rh.frame(rh.READY, {"service": "desktop"}))
         await writer.drain()
         screen = screen_index(request)
-        await (Session(reader, writer, self.name) if screen is None else
-               Session(reader, writer, self.name, screen=screen)).run()
+        lane = request.get("_lane") if isinstance(request, dict) else None
+        kwargs = {"lane": lane} if isinstance(lane, dict) else {}
+        await (Session(reader, writer, self.name, **kwargs) if screen is None else
+               Session(reader, writer, self.name, screen=screen, **kwargs)).run()
 
 
 def screen_index(request: dict | None) -> int | None:

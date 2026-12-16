@@ -15,7 +15,43 @@ request = urllib.request.Request(f"http://127.0.0.1:{port}/api/mcp/local/unlink"
 urllib.request.urlopen(request, timeout=120).read()
 PY
 fi
-if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
-    systemctl disable --now agent-nexus.service >/dev/null 2>&1 || true
+if [ -d /run/systemd/system ]; then
+    case "$1" in
+        remove)
+            systemctl disable --now agent-nexus.service >/dev/null 2>&1 || true
+            ;;
+        upgrade)
+            # dpkg replaces the frozen program under /usr/lib/agent-nexus next: the running core and its plugins
+            # must not keep using the old files. postinst starts the new one. (The in-app update runs apt in its
+            # own unit, agent-nexus-update, so stopping the service does not stop the upgrade.)
+            systemctl stop agent-nexus.service >/dev/null 2>&1 || true
+            # The same for each logged-in user's own core (the user unit): stopped now, started again by postinst
+            # (the list of users is kept under /run until then).
+            mkdir -p /run/agent-nexus && : > /run/agent-nexus/restart-users
+            for dir in /run/user/*; do
+                [ -d "$dir" ] || continue
+                user="$(getent passwd "${dir##*/}" | cut -d: -f1 || true)"
+                [ -n "$user" ] || continue
+                if systemctl --user -M "$user@" is-active --quiet agent-nexus.service >/dev/null 2>&1; then
+                    echo "$user" >> /run/agent-nexus/restart-users
+                    systemctl --user -M "$user@" stop agent-nexus.service >/dev/null 2>&1 || true
+                fi
+            done
+            ;;
+    esac
 fi
+case "$1" in
+    remove|upgrade)
+        # Whatever else still runs the frozen program (a core a desktop started without the unit, the session
+        # helpers, their builtins): PyInstaller reads its archive again by path on every import, so after dpkg puts
+        # the new files in place an old process would read the new ones at the old offsets and fail. The desktop
+        # restarts once the new version is configured (agent_nexus/linux_update.py); the service starts new helpers.
+        pattern='^/usr/lib/agent-nexus/(core/anx|builtins/[^/ ]+/bin/anx-[^/ ]+)( |$)'
+        if pkill -TERM -f "$pattern" >/dev/null 2>&1; then
+            i=0
+            while [ $i -lt 20 ] && pgrep -f "$pattern" >/dev/null 2>&1; do sleep 0.5; i=$((i+1)); done
+            pkill -KILL -f "$pattern" >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
 exit 0

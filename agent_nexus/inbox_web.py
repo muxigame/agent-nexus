@@ -126,7 +126,7 @@ class InboxWeb:
             return HTMLResponse("Not found", status_code=404)
         name = request.path_params["name"]
         files = {"manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
-                 "sw.js": ("sw.js", "text/javascript"), "inbox.js": ("inbox.js", "text/javascript"),
+                 "sw.js": ("sw.js", "text/javascript"),
                  "icon.png": ("icon.png", "image/png")}
         if name not in files:
             return HTMLResponse("Not found", status_code=404)

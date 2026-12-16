@@ -53,6 +53,12 @@ session inside is end-to-end encrypted (``e2e.py``) and starts with::
     ANX-REMOTE/2 {"service": "...", "tid": "<sha256(ticket)[:32]>", ...}
 
 so the relay never sees the ticket or the content.
+
+``resume/1`` (``resume.py``): a caller that saw ``resume/1`` on the target opens every stream with the
+end-to-end hello, direct ones too (``Path.resume``), and asks for a resumable desktop session with
+``"resume": 1`` in it. The hub then answers first with READY ``{"resume": 1, "sid"}`` and runs the
+session over a ``ResumableStream``; ``{"service": "resume", "sid", "rx", "proof"}`` with a fresh ticket
+moves a live session onto the new stream (:meth:`RemoteHub.resume`).
 """
 from __future__ import annotations
 
@@ -68,6 +74,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from . import e2e
+from . import resume as resume_mod
 
 log = logging.getLogger(__name__)
 FEATURE = "remote-hub/1"
@@ -133,25 +140,36 @@ class Path:
     target: str = ""
     via: str = ""
     label: str = ""
+    #: the target's hub has ``resume/1``: the end-to-end hello on a direct tunnel too, and desktop
+    #: sessions that can move to another path (remote.DesktopSession)
+    resume: bool = False
+    #: the first relay's device id (a relayed path; web.relay_path), for skipping it after it failed
+    relay_id: str = ""
 
     @property
     def relayed(self) -> bool:
         return bool(self.relay_ticket)
 
+    @property
+    def secure(self) -> bool:
+        """Whether streams on this path are end-to-end encrypted (always through a relay)."""
+        return self.relayed or self.resume
+
     async def open(self, service: str, ticket: str, **extra: Any):
         """A reader/writer pair with the hello for ``service`` already sent."""
         reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", self.port), 10)
-        if not self.relayed:
+        if not self.secure:
             writer.write(hello(service, ticket, **extra))
             await writer.drain()
             return reader, writer
         try:
-            writer.write(hello("relay", self.relay_ticket, target=self.target, via=self.via))
-            await writer.drain()
-            kind, payload = await asyncio.wait_for(read_frame(reader), 45)
-            if kind != READY:
-                message = json.loads(payload).get("error", "relay refused") if kind == ERROR else "relay: bad answer"
-                raise RouteError(message)
+            if self.relayed:
+                writer.write(hello("relay", self.relay_ticket, target=self.target, via=self.via))
+                await writer.drain()
+                kind, payload = await asyncio.wait_for(read_frame(reader), 45)
+                if kind != READY:
+                    message = json.loads(payload).get("error", "relay refused") if kind == ERROR else "relay: bad answer"
+                    raise RouteError(message)
         except BaseException:
             writer.close()
             raise
@@ -196,6 +214,16 @@ async def splice(a_reader, a_writer, b_reader, b_writer, chunk: int = 256 * 1024
     return moved
 
 
+@dataclass
+class LiveSession:
+    """A resumable session the hub serves: its stream, the ticket its current keys come from (the
+    resume proof's key), the caller it belongs to and its service."""
+    stream: Any
+    ticket: str
+    caller: str
+    service: str
+
+
 class RemoteHub:
     def __init__(self, terminals, *, desktop=None, files=None, relay: RelayConnect | None = None):
         self.terminals = terminals
@@ -213,6 +241,13 @@ class RemoteHub:
         self.tickets: dict[str, tuple[float, str, str]] = {}  # ticket -> (expires, service, caller)
         self.server: asyncio.base_events.Server | None = None
         self.port = 0
+        #: resumable sessions (resume/1): sid -> the live session
+        self.sessions: dict[str, LiveSession] = {}
+        self.detach_wait = resume_mod.DETACH_WAIT_S
+        #: the UDP media lane for desktop streams (lane.py): ``remote.udp_lane`` here (off / lan / on) and the
+        #: gateway's reflectors (the p2p configuration), passed to the desktop service per stream
+        self.lane_mode = "off"
+        self.lane_reflectors: list[str] = []
 
     # -- tickets (reverse RPC from the gateway)
     async def issue(self, params: dict) -> dict:
@@ -266,7 +301,12 @@ class RemoteHub:
                 return
             secure = line.startswith(MAGIC2)
             request = json.loads(line[len(MAGIC2 if secure else MAGIC):])
+            if not isinstance(request, dict):
+                return
             service = str(request.get("service") or "")
+            if service == "resume" and secure:
+                await self._resume(request, reader, writer)
+                return
             ticket = self._find(str(request.get("tid") or "")) if secure else str(request.get("ticket") or "")
             caller = self._redeem(ticket or "", service)
             if caller is None:
@@ -275,10 +315,21 @@ class RemoteHub:
                 return
             if secure:
                 reader, writer = e2e.wrap(reader, writer, ticket, e2e.TARGET)
-            log.info("remote %s session from %s%s", service, caller or "?", " (end-to-end, relayed)" if secure else "")
+            log.info("remote %s session from %s%s", service, caller or "?", " (end-to-end)" if secure else "")
             if service == "relay" and self.relay is not None and not secure:
                 await self._relay(request, caller, reader, writer)
                 return
+            if service == "desktop":
+                request = self._lane_request(request, ticket, secure)
+            live = None
+            if secure and service == "desktop" and request.get("resume") == 1 and self.desktop is not None:
+                # resume/1: the session can move to another stream later (resume.py)
+                sid = resume_mod.new_sid()
+                writer.write(frame(READY, {"resume": 1, "sid": sid}))
+                await writer.drain()
+                stream = resume_mod.ResumableStream(reader, writer, sid, e2e.TARGET, detach_wait=self.detach_wait)
+                live = self.sessions[sid] = LiveSession(stream, ticket, caller, service)
+                reader, writer = stream.reader, stream.writer
             self.active[service] = self.active.get(service, 0) + 1
             try:
                 if service == "terminal":
@@ -289,6 +340,9 @@ class RemoteHub:
                     await self._files(request, reader, writer)
             finally:
                 self.active[service] = max(0, self.active.get(service, 0) - 1)
+                if live is not None:
+                    self.sessions.pop(live.stream.sid, None)
+                    live.stream.close()
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, ValueError):
             pass
         except Exception:
@@ -296,6 +350,60 @@ class RemoteHub:
         finally:
             with contextlib.suppress(Exception):
                 writer.close()
+
+    def _lane_request(self, request: dict, ticket: str, secure: bool) -> dict:
+        """The desktop request as the desktop service sees it: ``_lane`` (the lane's key salt -- the digest of
+        this stream's ticket --, the mode, the reflectors) only on an end-to-end stream with the lane on
+        here; never what the caller put there."""
+        request = {key: value for key, value in request.items() if key != "_lane"}
+        if secure and self.lane_mode in ("lan", "on"):
+            from . import lane_wire
+            request["_lane"] = {"digest": lane_wire.ticket_digest(ticket).hex(), "mode": self.lane_mode,
+                                "reflectors": [r for r in self.lane_reflectors if isinstance(r, str)][:4]}
+        return request
+
+    def resume(self, sid, proof, rx, caller: str | None = None) -> tuple[LiveSession | None, str]:
+        """Whether the live session ``sid`` may move to a new stream: (session, "") or (None, why).
+        ``proof``: resume.proof under the session's current ticket for ``rx``, the bytes the caller has
+        received; ``caller``: who redeemed the new ticket (must be the session's own caller)."""
+        live = self.sessions.get(sid) if resume_mod.valid_sid(sid) else None
+        if live is None:
+            return None, "no such session"
+        if caller is not None and caller != live.caller:
+            return None, "not your session"
+        if not isinstance(rx, int) or isinstance(rx, bool) or not resume_mod.check_proof(live.ticket, sid, rx, proof):
+            return None, "bad proof"
+        if not live.stream.can_resume(rx):
+            return None, "cannot resume from there"
+        return live, ""
+
+    async def _resume(self, request: dict, reader, writer) -> None:
+        """``{"service": "resume", "tid", "sid", "rx", "proof"}``: move a live session onto this stream."""
+        sid = request.get("sid")
+        live = self.sessions.get(sid) if resume_mod.valid_sid(sid) else None
+        ticket = self._find(str(request.get("tid") or ""))
+        caller = self._redeem(ticket or "", live.service if live is not None else "desktop")
+        if caller is None:
+            writer.write(frame(ERROR, {"error": "ticket invalid or expired"}))
+            await writer.drain()
+            return
+        secure_reader, secure_writer = e2e.wrap(reader, writer, ticket, e2e.TARGET)
+        try:
+            live, why = self.resume(sid, request.get("proof"), request.get("rx"), caller)
+            if live is None:
+                log.info("remote session resume refused (%s) for %s", why, caller or "?")
+                secure_writer.write(frame(ERROR, {"error": f"resume refused: {why}"}))
+                await secure_writer.drain()
+                return
+            stream = live.stream
+            # all at once (no await between): our rx, then the replay from the caller's rx
+            secure_writer.write(frame(READY, {"rx": stream.rx}))
+            stream.swap(secure_reader, secure_writer, request["rx"])
+            live.ticket = ticket
+            log.info("remote %s session %s from %s moved to a new stream", live.service, sid[:8], caller or "?")
+            await stream.transport_done(secure_reader)
+        finally:
+            secure_reader.cancel()
 
     async def _relay(self, request: dict, caller: str, reader, writer) -> None:
         target = str(request.get("target") or "")

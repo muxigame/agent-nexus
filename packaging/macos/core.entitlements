@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened-runtime entitlements for the frozen core and builtins (scripts/freeze.py signs every Mach-O with them).
+  The CPython interpreter PyInstaller bundles needs writable-and-executable memory for ctypes callbacks (pystray,
+  pyobjc). disable-library-validation is left out on purpose: every bundled library is signed with the app's own
+  identity, so validation passes; add it only if a real build shows a library that cannot be re-signed.
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+</dict>
+</plist>

@@ -225,6 +225,7 @@ impl ConsoleWindowState {
     }
 }
 
+#[allow(dead_code)]  // not in the isolated lifecycle example
 pub fn startup_payload(app: &AppHandle, payload: Value) {
     app.state::<ConsoleWindowState>().inner.lock().unwrap().startup = payload.clone();
     if let Some(window) = app.get_webview_window(LABEL) {
@@ -459,10 +460,8 @@ fn check_console_load(window: &WebviewWindow, url: &Url) {
                     Value::Object(payload) => {
                         payload.insert("message".into(), message);
                         payload.insert("error".into(), json!(false));
-                        payload.insert("detail".into(), json!(false));
                     }
-                    other => *other = json!({"stage": 4, "message": message, "root": null, "logs": "", "error": false,
-                        "elapsed": 0, "detail": false}),
+                    other => *other = json!({"message": message, "logs": "", "error": false}),
                 }
             }
             state.fell_back.store(true, Ordering::SeqCst);

@@ -13,27 +13,21 @@ from agent_nexus.agents import anx_shim
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks and sh")
 
 
-def fake_runtime(root, tag="0.9.0-abcd1234"):
-    runtime = root / "runtime" / tag
-    python = runtime / ".venv" / "bin" / "python"
-    python.parent.mkdir(parents=True)
-    python.write_text('#!/bin/sh\necho "py $*"\n')
-    python.chmod(0o755)
-    (root / "runtime" / "current").write_text(tag)
-    return runtime
-
-
-def test_the_script_follows_runtime_current_and_explains_a_missing_runtime(tmp_path):
+def test_the_script_never_runs_an_unpacked_runtime_and_explains_a_missing_core(tmp_path):
     root = tmp_path / "Application Support" / "AgentNexus"
     script = owner_cli.write_script(root)
     assert script == root / "bin" / "anx" and os.access(script, os.X_OK)
     missing = subprocess.run([str(script), "devices"], capture_output=True, text=True)
     assert missing.returncode == 127 and "请先打开 Agent Nexus" in missing.stderr
-    fake_runtime(root)
+    # a runtime the layout before the bundle unpacked into the root (a source .venv) is never run
+    runtime = root / "runtime" / "0.9.0-abcd1234"
+    python = runtime / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\necho "py $*"\n')
+    python.chmod(0o755)
+    (root / "runtime" / "current").write_text(runtime.name)
     done = subprocess.run([str(script), "exec", "nas", "--", "ls"], capture_output=True, text=True)
-    assert done.stdout.strip() == f"py -P -m agent_nexus.cli --root {root} exec nas -- ls"
-    (root / "runtime" / "current").write_text("../../etc")
-    assert subprocess.run([str(script)], capture_output=True).returncode == 127
+    assert done.returncode == 127 and done.stdout == ""
     assert owner_cli.write_script(root) == script  # idempotent
 
 

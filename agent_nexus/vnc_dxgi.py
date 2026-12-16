@@ -40,8 +40,16 @@ Behaviour (the interface is :class:`agent_nexus.vnc.Screen`'s):
   capture, with NO_FRAME_RETRIES more tries (monitors take a second or three to light up after the wake;
   measured on roc-desktop with its displays asleep: the duplication opens, then no frame at all); once
   DXGI has delivered a picture in the session, no frame later (the displays went off) is passing. A
-  rotated output or a system that cannot duplicate (RDP, no D3D11): the GDI capture for the session;
-- on by default only once measured (``DEFAULT``); ``ANX_DESKTOP_CAPTURE=dxgi`` / ``gdi`` choose.
+  rotated output or a system that cannot duplicate (no D3D11): the GDI capture for the session; an RDP
+  session (``GetSystemMetrics(SM_REMOTESESSION)``: its display driver cannot be duplicated, or duplicates
+  a black / stale surface) goes to GDI without trying;
+- dirty rectangles: each acquired frame's ``GetFrameDirtyRects`` / ``GetFrameMoveRects`` (the move
+  destinations) say what changed. A frame whose rectangles cover nothing counts as no change (like a
+  pointer-only one); otherwise only those regions are copied to the staging texture
+  (``CopySubresourceRegion``) and from it into the kept picture, instead of the whole screen each frame
+  (:func:`merge_rects`: many or large regions -- the whole picture). ``dirty_box`` (after a grab) is their
+  bounding box for the JPEG path (``()``: nothing changed, None: unknown -- the whole picture);
+- on by default (``DEFAULT``); ``ANX_DESKTOP_CAPTURE=dxgi`` / ``gdi`` choose.
 """
 from __future__ import annotations
 
@@ -54,8 +62,15 @@ import uuid
 
 log = logging.getLogger(__name__)
 
-#: ``vnc.open_screen`` uses DxgiScreen on Windows without ANX_DESKTOP_CAPTURE=dxgi when True
-DEFAULT = False
+#: ``vnc.open_screen`` uses DxgiScreen on Windows without ANX_DESKTOP_CAPTURE=dxgi when True (the GDI
+#: capture stays behind it for whatever cannot be duplicated: RDP, the secure desktop, no frame, rotation)
+DEFAULT = True
+#: dirty regions: more than this many (after merging) -- or covering more than MERGE_AREA of the picture --
+#: are copied as the whole picture (one CopyResource beats dozens of small copies)
+MAX_REGIONS = 32
+MERGE_AREA = 0.6
+#: GetSystemMetrics index: nonzero in a Remote Desktop session
+SM_REMOTESESSION = 0x1000
 #: no frame this long after the duplication opened (displays off and not waking, a protected
 #: desktop): the GDI capture for the session
 FIRST_FRAME_TIMEOUT = 0.5
@@ -198,6 +213,14 @@ class _TEXTURE2D_DESC(ctypes.Structure):
                 ("CPUAccessFlags", U32), ("MiscFlags", U32)]
 
 
+class _MOVE_RECT(ctypes.Structure):
+    _fields_ = [("SourceX", I32), ("SourceY", I32), ("Destination", _RECT)]
+
+
+class _BOX(ctypes.Structure):
+    _fields_ = [("left", U32), ("top", U32), ("front", U32), ("right", U32), ("bottom", U32), ("back", U32)]
+
+
 class _MAPPED_SUBRESOURCE(ctypes.Structure):
     _fields_ = [("pData", ctypes.c_void_p), ("RowPitch", U32), ("DepthPitch", U32)]
 
@@ -238,8 +261,9 @@ FACTORY1_ENUM_ADAPTERS1 = 12
 ADAPTER_ENUM_OUTPUTS, ADAPTER1_GET_DESC1 = 7, 10
 OUTPUT_GET_DESC, OUTPUT1_DUPLICATE_OUTPUT = 7, 22
 DUPL_GET_DESC, DUPL_ACQUIRE, DUPL_MAP, DUPL_UNMAP, DUPL_RELEASE_FRAME = 7, 8, 12, 13, 14
+DUPL_GET_DIRTY_RECTS, DUPL_GET_MOVE_RECTS = 9, 10
 DEVICE_CREATE_TEXTURE2D = 5
-CONTEXT_MAP, CONTEXT_UNMAP, CONTEXT_COPY_RESOURCE = 14, 15, 47
+CONTEXT_MAP, CONTEXT_UNMAP, CONTEXT_COPY_SUBRESOURCE_REGION, CONTEXT_COPY_RESOURCE = 14, 15, 46, 47
 TEXTURE2D_GET_DESC = 10
 
 _PROTOTYPES: dict = {}
@@ -285,12 +309,68 @@ def pick_output(outputs: list[dict], rect=None) -> dict | None:
               and o.get("vendor") != MICROSOFT_VENDOR]
     if rect is not None:
         left, top, width, height = rect
-        usable = [o for o in usable if tuple(o["rect"]) == (left, top, left + width, top + height)]
+        # exactly that rectangle; else the output at its origin (a list made at another DPI awareness, or
+        # a mode change since, gives another size for the same monitor)
+        usable = [o for o in usable if tuple(o["rect"]) == (left, top, left + width, top + height)] \
+            or [o for o in usable if tuple(o["rect"][:2]) == (left, top)]
         return min(usable, key=lambda o: o.get("vendor") not in GPU_VENDORS) if usable else None
     primary = [o for o in usable if tuple(o["rect"][:2]) == (0, 0)] or usable
     if not primary:
         return None
     return min(primary, key=lambda o: o.get("vendor") not in GPU_VENDORS)  # stable: the first of the best
+
+
+def merge_rects(rects, width: int, height: int, max_regions: int = MAX_REGIONS, area: float = MERGE_AREA):
+    """The regions to copy for a frame's dirty and move rectangles ((l, t, r, b) each): clipped to the
+    picture, empty ones dropped, one inside another dropped; [] when nothing is left (nothing changed);
+    the whole picture when more than ``max_regions`` are left or they cover more than ``area`` of it."""
+    clipped = []
+    for left, top, right, bottom in rects:
+        left, top, right, bottom = max(0, left), max(0, top), min(width, right), min(height, bottom)
+        if right > left and bottom > top:
+            clipped.append((left, top, right, bottom))
+    clipped = list(dict.fromkeys(clipped))
+    kept = [r for i, r in enumerate(clipped)
+            if not any(j != i and o[0] <= r[0] and o[1] <= r[1] and o[2] >= r[2] and o[3] >= r[3]
+                       and (o != r or j < i) for j, o in enumerate(clipped))]
+    whole = [(0, 0, width, height)]
+    if len(kept) > max_regions:
+        return whole
+    if sum((r[2] - r[0]) * (r[3] - r[1]) for r in kept) > area * width * height:
+        return whole
+    return kept
+
+
+def bounding_box(regions):
+    """The box around ``regions`` ((l, t, r, b) each); () for none."""
+    if not regions:
+        return ()
+    return (min(r[0] for r in regions), min(r[1] for r in regions), max(r[2] for r in regions),
+            max(r[3] for r in regions))
+
+
+def copy_regions(target: bytearray, pointer: int, pitch: int, width: int, regions) -> None:
+    """The ``regions`` of a mapped BGRA picture (rows ``pitch`` bytes apart at ``pointer``) into ``target``
+    (the picture as tight rows, ``width * 4`` bytes each), in place."""
+    row = width * 4
+    buffer = (ctypes.c_char * len(target)).from_buffer(target)
+    base = ctypes.addressof(buffer)
+    for left, top, right, bottom in regions:
+        span = (right - left) * 4
+        for y in range(top, bottom):
+            ctypes.memmove(base + y * row + left * 4, pointer + y * pitch + left * 4, span)
+    del buffer
+
+
+def remote_session(user32=None) -> bool:
+    """Whether this is a Remote Desktop session (SM_REMOTESESSION): Desktop Duplication does not work there
+    (DXGI_ERROR_UNSUPPORTED, or a black / stale surface from the RDP display driver). False when unknown."""
+    try:
+        if user32 is None:
+            user32 = ctypes.WinDLL("user32")
+        return bool(user32.GetSystemMetrics(SM_REMOTESESSION))
+    except Exception:
+        return False
 
 
 def tight_rows(pointer: int, pitch: int, width: int, height: int):
@@ -314,9 +394,16 @@ class Duplication:
     or while the secure desktop refuses it nothing else is rebuilt -- and reads the output's rectangle
     and mode; ``unduplicate()`` lets go of it and keeps the device. ``acquire(ms) -> None | bool``:
     None on a timeout, else whether the frame presented a new desktop image (False: only the pointer
-    moved); the frame stays held until ``release()``. ``read()`` copies the held frame to CPU memory
-    (tight BGRA rows). ``left``/``top``/``width``/``height``, ``refresh_hz``, ``rotation``,
+    moved); the frame stays held until ``release()``. ``regions`` -- the held frame's changed regions
+    (:func:`merge_rects` of its dirty and move rectangles; None: unknown, the whole picture). ``read()``
+    copies the held frame to CPU memory (tight BGRA rows): only ``regions`` of it into the kept picture
+    when there is one of this size. ``left``/``top``/``width``/``height``, ``refresh_hz``, ``rotation``,
     ``vendor_id``, ``adapter``, ``output_name``. Windows only (tests drive it through fake vtables)."""
+
+    #: (defaults for a Duplication built without __init__: the tests' fake COM layer)
+    regions = None
+    picture = None
+    _handed = False
 
     def __init__(self, rect=None):
         #: the monitor to duplicate (left, top, width, height), None: the primary (pick_output)
@@ -325,6 +412,9 @@ class Duplication:
         self.resource = None
         self.left = self.top = self.width = self.height = self.refresh_hz = self.rotation = 0
         self.in_system_memory = False
+        self.regions = None
+        self.picture = None  # the last picture read (bytes, or a bytearray patched in place)
+        self._handed = False  # self.picture itself went to a caller: copied before it is patched
         try:
             self._open()
         except BaseException:
@@ -411,7 +501,45 @@ class Duplication:
             return None
         _check(hr, "AcquireNextFrame")
         self.resource = resource.value
-        return bool(info.LastPresentTime) or info.AccumulatedFrames > 0
+        present = bool(info.LastPresentTime) or info.AccumulatedFrames > 0
+        self.regions = None
+        if present and info.TotalMetadataBufferSize:
+            # no metadata: unknown -- the whole picture, as without this (coalesced rectangles still cover
+            # every change: a few larger ones)
+            with contextlib.suppress(Exception):
+                self.regions = self._regions(info.TotalMetadataBufferSize)
+        return present
+
+    def _regions(self, size: int):
+        """The held frame's dirty rectangles and move destinations, merged (:func:`merge_rects`)."""
+        rects = []
+        need = U32()
+        buffer = (ctypes.c_byte * size)()
+        _check(_call(self.dup, DUPL_GET_MOVE_RECTS, (U32, ctypes.c_void_p, ctypes.c_void_p), size, buffer,
+                     ctypes.byref(need)), "GetFrameMoveRects")
+        for move in (_MOVE_RECT * (need.value // ctypes.sizeof(_MOVE_RECT))).from_buffer(buffer):
+            d = move.Destination
+            rects.append((d.left, d.top, d.right, d.bottom))
+        need = U32()
+        _check(_call(self.dup, DUPL_GET_DIRTY_RECTS, (U32, ctypes.c_void_p, ctypes.c_void_p), size, buffer,
+                     ctypes.byref(need)), "GetFrameDirtyRects")
+        for r in (_RECT * (need.value // ctypes.sizeof(_RECT))).from_buffer(buffer):
+            rects.append((r.left, r.top, r.right, r.bottom))
+        return merge_rects(rects, self.width, self.height)
+
+    def _partial(self) -> bool:
+        """Only the changed regions are copied: they are known, and the kept picture is of this size."""
+        return self.regions is not None and self.picture is not None \
+            and len(self.picture) == self.width * self.height * 4 and self.regions != [(0, 0, self.width, self.height)]
+
+    def _patch(self, pointer: int, pitch: int):
+        """The kept picture with the regions copied in from the mapped one; a copy of it out (the caller
+        keeps what it is handed while the next frame is read)."""
+        if self._handed or not isinstance(self.picture, bytearray):
+            self.picture = bytearray(self.picture)  # never patch what a caller was handed
+            self._handed = False
+        copy_regions(self.picture, pointer, pitch, self.width, self.regions)
+        return bytes(self.picture)
 
     def read(self):
         byref = ctypes.byref
@@ -419,7 +547,10 @@ class Duplication:
             rect = _MAPPED_RECT()
             _check(_call(self.dup, DUPL_MAP, (ctypes.c_void_p,), byref(rect)), "MapDesktopSurface")
             try:
-                return tight_rows(rect.pBits, rect.Pitch, self.width, self.height)
+                if self._partial():
+                    return self._patch(rect.pBits, rect.Pitch)
+                self.picture, self._handed = tight_rows(rect.pBits, rect.Pitch, self.width, self.height), True
+                return self.picture
             finally:
                 _call(self.dup, DUPL_UNMAP, ())
         texture = _query(self.resource, IID_ID3D11Texture2D)
@@ -437,14 +568,27 @@ class Duplication:
                 _check(_call(self.device, DEVICE_CREATE_TEXTURE2D, (ctypes.c_void_p,) * 3, byref(desc), None,
                              byref(staging)), "CreateTexture2D")
                 self.staging = staging.value
-            _call(self.context, CONTEXT_COPY_RESOURCE, (ctypes.c_void_p,) * 2, self.staging, texture, restype=None)
+                self.picture = None  # a new staging texture holds nothing yet: the whole picture first
+            partial = self._partial()
+            if partial:  # the staging texture keeps the rest of the picture from the frames before
+                box = _BOX()
+                for left, top, right, bottom in self.regions:
+                    box.left, box.top, box.front, box.right, box.bottom, box.back = left, top, 0, right, bottom, 1
+                    _call(self.context, CONTEXT_COPY_SUBRESOURCE_REGION,
+                          (ctypes.c_void_p, U32, U32, U32, U32, ctypes.c_void_p, U32, ctypes.c_void_p),
+                          self.staging, 0, left, top, 0, texture, 0, byref(box), restype=None)
+            else:
+                _call(self.context, CONTEXT_COPY_RESOURCE, (ctypes.c_void_p,) * 2, self.staging, texture, restype=None)
         finally:
             _release(texture)
         mapped = _MAPPED_SUBRESOURCE()
         _check(_call(self.context, CONTEXT_MAP, (ctypes.c_void_p, U32, U32, U32, ctypes.c_void_p), self.staging,
                      0, 1, 0, byref(mapped)), "Map")  # D3D11_MAP_READ: waits for the copy
         try:
-            return tight_rows(mapped.pData, mapped.RowPitch, self.width, self.height)
+            if partial:
+                return self._patch(mapped.pData, mapped.RowPitch)
+            self.picture, self._handed = tight_rows(mapped.pData, mapped.RowPitch, self.width, self.height), True
+            return self.picture
         finally:
             _call(self.context, CONTEXT_UNMAP, (ctypes.c_void_p, U32), self.staging, 0, restype=None)
 
@@ -458,6 +602,7 @@ class Duplication:
     def unduplicate(self) -> None:
         """Let go of the duplication (and the staging texture: the next mode may differ); keep the device."""
         self.release()
+        self.picture = self.regions = None
         for name in ("staging", "dup"):
             _release(getattr(self, name))
             setattr(self, name, None)
@@ -593,7 +738,7 @@ class DxgiScreen:
 
     point_scale = 1.0
 
-    def __init__(self, duplication=None, gdi=None, power=None, wake: bool = True, rect=None):
+    def __init__(self, duplication=None, gdi=None, power=None, wake: bool = True, rect=None, remote=None):
         # rect: the monitor the viewer chose (vnc.list_screens; None: the primary) -- duplicated, or GDI on it
         self._duplication = duplication or (Duplication if rect is None else (lambda: Duplication(rect=rect)))
         self._gdi_factory = gdi or _gdi_screen
@@ -618,6 +763,8 @@ class DxgiScreen:
         self.left = self.top = self.width = self.height = 0
         self.refresh_hz = 0
         self.vendor_id = None
+        #: the last grab's changed region for the JPEG path: (l, t, r, b), () nothing, None unknown (whole)
+        self.dirty_box = None
         with contextlib.suppress(Exception):
             self.power.dpi_aware()
         with contextlib.suppress(Exception):
@@ -626,6 +773,9 @@ class DxgiScreen:
             with contextlib.suppress(Exception):
                 self.power.wake()
         try:
+            # remote: a test's answer; None asks Windows (an RDP session: GDI without trying to duplicate)
+            if remote_session() if remote is None else remote:
+                raise DxgiError(DXGI_ERROR_UNSUPPORTED, "a Remote Desktop session")
             self._open(FIRST_FRAME_TIMEOUT)
             log.info("remote desktop: DXGI capture of %s on %s, %dx%d at %d Hz", getattr(self.dup, "output_name", "?"),
                      getattr(self.dup, "adapter", "?"), self.width, self.height, self.refresh_hz)
@@ -830,11 +980,11 @@ class DxgiScreen:
             return False
         if present is None:
             return False
-        if present:
+        if present and getattr(self.dup, "regions", None) != []:
             self.held = True
             return True
         with contextlib.suppress(Exception):
-            self.dup.release()  # only the pointer moved: it is not in the picture
+            self.dup.release()  # only the pointer moved (it is not in the picture), or nothing in the picture did
         return False
 
     def _power_tick(self) -> None:
@@ -870,6 +1020,14 @@ class DxgiScreen:
                 return False
 
     def grab_raw(self):
+        result = self._grab_raw()
+        if result[2] is False:
+            self.dirty_box = ()
+        elif result[2] is None or self.dup is None:
+            self.dirty_box = None
+        return result
+
+    def _grab_raw(self):
         if self.closed:
             raise RuntimeError("capture closed")
         self._power_tick()
@@ -880,7 +1038,7 @@ class DxgiScreen:
         if not (self.held or self.fresh):
             self._acquire(0)
             if self.dup is None or self.fresh:
-                return self.grab_raw()
+                return self._grab_raw()
         if self.fresh:
             self.fresh = False
             return self.frame, self.size, None
@@ -897,8 +1055,10 @@ class DxgiScreen:
                 dup.release()  # as soon as it is read: DXGI collects the next changes meanwhile
         if failed is not None:
             self._lost(failed)
-            return self.grab_raw()
+            return self._grab_raw()
         self.frame, self.size = frame, (dup.width, dup.height)
+        regions = getattr(dup, "regions", None)
+        self.dirty_box = None if regions is None else bounding_box(regions)
         return frame, self.size, True
 
     def grab(self):

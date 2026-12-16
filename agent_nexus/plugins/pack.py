@@ -34,7 +34,6 @@ from __future__ import annotations
 import datetime as _dt
 import fnmatch
 import hashlib
-import io
 import json
 import math
 import os
@@ -634,9 +633,3 @@ def semver_key(version: str) -> tuple:
         return (-1, -1, -1, 0, str(version))
     major, minor, patch, rest = match.groups()
     return (int(major), int(minor or 0), int(patch or 0), 0 if rest.startswith("-") else 1, rest)
-
-
-def read_pack_info(data: bytes) -> dict[str, Any]:
-    """``pack.json`` of an in-memory package (tests, the CLI's summary)."""
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        return _json_member(zf, PACK_INFO)

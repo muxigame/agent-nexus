@@ -720,7 +720,6 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .term-frame { height: calc(100vh - var(--winbar-h) - 280px); min-height: 320px; padding: 6px 0 0 8px; background: #0c0c0c; }
 .term-shell:fullscreen .term-frame { height: auto; flex: 1; }
 .term-frame .xterm { height: 100%; }
-.term-frame.skeleton-block { border-radius: var(--radius); background: var(--surface-2); }
 .term-keys { display: none; gap: 6px; padding: 6px 8px; overflow-x: auto; background: var(--surface); border-top: 1px solid var(--border); }
 .term-keys .btn { flex: none; font-family: var(--font-mono); }
 @media (max-width: 720px), (pointer: coarse) { .term-keys { display: flex; } .term-frame { height: calc(100vh - var(--winbar-h) - 300px); padding-left: 4px; } }
@@ -746,9 +745,7 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .desktop-mark { display: inline-flex; width: 26px; height: 26px; flex: none; align-items: center; justify-content: center;
   border-radius: 7px; background: #23262c; color: var(--desk-text); }
 .desktop-mark svg { width: 16px; height: 16px; }
-.desktop-titles { display: flex; flex-direction: column; min-width: 0; line-height: 1.2; }
 .desktop-name { font-weight: 600; font-size: 13px; max-width: 260px; }
-.desktop-id { font-size: 10.5px; color: var(--desk-dim); max-width: 260px; }
 .desktop-status .pill { background: transparent; }
 .desktop-chip { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 11px; font-size: 11.5px;
   white-space: nowrap; color: var(--desk-dim); background: #20232a; border: 1px solid var(--desk-line); }
@@ -763,7 +760,6 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .desktop-btn:focus-visible, .desktop-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .desktop-btn.danger { color: #ffb4ab; }
 .desktop-btn.danger:hover { background: #3a1d1b; border-color: #5c2a26; }
-.desktop-keys { position: relative; }
 .desktop-menu { position: absolute; right: 0; top: calc(100% + 6px); min-width: 200px; padding: 4px; border-radius: 9px;
   background: #1d2026; border: 1px solid var(--desk-line); box-shadow: 0 10px 30px rgb(0 0 0 / .45); display: flex; flex-direction: column; z-index: 5; }
 .desktop-menu[hidden] { display: none; }
@@ -797,14 +793,11 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .desktop-shell:fullscreen .desktop-bar:focus-within { transform: translate(-50%, 0); }
 @media (max-width: 768px) {
   .desktop-shell { height: calc(100dvh - var(--winbar-h) - 52px - var(--tabbar-h, 0px) - env(safe-area-inset-bottom, 0px)); }
-  .desktop-bar .label, .desktop-id, .desktop-status { display: none; }
-  /* the device name keeps its room: the route chip goes (the stats chip stays), the options lose their
-     "画质 · " / "帧率 · " (desktop.js narrow), and the buttons tighten so the right group fits one row
-     at 390 px (it still wraps on narrower phones) */
-  .desktop-route { display: none !important; }
+  .desktop-bar .label, .desktop-status { display: none; }
+  /* the device name keeps its room and the buttons tighten so the right group fits one row at 390 px
+     (it still wraps on narrower phones) */
   .desktop-bar { gap: 6px; padding: 5px 8px; }
   .desktop-bar-left { flex-basis: auto; gap: 6px; }
-  .desktop-titles { flex: 1 1 auto; min-width: 72px; }
   .desktop-name { max-width: 150px; }
   .desktop-bar-right { flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; gap: 5px; }
   .desktop-select { padding: 0 2px; }
@@ -1396,8 +1389,6 @@ button.chat-msg-att.img img { display: block; min-width: 56px; min-height: 56px;
 .chat-dir-act { flex: none; height: 24px; padding: 0 7px; color: var(--text-2); font-size: var(--fs-xs); font-weight: 400; }
 .chat-dir-dev + .chat-dir-dev { margin-top: 2px; border-top: 1px dashed var(--border); }
 .chat-dir-others { display: flex; align-items: center; gap: 5px; }
-.chat-dir-warn { display: flex; align-items: flex-start; gap: 6px; margin: 2px 6px 4px; padding: 6px 8px; border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--text); font-size: var(--fs-xs); line-height: 1.45; }
-.chat-dir-warn > .icon { flex: none; margin-top: 2px; color: var(--warn); }
 .chat-dir-offline { overflow-wrap: anywhere; }
 .chat-dir-field { padding: 4px 4px 6px; }
 .chat-dir-field[hidden] { display: none; }

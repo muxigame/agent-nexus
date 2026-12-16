@@ -25,6 +25,8 @@ import sys
 import time
 from pathlib import Path
 
+from . import paths
+
 log = logging.getLogger(__name__)
 FEATURE = "p2p/1"
 EXE = "muxi-p2p-agent.exe" if sys.platform == "win32" else "muxi-p2p-agent"
@@ -52,7 +54,10 @@ def binary(root: Path | None = None) -> str | None:
     if native:
         exe = Path(native) / ANDROID_EXE
         return str(exe) if exe.is_file() else None
-    for base in ([Path(root) / "tools"] if root else []) + [Path(sys.prefix).parent / "tools", Path(__file__).resolve().parents[1] / "tools"]:
+    # the root's tools, the runtime's (beside its .venv; frozen: beside core), the checkout's
+    extra = [paths.program_dir() / "tools"] if paths.is_frozen() else []
+    for base in ([Path(root) / "tools"] if root else []) + [Path(sys.prefix).parent / "tools", *extra,
+                                                             Path(__file__).resolve().parents[1] / "tools"]:
         if (base / EXE).is_file():
             return str(base / EXE)
     return shutil.which(EXE)
@@ -110,7 +115,7 @@ def child_env(exe: str, base: dict | None = None, *, platform: str | None = None
     nativeLibraryDir; the OpenSSL links (:func:`android_ssl_links`) and that folder go first on
     LD_LIBRARY_PATH. Checked on a headset with ``libmuxip2p.so selftest``.
     """
-    env = dict(os.environ if base is None else base)
+    env = paths.clean_env(base)
     native = env.get(ANDROID_LIBS_ENV)
     if native:
         folders = [folder for folder in (android_ssl_links(native, env), native) if folder]

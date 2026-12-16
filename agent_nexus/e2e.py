@@ -41,6 +41,10 @@ def _key(ticket: str, direction: bytes) -> bytes:
                 info=b"anx-remote/2 " + direction).derive(ticket.encode("utf-8"))
 
 
+#: the session key for one direction, or of another label (resume.py proves a resumed session with "resume")
+key = _key
+
+
 class _Sealer:
     def __init__(self, key: bytes):
         self.aead = ChaCha20Poly1305(key)

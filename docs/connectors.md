@@ -45,7 +45,7 @@
   3. Agent Nexus 里编辑连接器 → OAuth → “预注册的 Client ID”，填应用 ID，Scopes 填 `openid /acs/mcp-server`，保存后点“登录”。
 - 阿里云文档另有“静态凭据”方式（服务端用 AccessKey 换令牌）和 `aliyun mcp-proxy` 本地代理，供不支持 OAuth 的客户端使用；网关支持 OAuth，不需要它们。
 
-核实情况：上面的地址格式与鉴权方式来自阿里云帮助中心与 OpenAPI 文档（“在 Agent 中集成 OpenAPI MCP Server”“使用 aliyun mcp-proxy 代理 OpenAPI MCP Server”、`GetApiMcpServer` 接口返回的 `urls.mcp`）。**以网关托管方式对真实阿里云服务的端到端实测（是否支持 DCR、是否接受网关域名上的 https 回调、refresh token）尚未完成**，按 design §7.4 的要求，结果应写入 `docs/connectors-tested.md`。如果阿里云拒绝动态注册，按下文“服务不支持动态注册”改用预注册客户端。
+核实情况：上面的地址格式与鉴权方式来自阿里云帮助中心与 OpenAPI 文档（“在 Agent 中集成 OpenAPI MCP Server”“使用 aliyun mcp-proxy 代理 OpenAPI MCP Server”、`GetApiMcpServer` 接口返回的 `urls.mcp`）。**以网关托管方式对真实阿里云服务的端到端实测（是否支持 DCR、是否接受网关域名上的 https 回调、refresh token）尚未完成**，按 design §7.4 的要求，结果应写入 `docs/connectors-tested.md`（该文件尚未建立）。如果阿里云拒绝动态注册，按下文“服务不支持动态注册”改用预注册客户端。
 
 **阿里云百炼 MCP 广场**等以 API Key 鉴权的服务：选 **Bearer**，填 DashScope API Key（未实测）。
 
@@ -66,7 +66,7 @@ Cloudflare 官方托管的远程 MCP 服务器（来自 Cloudflare 开发者文�
 - 鉴权：**OAuth**（连接时用 Cloudflare 账号授权）。Cloudflare API 服务器也接受 **Bearer**：填一个 Cloudflare API Token（适合不想走浏览器登录、或要限定权限的场景）。
 - 旧文章里的 `https://<产品>.mcp.cloudflare.com/sse` 是早期的 SSE 地址；新建连接器请用 `/mcp`，传输保持“自动”即可兼容两者。
 
-核实情况：地址列表核对了 Cloudflare 官方文档；**网关托管方式下的真实登录与调用尚未实测**（同上，记录到 `docs/connectors-tested.md`）。
+核实情况：地址列表核对了 Cloudflare 官方文档；**网关托管方式下的真实登录与调用尚未实测**（同上，结果记录到尚未建立的 `docs/connectors-tested.md`）。
 
 ## 服务不支持动态注册（DCR）
 

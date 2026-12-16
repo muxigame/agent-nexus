@@ -407,17 +407,20 @@ fn describe_stuck(dir: &Path, stuck: &[String]) -> String {
     }).collect::<Vec<_>>().join("、")
 }
 
-/// PowerShell that ends the session helpers (`python -m agent_nexus.session_helper`, started by the
-/// core in each user's session) running from `<root>\runtime\`, printing their pids. Ours alone: the
-/// executable must be in the runtime and the command line must name the helper module, so nothing a
-/// user runs from the runtime (`anx exec`, a plugin) is touched. The new core starts helpers again.
+/// PowerShell that ends the session helpers (started by the core in each user's session) running from
+/// `<root>\runtime\`, printing their pids: the frozen `core\anx.exe session-helper`, and
+/// `python -m agent_nexus.session_helper` of a runtime from before the frozen layout (still running from the
+/// old runtime when an update installs). Ours alone: the executable must be in the runtime and the command line
+/// must name the helper, so nothing a user runs from the runtime (`anx exec`, a plugin) is touched. The new
+/// core starts helpers again.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn session_helper_script(root: &Path) -> String {
     let base = crate::firewall::ps_literal(&format!("{}\\runtime\\", root.display().to_string().trim_end_matches(['\\', '/'])));
     format!(concat!(
         "$ErrorActionPreference='SilentlyContinue';$d={base};",
         "Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) -and ",
-        "$_.CommandLine -and $_.CommandLine.IndexOf('agent_nexus.session_helper', [StringComparison]::OrdinalIgnoreCase) -ge 0 }} | ",
+        "$_.CommandLine -and ($_.CommandLine.IndexOf('agent_nexus.session_helper', [StringComparison]::OrdinalIgnoreCase) -ge 0 -or ",
+        "$_.CommandLine -match '\\\\core\\\\anx\\.exe\\x22?\\s+session-helper(\\s|$)') }} | ",
         "ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force; \"$($_.ProcessId)\" }}"), base = base)
 }
 
@@ -981,6 +984,8 @@ mod tests {
         let script = session_helper_script(Path::new(r"C:\ProgramData\Agent'Nexus\"));
         assert!(script.contains(r"$d='C:\ProgramData\Agent''Nexus\runtime\'"));
         assert!(script.contains("'agent_nexus.session_helper'") && script.contains("-and $_.CommandLine"));
+        // the frozen helper: `...\runtime\<tag>\core\anx.exe session-helper`, quoted or not
+        assert!(script.contains(r#"$_.CommandLine -match '\\core\\anx\.exe\x22?\s+session-helper(\s|$)'"#), "{script}");
         assert!(script.contains("Stop-Process -Id $_.ProcessId -Force"));
     }
 

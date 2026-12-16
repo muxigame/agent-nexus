@@ -1225,22 +1225,6 @@ def grouped(sessions: list[dict], defs: Any = None) -> list[dict]:
     return [{"kind": k, "label": labels.get(k, k), "count": len(groups[k]), "sessions": groups[k]} for k in order]
 
 
-def recent_cwds(sessions: list[dict], *, kind: str | None = None, limit: int = 10) -> list[dict]:
-    """The working directories the discovered sessions used, most recent first: ``[{path, kind, count, updated_at}]``."""
-    seen: dict[str, dict] = {}
-    for session in sessions:
-        cwd = session.get("cwd")
-        if not cwd or (kind and session["kind"] != kind):
-            continue
-        key = cwd.casefold() if WINDOWS else cwd
-        item = seen.setdefault(key, {"path": cwd, "kinds": [], "count": 0, "updated_at": 0})
-        item["count"] += 1
-        item["updated_at"] = max(item["updated_at"], session.get("updated_at") or 0)
-        if session["kind"] not in item["kinds"]:
-            item["kinds"].append(session["kind"])
-    return sorted(seen.values(), key=lambda i: -i["updated_at"])[:limit]
-
-
 def find(defs: Any, home: Path, kind: str, session_id: str, *, env: Mapping[str, str] | None = None) -> dict | None:
     """The discovered session ``kind`` / ``session_id`` (hidden and blank ones included), or ``None``."""
     if not isinstance(session_id, str) or not session_id:
@@ -1337,15 +1321,9 @@ def codex_rollout(home: Path, env: Mapping[str, str] | None, session_id: str) ->
     return max(found.values(), key=lambda item: item[1].st_mtime)[0]
 
 
-def codex_context(home: Path, env: Mapping[str, str] | None, session_id: str) -> dict | None:
-    """The latest context figures in a Codex thread's rollout, read from its tail only:
-    ``{used, limit, model, turn}`` (fields None when unknown), or None when there is no rollout / no figures."""
-    path = codex_rollout(home, env, session_id)
-    return codex_context_file(path) if path is not None else None
-
-
 def codex_context_file(path: Path) -> dict | None:
-    """:func:`codex_context` for a known rollout file."""
+    """The latest context figures in a Codex rollout file (see :func:`codex_rollout`), read from its tail only:
+    ``{used, limit, model, turn}`` (fields None when unknown), or None when there are no figures."""
     try:
         size = path.stat().st_size
         with path.open("rb") as handle:
@@ -1574,8 +1552,6 @@ HISTORY_IMAGES_CHARS = 12_000_000
 _IMAGE_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif")
 _BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 _DATA_URL = re.compile(r"^data:([\w.+/-]+);base64,(.*)$", re.DOTALL)
-#: The Agent Nexus device tools that edit files (contract B): they get a ``file_change`` event like Claude's Edit.
-GATEWAY_EDIT_TOOLS = ("edit_file", "file_write", "patch_file")
 
 
 def _b64_bytes(data: str) -> int:
@@ -2695,8 +2671,6 @@ class SessionMeta:
     member of (docs/projects.md §4.2) -- only a pointer, it grants nothing; ``project_snapshot``: that project's last
     snapshot (never listed).
     Only keys that were set are stored; writes are atomic (temporary file + ``os.replace``)."""
-
-    FIELDS = ("alias", "pinned", "archived", "hidden", "managed", "detached")
 
     def __init__(self, root: Path, *, path: Path | None = None):
         self.path = Path(path) if path else Path(root) / ".anx" / "agents" / "sessions.json"

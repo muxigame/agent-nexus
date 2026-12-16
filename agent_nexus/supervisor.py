@@ -234,7 +234,7 @@ def _config_hint(spec: "ServiceSpec") -> str:
 
 
 def child_env(spec: ServiceSpec) -> dict[str, str]:
-    env = dict(os.environ)
+    env = paths.clean_env()  # a frozen manager's own library path is not the plugin's
     # The manager usually runs inside its own venv; don't leak it into servers
     # that `uv run` against theirs.
     venv = env.pop("VIRTUAL_ENV", None)
@@ -248,86 +248,67 @@ def child_env(spec: ServiceSpec) -> dict[str, str]:
     return env
 
 
-#: The project this core runs from: a versioned runtime (``<root>/runtime/<tag>``), a portable or Ubuntu package
-#: root, or a development checkout. Its ``builtins`` are the bundled plugins (registry.discover).
-CORE_PROJECT = Path(__file__).resolve().parent.parent
-
-
 def _is_uv_run(argv: list[str]) -> bool:
     return len(argv) >= 2 and Path(argv[0]).stem.lower() == "uv" and argv[1] == "run"
 
 
-#: ``uv run`` options a prepared ``.venv`` already satisfies; any other option (``--with``, ``--extra``,
-#: ``--group``...) may ask for packages the installer did not sync, so such a command keeps ``uv run``.
-_DIRECT_OPTIONS = {"--frozen", "--locked", "--no-dev", "--offline", "--no-sync", "--quiet", "-q"}
-_DIRECT_VALUE_OPTIONS = {"--python", "-p"}
-#: Group options a user's own command may carry; ``--no-dev`` is not added next to them.
-_DEV_OPTIONS = {"--no-dev", "--dev", "--only-dev", "--all-groups", "--group", "--only-group", "--no-group"}
-
-
-def _uv_options(argv: list[str]) -> list[str]:
-    """The options of ``uv run [options] <command> ...`` (values included), up to the command."""
-    options, rest = [], argv[2:]
-    while rest and rest[0].startswith("-"):
-        options.append(rest.pop(0))
-        if options[-1] in _DIRECT_VALUE_OPTIONS | {"--project", "--directory", "--with", "--with-editable",
-                                                    "--with-requirements", "--package", "--extra", "--group",
-                                                    "--only-group", "--no-group", "--env-file"} and rest:
-            options.append(rest.pop(0))
-    return options
-
-
-def _direct_allowed(options: list[str]) -> bool:
-    flags = iter(options)
-    for flag in flags:
-        if flag in _DIRECT_VALUE_OPTIONS:
-            next(flags, None)
-        elif flag not in _DIRECT_OPTIONS:
-            return False
-    return True
-
-
-def bundled_launch(spec: ServiceSpec, argv: list[str], cwd: Path, env: dict[str, str],
-                   core: Path = CORE_PROJECT) -> list[str]:
-    """How a bundled builtin of a shipped runtime starts (design 9.8); other services keep their command.
-
-    In a versioned runtime the installer prepared (``.anx-env-ready``, paths.env_prepared) the builtin's ``.venv``
-    is complete: its own interpreter runs the command, without the dependency check of ``uv run`` on every start
-    (accounts.direct_command, as for a switched account; ``VIRTUAL_ENV`` and ``PATH`` as ``uv run`` sets them).
-    A command with ``uv run`` options the prepared ``.venv`` may not satisfy (``--with``, ``--extra``...) and a
-    builtin without its ``.venv`` keep ``uv run``, which builds what is missing. A package that ships the offline
-    uv cache holds only the no-dev selection (scripts/offline_runtime.py), so its ``uv run`` gets ``--no-dev`` on
-    the command line: not ``UV_NO_DEV`` in the environment, which the plugin would pass on to every command it
-    runs (``uv sync`` in a user's project would drop that project's dev group). A development checkout keeps its
-    dev groups.
-    """
-    if not _is_uv_run(argv):
-        return argv
-    try:
-        Path(spec.dir).resolve().relative_to(core / "builtins")
-    except (TypeError, ValueError, OSError):
-        return argv
-    options = _uv_options(argv)
-    if paths.env_prepared(core) and _direct_allowed(options):
-        from . import accounts
-        direct = accounts.direct_command(argv, cwd)
-        if direct is not argv:
-            venv = Path(direct[0]).parent
-            env["VIRTUAL_ENV"] = str(venv.parent)
-            env["PATH"] = str(venv) + os.pathsep + env.get("PATH", "")
-            return direct
-    if (core / "tools" / "uv-cache").is_dir() and not _DEV_OPTIONS.intersection(options):
-        return [argv[0], "run", "--no-dev", *argv[2:]]
-    return argv
+def plugin_writable(root: Path, name: str, directory: Path) -> list[Path]:
+    """The folders a plugin run as another account writes: its data and secrets, and its own ``logs`` when it runs
+    from a folder of its own. Never inside the frozen program (a frozen builtin keeps its state under
+    ``plugin-data``, builtins/device settings.state_root): that is /usr/lib/agent-nexus on Ubuntu, which must not
+    change hands."""
+    found = [root / "plugin-data" / name]
+    inside = False
+    if paths.is_frozen():
+        try:
+            directory.resolve().relative_to(paths.program_dir().resolve())
+            inside = True
+        except (ValueError, OSError):
+            pass
+    if not inside:
+        found.append(directory / "logs")
+    return [*found, root / "secrets" / name]
 
 
 def resolve_executable(command: str, env: dict[str, str], root: Path) -> str:
-    """Resolve launchers, preferring the portable client's bundled uv."""
+    """Resolve launchers, preferring the bundled uv. Frozen: only the program's ``tools`` (a frozen runtime ships uv
+    for user-installed Python plugins; a portable client's program folder is its root), never a ``tools/uv`` an
+    older layout left in the root, which the desktop shell removes. From source: the root's."""
     if Path(command).name.lower() in {"uv", "uv.exe"}:
-        bundled = root / "tools" / ("uv.exe" if os.name == "nt" else "uv")
-        if bundled.is_file():
-            return str(bundled)
+        name = "uv.exe" if os.name == "nt" else "uv"
+        for tools in ([paths.program_dir() / "tools"] if paths.is_frozen() else [root / "tools"]):
+            if (tools / name).is_file():
+                return str(tools / name)
     return shutil.which(command, path=env.get("PATH")) or command
+
+
+def stale_venv(project: Path) -> Path | None:
+    """A plugin's ``.venv`` whose interpreter is gone (``pyvenv.cfg``'s ``home`` no longer exists): it named a
+    Python inside a runtime that an update pruned (before uv's Python moved to ``<root>/.anx/uv-python``), or one
+    the user removed. None when there is no such environment."""
+    config = Path(project) / ".venv" / "pyvenv.cfg"
+    try:
+        text = config.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip().lower() == "home":
+            home = value.strip()
+            return config.parent if home and not Path(home).exists() else None
+    return None
+
+
+def repair_stale_venv(project: Path) -> str | None:
+    """Remove a :func:`stale_venv` so ``uv run`` builds the plugin's environment afresh (once, with the network
+    for its Python and packages); a note for the plugin's log, or None when nothing was wrong."""
+    venv = stale_venv(project)
+    if venv is None:
+        return None
+    shutil.rmtree(venv, ignore_errors=True)
+    if venv.exists():
+        return f"{venv}: its Python is gone and the folder could not be removed; uv will try to rebuild it"
+    return f"{venv}: its Python is gone (an update or the user removed it); removed, uv builds it again now"
 
 
 def _spawn(argv: list[str], cwd: Path, env: dict[str, str], log, run_as: dict | None = None) -> subprocess.Popen:
@@ -472,8 +453,9 @@ class Supervisor:
                 except Exception as exc:  # OSError, ValueError, mcpkit ConfigError from protect()
                     raise SupervisorError(f"{name}: cannot prepare the legacy config root: {exc}") from None
                 env["MCPM_ROOT"] = str(shadow)
-            if sys.platform != "android":
-                argv = bundled_launch(spec, argv, cwd, env)
+            repaired = repair_stale_venv(cwd) if _is_uv_run(argv) and sys.platform != "android" else None
+            if repaired:
+                logging.getLogger(__name__).warning("%s: %s", name, repaired)
             # 执行账户: as root, plugins run as accounts.mcp (agent_nexus/accounts.py).
             from . import accounts
             account = accounts.effective(self.cfg.root, "mcp")
@@ -486,8 +468,7 @@ class Supervisor:
                     active = session_helper.active_session()
                     if active and active["uid"] == account.uid:
                         env.update(session_helper.session_environment(active) or {})
-                accounts.hand_over(account, self.cfg.root / "plugin-data" / name, Path(spec.dir) / "logs",
-                                   self.cfg.root / "secrets" / name)
+                accounts.hand_over(account, *plugin_writable(self.cfg.root, name, Path(spec.dir)))
                 accounts.traversable(self.cfg.root / "secrets")
             if sys.platform == "android":
                 # No uv on Android: the app's interpreter with the plugin's preinstalled packages.
@@ -810,7 +791,7 @@ class Supervisor:
         spec = self.spec(name)
         stdout = self.stdout_log(name)
         sources = [{"id": "stdout", "label": "stdout / stderr", "path": str(stdout), "exists": stdout.exists()}]
-        for i, path in enumerate(spec.extra_log_files()):
+        for i, path in enumerate(spec.extra_log_files(self.cfg.root)):
             sources.append({"id": str(i), "label": spec.logs[i], "path": str(path), "exists": path.exists()})
         return sources
 

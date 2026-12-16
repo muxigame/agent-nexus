@@ -23,6 +23,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from ... import paths
 from ...ids import RESUME_ID_RULE, valid_resume_id
 
 PROCESS_KINDS = ("claude", "codex")
@@ -68,7 +69,7 @@ def extra_path_dirs() -> list[str]:
 
 
 def wake_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ)
+    env = paths.clean_env()
     path = env.get("PATH", "")
     prefix = [item for item in extra_path_dirs() if item not in path.split(os.pathsep)]
     env["PATH"] = os.pathsep.join([*prefix, path]) if path else os.pathsep.join(prefix)

@@ -131,10 +131,24 @@ jobs:
         if: runner.os == 'Linux'
         run: uv run pytest -q --ignore=tests/test_control.py
 
-  # The .deb carries CPython and every locked package: install it and start it
-  # with the network cut, exactly as on a machine that cannot reach PyPI.
-  ubuntu-package:
-    runs-on: ubuntu-latest
+  # The frozen client (PyInstaller onedirs, scripts/freeze.py + scripts/frozen_smoke.py; docs/design.md §9.5.1) on
+  # each OS it ships for (Linux on 22.04: the oldest glibc we support, a onedir only runs on its build's or newer):
+  # built natively, then started with only the system's own folders on PATH (no Python, no uv) and, on Linux,
+  # in a container with no network. The smoke checks --version, self-check (the hidden-import oracle next to
+  # scripts/check_runtime_imports.py), the approve-mcp and __fileops verbs, serve until /api/ping and each
+  # frozen builtin's health check answer, and a command run through the client (the library-path leak check).
+  # Its report carries the tree sizes and start-up times.
+  frozen-smoke:
+    # pyinstaller has no timeout of its own: a stalled build must not hold three runners for six hours
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
@@ -144,12 +158,25 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
       - run: uv sync --frozen
-      - name: Build the Ubuntu package (offline runtime)
-        run: uv run python scripts/build_ubuntu.py --uv "$(command -v uv)" --out build/ubuntu
-      - name: Ubuntu package starts with no network
-        run: bash scripts/ubuntu_offline_smoke.sh build/ubuntu/agent-nexus_*_amd64.deb
-      - name: Ubuntu package on a server without a desktop (join, systemd service)
-        run: bash scripts/ubuntu_headless_smoke.sh build/ubuntu/agent-nexus_*_amd64.deb
+      - name: Freeze the core and the Python builtins
+        run: uv run --no-project python scripts/freeze.py --out build/frozen
+      - name: Smoke test (system PATH only)
+        if: runner.os != 'Linux'
+        run: |
+          set -eu
+          py="$(uv python find "$PYTHON_VERSION")"
+          if [ "$RUNNER_OS" = "Windows" ]; then system_path="/c/Windows/System32:/c/Windows:/c/Windows/System32/Wbem"; else system_path="/usr/bin:/bin:/usr/sbin:/sbin"; fi
+          # git is on macOS's system PATH, not on Windows' (System32 only): required where it is there
+          if [ "$RUNNER_OS" = "macOS" ]; then require_git=--require-git; else require_git=; fi
+          PATH="$system_path" "$py" scripts/frozen_smoke.py build/frozen $require_git
+      - name: Smoke test (container, no network, system PATH only)
+        if: runner.os == 'Linux'
+        # the image's python only drives the smoke (from /usr/local/bin, off PATH); the frozen client never sees
+        # it. Not the slim image: that has no git, and git loading the system's libssl, not ours, is the check
+        run: |
+          docker run --rm --network none -v "$PWD:/repo" -v "$RUNNER_TEMP:/scratch" -e TMPDIR=/scratch \
+            -e PATH=/usr/sbin:/usr/bin:/sbin:/bin python:3.12-bookworm \
+            /usr/local/bin/python3 /repo/scripts/frozen_smoke.py /repo/build/frozen --require-git
 
   console:
     runs-on: ubuntu-latest
@@ -161,6 +188,30 @@ jobs:
         with:
           node-version: "22"
       - run: node --test tests/*.cjs
+
+  # The Android app's Java and manifest (android/), without the Python runtime payload: the
+  # release workflow's android job builds the real APK (scripts/build_android.py), which needs
+  # the release keystore and a long cross build. Here only the icon build_android.py would copy
+  # is provided; assets/ and jniLibs/ stay empty, so the debug APK it makes does not run.
+  android-java:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+      - name: Android SDK platform
+        run: yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+      - name: Compile the app (no runtime payload)
+        run: |
+          set -eu
+          mkdir -p android/app/src/main/res/drawable
+          cp desktop/src-tauri/icons/128x128.png android/app/src/main/res/drawable/ic_launcher.png
+          gradle --no-daemon -p android :app:assembleDebug
 
   desktop-check:
     runs-on: windows-latest
@@ -179,11 +230,113 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Stub runtime archive
-        # bootstrap.rs embeds the runtime zip at compile time. Its unit tests unpack it
-        # and look for agent_nexus/, mcpm/, builtins/device/ and tools/uv.exe, so the stub
-        # is the source runtime without the bundled Python (--online, about 2 s).
+        # bootstrap.rs embeds the runtime zip at compile time. Its unit tests unpack it and look for the frozen
+        # layout (core/anx.exe, builtins/device/bin/anx-device.exe, tools/uv.exe, default-config.json), so the stub
+        # is that layout around programs that are not real (build_release.py --stub-frozen, about 2 s).
         run: |
-          uv run --no-project python scripts/build_release.py runtime --online --out "$RUNNER_TEMP/runtime"
+          uv run --no-project python scripts/build_release.py runtime --stub-frozen "$RUNNER_TEMP/stub-frozen" --out "$RUNNER_TEMP/runtime"
           echo "ANX_RUNTIME_ARCHIVE=$RUNNER_TEMP/runtime/agent-nexus-runtime.zip" >> "$GITHUB_ENV"
       - run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: anx forwarder (desktop/anx-forwarder)
+        run: cargo test --locked --manifest-path desktop/anx-forwarder/Cargo.toml
+
+  # The app as a user gets it (docs/design.md §9.5.1-9.5.2): the real frozen program, the real installer/bundle/
+  # package, then an install and a first start. Windows: the public NSIS installer (unsigned: no updater key here),
+  # installed silently per user; the root must hold runtime/<tag>/core/anx.exe, the runtime's first configuration
+  # and no Python environment, the installed app's own start (its bootstrap) must bring that core up until /api/ping
+  # answers, then the core alone and the anx forwarder, and it uninstalls. The PyInstaller bootloader is compiled
+  # from source as in release.yml, and Defender (its runner exclusions removed, an EICAR canary first) scans what was
+  # built. macOS: an ad hoc .app with the frozen core inside Contents; the app itself starts that core in place
+  # (nothing unpacked into the root) until /api/ping answers, and codesign --verify --deep accepts every Mach-O in it. Ubuntu (frozen on 22.04,
+  # the oldest glibc we support): the .deb installed with apt in clean 22.04 and 24.04 containers, /usr/bin/anx
+  # --version, `agent-nexus --serve` until /api/ping answers frozen and the device plugin runs, and nothing written
+  # under /usr/lib/agent-nexus; then started with the network cut, as an ordinary user; then on a server without a
+  # desktop: the root system service set up by postinst, joined to a gateway, a remote terminal through it.
+  installer-smoke:
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Linux'
+      - uses: Swatinem/rust-cache@v2
+        if: runner.os != 'Linux'
+        with:
+          workspaces: desktop/src-tauri
+          cache-all-crates: true
+      - name: Tauri CLI
+        if: runner.os != 'Linux'
+        run: cargo install tauri-cli --version "2.11.5" --locked
+      - run: uv sync --frozen
+      - name: Freeze the core and the Python builtins
+        timeout-minutes: 45
+        run: |
+          set -eu
+          if [ "$RUNNER_OS" = "Windows" ]; then from_source=--bootloader-from-source; else from_source=; fi
+          uv run --no-project python scripts/freeze.py --out build/frozen $from_source
+      - name: Ubuntu package (.deb of the frozen program)
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        run: uv run python scripts/build_ubuntu.py --uv "$(command -v uv)" --frozen build/frozen --out build/ubuntu --no-portable
+      - name: Ubuntu package installs and runs in clean containers (22.04, 24.04)
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        # python3 is a Depends of the package (the GTK launcher's distro interpreter): the smoke itself runs on it
+        run: |
+          set -eu
+          for image in ubuntu:22.04 ubuntu:24.04; do
+            echo "--- $image"
+            docker run --rm -v "$PWD:/repo:ro" "$image" bash -euo pipefail -c '
+              apt-get update -qq
+              ANX_NO_SYSTEM_SETUP=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                /repo/build/ubuntu/agent-nexus_*_amd64.deb >/dev/null
+              python3 /repo/scripts/installer_smoke.py ubuntu'
+          done
+      - name: Ubuntu package starts with no network
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        run: bash scripts/ubuntu_offline_smoke.sh build/ubuntu/agent-nexus_*_amd64.deb
+      - name: Ubuntu package on a server without a desktop (join, systemd service)
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        run: bash scripts/ubuntu_headless_smoke.sh build/ubuntu/agent-nexus_*_amd64.deb
+      - name: Installer / app bundle (unsigned)
+        if: runner.os != 'Linux'
+        timeout-minutes: 30
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ""
+          APPLE_SIGNING_IDENTITY: ""
+        run: |
+          set -eu
+          unset TAURI_SIGNING_PRIVATE_KEY APPLE_SIGNING_IDENTITY
+          uv run python scripts/build_desktop.py --out artifacts --frozen build/frozen
+      - name: Defender scan (fails on any detection)
+        if: runner.os == 'Windows'
+        timeout-minutes: 20
+        shell: pwsh
+        run: ./scripts/defender_scan.ps1 build/frozen artifacts/agent-nexus.exe
+      - name: Install, start, uninstall
+        if: runner.os != 'Linux'
+        timeout-minutes: 20
+        run: |
+          set -eu
+          py="$(uv python find "$PYTHON_VERSION")"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            "$py" scripts/installer_smoke.py windows "$(ls artifacts/agent-nexus_*_x64-setup.exe | head -n 1)"
+          else
+            "$py" scripts/installer_smoke.py macos "$(ls -d desktop/src-tauri/target/release/bundle/macos/*.app | head -n 1)"
+          fi

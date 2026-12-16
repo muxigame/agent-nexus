@@ -1,6 +1,6 @@
 "use strict";
-// 归档与删除 in the design-system inbox (agent_nexus/static/ui/inbox.js; design §8.12), in a minimal DOM:
-// the folder bar (收件箱 | 已归档, the auto-archive switch, 清空已归档 at the top right of the archive view),
+// The design-system inbox (agent_nexus/static/ui/inbox.js; design §8.12) in a minimal DOM: a thread with a
+// question card, answering and replying; and 归档与删除: the folder bar (收件箱 | 已归档, the auto-archive switch, 清空已归档 at the top right of the archive view),
 // per-thread 归档 / 删除 with 撤销 and a confirmation, and nothing of it for another mailbox or an older gateway.
 const assert = require("node:assert/strict");
 const path = require("node:path");
@@ -37,6 +37,7 @@ class Element {
   replaceChildren(...nodes) { for (const node of this.childNodes) node.parentNode = null; this.childNodes = []; this._text = ""; this.append(...nodes); }
   setAttribute(name, value) {
     if (name === "disabled" || name === "checked" || name === "hidden") this[name] = true;
+    else if (name === "value") this.value = String(value);
     else this.attributes[name] = value;
   }
   getAttribute(name) { return this.attributes[name] ?? null; }
@@ -194,4 +195,43 @@ test("归档 when newer mail arrived meanwhile: the thread stays and the toast s
   await flush();
   assert.deepEqual(calls.find((c) => c[1] === "/threads/t_1/archive")[2], { archived: true, upto: "m_9" });
   assert.ok(document.body.find((n) => n.textContent.includes("有新邮件，线程留在收件箱")));
+});
+
+test("a thread: the question card (recommended first), answering, a free answer, replying, bodies as text", async () => {
+  const { mountInbox } = await load();
+  const { api: base, calls } = fakeApi();
+  const ask = { ask_id: "q_1", message_id: "m_2", question: "用哪个分支发版？", options: ["main", "release/0.2"],
+    recommended: "release/0.2", kind: "single", allow_other: true, state: "open" };
+  const thread = { thread_id: "t_1", participants: ["claude@build", "me"], asks: [ask], messages: [
+    { id: "m_1", from: "claude@build", kind: "message", subject: "发版", body: "<img src=x onerror=alert(1)>", created_at: NOW },
+    { id: "m_2", from: "claude@build", kind: "question", subject: "用哪个分支发版？", body: "用哪个分支发版？", created_at: NOW + 1 }] };
+  const api = async (method, route, body) => {
+    if (method === "GET" && route.startsWith("/threads/t_1")) { calls.push([method, route, body]); return JSON.parse(JSON.stringify(thread)); }
+    if (route === "/asks/q_1/answer") { calls.push([method, route, body]); return { ok: true, reaches: "wake" }; }
+    if (route === "/send") { calls.push([method, route, body]); return { thread_id: "t_1" }; }
+    return base(method, route, body);
+  };
+  const holder = new Element("div");
+  const inbox = mountInbox(holder, { api, threadId: "t_1" });
+  await inbox.refresh();
+  await flush();
+  const card = () => holder.find((n) => n.dataset.ask === "q_1");
+  assert.deepEqual(card().all((n) => n.className === "choice").map((n) => n.textContent), ["release/0.2推荐", "main"]);
+  // Message bodies are text, never markup.
+  assert.equal(holder.all((n) => n.tag === "img").length, 0);
+  assert.ok(holder.textContent.includes("<img src=x onerror=alert(1)>"));
+
+  card().find((n) => n.dataset.submit === "q_1").fire("click");
+  await flush();
+  assert.deepEqual(calls.find((c) => c[1] === "/asks/q_1/answer"), ["POST", "/asks/q_1/answer", { choice: "release/0.2" }]);
+
+  card().find((n) => n.tag === "input" && n.getAttribute("aria-label") === "其他").value = "都不要";
+  card().find((n) => n.dataset.submit === "q_1").fire("click");
+  await flush();
+  assert.deepEqual(calls.filter((c) => c[1] === "/asks/q_1/answer").at(-1)[2], { text: "都不要" });
+
+  holder.find((n) => n.tag === "textarea" && n.getAttribute("aria-label") === "回复").value = "LGTM";
+  holder.find((n) => n.tag === "button" && n.getAttribute("aria-label") === "发送").fire("click");
+  await flush();
+  assert.deepEqual(calls.find((c) => c[1] === "/send"), ["POST", "/send", { reply_to: "m_2", body: "LGTM" }]);
 });

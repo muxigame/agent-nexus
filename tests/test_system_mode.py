@@ -163,6 +163,33 @@ def test_package_ships_the_system_unit_autostart_and_scripts():
         assert name in build
 
 
+
+def test_package_scripts_protect_a_running_program_and_the_other_editions_data(tmp_path):
+    import re
+    import subprocess
+    prerm = (PACKAGING / "prerm").read_text(encoding="utf-8")
+    # an upgrade stops the users' own cores too (postinst starts them again) and whatever runs the frozen program
+    assert "systemctl --user -M" in prerm and "/run/agent-nexus/restart-users" in prerm
+    assert "restart-users" in (PACKAGING / "postinst").read_text(encoding="utf-8")
+    pattern = re.search(r"pattern='([^']+)'", prerm).group(1)
+    for line, hit in (("/usr/lib/agent-nexus/core/anx --root /home/me/x serve", True),
+                      ("/usr/lib/agent-nexus/core/anx session-helper", True),
+                      ("/usr/lib/agent-nexus/builtins/device/bin/anx-device --port 1", True),
+                      ("/usr/bin/python3 /usr/lib/agent-nexus/ubuntu_launcher.py", False),
+                      ("apt-get install -y /home/me/.local/share/agent-nexus/.anx/cache/agent-nexus_1.deb", False)):
+        assert bool(re.search(pattern, line)) is hit, line
+    # purge keeps /var/lib/agent-nexus while the other edition (or any frozen program) is installed
+    postrm = (PACKAGING / "postrm").read_text(encoding="utf-8")
+    body = postrm[postrm.index("other_installed() {"):postrm.index("\n}\n", postrm.index("other_installed() {")) + 3]
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    for status, installed in (("rc \nii \n", True), ("rc \nun \n", False)):
+        (fake / "dpkg-query").write_text(f"#!/bin/sh\nprintf '{status}'\n")
+        (fake / "dpkg-query").chmod(0o755)
+        done = subprocess.run(["sh", "-c", body + "other_installed"], env={"PATH": f"{fake}:/usr/bin:/bin"})
+        assert (done.returncode == 0) is installed or Path("/usr/lib/agent-nexus/core/anx").exists()
+
+
 # -- 执行账户 --------------------------------------------------------------------------------
 
 def test_accounts_default_to_the_configured_default(tmp_path, monkeypatch):
@@ -409,9 +436,10 @@ def test_device_commands_run_as_the_user_without_sudo_or_uv(monkeypatch, tmp_pat
     module = load_launcher(monkeypatch, tmp_path, system=True)
     monkeypatch.setattr(module, "_is_root", lambda: False)
     monkeypatch.setattr(module.os, "execvp", lambda *a: (_ for _ in ()).throw(AssertionError("sudo")))
-    python = module.ROOT / ".venv" / "bin" / "python"
+    python = tmp_path / "program" / "core" / "anx"  # the installed frozen core
     python.parent.mkdir(parents=True, exist_ok=True)
     python.write_text("")
+    monkeypatch.setattr(module, "CORE", python)
     seen = []
 
     class Replaced(Exception):
@@ -427,98 +455,7 @@ def test_device_commands_run_as_the_user_without_sudo_or_uv(monkeypatch, tmp_pat
         module.main(["anx", "exec", "nas", "--", "uname", "-a"])
     path, command, env = seen[-1]
     assert path == str(python)
-    assert command == [str(python), "-P", "-m", "agent_nexus.cli", "--root", str(module.ROOT),
-                       "exec", "nas", "--", "uname", "-a"]
+    assert command == [str(python), "--root", str(module.ROOT), "exec", "nas", "--", "uname", "-a"]
     assert "ANX_ROOT" not in env
 
 
-def _runtime_with_device(tmp_path, prepared: bool):
-    from agent_nexus import paths
-    from agent_nexus.registry import ServiceSpec
-    core = tmp_path / "runtime" / "0.9.0-abcdef12"
-    device = core / "builtins" / "device"
-    device.mkdir(parents=True)
-    (core / paths.RUNTIME_MARKER).write_text("0.9.0-abcdef12")
-    (core / "tools" / "uv-cache").mkdir(parents=True)
-    if prepared:
-        (core / paths.ENV_READY_MARKER).write_text("0.9.0-abcdef12")
-    spec = ServiceSpec(name="device", dir=device, command=["uv", "run", "python", "-m", "src.server"])
-    return core, device, spec
-
-
-def test_a_prepared_runtime_starts_its_builtins_from_their_venv(tmp_path, monkeypatch):
-    from agent_nexus import supervisor
-    monkeypatch.setattr(accounts, "WINDOWS", False)
-    core, device, spec = _runtime_with_device(tmp_path, prepared=True)
-    argv = spec.resolved_command()
-    env = {"PATH": "/usr/bin"}
-    # No .venv yet: `uv run` builds it, without the dev groups the offline cache lacks. The flag is on the
-    # command, not UV_NO_DEV in the environment the plugin passes on to the commands it runs for agents.
-    assert supervisor.bundled_launch(spec, argv, device, env, core=core) == ["uv", "run", "--no-dev", *argv[2:]]
-    assert env == {"PATH": "/usr/bin"}
-    grouped = ["uv", "run", "--group", "gpu", "python", "-m", "src.server"]
-    assert supervisor.bundled_launch(spec, grouped, device, {}, core=core) == grouped
-    (device / ".venv/bin").mkdir(parents=True)
-    (device / ".venv/bin/python").write_text("")
-    env = {"PATH": "/usr/bin"}
-    direct = supervisor.bundled_launch(spec, argv, device, env, core=core)
-    assert direct == [str(device / ".venv/bin/python"), "-m", "src.server"]
-    assert env["VIRTUAL_ENV"] == str(device / ".venv")
-    assert env["PATH"].split(os.pathsep) == [str(device / ".venv/bin"), "/usr/bin"]
-    # A user plugin outside the runtime keeps its command; so does a non-uv builtin.
-    from agent_nexus.registry import ServiceSpec
-    other = ServiceSpec(name="x", dir=tmp_path / "plugins" / "x", command=argv)
-    assert supervisor.bundled_launch(other, argv, other.dir, {}, core=core) == argv
-    assert supervisor.bundled_launch(spec, ["node", "x.js"], device, {}, core=core) == ["node", "x.js"]
-
-
-def test_an_unprepared_or_foreign_runtime_keeps_uv_run(tmp_path, monkeypatch):
-    from agent_nexus import paths, supervisor
-    monkeypatch.setattr(accounts, "WINDOWS", False)
-    core, device, spec = _runtime_with_device(tmp_path, prepared=False)
-    (device / ".venv/bin").mkdir(parents=True)
-    (device / ".venv/bin/python").write_text("")
-    argv = spec.resolved_command()
-    no_dev = ["uv", "run", "--no-dev", *argv[2:]]  # the offline cache holds no dev groups
-    assert supervisor.bundled_launch(spec, argv, device, {}, core=core) == no_dev
-    (core / paths.ENV_READY_MARKER).write_text("0.8.0-00000000")  # prepared for another runtime
-    assert supervisor.bundled_launch(spec, argv, device, {}, core=core) == no_dev
-    (core / paths.ENV_READY_MARKER).write_text("0.9.0-abcdef12")
-    assert paths.env_prepared(core)
-    renamed = core.rename(core.with_name("0.9.0-abcdef12-r2"))
-    assert paths.env_prepared(renamed)
-    # A development checkout (no offline cache, no markers) keeps its dev groups.
-    checkout = tmp_path / "checkout"
-    (checkout / "builtins" / "device").mkdir(parents=True)
-    from agent_nexus.registry import ServiceSpec
-    dev = ServiceSpec(name="device", dir=checkout / "builtins" / "device", command=argv)
-    env = {}
-    assert supervisor.bundled_launch(dev, argv, dev.dir, env, core=checkout) == argv and env == {}
-
-
-def test_a_prepared_runtime_keeps_uv_run_for_options_its_venv_may_lack(tmp_path, monkeypatch):
-    from agent_nexus import supervisor
-    monkeypatch.setattr(accounts, "WINDOWS", False)
-    core, device, spec = _runtime_with_device(tmp_path, prepared=True)
-    (device / ".venv/bin").mkdir(parents=True)
-    (device / ".venv/bin/python").write_text("")
-    python = str(device / ".venv/bin/python")
-    frozen = ["uv", "run", "--frozen", "--python", "3.12", "python", "-m", "src.server"]
-    assert supervisor.bundled_launch(spec, frozen, device, {}, core=core) == [python, "-m", "src.server"]
-    for options in (["--with", "rich"], ["--extra", "gpu"], ["--all-extras"], ["--with-requirements", "r.txt"]):
-        argv = ["uv", "run", *options, "python", "-m", "src.server"]
-        assert supervisor.bundled_launch(spec, argv, device, {}, core=core) == ["uv", "run", "--no-dev", *argv[2:]]
-
-
-def test_a_prepared_windows_runtime_starts_builtins_from_scripts(tmp_path, monkeypatch):
-    from agent_nexus import supervisor
-    monkeypatch.setattr(accounts, "WINDOWS", True)
-    core, device, spec = _runtime_with_device(tmp_path, prepared=True)
-    scripts = device / ".venv" / "Scripts"
-    scripts.mkdir(parents=True)
-    (scripts / "python.exe").write_text("")
-    env = {"PATH": "C:\\Windows"}
-    argv = ["uv.exe", "run", "python", "-m", "src.server"]
-    assert supervisor.bundled_launch(spec, argv, device, env, core=core) == [str(scripts / "python.exe"), "-m", "src.server"]
-    assert env["VIRTUAL_ENV"] == str(device / ".venv")
-    assert env["PATH"].split(os.pathsep)[0] == str(scripts)

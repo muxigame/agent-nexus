@@ -3,8 +3,8 @@
 // close event kept for the page (a host's refusal is 4404 + "code:<x> ..."), and the Agent Nexus extension
 // (ANX_EXT in SetEncodings, type-251 JSON messages both ways: desktop-ext.js). No DOM and no /ui/ imports:
 // node's tests subclass a stub RFB with it (tests/test_desktop_viewer.cjs).
-import { SteadyH264Decoder } from "./desktop-h264.js";
-import { MOUSE_MOVE_DELAY, effectiveFps, fpsEncodings, mouseDelay } from "./desktop-protocol.js";
+import { SteadyH264Decoder, pruneRenderQueue } from "./desktop-h264.js";
+import { ANX_VIDEO, MOUSE_MOVE_DELAY, effectiveFps, fpsEncodings, mouseDelay } from "./desktop-protocol.js";
 import { ANX_EXT, EXT_TYPE, encodeExt, readExt } from "./desktop-ext.js";
 
 export const ENCODING_H264 = 50;
@@ -27,12 +27,53 @@ export function withH264(RFB, Parser) {
       if ("VideoDecoder" in window) {
         this.anxDecoder = new SteadyH264Decoder({ Parser, VideoDecoder: window.VideoDecoder, EncodedVideoChunk: window.EncodedVideoChunk }, {
           keyFrame: () => this.anxRequestKeyFrame(),
+          backlog: () => { if (!this.anxSendExt({ t: "kf" })) this.anxRequestKeyFrame(); },
           software: () => this.anxEvents.software?.(),
           giveUp: () => this.anxEvents.giveUp?.(),
         });
         this._decoders[ENCODING_H264] = this.anxDecoder;
+        // an H.264 rectangle in the RFB stream: the video is inline (again) -- the lane's video socket, if
+        // any, drops what it has not drawn (desktop-video.js LaneVideo.reset)
+        const decodeRect = this.anxDecoder.decodeRect.bind(this.anxDecoder);
+        this.anxDecoder.decodeRect = (...args) => {
+          const done = decodeRect(...args);
+          if (done) this.anxEvents.inlineVideo?.();
+          return done;
+        };
+        this.anxNewestOnly(this._display);
       }
     }
+
+    /** Draw only the newest ready picture: before each scan of noVNC's render queue the older ready
+     *  pictures of the same rectangle go (desktop-h264.js pruneRenderQueue). Mirrors
+     *  vendor/novnc/core/display.js _scanRenderQ (an instance property shadows it; the queue's own calls
+     *  go through this.) -- check it on a noVNC update. */
+    anxNewestOnly(display) {
+      if (!display || typeof display._scanRenderQ !== "function" || !Array.isArray(display._renderQ)) return;
+      const scan = display._scanRenderQ;
+      const decoder = this.anxDecoder;
+      display._scanRenderQ = function scanNewest(...args) {
+        decoder.skipped += pruneRenderQueue(this._renderQ);
+        return scan.apply(this, args);
+      };
+    }
+
+    /** A picture from the lane's video socket (desktop-video.js LaneVideo's draw): straight onto the screen,
+     *  not through the render queue. false -- not now (the render queue still draws, or the picture is not
+     *  the framebuffer's size): it stays in the newest-frame slot for the next animation frame. */
+    anxDrawVideo(frame, width, height) {
+      const display = this._display;
+      if (!display || this._rfbConnectionState !== "connected") return true;  // nothing to draw on: dropped
+      if (Array.isArray(display._renderQ) && display._renderQ.length) return false;
+      if (width !== this._fbWidth || height !== this._fbHeight) return true;
+      display.drawImage(frame, 0, 0, width, height, 0, 0, width, height);
+      display.flip();
+      this.anxStats.lanePictures = (this.anxStats.lanePictures || 0) + 1;
+      return true;
+    }
+
+    /** Pictures waiting in noVNC's render queue (decoded or not): the feedback's rq. */
+    anxRenderQueue() { return Array.isArray(this._display?._renderQ) ? this._display._renderQ.length : 0; }
 
     /** A full update request: the server answers with a key frame. */
     anxRequestKeyFrame() {
@@ -58,6 +99,7 @@ export function withH264(RFB, Parser) {
         if (!offer) encodings = encodings.filter((e) => e !== ENCODING_H264);
         encodings = [...encodings, ...extra.filter((e) => !encodings.includes(e))];
         if (this.anxExt && !encodings.includes(ANX_EXT)) encodings.push(ANX_EXT);
+        if (offer && this.anxDecoder && !encodings.includes(ANX_VIDEO)) encodings.push(ANX_VIDEO);
         return original.call(RFB.messages, sock, encodings);
       };
       try { super._sendEncodings(); } finally { RFB.messages.clientEncodings = original; }

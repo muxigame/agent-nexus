@@ -29,8 +29,6 @@ if TYPE_CHECKING:
 MAIL_READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
 MAIL_WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True)
 MAIL_DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True)
-MAIL_TOOL_NAMES = ("mail_send", "mail_inbox", "mail_read", "mail_wait", "mail_who", "mail_bye",
-                   "mail_status", "mail_recall", "ask_user", "send_file")
 #: Types ``mimetypes`` may not know on every platform (Windows reads them from the registry).
 EXTRA_MIME = {".md": "text/markdown", ".webp": "image/webp", ".svg": "image/svg+xml", ".log": "text/plain",
               ".json": "application/json", ".csv": "text/csv", ".yaml": "text/yaml", ".yml": "text/yaml",

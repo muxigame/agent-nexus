@@ -667,7 +667,7 @@ def test_console_toast_answer_link_and_inbox_proxy(tmp_path):
         forged = client.get("/toast/answer", params={"ask": "q_1", "choice": "a", "sig": toast.sign(secret, "q_1", "b")})
         assert "无效" in forged.text and len([c for c in calls if c[0] == "ask_answer"]) == 1
         assert client.get("/api/asks/status").json() == {"available": True}
-        assert client.get("/inbox.js").status_code == 200
+        assert client.get("/inbox.js").status_code == 404  # the unused static/inbox.js page script was removed (pages use /ui/inbox.js)
 
 
 def test_mail_tool_schemas_match_the_published_file():

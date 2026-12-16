@@ -360,7 +360,7 @@ test("both consoles give the chat what the gateway folders need", () => {
   assert.equal((wire.match(/\.\.\.targetFacts\(d, /g) || []).length, 2, "reachable / workdirs / files in both device lists");
   assert.ok(wire.includes('files: listFiles("/api/devices")') && wire.includes('files: listFiles("/api/remote/devices")'));
   const css = read("ui/ui.css");
-  for (const rule of [".chat-chip-dir.via {", ".chat-dir-dev-head {", ".chat-dir-warn {", ".chat-ctx.warn {"]) assert.ok(css.includes(rule), rule);
+  for (const rule of [".chat-chip-dir.via {", ".chat-dir-dev-head {", ".chat-ctx.warn {"]) assert.ok(css.includes(rule), rule);
   assert.ok(!css.includes(".chat-ctx-choices") && !css.includes(".chat-ctx-browse"), "the old dialog's rules are gone");
 });
 

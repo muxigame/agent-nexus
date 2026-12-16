@@ -17,7 +17,7 @@ import sys
 import webbrowser
 from pathlib import Path
 
-from . import env
+from . import env, paths
 
 #: The desktop shell's executable (Tauri ``mainBinaryName``), and the name the
 #: legacy shell had. Both are looked for, so a portable legacy exe keeps working.
@@ -26,9 +26,8 @@ LEGACY_EXE_NAME = "mcpm-desktop.exe"
 #: Where `cargo build --release` puts it, relative to the manager package.
 RELATIVE_EXE = Path("desktop/src-tauri/target/release") / EXE_NAME
 LEGACY_RELATIVE_EXE = Path("desktop/src-tauri/target/release") / LEGACY_EXE_NAME
-#: ``ANX_DESKTOP_APP``, else the legacy ``MCPM_DESKTOP_APP``.
+#: ``ANX_DESKTOP_APP``, else the legacy ``MCPM_DESKTOP_APP`` (``env.get`` falls back to it).
 ENV_OVERRIDE = "ANX_DESKTOP_APP"
-LEGACY_ENV_OVERRIDE = "MCPM_DESKTOP_APP"
 
 
 def desktop_app() -> Path | None:
@@ -68,7 +67,7 @@ def open_console(url: str) -> str:
         # navigates the existing window to this URL - that is how the tray's
         # per-service link lands on the right tab instead of just focusing.
         options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS} if sys.platform == "win32" else {"start_new_session": True}
-        subprocess.Popen([str(app), url], close_fds=True, **options)
+        subprocess.Popen([str(app), url], close_fds=True, **options, env=paths.clean_env())
         return "window"
     except OSError as exc:
         print(f"anx: could not start {app.name} ({exc}); opening a browser instead", file=sys.stderr, flush=True)
@@ -83,7 +82,6 @@ def open_console(url: str) -> str:
 
 #: Written by the shell after every update check.
 UPDATE_FILE = Path(".anx") / "desktop-update.json"
-UPDATE_MODES = ("notify", "off")
 #: ``HKCU\...\Run`` value the shell writes for login autostart.
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "Agent Nexus"
@@ -165,7 +163,7 @@ def run_verb(*args: str) -> bool:
         return False
     options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS} if sys.platform == "win32" else {"start_new_session": True}
     try:
-        subprocess.Popen([str(app), *args], close_fds=True, **options)
+        subprocess.Popen([str(app), *args], close_fds=True, **options, env=paths.clean_env())
         return True
     except OSError as exc:
         print(f"anx: could not run {app.name} {' '.join(args)} ({exc})", file=sys.stderr, flush=True)

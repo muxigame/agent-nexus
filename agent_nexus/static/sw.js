@@ -5,8 +5,8 @@
  * its response is never stored. No Web Push in 0.2.
  */
 "use strict";
-const CACHE = "anx-inbox-shell-v1";
-const SHELL = ["/inbox/", "/inbox/inbox.js", "/inbox/manifest.webmanifest", "/inbox/icon.png"];
+const CACHE = "anx-inbox-shell-v2";
+const SHELL = ["/inbox/", "/inbox/manifest.webmanifest", "/inbox/icon.png"];
 
 function cacheable(url) {
   return url.origin === self.location.origin && !url.pathname.startsWith("/api/") && SHELL.includes(url.pathname);

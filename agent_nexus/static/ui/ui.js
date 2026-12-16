@@ -308,8 +308,6 @@ export function supervisorText(message) {
   return text;
 }
 
-export function shortHash(value, size = 12) { return value ? `${value.slice(0, size)}…` : "—"; }
-
 // ---------------------------------------------------------------- API
 
 export class ApiError extends Error {
@@ -606,13 +604,6 @@ export function setStyle(mode) {
 export function restoreTheme() {
   try { const mode = localStorage.getItem("anx-theme"); if (mode) setTheme(mode); } catch { /* ignore */ }
   if (!document.documentElement.dataset.style) setStyle(styleMode());
-}
-
-/** Flip between light and dark from whatever is showing now (the topbar sun button). */
-export function toggleTheme() {
-  const root = document.documentElement;
-  const dark = root.dataset.theme === "dark" || (!root.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
-  setTheme(dark ? "light" : "dark");
 }
 
 /** The 外观 settings: two segmented groups (风格 and 明暗), each applied and remembered at once. */

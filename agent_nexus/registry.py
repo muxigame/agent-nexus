@@ -145,8 +145,18 @@ class ServiceSpec:
     def resolved_cwd(self) -> Path:
         return (self.dir / self.cwd).resolve()
 
-    def extra_log_files(self) -> list[Path]:
-        return [(self.dir / p).resolve() for p in self.logs]
+    def extra_log_files(self, root: Path | None = None) -> list[Path]:
+        """The manifest's ``logs``, relative to the plugin's folder; for a frozen program builtin (its folder is the
+        installed program, read-only) relative to ``<root>/plugin-data/<name>``, where it keeps its state
+        (builtins/device settings.state_root)."""
+        base = self.dir
+        if root is not None and paths.is_frozen():
+            try:
+                Path(self.dir).resolve().relative_to(paths.program_dir().resolve())
+                base = Path(root) / "plugin-data" / self.name
+            except (ValueError, OSError):
+                pass
+        return [(base / p).resolve() for p in self.logs]
 
     def icon_file(self) -> tuple[Path | None, str]:
         """The icon to show, or ``None`` and why (empty when there simply is none)."""
@@ -195,6 +205,22 @@ class ManagerConfig:
     #: ``relay.mode``: forward other devices' streams (docs/relay-mesh.md): on / off / auto.
     #: ``auto`` is off for now; it will pick well-reachable, always-on machines.
     relay: str = "auto"
+    #: ``relay.udp``: while this device relays, also run the UDP media lane's forwarder (udp_relay.py,
+    #: ``relay-udp/1``; offered only when the gateway's reflector finds it on a public UDP address);
+    #: ``relay.udp_port`` (45760 by default; open it in the firewall) and ``relay.udp_max`` lanes at most
+    relay_udp: bool = True
+    relay_udp_port: int = 45760
+    relay_udp_max: int = 64
+    #: ``remote.fast_relay``: a stream waits only 0.3 s (not 2 s) for a direct tunnel when a cloud relay
+    #: with a live tunnel is ready (web.p2p_link). Unset (None, the default): only desktop streams to a
+    #: device with resume/1, which move to the direct tunnel once it is through (remote.DesktopSession);
+    #: true: every stream; false: none.
+    remote_fast_relay: bool | None = None
+    #: ``remote.udp_lane``: the remote desktop's video over a direct UDP lane between the two cores (lane.py):
+    #: ``off`` (the default), ``lan`` (only between addresses of the local networks) or ``on`` (also through
+    #: NATs, with the gateway's reflector). Both ends must have it on; the narrower setting wins. ``auto``: the
+    #: stage the gateway's rollout names for this device (lane_rollout.py, lane-metrics/1; off without one).
+    remote_udp_lane: str = "off"
     #: ``files.enabled``: other devices (and the owner) may list, fetch and send files here (default on).
     files: bool = True
     #: ``files.jobs``: run file_copy jobs here (``fxjob/1``): the bytes go straight between devices (default on).
@@ -245,6 +271,18 @@ def load_manager_config(root: Path) -> ManagerConfig:
         relay = data.get("relay")
         if isinstance(relay, dict) and relay.get("mode") in ("on", "off", "auto"):
             cfg.relay = relay["mode"]
+        if isinstance(relay, dict):
+            cfg.relay_udp = relay.get("udp") is not False
+            port, most = relay.get("udp_port"), relay.get("udp_max")
+            if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536:
+                cfg.relay_udp_port = port
+            if isinstance(most, int) and not isinstance(most, bool) and 0 < most <= 4096:
+                cfg.relay_udp_max = most
+        remote_section = data.get("remote") if isinstance(data.get("remote"), dict) else {}
+        fast_relay = remote_section.get("fast_relay")
+        cfg.remote_fast_relay = fast_relay if isinstance(fast_relay, bool) else None
+        udp_lane = remote_section.get("udp_lane")
+        cfg.remote_udp_lane = udp_lane if udp_lane in ("off", "lan", "on", "auto") else "off"
         files = data.get("files") if isinstance(data.get("files"), dict) else {}
         cfg.files = files.get("enabled") is not False
         cfg.files_jobs = cfg.files and files.get("jobs") is not False
@@ -281,9 +319,7 @@ def _check_port(value: Any) -> int:
 
 def discover(cfg: ManagerConfig) -> dict[str, ServiceSpec]:
     found: dict[str, tuple[dict[str, Any], Path, str]] = {}
-    bundled = Path(__file__).parent / "builtins"
-    if not bundled.is_dir():
-        bundled = Path(__file__).parent.parent / "builtins"
+    bundled = paths.builtins_dir()
     bases = ([bundled] if cfg.builtins else []) + [(cfg.root / rel).resolve() for rel in cfg.scan]
     seen: set[Path] = set()
     # Installed plugins (plugins/<name>/<current version>) and link-mode ones
