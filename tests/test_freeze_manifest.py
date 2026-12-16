@@ -155,7 +155,7 @@ def test_ci_runs_the_frozen_smoke_on_every_os():
     jobs = yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
     job = jobs["frozen-smoke"]
     assert "needs" not in job  # independent: a broken freeze never blocks the source-mode jobs
-    assert set(job["strategy"]["matrix"]["os"]) == {"windows-latest", "macos-15", "ubuntu-22.04"}
+    assert set(job["strategy"]["matrix"]["os"]) == {"windows-latest", "macos-15", "macos-15-intel", "ubuntu-22.04"}
     assert job["timeout-minutes"] <= 60  # a stalled pyinstaller must not hold the runners for hours
     steps = {step.get("if", ""): step.get("run", "") for step in job["steps"]
              if "frozen_smoke.py" in step.get("run", "")}
