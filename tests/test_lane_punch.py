@@ -159,3 +159,38 @@ def test_the_best_working_pair_is_chosen_and_a_better_one_taken_mid_stream():
                 proxy.close()
 
     asyncio.run(scenario())
+
+
+def test_many_adapters_leave_room_for_the_reflexive_candidate(monkeypatch):
+    """A PC with a dozen virtual adapters (Hyper-V, WSL, VPN, containers): seen on a real device, where
+    the host candidates filled every slot and the server-reflexive one never reached the peer."""
+    addrs = [(socket.AF_INET, f"172.{16 + i}.0.1") for i in range(14)] + [(socket.AF_INET, "192.168.1.20")]
+    monkeypatch.setattr(lp, "local_addresses", lambda include_loopback=False: addrs)
+
+    class Endpoint:
+        port, port6 = 5000, None
+
+        async def reflect(self, addr, timeout):
+            return ("203.0.113.9", 6000)
+
+    async def fake_getaddrinfo(*args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("198.51.100.1", 0))]
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+        return await lp.gather(Endpoint(), "on", ["reflector.example"])
+
+    cands = asyncio.run(run())
+    assert len(cands) <= lp.MAX_CANDIDATES
+    assert sum(c.kind == "host" for c in cands) == lp.MAX_HOST_CANDIDATES
+    assert [c.addr for c in cands if c.kind == "srflx"] == [("203.0.113.9", 6000)]
+    # the first address (the default route's) survives the cap even when it ranks lower
+    assert ("172.16.0.1", 5000) in [c.addr for c in cands]
+
+
+def test_host_candidates_keep_the_first_address():
+    addrs = [(socket.AF_INET, "203.0.113.7")] + [(socket.AF_INET, f"10.0.0.{i}") for i in range(1, 12)]
+    cands = lp.host_candidates(4000, None, addrs)
+    assert len(cands) == lp.MAX_HOST_CANDIDATES
+    assert cands[0].ip == "203.0.113.7"

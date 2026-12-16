@@ -37,6 +37,10 @@ from . import lane_wire as lw
 log = logging.getLogger(__name__)
 
 MAX_CANDIDATES = 16
+#: host candidates kept per side: a PC with Hyper-V / WSL / VPN / container adapters lists a dozen or more
+#: addresses, and without a cap they fill MAX_CANDIDATES and push the server-reflexive one (the one that
+#: crosses NATs) off the end of the list
+MAX_HOST_CANDIDATES = 8
 CHECK_INTERVAL = 0.05
 CHECK_WINDOW = 3.0
 RECHECK_INTERVAL = 1.0
@@ -144,22 +148,23 @@ def local_addresses(include_loopback: bool = False) -> list[tuple[int, str]]:
     """(family, address) of this machine's interfaces: IPv4, and global IPv6 (a link-local one needs
     a scope id that means nothing to the peer)."""
     found: list[tuple[int, str]] = []
+    primary = _primary_address()
+    if primary:  # the default route's source address first: it ranks highest among the host candidates
+        found.append((socket.AF_INET, primary))
     try:
         import psutil
-        for addrs in psutil.net_if_addrs().values():
+        try:
+            stats = psutil.net_if_stats()
+        except Exception:  # noqa: BLE001 -- no stats: every interface counts as up
+            stats = {}
+        for name, addrs in psutil.net_if_addrs().items():
+            if name in stats and not stats[name].isup:
+                continue  # a disconnected adapter keeps its address on some systems
             for item in addrs:
                 if item.family in (socket.AF_INET, socket.AF_INET6):
                     found.append((item.family, item.address.split("%", 1)[0]))
     except Exception:  # noqa: BLE001 -- no psutil (or no permission): the primary address at least
-        try:
-            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                probe.connect(("192.0.2.1", 9))  # nothing is sent: the route's source address
-                found.append((socket.AF_INET, probe.getsockname()[0]))
-            finally:
-                probe.close()
-        except OSError:
-            pass
+        pass
     out, seen = [], set()
     for family, ip in found:
         try:
@@ -176,6 +181,19 @@ def local_addresses(include_loopback: bool = False) -> list[tuple[int, str]]:
     return out
 
 
+def _primary_address() -> str | None:
+    """The IPv4 source address of the default route (nothing is sent), None without one."""
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("192.0.2.1", 9))
+            return probe.getsockname()[0]
+        finally:
+            probe.close()
+    except OSError:
+        return None
+
+
 def host_candidates(port: int, port6: int | None, addresses=None) -> list[Candidate]:
     """Host candidates for the endpoint's ports; private IPv4 ranks above public, link-local last."""
     addresses = local_addresses() if addresses is None else addresses
@@ -187,7 +205,11 @@ def host_candidates(port: int, port6: int | None, addresses=None) -> list[Candid
             out.append(Candidate("host", ip, port, KIND_RANK["host"] + bonus - min(index, 99)))
         elif port6:
             out.append(Candidate("host6", ip, port6, KIND_RANK["host6"] - min(index, 99)))
-    return out
+    if len(out) <= MAX_HOST_CANDIDATES:
+        return out
+    # the first address (local_addresses puts the default route's there) is always kept
+    rest = sorted(out[1:], key=lambda c: -c.priority)[:MAX_HOST_CANDIDATES - 1]
+    return [out[0], *rest]
 
 
 def reflector_addresses(reflectors) -> list[str]:
