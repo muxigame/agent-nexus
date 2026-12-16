@@ -61,7 +61,13 @@ if sudo test -e /var/lib/agent-nexus/.venv || sudo test -e /var/lib/agent-nexus/
     echo "error: a program copy or an environment in /var/lib/agent-nexus" >&2
     exit 1
 fi
-pgrep -f '^/usr/lib/agent-nexus/core/anx --root /var/lib/agent-nexus serve' >/dev/null \
+# the unit starts the launcher, which starts the core a moment later: wait for it (active is not enough)
+core_up=""
+for _ in $(seq 1 120); do
+    pgrep -f '^/usr/lib/agent-nexus/core/anx --root /var/lib/agent-nexus serve' >/dev/null && { core_up=1; break; }
+    sleep 1
+done
+[ -n "$core_up" ] \
     || { echo "error: the system service is not the frozen core" >&2; ps -ef | grep -i agent-nexus >&2; exit 1; }
 sudo python3 -c 'import json,sys; a=json.load(open("/var/lib/agent-nexus/agent-nexus.json")).get("accounts",{}); print("accounts:", a); sys.exit(0 if a.get("default")==sys.argv[1] else 1)' "$(id -un)"
 work="$(mktemp -d)"

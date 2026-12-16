@@ -144,7 +144,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15, ubuntu-22.04]
+        # macos-15-intel: some wheels (cryptography 49+) have no Intel macOS build and compile from source there
+        os: [windows-latest, macos-15, macos-15-intel, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     defaults:
       run:

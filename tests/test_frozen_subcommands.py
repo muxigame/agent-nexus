@@ -64,6 +64,21 @@ def test_self_check_fails_on_a_missing_required_module(monkeypatch, capsys):
     assert list(result["optional_missing"]) == ["another_missing_module"]
 
 
+def test_self_check_shows_the_cause_under_a_wrapped_import_error(monkeypatch, capsys, tmp_path):
+    """fastmcp re-raises a broken dependency as "server support is not installed": the cause is what matters."""
+    (tmp_path / "anx_wrapped_mod.py").write_text(
+        "try:\n    import anx_broken_dep\nexcept ImportError as exc:\n"
+        "    raise ImportError('support is not installed') from exc\n")
+    (tmp_path / "anx_broken_dep.py").write_text("raise ImportError('dlopen libssl.3.dylib: image not found')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(cli, "SELF_CHECK_REQUIRED", ("anx_wrapped_mod",))
+    monkeypatch.setattr(cli, "_self_check_optional", lambda platform=sys.platform: ())
+    assert cli.main(["self-check"]) == 1
+    message = json.loads(capsys.readouterr().out)["failed"]["anx_wrapped_mod"]
+    assert message.startswith("ImportError: support is not installed")
+    assert "libssl.3.dylib" in message
+
+
 def test_optional_platform_modules():
     assert "agent_nexus.vnc_dxgi" in cli._self_check_optional("win32") and "winpty" in cli._self_check_optional("win32")
     assert "agent_nexus.vnc_mac" in cli._self_check_optional("darwin")

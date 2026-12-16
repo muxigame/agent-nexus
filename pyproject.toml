@@ -30,6 +30,8 @@ dependencies = [
     "maxminddb>=2.5",
     # agent chat: DeepSeek Harness keeps its transcripts as .jsonl.zstd (agent_nexus/agents/sessions.py)
     "zstandard>=0.22",
+    # remote desktop UDP lane (agent_nexus/lane_wire.py): X25519, HKDF, ChaCha20-Poly1305
+    "cryptography>=42",
 ]
 
 [project.scripts]
@@ -40,6 +42,11 @@ anx-gateway = "agent_nexus.cloud:main"
 mcpm = "agent_nexus.cli:deprecated_main"
 mcpm-client = "agent_nexus.agent:deprecated_main"
 mcpm-server = "agent_nexus.cloud:deprecated_main"
+
+[tool.uv]
+# cryptography 49+ ships no Intel macOS wheel: it builds from source against Homebrew's OpenSSL there,
+# and the frozen macOS x64 program then fails to import it (fastmcp's server support with it)
+constraint-dependencies = ["cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'"]
 
 [tool.uv.sources]
 mcpkit = { path = "builtins/mcpkit", editable = true }
