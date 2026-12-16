@@ -44,6 +44,11 @@ name = "pytorch-cu124"
 url = "https://download.pytorch.org/whl/cu124"
 explicit = true
 
+[tool.uv]
+# cryptography 49+ ships no Intel macOS wheel: it builds from source against Homebrew's OpenSSL there,
+# and the frozen macOS x64 program then fails to import it (fastmcp's server support with it)
+constraint-dependencies = ["cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'"]
+
 [tool.uv.sources]
 mcpkit = { path = "../mcpkit", editable = true }
 torch = { index = "pytorch-cu124" }

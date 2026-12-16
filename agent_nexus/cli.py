@@ -1025,7 +1025,12 @@ def cmd_self_check() -> int:
             importlib.import_module(name)
         except Exception as exc:  # noqa: BLE001 - a broken import is what this reports, of any kind
             key = "failed" if name in SELF_CHECK_REQUIRED else "optional_missing"
-            result[key][name] = f"{type(exc).__name__}: {exc}"[:300]
+            # libraries re-raise a missing extra as a friendly ImportError; the cause underneath is the real error
+            chain, seen = [], exc
+            while seen is not None and len(chain) < 4:
+                chain.append(f"{type(seen).__name__}: {seen}")
+                seen = seen.__cause__ or seen.__context__
+            result[key][name] = " <- ".join(chain)[:600]
     result["ok"] = not result["failed"]
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return 0 if result["ok"] else 1
