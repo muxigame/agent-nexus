@@ -10,7 +10,7 @@ import { macPermissionGaps, macPermissionText } from "/local/desktop-protocol.js
 const warmedAt = new Map();
 /** The pointer is on a 终端 / 远程桌面 button: the client fetches the ticket and starts the
  *  tunnel now, so the page that opens on the click has less to wait for. */
-function warmLink(deviceId, service) {
+export function warmLink(deviceId, service) {
   const key = `${deviceId} ${service}`;
   if (Date.now() - (warmedAt.get(key) || 0) < 20000) return;
   warmedAt.set(key, Date.now());

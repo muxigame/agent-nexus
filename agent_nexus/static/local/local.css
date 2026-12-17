@@ -1,4 +1,23 @@
 /* The local console's few additions to /ui/ui.css (docs/ui-spec.md §4). */
+/* The two group landing pages. Keep the conversation title and the remote target readable on phones. */
+.workbench-head .actions:empty { display: none; }
+.workbench-head .actions { min-width: 0; max-width: 100%; }
+.workbench-head .actions .select { flex: 1 1 140px; min-width: 0; max-width: min(58vw, 320px) !important; }
+.workbench-tabs { margin-top: calc(-1 * var(--sp-2)); }
+.workbench-cards > .card, .workbench-cards .chat-card { min-width: 0; }
+.quick-device .row:empty { display: none; }
+@media (max-width: 540px) {
+  .quick-device { flex-wrap: wrap; gap: var(--sp-2); }
+  .quick-device .grow { flex: 1 1 0; }
+  .quick-device .row { flex-basis: 100%; padding-left: 36px; }
+  .workbench-cards .chat-card .card-head { gap: var(--sp-2); }
+  .workbench-cards .chat-card .actions { gap: 0; }
+}
+@media (max-width: 375px) {
+  .workbench-cards .chat-card-device { display: none; }
+  .workbench-cards .chat-card .actions .btn { padding-inline: 6px; }
+}
+
 .plugin-row .title { font-weight: var(--fw-semibold); }
 .plugin-row .msg { color: var(--text-2); font-size: var(--fs-xs, 12px); }
 .plugin-row .msg.bad { color: var(--bad); }
@@ -84,4 +103,19 @@
   .desktop-status { display: inline-flex; max-width: 7.5em; }
   .desktop-name { max-width: 110px; }
   .desk-tab { padding: 0 8px; }
+}
+
+/* Connectors: the search field is stable while independently loaded sources update. */
+.connector-filters { display: flex; gap: var(--sp-3); justify-content: space-between; align-items: center; flex-wrap: wrap; }
+.connector-filters .input { flex: 1 1 230px; max-width: 420px; }
+.connector-filters .tabs { max-width: 100%; }
+.connector-choice { color: inherit; text-align: left; overflow-wrap: anywhere; }
+.connector-choice:disabled { cursor: not-allowed; opacity: .65; }
+.connector-choice:not(:disabled):hover { border-color: var(--accent); }
+.connector-service { border-top: 1px solid var(--border); }
+.connector-service:first-child { border-top: 0; }
+.connector-service h3 { padding: var(--sp-3) var(--sp-4); background: var(--surface-2); }
+.connector-row .meta { flex-wrap: wrap; }
+@media (max-width: 480px) {
+  .list-item.connector-row .meta { padding-left: 0; }
 }

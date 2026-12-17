@@ -16,14 +16,14 @@ const load = (rel) => import(pathToFileURL(path.join(STATIC, rel)).href);
 const navLines = (text) => text.slice(text.indexOf("const NAV = ["), text.indexOf("];", text.indexOf("const NAV = ["))).split("\n").filter((l) => l.includes("{ path:"));
 
 test("项目 is primary navigation right after 对话 in both consoles", () => {
-  for (const [app, demoted] of [["console/app.js", "/connectors"], ["local/app.js", "/plugins"]]) {
+  for (const [app, demoted] of [["console/app.js", "/connectors"], ["local/app.js", "/connectors"]]) {
     const text = read(app);
     const lines = navLines(text);
     const chat = lines.findIndex((l) => l.includes('path: "/chat"'));
     assert.ok(chat >= 0, app);
     assert.equal(lines[chat].trim(), '{ path: "/chat", label: "对话", icon: "message-square", primary: true },', app);
     assert.equal(lines[chat + 1].trim(), '{ path: "/projects", label: "项目", icon: "folders", primary: true },', app);
-    // the owner's decision: 连接器 (cloud) / 插件 (local) move under 更多 so the tab bar keeps five
+    // the owner's decision: 连接器 (both consoles) move under 更多 so the tab bar keeps five
     const moved = lines.find((l) => l.includes(`path: "${demoted}"`));
     assert.ok(moved && !moved.includes("primary: true"), `${app}: ${demoted}`);
     assert.ok((text.match(/primary: true/g) || []).length <= 5, app);

@@ -3,6 +3,7 @@ import {
   el, mount, icon, iconHTML, fetchJSON, toast, modal, confirmDialog, copy, tokenField, emptyState, errorState,
   skeletonRows, pill, relTime, appearanceControls, bytes,
 } from "/ui/ui.js";
+import { connectorTabs } from "/ui/gateway-connectors.js";
 import { qrSVG } from "/ui/qr.js";
 import { osMark } from "/ui/os-icons.js";
 import { ubuntuServerJoinCommand } from "/console/install-commands.js";
@@ -502,6 +503,8 @@ function groupPackages(packages) {
 export async function pluginsPage(ctx, route = { params: {}, query: new URLSearchParams() }) {
   const { page } = ctx;
   const state = { packages: null, devices: [], repoError: null };
+  let disposed = false;
+  ctx.onLeave(() => { disposed = true; });
   const repoHolder = el("section", { class: "card flush repo-card" }, el("div", { class: "card-body" }, skeletonRows(2)));
   const holder = el("div", {}, skeletonRows(3));
   const fileInput = el("input", { type: "file", accept: ".zip,application/zip", hidden: true, "aria-label": "选择插件包",
@@ -519,9 +522,9 @@ export async function pluginsPage(ctx, route = { params: {}, query: new URLSearc
     el("div", { class: "banner" }, icon("plug", { size: 18 }), el("div", { class: "banner-body" },
       el("div", { class: "banner-title" }, "远程 MCP 不用装在设备上"),
       el("div", { class: "muted" }, "阿里云、Cloudflare 等 HTTP / SSE 服务在", el("a", { href: "#/connectors" }, "连接器"), "页添加，运行在网关上。")))));
-  mount(page, head("插件", "插件库里的私有插件保存在网关上，一键安装到任意在线设备；下面列出每台设备现在提供的插件。",
+  mount(page, head("连接器", "把网关上的插件包安装到在线设备，或查看各设备提供的连接器。",
     [el("button", { class: "btn btn-primary", type: "button", onclick: upload }, icon("upload", { size: 16 }), "上传插件包")]),
-  fileInput, el("div", { class: "grid side" }, el("div", { class: "stack lg" }, repoHolder, holder), howTo));
+  connectorTabs(true), fileInput, el("div", { class: "grid side" }, el("div", { class: "stack lg" }, repoHolder, holder), howTo));
 
   // -- 插件库 ---------------------------------------------------------------------------------
   function renderRepo() {
@@ -682,7 +685,7 @@ export async function pluginsPage(ctx, route = { params: {}, query: new URLSearc
         const text = { running: "已安装并在运行", needs_config: "已安装，需要在设备上填写配置", conflict: "已安装，但端口被占用：在设备上换一个端口",
           disabled: "已安装（未启用）", installed: "已安装" }[r.state] || "已安装";
         mount(outcome, banner(r.state === "running" || r.state === "disabled" || r.state === "installed" ? "ok" : "warn",
-          `${r.name} ${r.version} ${text}`, r.state === "needs_config" ? "在那台设备的客户端“插件”页打开它，填写账号或令牌后会自动启动。" : started.display_name));
+          `${r.name} ${r.version} ${text}`, r.state === "needs_config" ? "在那台设备的客户端“连接器”页打开它，填写账号或令牌后会自动启动。" : started.display_name));
         toast(`${started.display_name}：${r.name} ${text}`, { type: r.state === "running" ? "ok" : "warn" });
       } else if (job) {
         steps.querySelectorAll(".step.current").forEach((node) => node.classList.replace("current", "failed"));
@@ -710,7 +713,7 @@ export async function pluginsPage(ctx, route = { params: {}, query: new URLSearc
     let body;
     if (device.revoked) body = el("p", { class: "muted small" }, "这台设备已被吊销。");
     else if (!device.online) body = el("p", { class: "muted small" }, "设备离线，上线后显示它的插件。");
-    else if (!plugins.length) body = el("p", { class: "muted small" }, "还没有启用插件。从插件库安装，或在这台设备的客户端“插件”页打开开关。");
+    else if (!plugins.length) body = el("p", { class: "muted small" }, "还没有启用插件。从插件库安装，或在这台设备的客户端“连接器”页打开开关。");
     return el("section", { class: "card", dataset: { device: device.device_id } },
       el("div", { class: "card-head" },
         deviceAvatar(device),
@@ -739,9 +742,11 @@ export async function pluginsPage(ctx, route = { params: {}, query: new URLSearc
       return;
     }
     list.sort((a, b) => Number(b.online) - Number(a.online) || String(a.display_name).localeCompare(String(b.display_name)));
+    if (route.params?.device) list.sort((a, b) => Number(b.device_id === route.params.device) - Number(a.device_id === route.params.device));
     mount(holder, el("div", { class: "stack lg" }, list.map(deviceCard)));
   }
   await reload();
+  if (disposed) return;
   if (route.query?.get?.("install")) {
     const versions = groupPackages(state.packages || []).find((group) => group[0].name === route.query.get("install"));
     if (versions) openInstall(versions);

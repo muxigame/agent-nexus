@@ -418,13 +418,12 @@
 
 桌面应用里窗口的标题栏、菜单和窗口按钮按平台而定（Windows 是页面顶部的窗口栏，macOS 是系统菜单栏，Ubuntu 是 GTK 标题栏，见 §1.8），侧栏不显示品牌行。
 
-导航：概览 `#/`、插件 `#/plugins`、连接云端 `#/cloud`、收件箱 `#/inbox`、—其他— 设置 `#/settings`；底部状态显示云端连接（“已连接 hub.example.com” / “仅本机 · 未加入网关” / “连接错误”）。没有登录（`LocalOnly` 只允许本机）。所有写请求带 `X-ANX: 1`。
+本机侧栏有两个分组。点组名打开对应首页；独立的箭头按钮只切换展开状态，不跳转。折叠偏好保存在本机。打开子页深链时自动展开所属组，不覆盖已保存的偏好。设置 `#/settings` 和连接状态固定在侧栏底部，不随分组折叠。手机底栏保留工作台、对话、项目、连接、设备和“更多”抽屉。云端控制台、收件箱 PWA 不改。没有登录（`LocalOnly` 只允许本机）。所有写请求带 `X-ANX: 1`。
 
-### 4.1 概览 `#/`
+### 4.1 Agent 工作台与设备首页
 
-- 卡片：云端连接（状态胶囊、网关、agent_id、显示名；未加入时主操作“加入网关”）；插件统计（运行中/已禁用/需要处理，点击跳插件页对应标签）；应用（版本、有更新时“更新到 vX.Y.Z”主按钮、开机自启开关）；收件箱最近 3 条。
-- 首次启动且 `cloud` 未配置、也没有私有 profile：直接跳 `#/cloud`（design §11.5）。
-- API：组合已有接口 `GET /api/services`（含 `manager.cloud`、`manager.app_update`）、`GET /api/inbox/summary`、`GET /api/app/autostart`；不新增。
+- **Agent 工作台** `#/`：最近活动包含继续对话、最近未归档的项目、待处理消息（未答提问优先，再按最近时间排列）。收件箱是同一工作台的另一个标签页，保留 `#/inbox` 和 `#/inbox/<thread_id>`；未读及待回答角标显示在组名上。未连接网关时本机对话仍可用，不强制跳转。子项是对话 `#/chat`、项目 `#/projects`、Agent 配置 `#/agent`。
+- **设备与连接** `#/connections`：显示网关连接、本机插件状态、应用更新、其他在线设备和最近远程。最近远程只在桌面收到首帧或内嵌终端就绪后记录，按网关来源和本机 ID 分开，仅在本地保存最近 5 台设备的 ID、服务种类和时间。设备名、在线状态和权限以当前设备列表为准；本机、已吊销和已移除的设备不显示。锁定、离线或不支持对应服务时不提供远程入口。子项是设备 `#/devices`、连接器 `#/connectors`、网关 `#/cloud`。原 `#/plugins` 与详情链接仍有效。
 
 ### 4.2 插件 `#/plugins`、`#/plugins/<name>`（样稿 `local-plugins.html`，`?open=install`）
 
@@ -486,7 +485,7 @@
 | POST | `/api/cloud/join` | `{"invite":"anx1.…","agent_id":null}` | `{"state":"connected","hub","agent_id","display_name"}`；400 `invalid_invite`，409 `already_joined`，410 `expired|used|revoked`，502 `hub_unreachable` |
 | POST | `/api/cloud/leave` | — | `{"state":"not_joined"}`；`managed` 时 409 |
 
-### 4.4 收件箱 `#/inbox`
+### 4.4 Agent 工作台 → 收件箱 `#/inbox`
 
 与 §3.5 同一组件；数据经已存在的本机 `/api/inbox/*`（`hub_call mail_local`）。网关未连接时显示 `emptyState({icon:"cloud-off", title:"收件箱需要连接网关", action:{label:"连接云端", href:"#/cloud"}})`。toast 链接 `/#/inbox/<thread_id>` 直接定位线程。
 

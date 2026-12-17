@@ -135,7 +135,7 @@ function render_(info) {
     return;
   }
   mount(page,
-    el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, "连接云端"),
+    el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, "网关"),
       el("p", {}, "这台电脑已经加入网关。它的插件会出现在 ChatGPT、Claude 等客户端的 device_list 和 toolsearch 里。"))),
     el("div", { class: "grid side" }, joinedCard(info), nextCard(info)));
 }

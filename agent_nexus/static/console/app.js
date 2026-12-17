@@ -20,7 +20,6 @@ const NAV = [
   { path: "/agent", label: "Agent", icon: "bot" },
   { path: "/topology", label: "拓扑", icon: "network" },
   { path: "/connectors", label: "连接器", icon: "plug" },
-  { path: "/plugins", label: "插件", icon: "puzzle" },
   { path: "/inbox", label: "收件箱", icon: "inbox", primary: true },
   { section: "其他" },
   { path: "/downloads", label: "下载", icon: "download" },
@@ -114,7 +113,9 @@ const router = createRouter({
   "/devices": (route) => devicesPage(context("设备"), route),
   "/topology": (route) => topologyPage(context("拓扑", { wide: true }), route),
   "/connectors": (route) => connectorsPage(context("连接器"), route),
-  "/plugins/:device?": (route) => pluginsPage(context("插件"), route),
+  "/plugins/:device?": ({ params, query }) => router.go("/connectors/devices" + (params.device ? "/" + encodeURIComponent(params.device) : "") +
+    (query.size ? "?" + query : ""), { replace: true }),
+  "/connectors/devices/:device?": (route) => pluginsPage(context("连接器"), route),
   "/terminal/:device": (route) => terminalPage(context("终端", { wide: true }), route),
   "/inbox/:thread?": inboxPage,
   "/downloads": downloadsPage,

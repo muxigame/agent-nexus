@@ -64,7 +64,7 @@ test("chat.js mounts the splitter; the CSS hides it in the phone drawer", () => 
   assert.match(chat, /mountSideResize\(\{ root, side, store, make: el \}\)/);
   const css = fs.readFileSync(path.join(UI, "ui.css"), "utf8");
   assert.match(css, /\.chat-side \{ position: relative; width: var\(--chat-side-user, var\(--chat-side-w\)\)/);
-  assert.match(css, /\.chat-side \{ width: var\(--chat-side-user, 248px\); \}/);
+  assert.match(css, /\.chat-side \{ width: var\(--chat-side-user, 216px\); \}/);
   assert.match(css, /\.chat-side-resize \{ display: none; \}/);
   assert.match(css, /\.chat-kinds \{ display: flex; flex-wrap: wrap;/);
   assert.match(css, /@container chat-side \(max-width: 239px\)/);

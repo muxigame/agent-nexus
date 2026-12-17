@@ -340,13 +340,13 @@ make desktop                  # 先生成内嵌运行包，再构建 artifacts/a
 
 ## 插件库（网关上的私有插件）
 
-私有插件（ones、jubian-go、payment、wechat、unity、chrome-devtools 等）以**插件包**的形式保存在网关上（决策 D4r，`docs/design.md` §6.12），在网关控制台“插件 → 插件库”点“安装到…”就能装到任意在线设备，在本机控制台“插件 → 安装插件 → 插件库”也能直接装：
+私有插件（ones、jubian-go、payment、wechat、unity、chrome-devtools 等）以**插件包**的形式保存在网关上（决策 D4r，`docs/design.md` §6.12），在网关控制台的「连接器」中打开设备与插件库，可以安装到在线设备；也可以从本机控制台的「连接器」直接安装插件包：
 
 1. 打包：`anx plugin pack <插件文件夹> [-o x.zip]`。不带 `.venv`、`node_modules`、`.git`、`tests`、日志、`secrets`、`config.json`（保留 `*.example.json`）、数据库、`.env*`、`*keys*.json`、`oauth*.json` 和插件声明的数据目录；发现疑似凭据（私钥、令牌、写死的密码……）就拒绝打包并列出文件，没有绕过的开关。
 2. 上传：网关控制台“上传插件包”，或在已加入网关的设备上 `anx plugin publish <文件夹|zip>`（用这台设备自己的凭据经 HTTPS 上传；吊销的设备会被拒绝；设备只能发布自己的插件，不能覆盖所有者或其他设备上传的包，也不能给它们加新版本），或在网关主机上 `anx-gateway plugin-repo add --config gateway.json x.zip`。网关会重新检查清单、凭据、大小（`plugin_repo.max_package_mb`，默认 300）并计算 sha256。
 3. 安装：设备用自己的设备凭据从网关下载，校验 sha256 后走普通的安装流程（安装依赖 → 健康检查，失败回滚）；锁文件记 `source.type = "hub"`。需要账号的插件装好后在设备上填写配置。
 
-加入网关的设备上，本机控制台的插件列表会直接列出插件库里这台设备能运行、但还没装的插件（“未安装 · 网关插件库里有 x.y.z，可以直接安装”），不需要先在 `agent-nexus.json` 里登记。例如聚变云（jubian-go）：点“从插件库安装”，装好后在“配置”里填账号和登录密码；密码存为密钥 `secrets/jubian-go/password`，不写进配置文件。
+加入网关的设备上，本机控制台的连接器列表会直接列出插件库里这台设备能运行、但还没装的插件（“未安装 · 网关插件库里有 x.y.z，可以直接安装”），不需要先在 `agent-nexus.json` 里登记。例如聚变云（jubian-go）：点“从插件库安装”，装好后在“配置”里填账号和登录密码；密码存为密钥 `secrets/jubian-go/password`，不写进配置文件。
 
 升级、降级或同版本重装时，写在插件代码目录里的数据（payment 的 `config.json`、`qrcodes/` 等）会搬到新版本目录，不会丢。打包时文档里的企业微信账号目录、成员 ID 和示例 UUID 会换成占位符（源文件夹不改）。
 

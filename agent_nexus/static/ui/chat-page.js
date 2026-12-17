@@ -95,7 +95,7 @@ export function chatCard({ api, local = false } = {}) {
   const body = el("div", { class: "chat-card-body" }, skeleton());
   const newLink = el("a", { class: "btn btn-sm btn-primary", href: chatHref({ fresh: true }, { local }) }, icon("plus", { size: 14 }), "新对话");
   const node = el("section", { class: "card flush chat-card" },
-    el("div", { class: "card-head" }, el("h2", {}, "对话"), meta,
+    el("div", { class: "card-head" }, el("h2", {}, local ? "继续对话" : "对话"), meta,
       el("div", { class: "actions" },
         el("a", { class: "btn btn-ghost btn-sm", href: "#/chat" }, "全部", icon("chevron-right", { size: 14 })),
         newLink)),
@@ -153,7 +153,7 @@ export function chatCard({ api, local = false } = {}) {
     chatKindMark(s.kind),
     el("div", { class: "stack grow", style: { gap: 0, minWidth: 0 } },
       el("span", { class: "title" }, liveRun(s) ? el("span", { class: "chat-live", title: "进行中" }) : null, el("span", { class: "truncate" }, s.alias || s.title || "（无标题）")),
-      el("span", { class: "sub truncate" }, `${chatKindShort(s.kind)} · ${shortPath(s.cwd) || "—"}`)),
+      el("span", { class: "sub truncate" }, local ? chatKindShort(s.kind) : `${chatKindShort(s.kind)} · ${shortPath(s.cwd) || "—"}`)),
     el("div", { class: "meta" }, el("span", { class: "faint xs" }, relTime(s.updated_at)))))));
   }
 

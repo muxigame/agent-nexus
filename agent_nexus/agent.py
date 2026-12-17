@@ -132,6 +132,9 @@ class HubLink:
         self.features: frozenset[str] = frozenset()
         self.display_name: str | None = None
         self.gateway_version: str | None = None
+        # Connection-scoped UI binding, not a credential. Rotate even on a reconnect to the same origin.
+        self.connection_id: str | None = None
+        self.gateway_origin: str | None = None
         #: the gateway's MCP path and whether its owner lets devices use ``<path>/device`` (本机 MCP)
         self.mcp_path: str = "/mcp"
         self.device_mcp: bool | None = None
@@ -159,7 +162,10 @@ class HubLink:
                 await asyncio.wait_for(self._attached.wait(), timeout)
         return self.available
 
-    def attach(self, send, anx: Any) -> None:
+    def attach(self, send, anx: Any, *, url: str | None = None) -> None:
+        from .join import hub_url
+        self.connection_id = uuid4().hex
+        self.gateway_origin = hub_url(url)  # validated by connection_settings; never a URL from the browser
         self.features = anx_features.parse_features(anx)
         self.gateway_version = anx_features.peer_version(anx)
         path = anx.get("mcp_path") if isinstance(anx, dict) else None
@@ -180,6 +186,7 @@ class HubLink:
 
     def detach(self) -> None:
         self._send = None
+        self.connection_id = self.gateway_origin = None
         self._attached.clear()
         self.features = frozenset()
         for future in self._pending.values():
@@ -874,7 +881,7 @@ async def _run_connections(agent_id: str, url: str, token: str, cloud: dict, gat
                 if response.get("method") != "ready":
                     raise RoutingError("cloud handshake failed")
                 params = response.get("params") if isinstance(response.get("params"), dict) else {}
-                hub.attach(send, params.get("anx"))
+                hub.attach(send, params.get("anx"), url=url)
                 delay = 1.0
                 status.pop("error", None)
                 status.update(state="connected", since=time.time(), mcps=len(catalog["mcps"]), workspaces=len(catalog["workspaces"]),

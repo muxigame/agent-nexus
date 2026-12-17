@@ -71,7 +71,7 @@ anx 以 root 运行（Ubuntu 系统服务）而执行账户是普通用户时，
 
 `agent_session_read`：把会话文件规范化成统一事件（见 §4），用于在聊天区展示历史。
 
-UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），下面按最近时间列出会话，显示工作目录和时间，可搜索；
+UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），下面按最近时间列出会话，常规行仅显示标题和时间 / 状态，可搜索目录，悬停查看完整标题和目录；
 置顶在前、归档折叠。点会话 = 加载历史并可以续接。
 
 **待回答**：会话（`s.address`，会话元数据里的邮箱地址）或还没落盘的 run（`run.address`）有 open 的 ask（Agent 调了 `ask_user`
@@ -85,9 +85,12 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 
 **分叉嵌套**（`ui/session-tree.js`，纯函数，`tests/session_tree.test.cjs`）：
 - 分叉关系 `forked_from`（同一 CLI 的会话 id）的来源：Codex `session_meta.forked_from_id`；Claude Code 记录里第一条
-  `forkedFrom.sessionId`（`/branch`、`--resume <id> --fork-session` 复制过来的记录都带它；分叉的标题取不带
-  `forkedFrom` 的第一条提问，没有时才用继承来的）；其余 CLI 和控制台「分叉继续」做出的分叉由 hub `_on_session`
-  写进元数据 `forked_from`。CLI 文件里的值优先，元数据只补缺。
+  `forkedFrom.sessionId`；控制台「分叉继续」以及 Claude 主会话 init 明确指向本次运行原会话的分叉，由 hub `_on_session` 写进
+  元数据 `forked_from`。仅变更会话 id（例如 `/clear`）不推断分叉。CLI 显式来源优先，元数据只补缺。
+- 旧式 Claude 文件中，继承记录可能保留原来的 `sessionId` 和消息 `uuid`。仅在复制前缀后确有本文件自己的主会话消息、
+  且同一项目下来源文件中能核对相同消息标识时恢复关系；多代按最近一代，不按标题、时间、`parentUuid` 或目录相似程度配对。
+  大文件首尾不连续时限量查找交界（额外最多 2 MiB），证据不足仍独立列出。只在内存中关联，不改历史文件。
+  列表窗口外的可见父会话随分叉列出，仍遵守搜索、隐藏和归档；分叉标题优先自己的第一条提问，没有时再用继承的。
 - 列表里分叉显示在原会话下面（每级缩进 14px，最多 3 级，更深的保持第 3 级缩进，`aria-level` 仍是真实层级），
   原会话下面一行「N 个分叉」（N 算所有层级，即折叠后藏起来的数量）可以折叠；折叠状态是每个浏览器自己的
   （`chatStore.forkCollapsed`，最多记 200 个），默认展开，当前打开的会话所在的分支总是展开，搜索时全部展开：
@@ -102,7 +105,7 @@ UI：侧栏顶部是 CLI 标签（Claude Code / Codex / DeepSeek / 全部），�
 
 **调整宽度**（`ui/side-resize.js`，`tests/side_resize.test.cjs`）：会话列表右边缘是一条分隔条（`role=separator`），
 拖动在 200–480px 之间调整，同时保证对话区不窄于 420px（窗口变窄时列表先让，记住的宽度不变）；
-聚焦后 ←/→ 每次 16px，Home / End 到两端，双击恢复默认（272px，窄于 1000px 时 248px）。宽度是每个浏览器自己的
+聚焦后 ←/→ 每次 16px，Home / End 到两端，双击恢复默认（232px，窄于 1000px 时 216px）。宽度是每个浏览器自己的
 `chatStore.sideWidth`。手机抽屉模式和收起时没有分隔条。CLI 标签换行显示，不再横向滚动；列表窄于 240px 时每个标签
 只显示图标和会话数（名称在 title / aria-label 里）。
 
@@ -443,7 +446,7 @@ Claude 在“需要审批”模式下每条 `anx exec` 都照常走审批。文�
     `agent_file_read` 的放行范围里（`FileView.allowed_dirs`），旧会话记录里的附件还能预览。
 - **删除会话时一起删掉它的文件夹**（`TmpDirs.clean_session`，sessions.json 的 `chat` 加上索引里记着这个会话的），以及其他设备为它建的
   会话文件夹（下面的 `scratch_on`，经网关尽力删除）。
-- **会话列表显示目标，不显示草稿路径**：cwd 是会话文件夹的会话带 `scratch: true`；经网关的会话带 `where: "<设备名>:<目录>"`（如
+- **会话列表的悬停提示显示目标，不显示草稿路径**：cwd 是会话文件夹的会话带 `scratch: true`；经网关的会话带 `where: "<设备名>:<目录>"`（如
   `Mac:/data/exp`，sessions.json 的 `context.name` 记着设备的显示名），没有项目目录的带 `where: "会话文件夹"`；`agent_run_list` 同样。
   控制台打开这样的会话时不把会话文件夹当作“目录”，“最近使用”也不收它。
 
@@ -790,7 +793,7 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 - 切换页面不销毁正在进行的读取：聊天组件在模块级保留一个实例（同一个 console 只建一次），页面切走时只把 DOM 摘下，回来时挂回，长轮询继续（页面隐藏超过 10 分钟才暂停）。
 - URL 参数优先于存储的状态（从概览卡片 / 收件箱跳转用）。
 - 会话列表在宽布局下默认打开；只有新键 `sideClosed: true`（本版本里点了收起）才保持收起，旧版本的 `sideCollapsed` 读到后删除一次、不再生效。
-  断点按聊天组件自身宽度（container query）：≥ 720px 列表常驻（720–999px 时窄一些，248px），< 720px 变成组件内的抽屉。
+  断点按聊天组件自身宽度（container query）：≥ 720px 列表常驻（720–999px 时窄一些，216px），< 720px 变成组件内的抽屉。
 
 ### 16.3 上下文用量圆环
 - 事件：`{"type": "usage", "context": {"used": 123456, "limit": 1000000|null, "model": "…"}, "turn": {"input":…, "output":…, "cached":…, "cost_usd":…}}`。每轮结束发一次（在 `status done` 之前）；拿得到时在轮内也可以更新。`limit` 未知时为 null。
@@ -802,8 +805,15 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 - 历史：`agent_session_read` 返回的事件里，最后一次能算出的用量也以一条 `usage` 事件给出（Claude 从 jsonl 的 usage，Codex 从 token_count）。
 - 界面：输入框下方一行的最右边一个圆环（直径 18px，按 used/limit 填充；>80% 变黄，>95% 变红）；`limit` 为 null 时圆环换成 token 数字。悬停显示「已用 872.1K / 1M（87%）· 模型 …」。
 
-### 16.4 API 接入（客户端直连）
-- **原则**：请求从运行设备直接发给服务商（不经网关）；密钥只存在设备本机；网关只同步「服务商 + 模型」的非机密配置。
+### 16.4 API 接入（网关托管与设备直连）
+
+**网关模型（默认新增入口，`model_gateway/1`）**：客户端和云端控制台使用同一网关的 `/api/gateway/model-providers`。客户端直接通过当前已认证的连接对应的网关操作，不经正在查看的运行设备。变更须带列表返回的连接标识；重连前的表单需刷新。设备离线、锁定或网关不支持时不会回退到本机保存。网关控制台即使没有在线运行设备也可以管理。
+- 注册、更新、清除和删除均针对网关。网关将凭据与定义一起原子写入状态目录 `models/registry/providers.json`（沿用连接器的 SecretStore，受文件权限保护，备份应视为敏感数据）。只写密钥；列表仅含是否设置，不含尾号、环境变量或密钥本身。旧设备密钥不会迁移。
+- 网关默认允许 OpenAI、DeepSeek、通义、Kimi、OpenRouter、Anthropic、Gemini 的预设协议和完整 HTTPS 地址。额外地址须由管理员预先在 `gateway.json` 设置，例如 `{"gateway":{"model_endpoints":[{"protocol":"openai","base_url":"https://model.example.com/v1"}]}}`。仅配置可信、无内嵌密钥的地址；网关不接受环境变量引用、额外请求头或重定向。既有记录的协议和地址不可改，切换服务商请另建。
+- 客户端通过 `api_config_get {managed:true}` 获取非敏感目录（通常缓存 60 秒，可刷新），单独保存在内存，使用 `api:gw.<路由 ID>/<模型 ID>`，与本地同名服务商隔离。重建同名服务商不会复用旧路由。设备按对话选模型，并不强制统一默认值。
+- 运行设备使用专用 `POST /api/gateway/model-providers/turn` 发送已配置的路由、修订号、模型 ID 与本轮所需的系统提示、上下文和工具定义。网关复核在线身份、锁定状态和启用的模型，调用固定服务商并回传流式文本、思考、用量和结构化工具调用，不在控制链路等待推理。设备处理审批、工具执行和会话文件；工具结果会随上下文发送至网关和服务商。此通道不提供任意 REST 转发。每轮请求上限 8 MiB，推理单步最长 300 秒。
+
+**运行设备模型（兼容原配置）**：设备直接请求服务商，本机 Ollama / vLLM 和旧的非机密同步配置均保留。下列本机配置与密钥规则仅适用于设备直连；两种模式共用协议适配器和设备端工具循环。
 - **协议**（三种，每种一个适配器，全部流式）：
   - `openai`：Chat Completions（`POST {base_url}/chat/completions`，`stream: true`，`stream_options.include_usage`），tools = function calling。覆盖 OpenAI、DeepSeek、通义、Kimi、智谱、OpenRouter、Ollama、vLLM、NewAPI/OneAPI 等中转。
   - `anthropic`：Messages（`POST {base_url}/v1/messages`，SSE），tool_use / tool_result。
@@ -818,10 +828,10 @@ Agent Nexus MCP……不要调用 <名字>.*”（没有 handle 时也有这一�
 - **系统提示词**：直接作为各协议的 system 字段（openai: system 消息；anthropic: `system`；gemini: `systemInstruction`）。
 - **错误**：401/403 → 「密钥无效或无权限」；429 → 显示并按 `retry-after` 自动重试一次；网络错误 → 显示服务商 host。
 - **RPC**（设备端，经 `agents/1` 同样可远程调用）：`agent_api_providers`（列出，含 key 状态）、`agent_api_provider_save`、`agent_api_provider_delete`、`agent_api_key_set {provider_id, key|null}`、`agent_api_test {provider_id, model}`（发一条极短请求，返回延迟/错误）、`agent_api_models {provider_id}`（openai 协议调 `/models` 列出可选模型）。
-- **网关**：`hub_call` op `api_config_get` / `api_config_put`（只接受非机密字段，带 key 字段直接拒绝），控制台 API 页可选「同步到所有设备」。
+- **旧版同步**：`hub_call` 的 `api_config_get` / `api_config_put` 继续支持非机密字段，带 key 字段直接拒绝。旧同步不修改网关托管模型，新界面不再提供整表覆盖同步。
 
-### 16.5 界面：Agent 设置 → API
-- 服务商列表（名称、协议、地址、密钥状态 ●已设置 ****1a2b / ○未设置、模型数）；新增/编辑弹窗：预设模板（OpenAI、DeepSeek、通义、Kimi、OpenRouter、Ollama、Anthropic、Gemini、自定义 OpenAI 兼容/NewAPI），选模板自动填 protocol + base_url；密钥输入框只写不读；「测试」按钮；「从服务商拉取模型」（openai 协议）。
+### 16.5 界面：Agent 配置 → 模型与 API
+- 网关模型与运行设备模型分别列出名称、协议、地址、密钥状态（仅旧设备配置可能显示尾号）和模型数。新增/编辑弹窗：预设模板（OpenAI、DeepSeek、通义、Kimi、OpenRouter、Ollama、Anthropic、Gemini、自定义 OpenAI 兼容/NewAPI），选模板自动填 protocol + base_url；密钥输入框只写不读；「测试」按钮；「从服务商拉取模型」（openai 协议）。
 - 每个模型一行：启用开关、显示名、上下文窗口、是否允许工具。
 
 ### 16.6 Codex 配置警告与 AGENTS.md 上限

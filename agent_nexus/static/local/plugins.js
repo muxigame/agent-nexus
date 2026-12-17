@@ -1,7 +1,8 @@
-// 本机 · 插件 (docs/ui-spec.md §4.2; design §6.5): list, enable switch, detail drawer (概览/配置/日志), install dialog.
-import { el, mount, icon, iconHTML, fetchJSON, toast, modal, drawer, confirmDialog, pill, relTime, emptyState, skeletonRows, errorState, copy, supervisorText, bytes } from "/ui/ui.js";
+// 连接器 · 本机插件 (docs/ui-spec.md §4.2; design §6.5): list, enable switch, detail drawer (概览/配置/日志), install dialog.
+import { el, mount, icon, iconHTML, fetchJSON, toast, modal, drawer, confirmDialog, pill, relTime, skeletonRows, copy, supervisorText, bytes } from "/ui/ui.js";
 import { schemaForm } from "/ui/schema-form.js";
 import { listedPlugins } from "/ui/plugin-list.js";
+import { connectorInfo } from "/ui/connector-catalog.js";
 
 const ATTENTION = new Set(["needs_config", "crashed", "conflict", "invalid", "unhealthy", "update_failed"]);
 const SOURCE_TEXT = { builtin: "内置", git: "git", path: "本地文件夹", link: "链接文件夹", archive: "压缩包", hub: "插件库", external: "外部", none: "" };
@@ -22,22 +23,14 @@ function avatar(plugin, size = "lg") {
   return el("span", { class: `avatar ${size} ${accent}` }, String(plugin.title || plugin.name)[0].toUpperCase());
 }
 
-function head(text, actions) {
-  return el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, "插件"), el("p", {}, text)),
-    el("div", { class: "actions" }, actions));
-}
-
-export async function pluginsPage(ctx, route) {
-  const { page } = ctx;
-  const state = { plugins: null, tab: route.query.get("tab") === "attention" ? "attention" : "all", busy: new Set(), error: null, drawer: null,
-    repo: null };
-  const listHolder = el("div", { class: "stack lg" });
-  const rescan = el("button", { class: "btn", type: "button", onclick: async () => {
+/** Package installation and supervision remain local, separate from the catalog presentation. */
+export function pluginManager(ctx, render) {
+  const state = { plugins: null, busy: new Set(), error: null, drawer: null, repo: null };
+  let disposed = false;
+  const rescan = el("button", { class: "btn", type: "button", title: "重新扫描本机插件", "aria-label": "重新扫描本机插件", onclick: async () => {
     try { await fetchJSON("/api/rescan", { method: "POST" }); await load(); toast(`已重新扫描，共 ${state.plugins.length} 个插件`); } catch { /* toasted */ }
   } }, icon("refresh-cw", { size: 16 }), el("span", { class: "hide-sm" }, "重新扫描"));
-  const install = el("button", { class: "btn btn-primary", type: "button", onclick: () => openInstall() }, icon("plus", { size: 16 }), "安装插件");
-  mount(page, head("在这台电脑上运行的 MCP 插件。启用后自动启动，并通过网关提供给你的所有 Agent。", [rescan, install]), listHolder);
-  mount(listHolder, skeletonRows(4));
+  const install = el("button", { class: "btn", type: "button", onclick: () => openInstall() }, icon("package", { size: 16 }), "安装插件");
 
   async function load() {
     try {
@@ -64,40 +57,11 @@ export async function pluginsPage(ctx, route) {
   /** The newest package of ``name`` in the 插件库, or null. */
   const repoFor = (name) => (state.repo?.packages || []).find((p) => p.name === name && p.latest) || null;
 
-  function render() {
-    if (state.error && !state.plugins) { mount(listHolder, errorState(state.error, load)); return; }
-    const plugins = listedPlugins(state.plugins || [], state.repo?.packages);
-    const installed = plugins.filter((p) => p.installed);
-    const notInstalled = plugins.filter((p) => !p.installed);
-    const disabled = installed.filter((p) => p.status === "disabled");
-    const attention = installed.filter((p) => ATTENTION.has(p.status));
-    const running = installed.filter((p) => p.status === "running");
-    const shown = state.tab === "running" ? running : state.tab === "attention" ? attention : plugins;
-    const tab = (id, label, count) => el("button", { class: "tab", role: "tab", type: "button", "aria-selected": String(state.tab === id),
-      onclick: () => { state.tab = id; render(); } }, label, " ", el("span", { class: "count" }, String(count)));
-    mount(listHolder,
-      notInstalled.length ? el("div", { class: "banner accent" }, icon("package", { size: 18 }), el("div", { class: "banner-body" },
-        el("div", { class: "banner-title" }, `${notInstalled.length} 个插件还没有安装`),
-        el("div", { class: "muted" }, "安装包只自带 device 插件。", notInstalled.map((p) => p.title || p.name).join("、"),
-          notInstalled.some((p) => repoFor(p.name)) ? " 可以直接从网关的插件库安装：点击对应行的“安装”。"
-            : " 需要从它们的文件夹、Git 仓库或压缩包安装：点击对应行的“安装”。")),
-        el("div", { class: "banner-actions" }, el("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => openInstall() }, "安装插件"))) : null,
-      disabled.length ? el("div", { class: "banner" }, icon("power", { size: 18 }), el("div", { class: "banner-body" },
-        el("div", { class: "banner-title" }, `${disabled.length} 个插件尚未启用`),
-        el("div", { class: "muted" }, "打开右侧开关即可启动。需要账号的插件会提示你先完成配置。")),
-        el("div", { class: "banner-actions" }, el("button", { class: "btn btn-sm", type: "button", onclick: () => enableAll(disabled) }, "全部启用"))) : null,
-      el("div", { class: "tabs", role: "tablist" }, tab("all", "全部", plugins.length), tab("running", "运行中", running.length), tab("attention", "需要处理", attention.length)),
-      shown.length ? el("div", { class: "list" }, shown.map(row)) :
-        el("section", { class: "card" }, el("div", { class: "card-body" }, plugins.length
-          ? emptyState({ icon: state.tab === "attention" ? "circle-check" : "puzzle", title: state.tab === "attention" ? "没有需要处理的插件" : "没有运行中的插件", compact: true })
-          : emptyState({ icon: "puzzle", title: "还没有插件", text: "插件是一个带 mcp-service.json 的文件夹。可以从文件夹、Git 仓库或压缩包安装。",
-            action: { label: "安装插件", icon: "plus", onClick: () => openInstall() } }))));
-  }
-
   function row(plugin) {
     const busy = state.busy.has(plugin.name);
-    const tags = [plugin.version ? el("span", { class: "tag mono" }, plugin.version) : null,
-      SOURCE_TEXT[plugin.source?.type] ? el("span", { class: "tag hide-sm" }, SOURCE_TEXT[plugin.source.type]) : null];
+    const { method, scope } = connectorInfo(plugin, "package");
+    const tags = [el("span", { class: "tag" }, `${scope} · ${method}`), plugin.version ? el("span", { class: "tag mono" }, plugin.version) : null,
+      plugin.source?.type !== "builtin" && SOURCE_TEXT[plugin.source?.type] ? el("span", { class: "tag hide-sm" }, SOURCE_TEXT[plugin.source.type]) : null];
     const message = plugin.message && plugin.status !== "running" ? supervisorText(plugin.message) : "";
     const open = (tabName) => openDetail(plugin.name, tabName);
     const pkg = repoFor(plugin.name);
@@ -105,7 +69,8 @@ export async function pluginsPage(ctx, route) {
       return el("div", { class: "list-item wrap-sm plugin-row not-installed", dataset: { name: plugin.name } },
         avatar(plugin),
         el("div", { class: "stack grow", style: { gap: "2px" } },
-          el("div", { class: "row wrap" }, el("span", { class: "title" }, plugin.title || plugin.name), plugin.title !== plugin.name ? el("span", { class: "tag mono hide-sm" }, plugin.name) : null),
+          el("div", { class: "row wrap" }, el("span", { class: "title" }, plugin.title || plugin.name), plugin.title !== plugin.name ? el("span", { class: "tag mono hide-sm" }, plugin.name) : null,
+            el("span", { class: "tag" }, "本机 · 待安装")),
           el("span", { class: "sub truncate" }, pkg ? `网关插件库里有 ${pkg.version}，可以直接安装` : "配置里登记了这个插件，但这台电脑上还没有它的代码")),
         el("div", { class: "meta" }, pill("not_installed"),
           plugin.library_only ? null
@@ -167,17 +132,18 @@ export async function pluginsPage(ctx, route) {
   // ------------------------------------------------------------ detail drawer
 
   function openDetail(name, initialTab = "overview") {
+    if (disposed) return;
     const plugin = state.plugins?.find((p) => p.name === name);
     if (!plugin) return;
     if (!plugin.installed) { openInstall({ name }); return; }
     state.drawer?.close();
-    history.replaceState(null, "", `#/plugins/${enc(name)}`);
+    history.replaceState(null, "", `#/connectors/plugin/${enc(name)}`);
     let current = plugin, active = initialTab, stream = null;
     const tabs = el("div", { class: "tabs", role: "tablist" });
     const body = el("div");
     const footStart = el("div", { class: "row wrap" });
     const panel = drawer({ title: plugin.title || plugin.name, description: plugin.description, size: "lg", body: el("div", {}, tabs, body), footLeft: footStart,
-      actions: [], onClose: () => { stream?.close(); state.drawer = null; history.replaceState(null, "", "#/plugins"); } });
+      actions: [], onClose: () => { stream?.close(); state.drawer = null; if (!disposed) history.replaceState(null, "", "#/connectors"); } });
     const lifecycle = async (action) => {
       try {
         const result = await fetchJSON(`/api/plugins/${enc(name)}/${action}`, { method: "POST" });
@@ -245,6 +211,7 @@ export async function pluginsPage(ctx, route) {
       p.message && p.status !== "running" ? el("div", { class: `banner ${ATTENTION.has(p.status) ? "warn" : ""}` }, icon("info", { size: 18 }),
         el("div", { class: "banner-body" }, el("div", { class: "banner-title" }, pill(p.status)), el("div", { class: "muted" }, supervisorText(p.message)))) : null,
       el("dl", { class: "kv" },
+        kv("接入方式", connectorInfo(p, "package").method), kv("运行位置", "本机"),
         kv("状态", pill(p.status)),
         kv("版本", p.version || "—", true),
         kv("端口", p.port ? String(p.port) : "—", true),
@@ -570,10 +537,25 @@ export async function pluginsPage(ctx, route) {
     return dialog;
   }
 
-  await Promise.all([load(), loadRepo()]);
-  if (route.params.name) openDetail(route.params.name, route.query.get("tab") || "overview");
-  if (route.query.get("open") === "install") openInstall({ mode: route.query.get("source") === "repo" ? "repo" : null });
-  ctx.every(5000, () => { if (!document.querySelector(".modal")) load(); });
-  ctx.every(30000, () => { if (!document.querySelector(".modal")) loadRepo(); });
-  ctx.onLeave(() => { state.drawer?.close(); state.install?.close(); });
+  async function start(route) {
+    const repo = loadRepo();
+    await load();
+    if (disposed) return;
+    if (route.params.name) openDetail(route.params.name, route.query.get("tab") || "overview");
+    if (route.query.get("open") === "install") {
+      await repo;
+      if (!disposed) openInstall({ mode: route.query.get("source") === "repo" ? "repo" : null });
+    }
+  }
+  ctx.every(5000, () => { if (!document.querySelector(".overlay")) load(); });
+  ctx.every(30000, () => { if (!document.querySelector(".overlay")) loadRepo(); });
+  ctx.onLeave(() => { disposed = true; state.drawer?.close(); state.install?.close(); });
+  return {
+    start, load, row, install, rescan, openInstall, enableAll,
+    get error() { return state.error; },
+    get entries() { return listedPlugins(state.plugins, state.repo?.packages).map((item) => ({
+      ...connectorInfo(item, "package"), attention: item.installed && ATTENTION.has(item.status),
+      running: item.status === "running",
+    })); },
+  };
 }

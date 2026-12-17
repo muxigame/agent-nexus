@@ -263,6 +263,19 @@ def test_claude_synthetic_reply_is_command_output_without_usage():
     assert a._context_used is None and a.model == "claude-x"
 
 
+def test_claude_init_persists_only_an_explicit_fork_of_the_current_session():
+    a = claude_adapter()
+    init = {"type": "system", "subtype": "init"}
+    a.feed(json.dumps({**init, "session_id": "p"}))
+    events = a.feed(json.dumps({**init, "session_id": "child", "forkedFrom": {"sessionId": "p"}}))
+    assert a.forked_from == "p" and events[0]["forked_from"] == "p"
+    a.feed(json.dumps({"type": "conversation_reset", "new_conversation_id": "other"}))
+    assert a.forked_from is None
+    for sid, source in (("plain", None), ("unrelated", "ghost")):
+        events = a.feed(json.dumps({**init, "session_id": sid, "forkedFrom": {"sessionId": source}}))
+        assert a.forked_from is None and "forked_from" not in events[0]
+
+
 def test_claude_clear_and_compact_events():
     a = claude_adapter()
     a.feed(json.dumps({"type": "system", "subtype": "init", "session_id": "s1"}))

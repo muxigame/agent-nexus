@@ -1,20 +1,5 @@
-// Agent 设置 → API (docs/agent-chat.md §16.4, §16.5): model providers the runner device calls directly.
-//   import { mountApiAdmin } from "/ui/api-admin.js";
-//   mountApiAdmin(container, api, {device, local}) -> {refresh, destroy}
-//
-// `api` is the adapter chat.js / the CLI tab take ({call(op, params, device)}); every op goes through callOp(),
-// so the local console reaches 本机 in process and other devices through the gateway, like the CLI tab.
-//   agent_api_providers {}                        -> {providers: [{id, label, protocol, base_url, headers?, models, enabled,
-//                                                    key: {set, last4?, env?}, source?}]}
-//   agent_api_provider_save {provider}            -> {provider?}   (never carries a key)
-//   agent_api_provider_delete {provider_id}
-//   agent_api_key_set {provider_id, key|null}     (write-only; null clears it; "env:NAME" references a variable)
-//   agent_api_test {provider_id, model}           -> {ok, latency_ms?, error?}
-//   agent_api_models {provider_id}                -> {models: [{id, context_window?, owned_by?}]}   (openai protocol)
-// The cloud console also offers 「同步到所有设备」: the non-secret provider + model config goes to the gateway
-// (hub op api_config_put); devices pull it and merge it under their own config. Keys never leave the device.
-
-import { el, icon, mount, toast, modal, confirmDialog, skeletonRows, errorState, emptyState, fetchJSON } from "./ui.js";
+// Agent 配置 → 模型与 API: gateway-hosted or device-local.
+import { el, icon, mount, toast, modal, confirmDialog, skeletonRows, fetchJSON } from "./ui.js";
 import { callOp } from "./agent-admin.js";
 
 // ---------------------------------------------------------------- presets and pure helpers (tests/test_api_admin_ui.cjs)
@@ -142,7 +127,7 @@ export function providerPayload(provider) {
  * providers, plus the gateway's (other devices' syncs) that this device does not override by id. Non-secret only.
  */
 export function syncPayload(providers) {
-  const local = providers.filter((p) => p.source !== "gateway");
+  const local = providers.filter((p) => p.source !== "gateway" && p.source !== "gateway_model");
   const ids = new Set(local.map((p) => p.id));
   const kept = providers.filter((p) => p.source === "gateway" && !ids.has(p.id) && (ids.add(p.id), true));
   return { providers: [...local, ...kept].map(providerPayload) };
@@ -210,148 +195,171 @@ function clone(value) { return JSON.parse(JSON.stringify(value)); }
 
 // ---------------------------------------------------------------- the tab
 
-/** mountApiAdmin(container, api, {device, local}) — the provider list of one runner device. */
+// Shared models go directly to the authenticated gateway, never via a selected runner's agent_* RPC.
+// Device-local models retain their legacy API and credentials (e.g. Ollama). No automatic migration.
+export const MODEL_REGISTRY = "/api/gateway/model-providers";
+
+export function modelGateway(snapshot, request = fetchJSON) {
+  const { gateway_id, gateway_origin, endpoints } = snapshot;
+  if (!Array.isArray(endpoints) || !Array.isArray(snapshot.providers)) throw new Error("请先升级网关");
+  const post = (body) => request(MODEL_REGISTRY, {
+    method: "POST", quiet: true, headers: gateway_id ? { "X-ANX-Gateway": gateway_id } : {}, body,
+  });
+  return {
+    origin: gateway_origin,
+    presets: endpoints.map(({ protocol, base_url }, i) => PRESETS.find((p) => !p.custom && p.protocol === protocol && p.base_url === base_url)
+      || { id: "custom-" + (i + 1), label: hostOf(base_url), protocol, base_url }),
+    save(provider, keyChange) {
+      if (!endpoints.some((p) => p.protocol === provider.protocol && p.base_url === provider.base_url))
+        throw new Error("地址不在网关允许的服务商列表中");
+      if (keyChange && /env:/i.test(keyChange)) throw new Error("网关密钥不支持环境变量引用");
+      const body = { op: "save", provider: providerPayload(provider), revision: provider.revision };
+      if (keyChange !== undefined) body.key = keyChange;
+      return post(body);
+    },
+    action(op, { id, revision }, model) {
+      return post({ op, id, revision, model });
+    },
+  };
+}
+
 export function mountApiAdmin(container, api, { device = null, local = false } = {}) {
-  let alive = true;
-  let providers = [];
-  const tests = new Map();   // provider id -> {state: running|ok|bad, text}
   const root = el("div", { class: "aapi" });
   mount(container, root);
+  const shared = el("section", { class: "aapi" });
+  const legacy = el("section", { class: "aapi" });
+  mount(root, shared, legacy);
+  const groups = [providerGroup(shared, true)];
+  if (local || device) groups.push(providerGroup(legacy, false));
+  return { refresh: () => Promise.all(groups.map((g) => g.refresh())), destroy: () => groups.forEach((g) => g.destroy()) };
 
-  async function load({ quiet = false } = {}) {
-    if (!quiet) mount(root, skeletonRows(3));
-    try {
-      providers = normalizeProviders(await callOp(api, "agent_api_providers", {}, device));
-    } catch (error) {
-      if (alive) mount(root, errorState(error, () => load()));
-      return;
+  function providerGroup(panel, isGateway) {
+    let alive = true, seq = 0;
+    let providers = [], gateway = null;
+    const tests = new Map();
+
+    async function load({ quiet = false } = {}) {
+      const current = ++seq;
+      if (!quiet) mount(panel, skeletonRows(2));
+      try {
+        const result = isGateway
+          ? await fetchJSON(MODEL_REGISTRY, { quiet: true })
+          : await callOp(api, "agent_api_providers", {}, device);
+        if (!alive || current !== seq) return;
+        if (isGateway) {
+          if (local && !result.gateway_id) throw new Error("未连接网关");
+          gateway = modelGateway(result);
+        }
+        providers = normalizeProviders(result);
+        render();
+      } catch (error) {
+        if (!alive || current !== seq) return;
+        mount(panel, el("div", { class: "aapi-head" },
+          el("span", { class: "strong" }, isGateway ? "网关模型" : "运行设备模型"),
+          el("span", { class: "faint small", role: "status" }, error.message),
+          el("button", { class: "btn btn-sm", type: "button", onclick: () => load() }, "重试")));
+      }
     }
-    if (alive) render();
-  }
-
-  async function runTest(provider) {
-    const model = testModel(provider);
-    if (!model) { toast("先给这个服务商添加一个模型", { type: "warn" }); return; }
-    tests.set(provider.id, { state: "running", text: `正在用 ${model} 测试…` });
-    render();
-    let next;
-    try {
-      const result = await callOp(api, "agent_api_test", { provider_id: provider.id, model }, device);
-      next = result.ok === false
-        ? { state: "bad", text: result.message || "测试没有通过" }
-        : { state: "ok", text: [latencyText(result), model].filter(Boolean).join(" · ") };
-    } catch (error) {
-      next = { state: "bad", text: error.message };
+    async function runTest(provider) {
+      const model = testModel(provider);
+      if (!model) { toast("先给这个服务商添加一个模型", { type: "warn" }); return; }
+      tests.set(provider.id, { state: "running", text: `正在用 ${model} 测试…` });
+      render();
+      let next;
+      try {
+        const result = isGateway ? await gateway.action("test", provider, model) : await callOp(api, "agent_api_test", { provider_id: provider.id, model }, device);
+        next = result.ok === false
+          ? { state: "bad", text: result.message || "测试没有通过" }
+          : { state: "ok", text: [latencyText(result), model].filter(Boolean).join(" · ") };
+      } catch (error) {
+        next = { state: "bad", text: error.message };
+      }
+      if (!alive) return;
+      tests.set(provider.id, next);
+      render();
     }
-    if (!alive) return;
-    tests.set(provider.id, next);
-    render();
-  }
 
-  async function toggle(provider, on) {
-    try {
-      await saveProvider(api, device, { ...provider, enabled: on });
-      provider.enabled = on;
-      toast(on ? `已启用 ${provider.label}` : `已停用 ${provider.label}`);
-    } catch (error) {
-      toast(error.message, { type: "bad", title: "保存失败" });
+    async function toggle(provider, on) {
+      try {
+        if (isGateway) {
+          const result = await gateway.save({ ...provider, enabled: on });
+          provider.revision = result.provider.revision;
+        } else await saveProvider(api, device, { ...provider, enabled: on });
+        provider.enabled = on;
+        toast(on ? `已启用 ${provider.label}` : `已停用 ${provider.label}`);
+      } catch (error) {
+        toast(error.message, { type: "bad", title: "保存失败" });
+      }
+      if (alive) render();
     }
-    if (alive) render();
-  }
 
-  async function remove(provider) {
-    const ok = await confirmDialog({ title: `删除 ${provider.label}？`, message: "服务商配置和这台设备上保存的密钥都会删除；用它的历史会话还在，但不能再续接。", confirmLabel: "删除", danger: true });
-    if (!ok) return;
-    try {
-      await callOp(api, "agent_api_provider_delete", { provider_id: provider.id }, device);
-      toast(`已删除 ${provider.label}`);
-    } catch (error) {
-      toast(error.message, { type: "bad", title: "删除失败" });
+    async function remove(provider) {
+      const ok = await confirmDialog({ title: `删除 ${provider.label}？`, message: isGateway ? "网关上的模型和密钥将一并删除。所有设备都不能再使用这些模型，原有会话仍保留。" : "服务商配置和这台设备上保存的密钥都会删除；用它的历史会话还在，但不能再续接。", confirmLabel: "删除", danger: true });
+      if (!ok) return;
+      try {
+        if (isGateway) await gateway.action("delete", provider);
+        else await callOp(api, "agent_api_provider_delete", { provider_id: provider.id }, device);
+        toast(`已删除 ${provider.label}`);
+      } catch (error) {
+        toast(error.message, { type: "bad", title: "删除失败" });
+      }
+      if (alive) load({ quiet: true });
     }
-    if (alive) load({ quiet: true });
-  }
 
-  async function sync(button) {
-    // the gateway's current list first (another device may have synced since the last pull): it is merged, not lost
-    let current = providers;
-    button.disabled = true;
-    try { current = normalizeProviders(await callOp(api, "agent_api_providers", { refresh: true }, device)); } catch { /* the last list */ }
-    button.disabled = false;
-    const mine = current.filter((p) => p.source !== "gateway");
-    if (!mine.length) { toast("这台设备上没有可同步的服务商", { type: "info" }); return; }
-    const kept = current.filter((p) => p.source === "gateway").length;
-    const message = `把这台设备上的 ${mine.length} 个服务商和它们的模型放到网关（网关上同 ID 的会被这台设备的替换）`
-      + (kept ? `，网关上其他设备同步的 ${kept} 个保留` : "")
-      + "。其他设备拉取后合并（各设备自己的配置优先）。密钥不会同步，每台设备要单独设置。";
-    const ok = await confirmDialog({ title: "同步到所有设备？", message, confirmLabel: "同步" });
-    if (!ok) return;
-    button.disabled = true;
-    const result = await syncToGateway(api, current);
-    button.disabled = false;
-    if (result?.error) toast(result.error, { type: "bad", title: "同步失败" });
-    else toast(`已同步 ${mine.length} 个服务商到网关`, { title: "同步完成" });
-  }
-
-  function providerRow(provider) {
-    const status = keyStatus(provider);
-    const preset = presetFor(provider);
-    const enabledModels = provider.models.filter((m) => m.enabled).length;
-    const test = tests.get(provider.id);
-    const sw = el("input", { type: "checkbox", role: "switch", checked: provider.enabled, "aria-label": `启用 ${provider.label}`,
-      onchange: (event) => toggle(provider, event.currentTarget.checked) });
-    return el("div", { class: `aapi-row${provider.enabled ? "" : " off"}`, role: "listitem", dataset: { id: provider.id } },
-      el("span", { class: "aapi-mark", dataset: { protocol: provider.protocol }, "aria-hidden": "true" }, PROTOCOLS[provider.protocol].mark),
-      el("div", { class: "aapi-main" },
-        el("div", { class: "aapi-title" },
-          el("span", { class: "strong truncate" }, provider.label),
-          el("span", { class: "aapi-tag" }, PROTOCOLS[provider.protocol].short),
-          provider.source === "gateway" ? el("span", { class: "aapi-tag", title: "来自网关的同步配置，本机没有单独修改" }, "网关同步") : null,
-          !preset.custom && preset.label !== provider.label ? el("span", { class: "aapi-tag faint" }, preset.label) : null),
-        el("div", { class: "aapi-url mono truncate", title: provider.base_url }, provider.base_url || "—"),
-        el("div", { class: "aapi-facts" },
-          el("span", { class: `aapi-key ${keyTone(status)}`, title: status.set ? "密钥只保存在这台设备上，不会显示"
-            : status.login === "ok" ? "这个地址在本机或局域网，不需要密钥" : status.moved ? "密钥是为原来的地址设置的，不会发给新地址" : "还没有在这台设备上设置密钥" }, keyLabel(status)),
-          el("span", { class: "faint" }, provider.models.length ? `${provider.models.length} 个模型${enabledModels !== provider.models.length ? `（${enabledModels} 个启用）` : ""}` : "还没有模型"),
-          test ? el("span", { class: `aapi-test ${test.state}`, role: "status" },
-            test.state === "running" ? el("span", { class: "spinner" }) : icon(test.state === "ok" ? "circle-check" : "circle-alert", { size: 13 }), test.text) : null)),
-      el("div", { class: "aapi-actions" },
-        el("label", { class: "switch", title: provider.enabled ? "已启用：模型出现在 Agent 选择器里" : "已停用" }, sw, el("span")),
-        el("button", { class: "btn btn-sm", type: "button", disabled: test?.state === "running", onclick: () => runTest(provider) }, icon("zap", { size: 14 }), "测试"),
-        el("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: () => openEditor(provider) }, icon("pencil", { size: 14 }), "编辑"),
-        el("button", { class: "btn btn-sm btn-ghost btn-icon", type: "button", "aria-label": `删除 ${provider.label}`, title: "删除", onclick: () => remove(provider) }, icon("trash", { size: 14 }))));
-  }
-
-  function render() {
-    const add = el("button", { class: "btn btn-sm btn-primary", type: "button", onclick: () => openEditor(null) }, icon("plus", { size: 14 }), "新增服务商");
-    const syncButton = local ? null : el("button", { class: "btn btn-sm", type: "button", title: "把服务商和模型（不含密钥）放到网关，所有设备都能用",
-      onclick: (event) => sync(event.currentTarget) }, icon("cloud", { size: 14 }), "同步到所有设备");
-    const head = el("div", { class: "aapi-head" },
-      el("div", { class: "aapi-head-text" },
-        el("span", { class: "strong" }, "API 服务商"),
-        el("span", { class: "faint xs" }, "启用的模型会作为「API 模型」出现在对话的 Agent 菜单里。")),
-      el("div", { class: "row" },
-        el("button", { class: "btn btn-ghost btn-sm btn-icon", type: "button", "aria-label": "刷新", title: "刷新", onclick: () => load() }, icon("refresh-cw", { size: 14 })),
-        syncButton, add));
-    const note = el("p", { class: "faint xs aapi-note" }, icon("lock", { size: 12 }),
-      "请求从运行设备直接发给服务商，不经过网关；密钥只保存在这台设备上，界面只显示末 4 位。", local ? "" : "「同步到所有设备」只同步服务商和模型。");
-    if (!providers.length) {
-      mount(root, head, emptyState({ icon: "key-round", title: "还没有 API 服务商", compact: true,
-        text: "添加 OpenAI、DeepSeek、通义、Kimi、OpenRouter、Ollama、Anthropic、Gemini 或任意 OpenAI 兼容的中转（NewAPI / OneAPI），就能不装 CLI 直接对话。",
-        action: { label: "新增服务商", icon: "plus", onClick: () => openEditor(null) } }), note);
-      return;
+    function providerRow(provider) {
+      const status = keyStatus(provider);
+      const preset = presetFor(provider);
+      const enabledModels = provider.models.filter((m) => m.enabled).length;
+      const test = tests.get(provider.id);
+      const sw = el("input", { type: "checkbox", role: "switch", checked: provider.enabled, "aria-label": `启用 ${provider.label}`,
+        onchange: (event) => toggle(provider, event.currentTarget.checked) });
+      return el("div", { class: `aapi-row${provider.enabled ? "" : " off"}`, role: "listitem", dataset: { id: provider.id } },
+        el("span", { class: "aapi-mark", dataset: { protocol: provider.protocol }, "aria-hidden": "true" }, PROTOCOLS[provider.protocol].mark),
+        el("div", { class: "aapi-main" },
+          el("div", { class: "aapi-title" },
+            el("span", { class: "strong truncate" }, provider.label),
+            el("span", { class: "aapi-tag" }, PROTOCOLS[provider.protocol].short),
+            provider.source === "gateway" ? el("span", { class: "aapi-tag", title: "来自网关的同步配置，本机没有单独修改" }, "旧版同步 · 设备直连") : null,
+            !preset.custom && preset.label !== provider.label ? el("span", { class: "aapi-tag faint" }, preset.label) : null),
+          el("div", { class: "aapi-url mono truncate", title: provider.base_url }, provider.base_url || "—"),
+          el("div", { class: "aapi-facts" },
+            el("span", { class: `aapi-key ${keyTone(status)}`, title: isGateway ? "密钥由网关托管，设备不接收密钥" : status.set ? "密钥只保存在这台设备上，不会显示"
+              : status.login === "ok" ? "这个地址在本机或局域网，不需要密钥" : status.moved ? "密钥是为原来的地址设置的，不会发给新地址" : "还没有在这台设备上设置密钥" }, keyLabel(status)),
+            el("span", { class: "faint" }, provider.models.length ? `${provider.models.length} 个模型${enabledModels !== provider.models.length ? `（${enabledModels} 个启用）` : ""}` : "还没有模型"),
+            test ? el("span", { class: `aapi-test ${test.state}`, role: "status" },
+              test.state === "running" ? el("span", { class: "spinner" }) : icon(test.state === "ok" ? "circle-check" : "circle-alert", { size: 13 }), test.text) : null)),
+        el("div", { class: "aapi-actions" },
+          el("label", { class: "switch", title: provider.enabled ? "已启用：模型出现在 Agent 选择器里" : "已停用" }, sw, el("span")),
+          el("button", { class: "btn btn-sm", type: "button", disabled: test?.state === "running", onclick: () => runTest(provider) }, icon("zap", { size: 14 }), "测试"),
+          el("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: () => openEditor(provider) }, icon("pencil", { size: 14 }), "编辑"),
+          el("button", { class: "btn btn-sm btn-ghost btn-icon", type: "button", "aria-label": `删除 ${provider.label}`, title: "删除", onclick: () => remove(provider) }, icon("trash", { size: 14 }))));
     }
-    mount(root, head, el("div", { class: "list aapi-list", role: "list" }, providers.map(providerRow)), note);
-  }
 
-  function openEditor(existing) {
-    const editor = providerEditor(api, device, existing, providers, {
-      onSaved: () => { if (existing) tests.delete(existing.id); if (alive) load({ quiet: true }); },
-    });
-    return editor;
-  }
+    function render() {
+      const add = el("button", { class: isGateway ? "btn btn-sm btn-primary" : "btn btn-sm",
+        type: "button", onclick: () => openEditor(null) }, icon("plus", { size: 14 }), isGateway ? "新增网关模型" : "仅添加到设备");
+      const head = el("div", { class: "aapi-head" },
+        el("div", { class: "aapi-head-text" },
+          el("span", { class: "strong" }, isGateway ? "网关模型" : "运行设备模型"),
+          el("span", { class: "faint xs" }, isGateway
+            ? "同一网关的设备共用模型，密钥仅保存在网关。"
+            : "仅当前运行设备使用，例如本地 Ollama。原有配置和密钥不会自动上传。")),
+        el("div", { class: "row" },
+          el("button", { class: "btn btn-ghost btn-sm btn-icon", type: "button", "aria-label": "刷新", title: "刷新", onclick: () => load() }, icon("refresh-cw", { size: 14 })), add));
+      const rows = el("div", { class: "list aapi-list", role: "list" }, providers.map(providerRow));
+      mount(panel, head, isGateway && gateway.origin ? el("span", { class: "mono faint xs truncate" }, gateway.origin) : null,
+        providers.length ? rows : null);
+    }
 
-  load();
-  return { refresh: () => load({ quiet: true }), destroy() { alive = false; } };
+    function openEditor(existing) {
+      return providerEditor(api, device, existing, providers, { gateway,
+        onSaved: () => { if (existing) tests.delete(existing.id); if (alive) load({ quiet: true }); },
+      });
+    }
+
+    load();
+    return { refresh: () => load({ quiet: true }), destroy() { alive = false; } };
+  }
 }
 
 // ---------------------------------------------------------------- add / edit dialog
@@ -370,13 +378,16 @@ function setError(slot, input, text) {
 }
 
 /** The 新增 / 编辑 dialog. Returns the modal handle. */
-export function providerEditor(api, device, existing, providers, { onSaved = null } = {}) {
+export function providerEditor(api, device, existing, providers, { onSaved = null, gateway = null } = {}) {
   const isNew = !existing;
   const taken = providers.map((p) => p.id);
   const draft = existing ? clone({ ...existing, key: undefined }) : { id: "", label: "", protocol: "openai", base_url: "", headers: {}, models: [], enabled: true };
   delete draft.key;
   const status = existing ? keyStatus(existing) : { set: false, last4: "", env: "" };
-  let preset = existing ? presetFor(existing) : null;
+  const choices = gateway ? gateway.presets : PRESETS;
+  let preset = existing && gateway
+    ? choices.find((p) => p.protocol === draft.protocol && p.base_url === draft.base_url)
+    : existing ? presetFor(existing) : null;
   let keyChange;           // undefined = unchanged; null = clear; string = new key (kept only in the input)
   let idTouched = false;
   let saved = !isNew;      // 测试 / 拉取模型 need the provider on the device first
@@ -401,8 +412,8 @@ export function providerEditor(api, device, existing, providers, { onSaved = nul
   const keyState = el("div", { class: "aapi-keystate" });
   function renderKeyState() {
     let text, cls = "";
-    if (keyChange === null) { text = "保存后清除这台设备上的密钥"; cls = "warn"; }
-    else if (typeof keyChange === "string") { text = "保存后写入新密钥（只保存在这台设备上）"; cls = "ok"; }
+    if (keyChange === null) { text = gateway ? "保存后清除网关密钥，影响所有设备" : "保存后清除这台设备上的密钥"; cls = "warn"; }
+    else if (typeof keyChange === "string") { text = gateway ? "保存后仅写入网关" : "保存后写入新密钥（只保存在这台设备上）"; cls = "ok"; }
     else text = keyLabel(status);
     const clear = status.set && keyChange !== null
       ? el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => { keyChange = null; keyInput.value = ""; renderKeyState(); } }, "清除密钥")
@@ -486,17 +497,18 @@ export function providerEditor(api, device, existing, providers, { onSaved = nul
     pullButton.disabled = draft.protocol !== "openai";
     pullButton.title = draft.protocol === "openai" ? "调用 {base_url}/models 列出可选模型" : "只有 OpenAI 兼容协议能列出模型，请手动添加";
     const p = preset && preset.protocol === draft.protocol ? preset : null;
-    keyHint.textContent = `${p?.key_optional ? "可以不填。" : ""}只写不读：保存后不会再显示，只能替换或清除。也可以填 env:变量名 引用设备上的环境变量。${p?.key_hint && !p.key_optional ? ` 格式：${p.key_hint}` : ""}`;
+    keyHint.textContent = gateway ? "仅写入当前网关，不下发到其他设备。留空不更改已保存的密钥。" : `${p?.key_optional ? "可以不填。" : ""}只写不读：保存后不会再显示，只能替换或清除。也可以填 env:变量名 引用设备上的环境变量。${p?.key_hint && !p.key_optional ? ` 格式：${p.key_hint}` : ""}`;
     renderModels();
   }
 
   function renderPresets() {
-    mount(presets, PRESETS.map((p) => el("button", { class: `aapi-preset${preset?.id === p.id ? " on" : ""}`, type: "button", role: "radio", "aria-checked": String(preset?.id === p.id),
+    mount(presets, choices.map((p) => el("button", { class: `aapi-preset${preset?.id === p.id ? " on" : ""}`, type: "button", role: "radio", "aria-checked": String(preset?.id === p.id),
       onclick: () => choosePreset(p) },
     el("span", { class: "aapi-mark sm", dataset: { protocol: p.protocol }, "aria-hidden": "true" }, PROTOCOLS[p.protocol].mark),
     el("span", { class: "aapi-preset-name" }, p.label))));
   }
   function choosePreset(p) {
+    if (gateway && saved) return;
     preset = p;
     draft.protocol = p.protocol;
     protocolSelect.value = p.protocol;
@@ -514,6 +526,9 @@ export function providerEditor(api, device, existing, providers, { onSaved = nul
   function check() {
     commitHeaders();
     const errors = validateProvider(draft, { taken, isNew });
+    if (gateway && !choices.some((p) => p.protocol === draft.protocol && p.base_url === draft.base_url)) {
+      errors.base_url = "请选择网关允许的服务商";
+    }
     for (const [name, slot] of Object.entries(errs)) setError(slot, { id: idInput, label: labelInput, protocol: protocolSelect, base_url: urlInput }[name], errors[name]);
     const first = Object.keys(errors)[0];
     if (first) ({ id: idInput, label: labelInput, base_url: urlInput }[first] || errs[first]).scrollIntoView?.({ block: "nearest" });
@@ -536,7 +551,7 @@ export function providerEditor(api, device, existing, providers, { onSaved = nul
     const titles = panel.querySelector(".modal-head .titles");
     titles?.querySelector("h2")?.replaceChildren(`编辑 ${draft.label || draft.id}`);
     const note = titles?.querySelector("p");
-    if (note) note.textContent = "已保存到这台设备（测试前需要先保存）；关闭不会删除它，要删除请在列表里点删除。";
+    if (note) note.textContent = gateway ? "已保存到网关，关闭不会删除配置。" : "已保存到这台设备（测试前需要先保存）；关闭不会删除它，要删除请在列表里点删除。";
   }
 
   /** Save the draft on the device (provider first, then the key change). Returns false when it failed. */
@@ -546,7 +561,11 @@ export function providerEditor(api, device, existing, providers, { onSaved = nul
     const models = draft.models;
     cleanModels();
     try {
-      await saveProvider(api, device, draft, keyChange);
+      if (gateway) {
+        const result = await gateway.save(draft, keyChange);
+        draft.revision = result.provider.revision;
+        presets.hidden = true;
+      } else await saveProvider(api, device, draft, keyChange);
     } catch (error) {
       draft.models = models;
       toast(error.message, { type: "bad", title: "保存失败" });
@@ -555,7 +574,7 @@ export function providerEditor(api, device, existing, providers, { onSaved = nul
     if (keyChange !== undefined) {
       status.set = keyChange !== null;
       status.env = typeof keyChange === "string" && keyChange.startsWith("env:") ? keyChange.slice(4) : "";
-      status.last4 = typeof keyChange === "string" && !status.env ? keyChange.replace(/[^A-Za-z0-9]/g, "").slice(-4) : "";
+      status.last4 = !gateway && typeof keyChange === "string" && !status.env ? keyChange.replace(/[^A-Za-z0-9]/g, "").slice(-4) : "";
       keyChange = undefined;
       keyInput.value = "";
       keyInput.placeholder = status.set ? "已设置；留空则不修改" : "粘贴 API 密钥";
@@ -580,7 +599,7 @@ export function providerEditor(api, device, existing, providers, { onSaved = nul
     testOut.className = "aapi-test running";
     try {
       if (!(await persist({ quiet: true }))) { mount(testOut); return; }
-      const result = await callOp(api, "agent_api_test", { provider_id: draft.id, model }, device);
+      const result = gateway ? await gateway.action("test", draft, model) : await callOp(api, "agent_api_test", { provider_id: draft.id, model }, device);
       if (result.ok === false) throw new Error(result.message || "测试没有通过");
       testOut.className = "aapi-test ok";
       mount(testOut, icon("circle-check", { size: 14 }), `连接正常${latencyText(result) ? ` · ${latencyText(result)}` : ""}`);
@@ -599,7 +618,7 @@ export function providerEditor(api, device, existing, providers, { onSaved = nul
     let list;
     try {
       if (!(await persist({ quiet: true }))) return;
-      const result = await callOp(api, "agent_api_models", { provider_id: draft.id }, device);
+      const result = gateway ? await gateway.action("models", draft) : await callOp(api, "agent_api_models", { provider_id: draft.id }, device);
       list = (Array.isArray(result) ? result : result.models || result.data || []).map((m) => (typeof m === "string" ? { id: m } : m)).filter((m) => m && m.id);
     } catch (error) {
       toast(error.message, { type: "bad", title: "拉取模型失败" });
@@ -630,8 +649,14 @@ export function providerEditor(api, device, existing, providers, { onSaved = nul
   renderTestModels();
   testModelSelect.addEventListener("focus", renderTestModels);
 
+  if (gateway) {
+    protocolSelect.disabled = true;
+    urlInput.readOnly = true;
+  }
   const body = el("div", { class: "form aapi-editor" },
-    field("预设模板", presets, { hint: "选一个模板会自动填好协议和地址；中转站（NewAPI / OneAPI 等）选「自定义」。" }),
+    gateway && existing ? null : field("预设模板", presets, { hint: gateway
+      ? "选择网关允许的服务商。自定义地址需由网关管理员在 gateway.model_endpoints 中配置。"
+      : "选一个模板会自动填好协议和地址；中转站（NewAPI / OneAPI 等）选「自定义」。" }),
     el("div", { class: "form-row" },
       field("名称", labelInput, { error: errs.label }),
       field("ID", idInput, { hint: isNew ? "Agent 名为 api:<ID>/<模型>，保存后不能改" : "保存后不能改", error: errs.id })),
@@ -644,14 +669,14 @@ export function providerEditor(api, device, existing, providers, { onSaved = nul
         el("span", { class: "field-label" }, "模型"),
         el("div", { class: "row" }, pullButton, addModel)),
       modelList, errs.models),
-    el("details", { class: "advanced", open: Object.keys(draft.headers || {}).length > 0 },
+    gateway ? null : el("details", { class: "advanced", open: Object.keys(draft.headers || {}).length > 0 },
       el("summary", {}, "高级：附加请求头"),
       el("p", { class: "faint xs", style: { margin: "8px 0" } }, "非机密的请求头，例如 OpenRouter 的 HTTP-Referer / X-Title。会随配置同步，所以不要放密钥。"),
       headerRows, errs.headers));
 
   const handle = modal({
-    title: isNew ? "新增 API 服务商" : `编辑 ${existing.label}`,
-    description: "请求从运行设备直接发给服务商；密钥只保存在这台设备上。",
+    title: isNew ? (gateway ? "新增网关模型" : "新增设备模型") : `编辑 ${existing.label}`,
+    description: gateway ? "对话内容经网关发送至服务商，工具仍在运行设备上执行。测试和拉取模型会先保存配置。" : "请求从运行设备直接发给服务商；密钥只保存在这台设备上。",
     size: "lg", body,
     footLeft: el("div", { class: "aapi-testbar" }, testButton, testModelSelect, testOut),
     actions: [

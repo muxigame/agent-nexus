@@ -168,6 +168,7 @@ export async function terminalPage(ctx, { params, query }, api = GATEWAY_TERMINA
         routeTag.classList.toggle("is-p2p", !!message.p2p);
       } else if (message.type === "ready") {
         ready = true;
+        ctx.remoteReady?.(deviceId, "terminal");
         const opened = message.shell?.id;
         if (opened && opened !== shellId) { shellId = opened; showShells(); }
         setStatus("online", message.shell?.name || "已连接");

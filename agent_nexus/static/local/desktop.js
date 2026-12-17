@@ -912,6 +912,7 @@ export async function desktopPage(ctx, { params, query }) {
       connect();
     };
     armFirstPicture(session, () => session === rfb && connected && !leaving, () => {
+      ctx.remoteReady?.(deviceId, "desktop");
       hideOverlay();
       session.focus();
     });

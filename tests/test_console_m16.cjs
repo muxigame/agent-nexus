@@ -62,7 +62,7 @@ test("the console routes every nav entry and uses only local modules", () => {
   for (const route of ['"/"', '"/devices"', '"/connectors"', '"/plugins/:device?"', '"/inbox/:thread?"', '"/downloads"', '"/settings"']) {
     assert.ok(app.includes(route), route);
   }
-  for (const label of ["概览", "设备", "连接器", "插件", "收件箱", "下载", "设置", "退出登录"]) assert.ok(app.includes(label), label);
+  for (const label of ["概览", "设备", "连接器", "收件箱", "下载", "设置", "退出登录"]) assert.ok(app.includes(label), label);
   const pages = fs.readFileSync(path.join(STATIC, "console/pages.js"), "utf8");
   for (const text of ["邀请新设备", "只显示这一次", "吊销", "备注名", "/api/invites", "/api/console/summary", "ChatGPT", "Claude Code", "Codex", "qrSVG("]) {
     assert.ok(pages.includes(text), text);

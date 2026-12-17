@@ -1,9 +1,9 @@
 // The local console (docs/ui-spec.md §4): shell, routing, polling. Runs in the Tauri window and any local browser.
-import { renderShell, createRouter, fetchJSON, el, mount, restoreTheme, icon, cacheGets, prefetch, appearanceButton } from "/ui/ui.js";
+import { renderShell, createRouter, fetchJSON, el, mount, restoreTheme, cacheGets, prefetch, appearanceButton } from "/ui/ui.js";
 import { mountInbox } from "/ui/inbox.js";
 import { hubHost } from "/ui/invite.js";
-import { overviewPage } from "/local/overview.js";
-import { pluginsPage } from "/local/plugins.js";
+import { workbenchHeader, workbenchPage, connectionsPage } from "/local/overview.js";
+import { rememberRemote } from "/local/remote-history.js";
 import { cloudPage } from "/local/cloud.js";
 import { settingsPage } from "/local/settings.js";
 import { devicesPage, lockButton } from "/local/devices.js";
@@ -30,21 +30,22 @@ if (location.pathname === "/cloud") {
 }
 
 const NAV = [
-  { path: "/", label: "概览", icon: "layout-dashboard", primary: true },
-  { path: "/chat", label: "对话", icon: "message-square", primary: true },
-  { path: "/projects", label: "项目", icon: "folders", primary: true },
-  { path: "/plugins", label: "插件", icon: "puzzle" },
-  { path: "/devices", label: "设备", icon: "monitor", primary: true },
-  { path: "/agent", label: "Agent", icon: "bot" },
-  { path: "/connectors", label: "连接器", icon: "plug" },
-  { path: "/cloud", label: "连接云端", icon: "cloud", short: "云端" },
-  { path: "/inbox", label: "收件箱", icon: "inbox", primary: true },
-  { section: "其他" },
-  { path: "/settings", label: "设置", icon: "settings" },
+  { path: "/", label: "Agent 工作台", short: "工作台", icon: "bot", primary: true, also: ["/inbox"], badgeFor: "/inbox", children: [
+    { path: "/chat", label: "对话", icon: "message-square", primary: true },
+    { path: "/projects", label: "项目", icon: "folders", primary: true },
+    { path: "/agent", label: "Agent 配置", icon: "sliders-horizontal" },
+  ] },
+  { path: "/connections", label: "设备与连接", short: "连接", icon: "network", primary: true, children: [
+    { path: "/devices", label: "设备", icon: "monitor", primary: true, also: ["/desktop", "/terminal"] },
+    { path: "/connectors", label: "连接器", icon: "plug" },
+    { path: "/cloud", label: "网关", icon: "cloud" },
+  ] },
 ];
 
-
-const shell = renderShell(document.body, { sub: "本机", nav: NAV, status: { state: "connecting", label: "正在读取…" } });
+const shell = renderShell(document.body, {
+  sub: "本机", nav: NAV, footer: [{ path: "/settings", label: "设置", icon: "settings" }],
+  status: { state: "connecting", label: "正在读取…" },
+});
 shell.setActions(lockButton(), appearanceButton());
 // Inside the desktop app: the window bar replaces the native title bar (no-op in a browser; docs/ui-spec.md §1.8).
 mountWindowBar(shell);
@@ -58,7 +59,9 @@ let cleanup = [];
 function context(title, { wide = false } = {}) {
   for (const fn of cleanup) fn();
   cleanup = [];
-  shell.setTitle(title, [{ label: "本机", href: "#/" }]);
+  const section = "/" + router.current().path.split("/")[1];
+  const group = NAV.find((g) => g.also?.includes(section) || g.children.some((item) => item.path === section || item.also?.includes(section)));
+  shell.setTitle(title, [{ label: group?.label || "本机", href: group ? "#" + group.path : "#/" }]);
   shell.page.classList.toggle("wide", wide);
   mount(shell.page);
   window.scrollTo(0, 0);
@@ -89,6 +92,7 @@ async function refreshStatus() {
     const [state, label] = (CLOUD_LABEL[cloud.state] || CLOUD_LABEL.not_joined)(cloud);
     shell.setStatus(state, label);
   } catch {
+    cloudState = null;
     shell.setStatus("offline", "本机服务不可达");
   }
   if (cloudState?.state === "connected") {
@@ -99,18 +103,22 @@ async function refreshStatus() {
   } else shell.setBadge("/inbox", 0);
   try {
     const { plugins } = await fetchJSON("/api/plugins", { quiet: true });
-    shell.setBadge("/plugins", plugins.filter((p) => ["needs_config", "crashed", "conflict", "invalid", "unhealthy"].includes(p.status)).length);
+    shell.setBadge("/connectors", plugins.filter((p) => ["needs_config", "crashed", "conflict", "invalid", "unhealthy"].includes(p.status)).length);
   } catch { /* the plugins page shows its own error */ }
+}
+
+function remoteContext(title) {
+  const ctx = context(title, { wide: true });
+  const cloud = cloudState;
+  ctx.remoteReady = (id, service) => rememberRemote(cloud, id, service);
+  return ctx;
 }
 
 function inboxPage({ params }) {
   const ctx = context("收件箱", { wide: true });
-  const head = el("div", { class: "page-head" },
-    el("div", { class: "titles" }, el("h1", {}, "收件箱"),
-      el("p", {}, "Agent 发给你（", el("span", { class: "mono" }, "me"), "）的邮件和提问。回复会唤醒对方的会话。")),
-    el("div", { class: "actions" }));
+  const actions = workbenchHeader(ctx.page, true);
   const holder = el("div");
-  mount(ctx.page, head, holder);
+  ctx.page.append(holder);
   if (cloudState && cloudState.state !== "connected") {
     import("/ui/ui.js").then(({ emptyState }) => mount(holder, el("section", { class: "card" }, el("div", { class: "card-body" },
       emptyState({ icon: "cloud-off", title: "收件箱需要连接网关", text: "邮件存放在网关上。加入网关后，这里会显示 Agent 发给你的邮件和提问。",
@@ -122,7 +130,7 @@ function inboxPage({ params }) {
     onUnread: (unread, asks) => { if (unread !== null) shell.setBadge("/inbox", unread + asks); },
     onOpen: (id) => history.replaceState(null, "", id ? `#/inbox/${encodeURIComponent(id)}` : "#/inbox"),
   });
-  mount(head.querySelector(".actions"), inbox.viewerSelect, inbox.composeButton);
+  mount(actions, inbox.viewerSelect, inbox.composeButton);
   inbox.refresh();
   ctx.every(10000, () => inbox.refresh());
 }
@@ -132,15 +140,18 @@ const agentApi = localAgentApi();
 // The 项目 page keeps one instance too; its routes are proxied to the gateway (docs/projects.md §4.1, §12).
 const projectsApi = projectApi();
 const router = createRouter({
-  "/": (route) => overviewPage(context("概览", { wide: true }), route),
+  "/": () => workbenchPage(context("Agent 工作台", { wide: true }), projectsApi, () => cloudState),
+  "/connections": () => connectionsPage(context("设备与连接", { wide: true })),
   "/chat": (route) => chatPage(context("对话", { wide: true }), route, { api: agentApi, local: true, onLogin: loginHandler({ local: true }) }),
   "/projects/:id?": (route) => projectsPage(context("项目", { wide: true }), route, { api: agentApi, projects: projectsApi, local: true }),
-  "/agent": (route) => agentPage(context("Agent", { wide: true }), route, { api: agentApi, local: true }),
-  "/plugins/:name?": (route) => pluginsPage(context("插件"), route),
-  "/cloud": (route) => cloudPage(context("连接云端"), route),
+  "/agent": (route) => agentPage(context("Agent 配置", { wide: true }), route, { api: agentApi, local: true }),
+  "/plugins/:name?": ({ params, query }) => router.go("/connectors" + (params.name ? "/plugin/" + encodeURIComponent(params.name) : "") +
+    (query.size ? "?" + query : ""), { replace: true }),
+  "/connectors/plugin/:name": (route) => localConnectorsPage(context("连接器"), route),
+  "/cloud": (route) => cloudPage(context("网关"), route),
   "/devices": (route) => devicesPage(context("设备"), route),
-  "/terminal/:device": (route) => terminalPage(context("终端", { wide: true }), route, CLIENT_TERMINAL_API),
-  "/desktop/:device": (route) => desktopPage(context("远程桌面", { wide: true }), route),
+  "/terminal/:device": (route) => terminalPage(remoteContext("终端"), route, CLIENT_TERMINAL_API),
+  "/desktop/:device": (route) => desktopPage(remoteContext("远程桌面"), route),
   "/connectors": (route) => localConnectorsPage(context("连接器"), route),
   "/inbox/:thread?": inboxPage,
   "/settings": (route) => settingsPage(context("设置"), route),

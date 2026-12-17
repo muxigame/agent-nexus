@@ -188,7 +188,7 @@ test("the chat is not a card: messages on the page background, the composer is t
   assert.match(chat, /const root = el\("div", \{ class: "chat" \}, side, scrim, main\)/);
   assert.ok(!chat.includes('class: "chat card"'));
   const css = read("ui/ui.css");
-  assert.match(css, /\.chat \{ --chat-side-w: 272px; --chat-col: 820px;/);
+  assert.match(css, /\.chat \{ --chat-side-w: 232px; --chat-col: 820px;/);
   const composer = css.slice(css.indexOf(".chat-composer {"), css.indexOf("}", css.indexOf(".chat-composer {")));
   assert.ok(composer.includes("border:") && composer.includes("box-shadow:"));
   // the skins do not give the chat back a card surface
@@ -303,8 +303,9 @@ test("picking a folder on another device is gateway mode; the run, the session a
   assert.ok(blocked.includes("contextProblem()") && blocked.includes("directContext()"));
   // browsing another device: its AgentHub, or files/1 for a device without agents/1
   assert.ok(chat.includes('callOp(api, "agent_dirs", params, t.call)') && chat.includes("api.files(t.id"));
-  // the session row says whose folder a gateway session works on
-  assert.ok(chat.includes("whereText(s.context, s.cwd, s.where)") && chat.includes("whereText(run.context, run.workdir, run.where)"));
+  // The folder remains searchable and in the tooltip but never consumes a second line.
+  assert.ok(chat.includes("title: rowTitle(sessionTitle(s), s.context, s.cwd, s.where)") && chat.includes("title: rowTitle(title, run.context, run.workdir, run.where)"));
+  assert.ok(chat.includes("s.cwd, s.context?.workdir") && !chat.includes("whereText("));
 });
 
 test("without a folder the chat works in the session's own folder: no gate, no HOME default, never a project", async () => {
@@ -328,9 +329,11 @@ test("without a folder the chat works in the session's own folder: no gate, no H
   assert.equal(isHome({ dirs: { home: "/home/u" } })("/home/u/proj"), false);
   assert.equal(isHome({ dirs: { home: "C:\\Users\\U" } })("c:\\users\\u\\"), true);
   assert.equal(isHome({ dirs: null })("/home/u"), false);
-  // the list shows what the device says ("会话文件夹" / the target), not the scratch path
-  const where = chat.slice(chat.indexOf("function whereText("), chat.indexOf("function runItem("));
-  assert.ok(where.includes("if (where) return where;"));
+  // The tooltip shows the target and keeps a scratch folder's private path out of the list.
+  const where = chat.slice(chat.indexOf("function rowTitle("), chat.indexOf("  // §3 待回答: the Agent"));
+  const title = new Function("targetName", where + "; return rowTitle;")(() => "Mac");
+  assert.equal(title("A", null, "/scratch", "会话文件夹"), "A\n会话文件夹");
+  assert.equal(title("A", { mode: "gateway", device: "m", workdir: "/docs" }, "/scratch"), "A\n经网关操作 Mac 上的 /docs");
 });
 
 test("the 目录 menu redraws only a device's folder list, so typing and focus survive its folders arriving", () => {

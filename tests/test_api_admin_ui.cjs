@@ -143,3 +143,27 @@ test("testModel prefers the first enabled model", async () => {
   assert.equal(testModel({ models: [{ id: "a", enabled: false }] }), "a");
   assert.equal(testModel({ models: [] }), "");
 });
+
+test("gateway actions stay bound, credentials only go to shared save, destinations are exact pairs", async () => {
+  const { modelGateway, MODEL_REGISTRY, syncPayload } = await load();
+  const sent = [];
+  const endpoint = { protocol: "openai", base_url: "https://api.openai.com/v1" };
+  const api = modelGateway({ gateway_id: "binding", endpoints: [endpoint], providers: [] },
+    (url, options) => { sent.push([url, JSON.parse(JSON.stringify(options))]); });
+  const provider = { ...endpoint, id: "a", source: "gateway_model", label: "A", revision: "r1", models: [],
+    key: { set: true }, credential: "not-sent" };
+  assert.throws(() => api.save({ ...provider, base_url: endpoint.base_url + "/other" }, "fake-key"));
+  assert.throws(() => api.save({ ...provider, protocol: "gemini" }, "fake-key"));
+  assert.throws(() => api.save(provider, "env:NAME"));
+  assert.equal(sent.length, 0);
+  api.save(provider, "fake-key");
+  api.save(provider, undefined);
+  api.action("test", provider, "model");
+  api.action("delete", provider);
+  assert.ok(sent.every(([url, opts]) => url === MODEL_REGISTRY && opts.headers["X-ANX-Gateway"] === "binding"));
+  assert.ok(!JSON.stringify(sent).includes("not-sent"));
+  assert.ok(!JSON.stringify(sent.slice(1)).includes("fake-key"));
+  assert.equal(sent[0][1].body.key, "fake-key");
+  assert.deepEqual(sent[2][1].body, { op: "test", id: "a", revision: "r1", model: "model" });
+  assert.deepEqual(syncPayload([provider]), { providers: [] });
+});

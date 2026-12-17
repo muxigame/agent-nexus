@@ -23,7 +23,7 @@ import logging
 from typing import Any
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .agents.hub import FEATURE, OPS, call_timeout
@@ -150,8 +150,53 @@ class AgentsBridge(TerminalBridge):
             return JSONResponse({"error": str(exc), "code": "bad_request"}, status_code=400, headers=NO_STORE)
         return JSONResponse(result, headers=NO_STORE)
 
+    async def models(self, request: Request) -> Response:
+        """Model administration for the owner or live devices. Inference is a separate, device-only stream."""
+        from .agents.api.model_gateway import MAX_REQUEST, error
+        stream = request.url.path.endswith("/turn")
+        device, refused = await self._caller(request)
+        if refused is not None:
+            return refused
+        if not device and (stream or request.headers.get("x-anx-device")):
+            return self.console.unauthorized()
+        peers = self.console.hub.peers
+        peer = peers.get(device) if device else None
+
+        def live():
+            return not device or (peer is not None and peers.get(device) is peer and not peer.locked)
+
+        def failure(message, status=400):
+            return JSONResponse(error(message), status_code=status, headers=NO_STORE)
+
+        args = {"op": "list"}
+        if request.method == "POST":
+            data = bytearray()
+            async for chunk in request.stream():
+                data.extend(chunk)
+                if len(data) > (MAX_REQUEST if stream else MAX_BODY):
+                    return failure("请求内容过长", 413)
+            try:
+                args = json.loads(data)
+            except (ValueError, RecursionError):
+                args = None
+            if not isinstance(args, dict):
+                return failure("请求内容必须是 JSON 对象")
+        if not live():
+            return failure("设备已离线或锁定", 423)
+        registry = self.console.facade.models
+        if not stream:
+            response = await registry.admin(args, live)
+            return JSONResponse(response, status_code=400 if "error" in response else 200, headers=NO_STORE)
+        resolved = registry.resolve(args)
+        if not resolved:
+            return failure("模型未经授权或配置已改变，请刷新", 409)
+        return StreamingResponse(registry.stream(resolved, args, live), media_type="application/x-ndjson",
+                                 headers={**NO_STORE, "X-Accel-Buffering": "no"})
+
     def routes(self) -> list:
-        return [Route("/api/devices/{device_id}/agents/{op}", self.call, methods=["POST"]),
+        return [Route("/api/gateway/model-providers", self.models, methods=["GET", "POST"]),
+                Route("/api/gateway/model-providers/turn", self.models, methods=["POST"]),
+                Route("/api/devices/{device_id}/agents/{op}", self.call, methods=["POST"]),
                 Route("/api/agents/handle", self.handle, methods=["POST"]),
                 Route("/api/agents/api_config_get", self.api_config, methods=["GET", "POST"]),
                 Route("/api/agents/api_config_put", self.api_config, methods=["POST", "PUT"])]

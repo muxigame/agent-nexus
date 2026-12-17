@@ -54,7 +54,7 @@ KNOWN_CONFIG_KEYS = frozenset({
     "default_workspace", "rpc_timeout_s", "auth", "media_cache_dir", "state_dir", "gateway", "mailbox", "p2p",
     "migrated_from", "downloads", "invites", "plugin_repo"})
 KNOWN_INVITE_KEYS = frozenset({"default_ttl_s", "max_ttl_s"})
-KNOWN_GATEWAY_KEYS = frozenset({"legacy_tools", "tool_listing", "tool_wait_max_s"})
+KNOWN_GATEWAY_KEYS = frozenset({"legacy_tools", "tool_listing", "tool_wait_max_s", "model_endpoints"})
 STATE_DB_NAME = "gateway.sqlite3"
 
 
@@ -170,6 +170,11 @@ def build_cloud_app(config: dict, root: Path):
     store = GatewayStore(state_db_path(config, root))
     facade = Gateway(hub, store, legacy_tools=legacy_tools, mailbox=config.get("mailbox"),
                      tool_listing=tool_listing, tool_wait_max_s=tool_wait_max_s)
+    from .agents.api.model_gateway import endpoints
+    try:
+        facade.models.endpoints = endpoints(section.get("model_endpoints", []))
+    except (ValueError, TypeError):
+        raise ConfigError("gateway.model_endpoints must list {protocol, base_url} HTTPS endpoints") from None
     # Invites and per-device credentials (M16, decision D3, design §11.5).
     enrollment = Enrollment(store, hub, public_url=config.get("public_url"), agents=agents.keys(),
                             groups=groups.keys(), settings=invite_settings(config))

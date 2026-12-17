@@ -486,20 +486,110 @@ def _claude_user_text(record: dict) -> str | None:
     return text
 
 
+def _claude_turn(record: dict) -> tuple[str, str] | None:
+    """Only main-chat turns can witness copied history. parentUuid is a *message*, not a session."""
+    if record.get("type") not in ("user", "assistant") or record.get("isSidechain") or record.get("isMeta"):
+        return None
+    sid, uid = record.get("sessionId"), record.get("uuid")
+    if isinstance(sid, str) and _UUID.fullmatch(sid) and isinstance(uid, str) and 0 < len(uid) <= 128:
+        return sid, uid
+    return None
+
+
+def _claude_boundary(path: Path, size: int) -> list[dict]:
+    """Locate the last copied and first own turn inside a large legacy branch's unsampled middle.
+
+    The head may name a grandparent. Bisect the copied-prefix/own-suffix boundary using complete JSONL
+    records only. Bound total extra input even with giant attachments; leave an uncertain link unset.
+    """
+    lo, hi, budget = 0, size, 2 * 1024 * 1024
+    before = after = None
+    linear = False
+    with path.open("rb") as handle:
+        while lo < hi and budget > 0:
+            pivot = lo if linear or hi - lo <= 64 * 1024 else (lo + hi) // 2
+            handle.seek(pivot)
+            if pivot != lo:
+                budget -= len(handle.readline(min(hi - pivot, budget + 1)))  # skip a partial record
+            while handle.tell() < hi and budget > 0:
+                pos = handle.tell()
+                line = handle.readline(min(hi - pos, budget + 1))
+                budget -= len(line)
+                if not line or budget < 0:
+                    return []
+                record = _json_loads(line)
+                if not isinstance(record, dict):
+                    return []
+                turn = _claude_turn(record)
+                if not turn:
+                    continue
+                if turn[0] == path.stem:
+                    after, hi = record, pos
+                    if pivot == lo:
+                        return [before, after] if before else []
+                else:
+                    before, lo = record, handle.tell()
+                    if linear:
+                        continue
+                break
+            else:
+                if budget <= 0:
+                    return []
+                if pivot == lo:
+                    break
+                # The pivot landed in the last record before hi. Finish this interval sequentially.
+                linear = True
+    return [before, after] if before and after else []
+
+
+def _claude_legacy(path: Path, size: int, head: list[dict], tail: list[dict], out: dict) -> None:
+    """Older Claude branches preserve the original sessionId and uuid on every copied turn.
+
+    Cache *evidence* only. Verification against the other file is per listing, so moving or replacing it
+    invalidates even a previously cached child's link. The private fields never survive _merge().
+    """
+    if not _UUID.fullmatch(path.stem):
+        return
+    turns = [turn for row in head if (turn := _claude_turn(row))]
+    end = [turn for row in tail if (turn := _claude_turn(row))]
+    own = path.stem
+    if turns and end and turns[-1][0] != own and end[0][0] == own:
+        boundary = _claude_boundary(path, size)
+        if not boundary:
+            return
+        turns.extend(turn for r in boundary if (turn := _claude_turn(r)))
+        if boundary[1].get("type") == "user":
+            out["_branch_prompt"] = _title(_claude_user_text(boundary[1]) or "")
+    turns.extend(end)
+    if not turns or turns[-1][0] != own:
+        return
+    first = next(i for i, turn in enumerate(turns) if turn[0] == own)
+    if any(sid != own for sid, _ in turns[first:]):
+        return  # interleaved sessions, not an inherited prefix
+    out["_own_turns"] = frozenset(uid for _, uid in turns[first:first + 8] + turns[max(first, len(turns) - 8):])
+    if first:
+        source = turns[first - 1][0]
+        ids = [uid for sid, uid in turns[:first] if sid == source]
+        out["_copied"] = (source, frozenset(ids[:8] + ids[-8:]))
+
+
 def _claude_summary(path: Path, stat: os.stat_result) -> list[dict]:
     head, tail, complete = _read_jsonl(path, stat.st_size)
     records = head + tail
     out = _summary(id=path.stem, primary=True)
-    first_user, first_inherited, forked_from = None, None, None
+    _claude_legacy(path, stat.st_size, head, tail, out)
+    first_user, first_inherited, forked_from = out.pop("_branch_prompt", None), None, None
     custom, summary = None, None
     messages, seen_assistant = 0, set()
     for record in records:
         kind = record.get("type")
-        # a fork (``/branch``, ``--resume <id> --fork-session``) starts with a copy of its parent's records, each
-        # stamped ``forkedFrom: {sessionId, messageUuid}``: the first one names the parent (§3, nesting)
+        # Modern Claude explicitly stamps copied records. Never adopt a sub-agent's link.
         inherited = record.get("forkedFrom") if isinstance(record.get("forkedFrom"), dict) else None
-        if inherited and forked_from is None and isinstance(inherited.get("sessionId"), str) and inherited["sessionId"]:
-            forked_from = inherited["sessionId"]
+        source = inherited.get("sessionId") if inherited else None
+        if (not record.get("isSidechain") and not forked_from and isinstance(source, str)
+                and source.strip() and source != out["id"]):
+            forked_from = source
+        legacy_copy = out.get("_copied") and record.get("sessionId") not in (None, out["id"])
         if isinstance(record.get("cwd"), str) and record["cwd"]:
             # the last folder it ran in (a resume from another folder stamps its records with that one, §19)
             out["first_cwd"] = out.get("first_cwd") or record["cwd"]
@@ -510,6 +600,8 @@ def _claude_summary(path: Path, stat: os.stat_result) -> list[dict]:
         stamp = _ts(record.get("timestamp"))
         if stamp and (out["created_at"] is None or stamp < out["created_at"]):
             out["created_at"] = stamp
+        if (inherited or legacy_copy) and kind in ("summary", "custom-title"):
+            continue
         if kind == "summary" and isinstance(record.get("summary"), str):
             summary = record["summary"]
         elif kind == "custom-title" and isinstance(record.get("customTitle"), str):
@@ -519,7 +611,7 @@ def _claude_summary(path: Path, stat: os.stat_result) -> list[dict]:
             if text is not None:
                 messages += 1
                 # the fork's own title is its own first prompt, not the parent's copied one
-                if inherited:
+                if inherited or legacy_copy:
                     first_inherited = first_inherited or text
                 elif first_user is None:
                     first_user = text
@@ -1086,8 +1178,74 @@ def _merge(kind: str, parts: list[dict], label: str) -> dict:
     }
 
 
+def _claude_forks(groups: dict[str, list[dict]], older: list, add: Callable, links: dict[str, str]) -> None:
+    """Follow only already-scanned files (never resolve a path supplied by a transcript)."""
+    by_id: dict[str, list] = {}
+    for path, stat in older:
+        if path.stem not in groups:
+            by_id.setdefault(path.stem, []).append((path, stat))
+    pending = list(groups)
+    seen = set()
+    remaining = 200  # hard cap on extra files per listing, in addition to the shared parse deadline
+    # A native forkedFrom or the console's recorded link takes precedence over an older copied prefix.
+    while pending:
+        child = pending.pop()
+        if child in seen:
+            continue
+        seen.add(child)
+        for part in groups.get(child, ()):
+            copied = part.get("_copied")
+            source = part.get("forked_from") or links.get(child) or (copied and copied[0])
+            if source in by_id and remaining:
+                for path, stat in by_id.pop(source)[:remaining]:
+                    add(path, stat)
+                    remaining -= 1
+                pending.append(source)
+    parents = dict(links)
+    for child, parts in groups.items():
+        for part in parts:
+            if part.get("forked_from"):
+                parents[child] = part["forked_from"]
+    inferred = {}
+    for child, parts in groups.items():
+        if child in parents:
+            continue
+        matches = set()
+        for part in parts:
+            if not part.get("_copied"):
+                continue
+            source, ids = part["_copied"]
+            for origin in groups.get(source, ()):
+                if (Path(origin["file"]).parent == Path(part["file"]).parent
+                        and not ids.isdisjoint(origin.get("_own_turns", ()))):
+                    matches.add(source)
+        if len(matches) != 1:
+            continue
+        inferred[child] = matches.pop()
+    parents.update(inferred)
+    for child, source in inferred.items():
+        ancestor, visited = source, {child}
+        while ancestor and ancestor not in visited:
+            visited.add(ancestor)
+            ancestor = parents.get(ancestor)
+        if not ancestor:
+            groups[child][0]["forked_from"] = source  # _discover_kind copies cached parts before linking
+
+
+def _claude_ancestors(items: list[dict], selected: list[dict]) -> None:
+    """A recent fork must not lose its parent at the page boundary. Never unhide or unfilter a row."""
+    visible = {s["id"]: s for s in items}
+    seen = {s["id"] for s in selected}
+    for child in selected:  # appended parents can themselves be branches
+        parent = visible.get(child.get("forked_from"))
+        if (parent and parent["id"] not in seen and not child.get("detached") and not child["pinned"]
+                and parent["archived"] == child["archived"]):
+            selected.append(parent)
+            seen.add(parent["id"])
+
+
 def _discover_kind(kind: str, globs: list[str], home: Path, env: Mapping[str, str], limit: int,
-                   want: set[str], label: str, deadline: float) -> list[dict]:
+                   want: set[str], label: str, deadline: float, links: dict[str, str]) -> list[dict]:
     files = _scan(globs, home, env)
     ordered = sorted(files.values(), key=lambda item: item[1].st_mtime, reverse=True)
     # Newest first, a little past the limit: blank and hidden sessions are dropped later, and dsh keeps two files
@@ -1117,6 +1275,8 @@ def _discover_kind(kind: str, globs: list[str], home: Path, env: Mapping[str, st
     for path, stat in rest:
         if _guess_id(kind, path) in want:
             add(path, stat)
+    if kind == "claude":
+        _claude_forks(groups, rest, add, links)
     sessions = [_merge(kind, parts, label) for parts in groups.values()]
     if kind == "codex":
         _codex_fold_subagents(sessions)
@@ -1170,7 +1330,7 @@ def discover(defs: Any, home: Path, *, kind: str | None = None, limit: int = 200
              meta: SessionMeta | None = None, include_hidden: bool = False, include_blank: bool = False,
              query: str | None = None, known_dirs: Iterable[str] = (), include_subagents: bool = False) -> list[dict]:
     """Sessions on disk: per kind every pinned one plus the ``limit`` most recent others (renamed or console-started
-    ones are kept beyond that), sorted pinned first, then by ``updated_at`` (newest first).
+    ones and visible Claude ancestors are kept beyond that), sorted pinned first, then by ``updated_at`` (newest first).
 
     Each: ``{kind, id, title, cwd, updated_at, created_at, messages, size, source, managed, pinned, archived, alias,
     hidden, label, file, files}`` (Codex adds ``subagents``, ``parent_id``, ``agent_nickname`` when known; Codex
@@ -1190,7 +1350,9 @@ def discover(defs: Any, home: Path, *, kind: str | None = None, limit: int = 200
             continue
         want = {key.split(":", 1)[1] for key, value in entries.items()
                 if key.startswith(f"{name}:") and (value.get("pinned") or value.get("alias") or value.get("managed"))}
-        found[name] = _discover_kind(name, globs[name], home, env, limit, want, labels.get(name, name), deadline)
+        links = {key.split(":", 1)[1]: v["forked_from"] for key, v in entries.items()
+                 if key.startswith("claude:") and isinstance(v.get("forked_from"), str)} if name == "claude" else {}
+        found[name] = _discover_kind(name, globs[name], home, env, limit, want, labels.get(name, name), deadline, links)
     every = [s for items in found.values() for s in items]
     _resolve_gemini_cwds(every, list(known_dirs) + [s["cwd"] for s in every if s.get("cwd")])
     if meta:
@@ -1210,7 +1372,10 @@ def discover(defs: Any, home: Path, *, kind: str | None = None, limit: int = 200
         items.sort(key=lambda s: -(s["updated_at"] or 0))
         rest = [s for s in items if not s["pinned"]]
         # pinned sessions never take the place of recent ones; renamed / console-started ones are never cut off
-        out += [s for s in items if s["pinned"]] + rest[:limit] + [s for s in rest[limit:] if s["alias"] or s["managed"]]
+        selected = [s for s in items if s["pinned"]] + rest[:limit] + [s for s in rest[limit:] if s["alias"] or s["managed"]]
+        if selected and selected[0]["kind"] == "claude":
+            _claude_ancestors(items, selected)
+        out += selected
     out.sort(key=lambda s: (not s["pinned"], -(s["updated_at"] or 0)))
     return out
 

@@ -47,6 +47,51 @@ class ConnectorError(Exception):
         return {"error": self.message, "code": self.code}
 
 
+# Only stable errors cross the device bridge. Raw upstream/transport errors can
+# include the submitted URL, request headers or an OAuth provider's response.
+_DEVICE_ERRORS = {
+    "locked": (423, "这台设备已锁定，解锁后才能管理网关连接器"),
+    "no_gateway": (409, "设备已离线，请重新连接网关"),
+    "invalid_name": (400, "名称须为 1-40 位小写字母、数字或连字符，不能以连字符开头"),
+    "reserved_name": (400, "名称是保留字，请更换"),
+    "invalid_url": (400, "请填写不含用户名、密码、查询参数或片段的 HTTP(S) MCP 地址，密钥请填在鉴权栏"),
+    "invalid_input": (400, "连接器配置无效，请检查传输方式、鉴权、请求头和超时设置"),
+    "missing_secret": (400, "请填写 Token 或新增的 Header 值"),
+    "rename_unsupported": (400, "连接器名称不能修改"),
+    "name_conflict": (409, "网关已有同名连接器，请更换名称"),
+    "not_found": (404, "网关没有这个连接器"),
+    "owner_required": (403, "引用网关环境变量或修改已有鉴权的地址，请到网关控制台操作"),
+    "stdio_needs_device": (501, "stdio 命令只能在设备上运行"),
+    "coming_soon": (501, "网关连接器不能固定到设备"),
+    "not_oauth": (400, "此连接器不使用 OAuth"),
+    "dcr_unsupported": (400, "此服务不支持动态注册，请填写预注册的 OAuth Client ID"),
+    "dcr_failed": (502, "动态注册失败，请检查服务地址或使用预注册的 OAuth Client ID"),
+    "no_public_url": (409, "网关未配置公开回调地址，请在网关控制台登录连接器"),
+    "owner_login": (403, "地址包含查询参数，请在网关控制台登录此连接器"),
+}
+
+
+def device_error(code: str) -> ConnectorError:
+    if code not in _DEVICE_ERRORS:
+        return ConnectorError("gateway_error", "网关连接器操作未确认，请刷新列表或在网关控制台检查", 502)
+    status, message = _DEVICE_ERRORS[code]
+    return ConnectorError(code, message, status)
+
+
+def check_device_input(body: dict, existing: dict | None = None) -> None:
+    """Devices can enter credentials, not redirect stored ones or refer to the gateway's environment."""
+    if not isinstance(body, dict):
+        raise device_error("invalid_input")
+    if "{env:" in json.dumps(body.get("auth")):
+        raise device_error("owner_required")
+    if "url" in body:
+        url = valid_url(body["url"])
+        if urlsplit(url).query:
+            raise device_error("invalid_url")
+        if existing and url != existing["url"] and (existing.get("auth") or {}).get("type", "none") != "none":
+            raise device_error("owner_required")
+
+
 def fingerprint(url: str | None) -> str | None:
     """``sha256(normalised URL)[:12]`` (design §7.2): scheme and host lower-cased, no trailing slash."""
     if not url:
@@ -84,7 +129,11 @@ def valid_name(value: Any) -> str:
 
 def valid_url(value: Any) -> str:
     url = _text(value, "url", limit=2048, required=True)
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # rejects non-numeric and out-of-range ports before a transport sees them
+    except ValueError:
+        raise ConnectorError("invalid_url", "MCP 地址格式不正确") from None
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ConnectorError("invalid_url", "地址必须是 http:// 或 https:// 开头的 MCP 地址")
     if parts.username or parts.password:
@@ -268,7 +317,7 @@ class SecretStore:
     def _path(self, name: str, kind: str) -> Path:
         return self.base / valid_name(name) / f"{kind}.json"
 
-    def read(self, name: str, kind: str) -> dict:
+    def read(self, name: str, kind: str, *, strict: bool = False) -> dict:
         with self._lock:
             if self.base is None:
                 return json.loads(json.dumps(self._memory.get((name, kind), {})))
@@ -278,8 +327,12 @@ class SecretStore:
             except FileNotFoundError:
                 return {}
             except (OSError, ValueError):
+                if strict:
+                    raise
                 log.warning("connector %s: unreadable %s.json", name, kind)
                 return {}
+            if strict and not isinstance(data, dict):
+                raise ValueError("invalid secret file")
             return data if isinstance(data, dict) else {}
 
     def write(self, name: str, kind: str, data: dict) -> None:

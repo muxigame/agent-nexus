@@ -1,7 +1,7 @@
 // The chat's session list can be made wider or narrower (docs/agent-chat.md §3): a splitter on its right edge.
 // Drag it, or focus it and use ←/→ (16px), Home/End; a double-click goes back to the default width. The width is
 // a per-viewer preference in the chat's stored state (`sideWidth`), applied as --chat-side-user on the chat root;
-// ui.css keeps the default (272px, 248px under 1000px) when it is not set and ignores it in the phone drawer.
+// ui.css keeps the default (232px, 216px under 1000px) when it is not set and ignores it in the phone drawer.
 // The pure helpers are tested from node (tests/side_resize.test.cjs).
 
 export const SIDE_MIN = 200;
@@ -45,7 +45,7 @@ export function keyWidth(key, width, containerWidth) {
 export function mountSideResize({ root, side, store, make }) {
   let width = storedWidth(store.read().sideWidth);   // the owner's choice; null = the default
   const containerWidth = () => root.getBoundingClientRect().width || root.clientWidth || 0;
-  const current = () => Math.round(side.getBoundingClientRect().width) || clampWidth(width ?? 272, containerWidth());
+  const current = () => Math.round(side.getBoundingClientRect().width) || clampWidth(width ?? 232, containerWidth());
   const handle = make("div", {
     class: "chat-side-resize", role: "separator", tabindex: "0", "aria-orientation": "vertical", "aria-label": "调整会话列表宽度",
     title: "拖动调整宽度，双击恢复默认", "aria-valuemin": String(SIDE_MIN), "aria-valuemax": String(SIDE_MAX),

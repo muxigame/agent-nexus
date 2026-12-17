@@ -66,6 +66,7 @@ class ApiAdapter(Adapter):
         super().__init__(d, opts)
         self._prefix_pending = False  # the system prompt goes into the protocol's system field
         spec = opts.extra.get("api") if isinstance(opts.extra.get("api"), dict) else {}
+        self._managed_turn = spec.get("managed_turn")
         self.provider: dict = spec.get("provider") or {}
         self.model: dict = spec.get("model") or {}
         self._key: Callable[[], str | None] = spec.get("key") or (lambda: None)
@@ -297,6 +298,8 @@ class ApiAdapter(Adapter):
 
         for attempt in (1, 2):
             try:
+                if self._managed_turn is not None:
+                    return await self._managed_turn(self.opts.system_prompt, history, self._offered(), on_delta)
                 return await protocols.stream_turn(http, self.provider, self.model, self._key(),
                                                    self.opts.system_prompt, history, self._offered(), on_delta)
             except ApiError as exc:

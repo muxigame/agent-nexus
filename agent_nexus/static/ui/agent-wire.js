@@ -258,16 +258,17 @@ export async function agentPage(ctx, { query } = {}, { api, local = false } = {}
   let device = asked !== null && asked !== undefined ? (asked || null) : recall(local ? "device.local" : "device.cloud", local ? null : undefined);
   let devices = [];
   let current = null;   // the mounted component ({destroy})
-  ctx.onLeave(() => current?.destroy?.());
+  let left = false;
+  ctx.onLeave(() => { left = true; current?.destroy?.(); });
 
   const select = el("select", { class: "select", "aria-label": "运行设备", style: { minWidth: "180px" },
     onchange: () => { device = select.value === "" ? null : select.value; show(); } });
-  const tabs = el("div", { class: "tabs", role: "tablist", "aria-label": "Agent 设置" });
+  const tabs = el("div", { class: "tabs", role: "tablist", "aria-label": local ? "Agent 配置" : "Agent 设置" });
   const note = el("p", { class: "faint xs", hidden: true });
   const body = el("div", { class: "aa-page-body" });
   mount(page,
     el("div", { class: "page-head" },
-      el("div", { class: "titles" }, el("h1", {}, "Agent"),
+      el("div", { class: "titles" }, el("h1", {}, local ? "Agent 配置" : "Agent"),
         el("p", {}, `系统提示词片段、各设备上的 CLI（安装与登录）、对话的临时目录${EXTRA_TABS.some((t) => t.id === "api") ? "、API 模型" : ""}。对话本身在“对话”页。`), note),
       el("div", { class: "actions", style: { alignItems: "center" } },
         el("label", { class: "row", style: { gap: "8px", flexWrap: "nowrap" } }, el("span", { class: "muted small hide-sm", style: { whiteSpace: "nowrap" } }, "运行设备"), select),
@@ -276,7 +277,7 @@ export async function agentPage(ctx, { query } = {}, { api, local = false } = {}
 
   function renderTabs() {
     mount(tabs, TABS.map(([id, label]) => el("button", { class: "tab", role: "tab", type: "button", "aria-selected": String(tab === id),
-      onclick: () => { if (tab !== id) { tab = id; show(); } } }, label)));
+      onclick: () => { if (tab !== id) { tab = id; show(); } } }, local && id === "api" ? "模型与 API" : label)));
   }
 
   function bound() {
@@ -296,7 +297,7 @@ export async function agentPage(ctx, { query } = {}, { api, local = false } = {}
     const holder = el("section", { class: "card" }, el("div", { class: "card-body" }));
     mount(body, holder);
     const inner = holder.firstElementChild;
-    if (device === undefined) {
+    if (device === undefined && tab !== "api") {
       mount(inner, emptyState({ icon: "monitor", title: "还没有能运行 Agent 的设备", compact: true,
         text: "设备需要在线，且客户端版本支持 Agent 对话。", action: { label: "查看设备", icon: "monitor", href: "#/devices" } }));
       return;
@@ -315,6 +316,7 @@ export async function agentPage(ctx, { query } = {}, { api, local = false } = {}
 
   renderTabs();
   try { devices = (await api.devices()) || []; } catch { devices = local ? [{ id: null, name: "本机", online: true, self: true }] : []; }
+  if (left) return;  // a slow device list must not rewrite another page's deep link
   const usable = devices.filter((d) => d.online !== false);
   if (device !== undefined && !usable.some((d) => d.id === device)) device = usable[0] ? usable[0].id : (local ? null : undefined);
   if (device === undefined && usable[0]) device = usable[0].id;

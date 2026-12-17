@@ -745,6 +745,107 @@ def test_claude_fork_names_its_parent_and_keeps_its_own_title(home):
     assert only["title"] == "修复登录页面的跳转错误" and only["forked_from"] == CLAUDE_1
 
 
+def _claude_turn(sid, uid, text="prompt", **extra):
+    return {"type": "user", "sessionId": sid, "uuid": uid, "message": {"role": "user", "content": text}, **extra}
+
+
+def _claude_log(home, sid, rows, project="project"):
+    path = home / ".claude/projects" / project / f"{sid}.jsonl"
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def test_claude_legacy_fork_needs_a_matching_source_file_and_an_own_turn(tmp_path):
+    root = _claude_turn(PARENT, "uid", "inherited")
+    own = _claude_turn(FORK, "own", "try another approach")
+    child = _claude_log(tmp_path, FORK, [root, {"type": "custom-title", "sessionId": PARENT, "customTitle": "parent"}, own])
+    original = child.read_bytes()
+
+    def branch():
+        return by_id(S.discover(None, tmp_path, kind="claude", env={}))[("claude", FORK)]
+
+    assert "forked_from" not in branch()
+    _claude_log(tmp_path, PARENT, [root], "unrelated")
+    assert "forked_from" not in branch()  # not even the same id and uuid across projects
+    source = _claude_log(tmp_path, PARENT, [dict(root, uuid="not-a-match")])
+    assert "forked_from" not in branch()
+    _claude_log(tmp_path, PARENT, [root])
+    found = branch()
+    assert found["forked_from"] == PARENT and found["title"] == "try another approach"
+    assert not any(k.startswith("_") for k in S.public(found))
+    assert child.read_bytes() == original
+    source.unlink()
+    assert "forked_from" not in branch()  # the child is cached, the link is not
+    _claude_log(tmp_path, PARENT, [root])
+    assert branch()["forked_from"] == PARENT
+    for records in ([root], [dict(root, isSidechain=True), own], [dict(root, isMeta=True), own],
+                    [dict(own, parentUuid="uid")], [own, root, own], [dict(root, uuid=None), own],
+                    [dict(root, isSidechain=True, forkedFrom={"sessionId": PARENT}), own]):
+        _claude_log(tmp_path, FORK, records)
+        assert "forked_from" not in branch()
+
+
+def test_claude_legacy_long_nested_fork_resolves_the_nearest_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(S, "FULL_SCAN_BYTES", 10_000)
+    monkeypatch.setattr(S, "HEAD_BYTES", 2_000)
+    monkeypatch.setattr(S, "TAIL_BYTES", 2_000)
+    root = _claude_turn(PARENT, "a", "original")
+    middle = _claude_turn(FORK, "b", "branch")
+    new = _claude_turn(TWICE, "c", "nested")
+    pad = [{"type": "progress", "data": "x" * 500}] * 300
+    _claude_log(tmp_path, PARENT, [root])
+    _claude_log(tmp_path, FORK, [root, *pad, middle])
+    _claude_log(tmp_path, TWICE, [root, *pad, middle, new, *pad, _claude_turn(TWICE, "next", "later")])
+    found = by_id(S.discover(None, tmp_path, kind="claude", env={}))
+    assert found[("claude", FORK)]["forked_from"] == PARENT
+    assert found[("claude", TWICE)]["forked_from"] == FORK
+    assert found[("claude", TWICE)]["title"] == "nested"
+    # Do not guess that the head's ancestor is the parent across an unverified gap.
+    _claude_log(tmp_path, TWICE, [root, {"type": "progress", "data": "x" * 5_000_000}, middle, new, *pad])
+    item = by_id(S.discover(None, tmp_path, kind="claude", env={}))[("claude", TWICE)]
+    assert "forked_from" not in item
+
+
+def test_claude_fork_keeps_older_ancestors_but_respects_filters_and_detach(tmp_path):
+    root = _claude_turn(PARENT, "a", "original")
+    middle = _claude_turn(FORK, "b", "branch")
+    new = _claude_turn(TWICE, "c", "nested", forkedFrom={"sessionId": FORK})
+    touch(_claude_log(tmp_path, PARENT, [root]), 1_700_000_001)
+    touch(_claude_log(tmp_path, FORK, [root, middle]), 1_700_000_002)
+    for i in range(25):
+        other = f"019b0000-0000-7000-8000-0000000e{i:04d}"
+        touch(_claude_log(tmp_path, other, [_claude_turn(other, str(i))]), 1_700_000_010 + i)
+    touch(_claude_log(tmp_path, TWICE, [new, _claude_turn(TWICE, "d", "unique")]), 1_700_000_090)
+    meta = S.SessionMeta(tmp_path / "metadata")
+
+    def listed(**params):
+        return [s["id"] for s in S.discover(None, tmp_path, kind="claude", env={}, limit=1, meta=meta, **params)]
+
+    assert listed() == [TWICE, FORK, PARENT]
+    assert listed(query="unique") == [TWICE]
+    meta.set("claude", FORK, hidden=True)
+    assert listed() == [TWICE]
+    meta.set("claude", FORK, hidden=False, archived=True)
+    assert listed() == [TWICE]
+    meta.set("claude", FORK, archived=False)
+    meta.set("claude", TWICE, detached=True)
+    assert listed() == [TWICE]
+    meta.set("claude", TWICE, detached=False)
+    assert listed() == [TWICE, FORK, PARENT]
+
+
+def test_claude_legacy_cycles_and_explicit_metadata(tmp_path):
+    a, b = _claude_turn(PARENT, "a"), _claude_turn(FORK, "b")
+    _claude_log(tmp_path, PARENT, [b, a])
+    _claude_log(tmp_path, FORK, [a, b])
+    assert not any(s.get("forked_from") for s in S.discover(None, tmp_path, kind="claude", env={}))
+    meta = S.SessionMeta(tmp_path / "metadata")
+    meta.set("claude", FORK, forked_from=TWICE)
+    found = by_id(S.discover(None, tmp_path, kind="claude", env={}, meta=meta))
+    assert found[("claude", FORK)]["forked_from"] == TWICE
+
+
 def test_meta_forked_from_fills_in_and_detached_is_listed(home, tmp_path):
     meta = S.SessionMeta(tmp_path / "root")
     meta.set("claude", CLAUDE_2, forked_from=CLAUDE_1, detached=True)

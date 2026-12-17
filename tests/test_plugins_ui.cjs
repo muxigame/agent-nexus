@@ -96,7 +96,7 @@ test("the plugins page uses local modules, the plugin API and the status vocabul
   for (const endpoint of ["/api/plugins", "/api/plugins/install", "/api/plugins/inspect", "/api/plugins/uploads", "/api/plugins/jobs/",
     "/api/plugins/enable", "/api/plugins/suggestions", "/config", "/logs/stream"]) assert.ok(page.includes(endpoint), endpoint);
   for (const word of ["安装插件", "本地文件夹", "Git 地址", "压缩包", "安装后立即启用", "链接而不是复制", "全部启用", "需要处理", "卸载", "同时删除数据和凭据", "not_installed"]) {
-    assert.ok(page.includes(word), word);
+    assert.ok((page + read("local/connectors.js")).includes(word), word);
   }
   const ui = read("ui/ui.js");
   for (const state of ["needs_config", "not_installed", "running", "stopped", "disabled", "crashed", "invalid"]) assert.ok(ui.includes(` ${state}: [`), state);

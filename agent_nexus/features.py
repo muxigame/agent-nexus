@@ -48,7 +48,10 @@ AGENT_FEATURES: tuple[str, ...] = ("device-contract/1", "mcp-alias/1", "hub_call
 GATEWAY_FEATURES: tuple[str, ...] = ("hub_call/1", "mcp-alias/1", "mail/1", "ask/1", "inbox/1", "wake/1", "invites/1",
                                      "plugin_repo/1", "remote/1", "p2p/1", "links/1", "agents/1", "files/2",
                                      "mcp_device/1", "projects/1", "relay-tier/1", "relay-udp/1",
-                                     "lane-metrics/1")
+                                     "lane-metrics/1", "connector_registry/1", "model_gateway/1")
+MODEL_GATEWAY = "model_gateway/1"
+#: Device-safe access to the gateway connector registry, including lock and secret guards.
+CONNECTOR_REGISTRY = "connector_registry/1"
 #: ``lane-metrics/1`` (gateway): ``links_report`` takes ``lanes`` / ``lane_totals`` (lane_metrics.py: the viewer's
 #: desktop sessions, for the lane's rollout) and its reply names ``lane_rollout.mode``, the stage a device whose
 #: ``remote.udp_lane`` is ``auto`` runs (lane_rollout.py); device_admin ``lane_rollout`` / ``set_lane_rollout``.

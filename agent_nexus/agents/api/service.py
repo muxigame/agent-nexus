@@ -18,6 +18,8 @@ console lists agents or providers; a gateway that is away or too old leaves the 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import ipaddress
 import logging
 import time
@@ -29,7 +31,7 @@ from urllib.parse import urlsplit
 from ..registry import AgentDef
 from . import config as cfg_mod
 from . import models as model_table
-from . import protocols
+from . import managed, protocols
 from .config import ApiConfig, ConfigError
 from .keys import KeyError_, KeyStore, origin_of
 from .protocols import ApiError
@@ -86,8 +88,13 @@ class ApiAgents:
         self.gateway = gateway
         self.env = env or (dict)
         self.client = client or protocols.client
+        self.managed: list[dict] = []
         self._pulled = 0.0
         self._pulling: asyncio.Task | None = None
+
+    def invalidate_managed(self):
+        self.managed = []
+        self._pulled = 0.0
 
     # -- the gateway's copy
     async def pull(self, *, force: bool = False) -> bool:
@@ -96,13 +103,14 @@ class ApiAgents:
             return False
         self._pulled = time.monotonic()
         try:
-            result = await asyncio.wait_for(self.gateway("api_config_get", {}), PULL_TIMEOUT_S)
+            result = await asyncio.wait_for(self.gateway("api_config_get", {"managed": True}), PULL_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001 - no gateway is a normal state
             log.info("agents: api_config_get unavailable (%s)", type(exc).__name__)
             return False
         if not isinstance(result, dict) or "error" in result or not isinstance(result.get("providers"), list):
             return False
         try:
+            self.managed = managed.catalogue(result)
             await asyncio.to_thread(self.config.set_gateway, result["providers"])
         except OSError as exc:
             log.warning("agents: could not cache the gateway's API providers: %s", exc)
@@ -112,7 +120,7 @@ class ApiAgents:
     # -- agents
     def defs(self) -> dict[str, AgentDef]:
         try:
-            return self.config.defs()
+            return {**cfg_mod.agent_defs(self.managed), **self.config.defs()}
         except Exception:
             log.exception("agents: reading the API providers failed")
             return {}
@@ -127,6 +135,8 @@ class ApiAgents:
         return self.keys.status(provider["id"], env, origin=origin_of(provider.get("base_url")))
 
     def login(self, provider: dict, env: dict | None = None) -> tuple[str, str]:
+        if provider.get("source") == "gateway_model":
+            return ("ok", "网关密钥已配置") if provider["ready"] else ("missing", "网关未设置密钥")
         status = self._key_status(provider, env if env is not None else self._env())
         optional = provider.get("key_optional")  # unset: a provider on this machine / the LAN needs none
         keyless = bool(optional or (optional is None and local_endpoint(provider.get("base_url") or "")))
@@ -145,7 +155,7 @@ class ApiAgents:
         """``agent_info`` entries of the API agents."""
         env = self._env()
         out = []
-        for provider in self.config.providers():
+        for provider in [*self.managed, *self.config.providers()]:
             if not provider.get("enabled", True):
                 continue
             login, detail = self.login(provider, env)
@@ -169,6 +179,20 @@ class ApiAgents:
 
     def run_spec(self, kind: str, env: dict) -> dict:
         """``opts.extra["api"]`` of a run (raises ``LookupError`` with a message for people)."""
+        parsed = cfg_mod.parse_kind(kind)
+        if parsed and cfg_mod.MANAGED_ID.fullmatch(parsed[0]):
+            for provider in self.managed:
+                if provider["id"] != parsed[0]:
+                    continue
+                model = next((m for m in provider["models"] if m["enabled"] and m["id"] == parsed[1]), None)
+                if not model:
+                    break
+                if not provider["ready"]:
+                    raise PermissionError("请先在网关模型设置中填写密钥")
+                return {"provider": provider, "model": model, "store": self.store, "client": contextlib.nullcontext,
+                        "managed_turn": functools.partial(managed.turn, self.root, provider, model),
+                        "deny": [str(self.root / ".anx"), str(self.root / ".mcp-manager")]}
+            raise LookupError("网关模型不存在或已停用，请刷新模型列表")
         found = self.config.model(kind)
         if found is None:
             raise LookupError(f"API 模型 {kind[4:]} 没有启用，或者服务商已被删除")

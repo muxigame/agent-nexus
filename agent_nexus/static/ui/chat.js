@@ -1456,18 +1456,11 @@ export function mountChat(container, api, opts = {}) {
     });
   }
 
-  // A session row's folder: a gateway session lists under its run device like any other, and says whose folder
-  // it works on ("⇄ NAS · photos"); the run device's own cwd is only its base then.
-  // `where`: the device says the cwd is the session's own folder ("会话文件夹"), not a project.
-  function whereText(ctx, cwd, where) {
-    if (ctx?.mode === "gateway" && ctx.workdir) return `⇄ ${targetName(ctx.device)} · ${shortPath(ctx.workdir)}`;
-    if (where) return where;
-    return shortPath(cwd) || "—";
-  }
-  function whereTitle(ctx, cwd, where) {
-    if (ctx?.mode === "gateway" && ctx.workdir) return `经网关操作 ${targetName(ctx.device)} 上的 ${ctx.workdir}`;
-    if (where && cwd) return `${where}（没有项目目录）：${cwd}`;
-    return cwd || "";
+  // Keep the full title and folder on hover, not in every row. Folder search and resume still use the paths.
+  function rowTitle(title, ctx, cwd, where) {
+    const location = ctx?.mode === "gateway" && ctx.workdir
+      ? `经网关操作 ${targetName(ctx.device)} 上的 ${ctx.workdir}` : where || cwd;
+    return location ? `${title}\n${location}` : title;
   }
 
   // §3 待回答: the Agent of this row asked the owner something (ask_user) that is still open
@@ -1492,12 +1485,16 @@ export function mountChat(container, api, opts = {}) {
   function runItem(run, showKind) {
     const active = S.rid === run.rid;
     const busy = ["starting", "running"].includes(active ? S.runState : run.state);
+    const title = run.title || "新对话";
     return el("div", { class: `chat-sess ${active ? "active" : ""}`, role: "listitem" },
-      el("button", { class: "chat-sess-main", type: "button", "aria-current": active ? "true" : null, onclick: () => attachRun(run) },
+      el("button", { class: "chat-sess-main", type: "button", "aria-current": active ? "true" : null,
+        title: rowTitle(title, run.context, run.workdir, run.where), onclick: () => attachRun(run) },
         showKind ? kindMark(run.kind, { label: kindLabel(run.kind, agentInfo(run.kind)) }) : null,
         el("span", { class: "chat-sess-body" },
-          el("span", { class: "chat-sess-title" }, busy ? el("span", { class: "chat-live", title: "进行中" }) : null, el("span", { class: "truncate" }, run.title || "新对话"), askBadge(run.address)),
-          el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(run.context, run.workdir, run.where)), projectTag(run.project), el("span", { class: "chat-sess-time" }, busy ? "进行中" : "空闲")))));
+          el("span", { class: "chat-sess-title" }, busy ? el("span", { class: "chat-live", title: "进行中" }) : null,
+            el("span", { class: "truncate" }, title), askBadge(run.address),
+            el("span", { class: "chat-sess-time" }, busy ? "进行中" : "空闲")),
+          projectTag(run.project))));
   }
 
   function sessionItem(s, showKind, row = null) {
@@ -1511,16 +1508,16 @@ export function mountChat(container, api, opts = {}) {
       running && ["starting", "running"].includes(running.rid === S.rid ? S.runState : running.state) ? el("span", { class: "chat-live", title: "进行中" }) : null,
       s.pinned ? xicon("pin", { size: 12, cls: "chat-pin" }) : null,
       el("span", { class: "truncate" }, sessionTitle(s)),
-      askBadge(s.address || running?.address));
+      askBadge(s.address || running?.address),
+      el("span", { class: "chat-sess-time" }, relTime(s.updated_at)));
     const node = el("div", { class: `chat-sess ${active ? "active" : ""} ${s.archived ? "archived" : ""} ${depth ? "child" : ""}`, role: "listitem",
       "aria-level": row ? String(row.level) : null, style: depth ? `--depth:${depth}` : null, dataset: { id: s.id, kind: s.kind } },
-      el("button", { class: "chat-sess-main", type: "button", "aria-current": active ? "true" : null, title: whereTitle(s.context, s.cwd, s.where), onclick: () => openSession(s) },
+      el("button", { class: "chat-sess-main", type: "button", "aria-current": active ? "true" : null, title: rowTitle(sessionTitle(s), s.context, s.cwd, s.where), onclick: () => openSession(s) },
         showKind ? kindMark(s.kind, { label: kindLabel(s.kind, agentInfo(s.kind)) }) : null,
         el("span", { class: "chat-sess-body" }, title,
-          el("span", { class: "chat-sess-sub" }, el("span", { class: "truncate" }, whereText(s.context, s.cwd, s.where)),
+          s.subagents > 0 || s.project?.id ? el("span", { class: "chat-sess-sub" },
             s.subagents > 0 ? el("span", { class: "chat-sess-subagents", title: `${s.subagents} 个子代理会话` }, `子代理 ${s.subagents}`) : null,
-            projectTag(s.project),
-            el("span", { class: "chat-sess-time" }, relTime(s.updated_at))),
+            projectTag(s.project)) : null,
           hint ? el("span", { class: `chat-sess-fork ${hint.missing ? "missing" : ""}`, title: hint.text }, icon("git-branch", { size: 11 }), el("span", { class: "truncate" }, hint.text)) : null)),
       more);
     node.addEventListener("contextmenu", (event) => {

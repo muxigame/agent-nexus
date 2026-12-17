@@ -497,6 +497,8 @@ class Gateway:
         # clients using the sessionless MCP transport. They are persisted
         # (design §8.1) so a gateway restart does not invalidate them.
         self.store = store if store is not None else GatewayStore(None)
+        from .agents.api.model_gateway import ModelGateway
+        self.models = ModelGateway(self.store.path.parent if getattr(self.store, "path", None) else None)
         self.devices = Devices(hub, self.store)
         # Hub's routing errors name devices the way the owner sees them.
         hub.display = self.devices.display_name
@@ -1495,7 +1497,11 @@ class Gateway:
                 return await self.device_admin_enrollment(action, args)
             raise RoutingError(f"unsupported device_admin op {action!r}")
         if op == "connector_registry" and self.hub.connectors is not None:
-            # The local console's connectors page writes the same registry (design §7.1).
+            # Same registry as the owner's console, over an authenticated, live device link (§7.1).
+            if peer is not None and self.hub.peers.get(peer.agent_id) is not peer:
+                raise RoutingError("no_gateway: 设备已离线，请重新连接网关")
+            if getattr(peer, "locked", False):
+                raise RoutingError("locked: 这台设备已锁定，解锁后才能管理网关连接器")
             return await self.hub.connectors.registry_op(args)
         if op == "agent_handle":
             # A console agent run on this device (docs/agent-chat.md §9): its handle and mailbox address.
@@ -1507,8 +1513,11 @@ class Gateway:
             # That run's session folder on the device it works on (made, or removed with the session).
             return await self.agent_scratch(args, caller=peer.agent_id)
         if op == "api_config_get":
-            # The agent chat's API providers (docs/agent-chat.md §16.4): the non-secret config devices merge in.
-            return self.api_config_get()
+            result = self.api_config_get()
+            if args.get("managed") and peer is not None and self.hub.peers.get(peer.agent_id) is peer \
+                    and not getattr(peer, "locked", False):
+                result["managed"] = self.models.catalogue()
+            return result
         if op == "api_config_put":
             if getattr(peer, "locked", False):
                 raise RoutingError("locked: 这台设备已锁定，解锁后才能修改网关上的配置")

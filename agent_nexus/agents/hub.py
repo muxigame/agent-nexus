@@ -1952,8 +1952,10 @@ class AgentHub:
 
     async def _open(self, params: dict, internal: dict | None = None) -> dict:
         given = internal or {}
-        defs = self.definitions()
         kind = str(params.get("kind") or "")
+        if kind.startswith("api:gw."):
+            await self.api.pull()
+        defs = self.definitions()
         d = defs.get(kind)
         if d is None:
             return _error(f"不认识的 Agent：{kind or '（未选择）'}", "unknown_kind")

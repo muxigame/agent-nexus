@@ -1824,6 +1824,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     # -- 连接器: local MCP servers agent-nexus does not run, offered to the gateway --
     from . import local_connectors
+    from .connectors.local import GatewayConnectors
 
     async def connectors_api(request: Request) -> JSONResponse:
         name = request.path_params.get("name")
@@ -2024,7 +2025,13 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             if not hub.available or agents_hub_mod.FEATURE not in hub.features:
                 return None
             try:
-                return await hub.call(op, args, timeout=15)
+                binding = hub.connection_id
+                result = await hub.call(op, args, timeout=15)
+                if op == "api_config_get" and isinstance(result, dict):
+                    if binding != hub.connection_id:
+                        return None
+                    result["model_origin"] = hub.gateway_origin
+                return result
             except _AgentsRoutingError as exc:
                 return {"error": str(exc).removeprefix("locked: "), "code": "refused"}
 
@@ -2070,6 +2077,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         except ValueError:
             return None
         return body if isinstance(body, dict) else None
+
+    async def gateway_models(request: Request) -> JSONResponse:
+        from .agents.api.managed import local_admin
+        return await local_admin(request, sup.cfg.root, hub, lock, getattr(agents_state["hub"], "api", None))
 
     async def agents_local(request: Request) -> JSONResponse:
         """``POST /api/agents/local/{op}``: this device's agent chat, in process (no gateway needed).
@@ -2665,6 +2676,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/app/update/check", app_update_verb, methods=["POST"]),
         Route("/api/app/update/apply", app_update_verb, methods=["POST"]),
         Route("/api/app/update/mode", app_update_mode, methods=["PUT"]),
+        *GatewayConnectors(hub, lock).routes(),
+        Route("/api/gateway/model-providers", gateway_models, methods=["GET", "POST"]),
         Route("/api/local-connectors", connectors_api, methods=["GET"]),
         Route("/api/local-connectors/{name}", connectors_api, methods=["PUT", "DELETE"]),
         Route("/api/local-connectors/{name}/test", connector_test, methods=["POST"]),

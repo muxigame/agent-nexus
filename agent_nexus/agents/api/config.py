@@ -35,6 +35,8 @@ log = logging.getLogger(__name__)
 PROTOCOLS = ("openai", "anthropic", "gemini")
 PROTOCOL_LABELS = {"openai": "OpenAI 兼容", "anthropic": "Anthropic", "gemini": "Gemini"}
 PROVIDER_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+# A dot is illegal in legacy ids. A deleted/recreated provider gets a new route.
+MANAGED_ID = re.compile(r"gw\.[0-9a-f]{32}")
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}")
 HEADER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
 MAX_PROVIDERS = 64
@@ -221,7 +223,7 @@ def parse_kind(kind: Any) -> tuple[str, str] | None:
     if not isinstance(kind, str) or not kind.startswith(KIND_PREFIX):
         return None
     provider_id, _, model_id = kind[len(KIND_PREFIX):].partition("/")
-    if not PROVIDER_ID.fullmatch(provider_id) or not MODEL_ID.fullmatch(model_id):
+    if not (PROVIDER_ID.fullmatch(provider_id) or MANAGED_ID.fullmatch(provider_id)) or not MODEL_ID.fullmatch(model_id):
         return None
     return provider_id, model_id
 

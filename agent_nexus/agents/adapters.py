@@ -385,6 +385,7 @@ class ClaudeStream(Adapter):
         self._block_ids: dict[int, str] = {}
         self._message_id = ""
         self._last_user: bytes | None = None
+        self.forked_from: str | None = None
         self._approvals: dict[str, dict] = {}  # can_use_tool control requests (stdio permission prompts)
         self._interrupt_n = 0
         self.model: str | None = None
@@ -481,9 +482,16 @@ class ClaudeStream(Adapter):
         kind = obj.get("type")
         events: list[dict] = []
         if isinstance(obj.get("session_id"), str) and obj["session_id"] and obj["session_id"] != self.session_id:
+            # A changed session id alone (e.g. /clear) is not a fork. Only follow an explicit,
+            # top-level init link back to the actual session this run was using. Hub persists it.
+            link = obj.get("forkedFrom")
+            self.forked_from = (self.session_id if kind == "system" and obj.get("subtype") == "init"
+                                and not obj.get("parent_tool_use_id") and isinstance(link, dict)
+                                and link.get("sessionId") == self.session_id else None)
             self.session_id = obj["session_id"]
             events.append({"type": "status", "state": "running" if self.turn_active else "idle",
-                           "session_id": self.session_id})
+                           "session_id": self.session_id,
+                           **({"forked_from": self.forked_from} if self.forked_from else {})})
         if kind == "system":
             if obj.get("subtype") == "init":
                 _observe_claude_init(obj, self.opts.extra.get("on_mcp"), self.opts.extra.get("mcp_attach"))
@@ -496,6 +504,7 @@ class ClaudeStream(Adapter):
                 events += self._commands(obj)
             return events + self._compact(obj)
         if kind == "conversation_reset":  # /clear: a new conversation in the same process (§20)
+            self.forked_from = None
             new_id = obj.get("new_conversation_id") or obj.get("session_id")
             if isinstance(new_id, str) and new_id and new_id != self.session_id:
                 self.session_id = new_id

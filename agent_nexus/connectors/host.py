@@ -34,8 +34,8 @@ from jsonschema import Draft202012Validator
 from ..federation import RoutingError
 from .icons import FINDER_VERSION, RETRY_AFTER_S, IconError, IconFinder, IconStore, check_image
 from .oauth import ConnectorAuth, LoginRequired, OAuthManager, expand, resource_metadata_hint
-from .registry import (ConnectorError, Registry, SecretStore, export_view, fingerprint, normalize,
-                       public_view, valid_name)
+from .registry import (ConnectorError, Registry, SecretStore, check_device_input, device_error, export_view,
+                       fingerprint, normalize, public_view, valid_name)
 
 log = logging.getLogger(__name__)
 
@@ -698,28 +698,61 @@ class ConnectorHost:
 
     async def registry_op(self, args: dict, *, origin: str | None = None) -> Any:
         """``hub_call connector_registry {op, …}`` from the local console (docs/ui-spec.md §3.4)."""
-        op = args.get("op")
         try:
-            if op == "list":
-                return {"connectors": self.list_views()}
-            if op == "create":
-                return {"connector": await self.create(args.get("connector") or args)}
-            if op == "update":
-                return {"connector": await self.update(valid_name(args.get("name")), args.get("connector") or {})}
-            if op == "delete":
-                await self.delete(valid_name(args.get("name")))
-                return {"deleted": args.get("name")}
-            if op == "probe":
-                return await self.probe(args)
-            if op == "test":
-                return await self.test(valid_name(args.get("name")))
-            if op == "login":
-                return await self.login(valid_name(args.get("name")), origin=origin)
-            if op == "logout":
-                return {"connector": await self.logout(valid_name(args.get("name")))}
+            result = await self._device_op(args, origin=origin)
         except ConnectorError as exc:
-            raise RoutingError(f"{exc.code}: {exc.message}") from None
-        raise RoutingError(f"unsupported connector_registry op {op!r}")
+            safe = device_error(exc.code)
+            raise RoutingError(f"{safe.code}: {safe.message}") from None
+        # Only device-bound views are restricted. Legacy URLs may have a key in
+        # the query; omit the entire URL rather than returning a lossy edit value.
+        views = result.get("connectors", [])
+        if "connector" in result:
+            views = [result["connector"]]
+        for view in views:
+            if "?" in (view.get("url") or ""):
+                view.update(url=None, url_hidden=True)
+            view.pop("icon_url", None)  # the gateway's owner-only URL is not a local console route
+            if "oauth" in view:
+                view["oauth"].pop("issuer", None)
+            if view.get("error"):
+                view["error"] = "请登录连接器" if view["state"] == "needs_login" else "连接失败，请在网关控制台检查"
+        if result.get("error"):
+            result["error"] = "连接失败，请检查远程 MCP 地址、鉴权及网关网络"
+        return result
+
+    async def _device_op(self, args: dict, *, origin: str | None) -> dict:
+        op = args.get("op")
+        if op == "list":
+            return {"connectors": self.list_views()}
+        if op == "create":
+            body = args.get("connector", args)
+            check_device_input(body)
+            return {"connector": await self.create(body)}
+        if op == "probe":
+            check_device_input(args)
+            return await self.probe(args)
+        name = valid_name(args.get("name"))
+        if op == "get":
+            return {"connector": self.view(self._entry(name))}
+        if op == "update":
+            body = args.get("connector", {})
+            check_device_input(body, self._entry(name))
+            return {"connector": await self.update(name, body)}
+        if op == "delete":
+            await self.delete(name)
+            return {"deleted": name}
+        if op == "test":
+            return await self.test(name)
+        if op == "login":
+            # The authorization URL may carry the original MCP URL as its OAuth resource.
+            if "?" in self._entry(name)["url"]:
+                raise device_error("owner_login")
+            if not self.public_url and not origin:
+                raise device_error("no_public_url")
+            return await self.login(name, origin=origin)
+        if op == "logout":
+            return {"connector": await self.logout(name)}
+        raise RoutingError("unsupported connector_registry op")
 
     # -- life cycle ----------------------------------------------------------------
     def _login_lost(self, name: str) -> None:

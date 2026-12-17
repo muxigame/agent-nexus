@@ -61,6 +61,29 @@ code, kbd, pre, .mono { font-family: var(--font-mono); font-size: .92em; }
 }
 .sidebar-brand { padding: var(--sp-2) var(--sp-2) var(--sp-4); }
 .nav { display: flex; flex-direction: column; gap: 2px; }
+/* Group title and disclosure are separate keyboard targets. Only the list scrolls; settings stay in reach. */
+.nav.nav-groups { min-height: 0; overflow-y: auto; scrollbar-width: thin; gap: var(--sp-3); }
+.nav-groups + .sidebar-foot { flex: none; }
+.nav-group { flex: none; }
+.nav-heading { display: flex; align-items: center; gap: 2px; }
+.nav-heading .nav-item { flex: 1; min-width: 0; font-weight: var(--fw-semibold); }
+.nav-group.has-current .nav-heading:has([aria-expanded="false"]) .nav-item { background: var(--accent-subtle); color: var(--accent-text); }
+.nav-toggle {
+  display: grid; place-items: center; border: 0; width: 32px; height: 32px; padding: 0; border-radius: var(--radius-sm);
+  cursor: pointer; color: var(--text-2); background: transparent;
+}
+.nav-toggle:hover { background: var(--surface-2); color: var(--text); }
+.nav-toggle .icon { transition: transform var(--dur-fast); }
+.nav-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
+.nav-children { display: grid; gap: 2px; margin: 2px 0 0 18px; padding-left: 6px; border-left: 1px solid var(--border); }
+.nav-groups :focus-visible { outline-offset: -2px; }
+@media (min-width: 769px) and (max-width: 1023px) {
+  .nav.nav-groups { align-self: stretch; align-items: center; padding: 0; }
+  .nav-heading { flex-direction: column; }
+  .nav-heading .nav-item { flex: none; }
+  .nav-toggle { width: 40px; height: 24px; }
+  .nav-children { margin: 0; padding: 0; border: 0; }
+}
 .nav-section { padding: var(--sp-4) var(--sp-2) var(--sp-1); color: var(--text-3); font-size: var(--fs-xs); font-weight: var(--fw-medium); }
 .nav-item {
   display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 var(--sp-2) 0 10px;
@@ -883,7 +906,7 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 
 /* ---------------------------------------------------------------- agent chat (ui/chat.js, docs/agent-chat.md §11) */
 /* No card: the messages sit on the page background; the composer is the one raised surface (docs/agent-chat.md §16.1). */
-.chat { --chat-side-w: 272px; --chat-col: 820px; position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr);
+.chat { --chat-side-w: 232px; --chat-col: 820px; position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr);
   height: var(--chat-h, clamp(520px, calc(100dvh - var(--winbar-h) - 160px), 880px)); overflow: hidden; container: chat / inline-size; }
 .chat button { font: inherit; }
 
@@ -928,16 +951,26 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .chat-sess { position: relative; border-radius: var(--radius-md); margin-top: 1px; }
 .chat-sess:hover { background: var(--surface-2); }
 .chat-sess.active { background: var(--accent-subtle); }
-.chat-sess-main { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 8px 34px 8px 10px; border: 0; background: none; color: var(--text); text-align: left; cursor: pointer; border-radius: inherit; min-width: 0; }
+.chat-sess-main { display: flex; align-items: flex-start; gap: 6px; width: 100%; min-height: 34px; padding: 7px 8px; border: 0; background: none; color: var(--text); text-align: left; cursor: pointer; border-radius: inherit; min-width: 0; }
 .chat-sess-main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .chat-sess-main > .aa-mark { margin-top: 1px; }
 .chat-sess-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
-.chat-sess-title { display: flex; align-items: center; gap: 5px; font-size: var(--fs-sm); font-weight: var(--fw-medium); line-height: 1.4; min-width: 0; }
+.chat-sess-title { display: flex; align-items: center; gap: 5px; min-height: 20px; font-size: var(--fs-sm); font-weight: var(--fw-medium); line-height: 1.4; min-width: 0; }
 .chat-sess.active .chat-sess-title { color: var(--accent-text); }
 .chat-pin { color: var(--text-3); }
 .chat-sess-sub { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--text-3); min-width: 0; }
-.chat-sess-sub .truncate { flex: 1; font-family: var(--font-mono); font-size: 11px; }
-.chat-sess-time { flex: none; }
+.chat-sess-title > .truncate { min-width: 0; }
+.chat-sess-body .chat-sess-proj { align-self: flex-start; flex-shrink: 1; min-width: 0; max-width: 100%; }
+.chat-sess-time { margin-left: auto; min-width: 26px; flex: none; color: var(--text-3); font-size: 11px; font-weight: 400; text-align: right; white-space: nowrap; }
+/* The menu replaces the time in place. No permanent empty gutter, and no title jump on hover. */
+.chat-sess[data-id]:is(:hover, :focus-within) .chat-sess-time,
+.chat-sess:has(.chat-sess-more[aria-expanded="true"]) .chat-sess-time { visibility: hidden; }
+@container chat-side (max-width: 239px) {
+  .chat-sess-ask > span { display: none; }
+  .chat-sess-title .chat-sess-ask { padding: 0 3px; margin-left: 0; }
+  .chat-sess .chat-sess-main { padding-inline: 5px; gap: 4px; }
+  .chat-sess .chat-sess-title { gap: 3px; }
+}
 .chat-sess-subagents { flex: none; padding: 0 5px; border-radius: var(--radius-pill); background: var(--surface-2); font-size: 10.5px; line-height: 16px; }
 /* §3 待回答: an Agent of this row waits on an ask_user answer */
 .chat-sess-ask { flex: none; display: inline-flex; align-items: center; gap: 3px; margin-left: auto; padding: 0 6px; border-radius: var(--radius-pill);
@@ -959,9 +992,13 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .chat-sess-fork { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 11px; color: var(--text-3); }
 .chat-sess-fork .icon { flex: none; }
 .chat-sess-fork.missing { font-style: italic; }
-.chat-sess-more { position: absolute; top: 6px; right: 4px; opacity: 0; }
+.chat-sess-more { position: absolute; top: 3px; right: 3px; opacity: 0; }
 .chat-sess:hover .chat-sess-more, .chat-sess:focus-within .chat-sess-more, .chat-sess-more[aria-expanded="true"] { opacity: 1; }
-@media (hover: none) { .chat-sess-more { opacity: .7; } }
+@media (hover: none) {
+  .chat-sess-more { opacity: .7; }
+  .chat-sess[data-id] .chat-sess-time { margin-right: 28px; }
+  .chat-sess[data-id]:is(:hover, :focus-within) .chat-sess-time { visibility: visible; }
+}
 .chat-live { flex: none; position: relative; color: var(--ok); width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
 /* the pulse is a composited ring (transform + opacity): a box-shadow animation repaints every frame and makes the
    whole document go through pre-paint each frame -- with a long chat that alone kept the main thread busy */
@@ -1422,7 +1459,7 @@ button.chat-msg-att.img img { display: block; min-width: 56px; min-height: 56px;
 
 /* mid widths (a 1024px window beside the console's nav): the list stays open, a little narrower */
 @container chat (max-width: 999px) {
-  .chat-side { width: var(--chat-side-user, 248px); }
+  .chat-side { width: var(--chat-side-user, 216px); }
   .chat-chip { max-width: 150px; }
 }
 /* narrow (phones, small windows): the session list becomes a drawer inside the component */
