@@ -154,6 +154,81 @@ def test_a_buffering_encoder_still_delivers_the_last_change(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_delayed_key_is_flagged_on_the_wire_only_when_it_arrives(monkeypatch):
+    from agent_nexus import vnc
+
+    class Delayed(FakeEncoder):
+        holds = True
+
+        def encode(self, raw, size, keyframe=False):
+            self.reset = bool(self.frames and self.frames[-1])
+            self.frames.append(keyframe)
+            if len(self.frames) == 1:
+                return b""
+            return b"\0\0\1\x65I" if self.reset else b"\0\0\1\x41D"
+
+    monkeypatch.setenv("ANX_DESKTOP_CAPTURE", "gdi")
+    monkeypatch.setattr(vnc, "Screen", FakeScreen)
+    monkeypatch.setattr(vnc, "make_input", lambda screen: None)
+    monkeypatch.setattr(vnc, "H264Encoder", Delayed)
+
+    async def scenario():
+        server, reader, writer = await _session_pair(vnc, [vnc.H264, vnc.CONTINUOUS_UPDATES])
+        try:
+            head = await asyncio.wait_for(reader.readexactly(24), 3)
+            length, flags = struct.unpack(">II", head[16:])
+            assert flags == 1 and await reader.readexactly(length) == b"\0\0\1\x65I"
+        finally:
+            writer.close()
+            server.close()
+
+    asyncio.run(scenario())
+
+
+def test_lane_switch_during_still_capture_and_generation_change():
+    from types import SimpleNamespace
+    from agent_nexus import vnc
+
+    async def scenario():
+        markers, frames = [], []
+        writer = SimpleNamespace(write=lambda data: markers.append(json.loads(data[8:])))
+        session = vnc.Session(None, writer, "test")
+        session.ext, session.encodings = True, [vnc.H264]
+        session.full, session.screen = False, FakeScreen()
+        session.encoder = FakeEncoder(64, 48, 100000)
+        session.lane = SimpleNamespace(usable=False, gen=1, sender=SimpleNamespace(frame=0),
+                                       submit=lambda data, key, ts: frames.append(key))
+
+        async def grab(raw, wait):
+            session.lane.usable = True  # becomes usable during an idle wait (no screen changes)
+            return bytes(64 * 48 * 4), (64, 48), False
+
+        async def no_wait(*args, **kwargs):
+            return None
+
+        async def still_wait():
+            pytest.fail("missed the lane switch and waited for another repaint")
+
+        session._pace, session._grab, session._idle_wait = no_wait, grab, still_wait
+        session._cursor_rect = no_wait
+        try:
+            await session._h264_update()
+            assert markers == [{"t": "lane-video", "on": True, "gen": 1, "frame": 0}]
+            assert frames == [True]
+            session.lane.gen = 2  # close and reconnect between two captures
+            session._lane_switch()
+            assert session.full and markers[-1]["gen"] == 2
+            session.encoder_failed = True
+            session._lane_switch()
+            assert not markers[-1]["on"]
+        finally:
+            session.capture.shutdown()
+            session.encoding.shutdown()
+            session.injecting.shutdown()
+
+    asyncio.run(scenario())
+
+
 # --------------------------------------------------------------------------- Ubuntu updates
 
 class Response:

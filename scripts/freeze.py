@@ -39,6 +39,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 
 from frozen_smoke import FORBIDDEN, FreezeError, check_tree, smoke  # noqa: E402,F401
 import version as versioning  # noqa: E402
+from macos_selfsign import RUNTIME_IDS  # noqa: E402
 
 SPEC = REPO / "packaging" / "pyinstaller" / "anx.spec"
 TEMPLATE = REPO / "packaging" / "pyinstaller" / "device.spec.template"
@@ -271,9 +272,13 @@ def sign_macos(tree: Path, identity: str, hardened: bool = True) -> int:
     machos = [p for p in tree.rglob("*") if p.is_file() and not p.is_symlink() and _is_macho(p)]
     machos.sort(key=lambda p: (-len(p.relative_to(tree).parts), str(p)))
     options = ["--options", "runtime", "--entitlements", str(ENTITLEMENTS)] if hardened else []
-    timestamp = ["--timestamp"] if identity != "-" else []
+    # Only Developer ID notarization needs a network timestamp. Self-signed runtimes contain hundreds
+    # of Mach-Os and should not make a timestamp-server round trip for every file.
+    timestamp = ["--timestamp"] if hardened and identity != "-" else []
     for path in machos:
-        subprocess.run(["codesign", "--force", *timestamp, *options, "--sign", identity, str(path)], check=True)
+        identifier = RUNTIME_IDS.get(path.relative_to(tree).as_posix())
+        id_args = ["--identifier", identifier] if identifier else []
+        subprocess.run(["codesign", "--force", *timestamp, *options, *id_args, "--sign", identity, str(path)], check=True)
     return len(machos)
 
 

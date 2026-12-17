@@ -360,6 +360,10 @@ def _backend(name: str):
 
 # --------------------------------------------------------------------------- capture
 
+class _NoMonitor(RuntimeError):
+    """No physical or existing virtual display with usable capture geometry."""
+
+
 class Screen:
     """The ``mss`` capture (GDI BitBlt on Windows, XGetImage on X11): the fallback of every platform.
 
@@ -391,7 +395,13 @@ class Screen:
         stands in for). Neither, or none that matches: ``monitors[1]``, as always."""
         import mss
         self.mss = mss.mss()
-        monitors = self.mss.monitors
+        try:
+            monitors = self.mss.monitors
+            if not monitors:
+                raise _NoMonitor("no active display")
+        except Exception:
+            self.close()
+            raise
         self.monitor = monitors[1] if len(monitors) > 1 else monitors[0]
         if index is not None and 0 <= index < len(monitors) - 1:
             self.monitor = monitors[index + 1]
@@ -402,6 +412,9 @@ class Screen:
                 self.monitor = shown[0]
         self.left, self.top = self.monitor["left"], self.monitor["top"]
         self.width, self.height = self.monitor["width"], self.monitor["height"]
+        if self.width < 2 or self.height < 2:
+            self.close()
+            raise _NoMonitor("no active display with usable dimensions")
         self.refresh_hz = _refresh_hz()
 
     def grab(self):
@@ -590,6 +603,8 @@ def open_screen(platform: str | None = None, index: int | None = None):
                     chosen = screens[index]
                     return getattr(module, cls)(rect=(chosen["left"], chosen["top"], chosen["width"], chosen["height"]))
                 return getattr(module, cls)()
+            except _NoMonitor:
+                raise  # DXGI already tried GDI: wait for the output instead of opening it twice
             except Exception as exc:  # no duplication here (RDP, a secure desktop), no permission...
                 log.warning("remote desktop: %s.%s unavailable (%s); using the mss capture", name, cls, exc)
     return Screen() if index is None else Screen(index=index)
@@ -933,6 +948,19 @@ class Flow:
         self.sent: deque = deque()  # (time, size) of the updates written (RATE_WINDOW)
         self.blocked = 0.0  # seconds spent waiting for answers since the last control step
         self.last_ack = time.monotonic()
+        self.route_at = 0.0
+        self.replayed = 0
+
+    def new_path(self) -> None:
+        """A resumed stream still owes all outstanding fences. Their round trips include
+        replay and the old route, however, and must not tune the new link's video rate."""
+        self.replayed = len(self.inflight)
+        self.route_at = self.last_ack = time.monotonic()
+        self.rtts.clear()
+        self.acked.clear()
+        self.sent.clear()
+        self.blocked = 0.0
+        self.event.set()
 
     def fence(self, size: int) -> bytes:
         self.seq = (self.seq + 1) % 0xFFFFFFFF
@@ -957,6 +985,11 @@ class Flow:
         while self.inflight:
             done, size, sent = self.inflight.popleft()
             self.bytes -= size
+            if self.replayed:
+                self.replayed -= 1
+                if done == seq:
+                    break
+                continue
             if size:  # a heartbeat (a lone fence) carried no bytes: it is no delivery-rate sample
                 self.acked.append((now, size))
             if done == seq:
@@ -1030,7 +1063,7 @@ class Flow:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self.event.wait(), 1.0)
             if by_bytes:
-                self.blocked += time.monotonic() - now
+                self.blocked += time.monotonic() - max(now, self.route_at)
 
 
 class _Stuck(ConnectionError):
@@ -1192,6 +1225,7 @@ class Session:
         self.lane_config = lane if isinstance(lane, dict) and lane.get("mode") in ("lan", "on") else None
         self.lane = None
         self.on_lane = False
+        self.lane_gen = None
         self.lane_fps: int | None = None
         # mss keeps per-thread handles: every capture call runs on this one thread (the capture thread:
         # it also sleeps to each capture's deadline and compares the picture, off the event loop).
@@ -1314,6 +1348,10 @@ class Session:
     def _resumed(self) -> None:
         """The stream moved to another transport (resume.py): a key frame next, so the picture is current
         at once on the new path whatever the replay carried."""
+        self.flow.new_path()
+        if not self.on_lane:
+            self.feedback.at = -math.inf
+            self.feedback_seen = self.feedback.reports
         self.full = True
         self.pending.set()
 
@@ -1391,7 +1429,17 @@ class Session:
 
     def _open_screen(self):
         """The capture of the monitor the viewer chose (on the capture thread)."""
-        return open_screen() if self.screen_index is None else open_screen(index=self.screen_index)
+        # Windows can briefly enumerate nothing as the monitor wakes. Retry only a missing
+        # output at connect. Do not retry permission failures or advertise a 0x0 framebuffer.
+        delays = iter((0.1, 0.2, 0.4, 0.6, 0.8) if self.screen is None and sys.platform == "win32" else ())
+        while True:
+            try:
+                return open_screen() if self.screen_index is None else open_screen(index=self.screen_index)
+            except _NoMonitor:
+                delay = next(delays, None)
+                if delay is None:
+                    raise
+                time.sleep(delay)
 
     @staticmethod
     def _sender_done(task: asyncio.Task) -> None:
@@ -1682,9 +1730,10 @@ class Session:
         is a key frame on its new path."""
         lane = self.lane
         want = lane is not None and lane.usable and self._want_h264() and self.ext
-        if want == self.on_lane:
+        if want == self.on_lane and (not want or self.lane_gen == lane.gen):
             return
         self.on_lane = want
+        self.lane_gen = lane.gen if want else None
         marker = {"t": "lane-video", "on": want, "gen": lane.gen if lane is not None else 0}
         if want:
             marker["frame"] = lane.sender.frame
@@ -2295,6 +2344,8 @@ class Session:
                     continue
                 except _NoH264:
                     pass
+            if self.on_lane:
+                self._lane_switch()  # JPEG returns to the RFB stream; retire any queued lane frames
             await self._jpeg_update()
 
     async def _grab(self, raw: bool, wait: float = 0.0):
@@ -2519,10 +2570,10 @@ class Session:
         loop = asyncio.get_running_loop()
         await self._pace()
         encoder = await self._encoder()
-        self._lane_switch()
         wait, repeat = 0.0, False
         while True:
             raw, size, changed = await self._grab(raw=True, wait=wait)
+            self._lane_switch()  # the path can change during a wait, even on a still desktop
             wait = 0.0
             if raw is not None and size != self._screen_size:
                 self.screen.width, self.screen.height = size
@@ -2572,7 +2623,9 @@ class Session:
             data = await self._bounded(loop.run_in_executor(self.encoding, encoder.encode, raw, size, keyframe),
                                        f"{encoder.name} encode")
             self.stats.encodes.append(time.monotonic() - started)
-            self.encode_failures = 0
+            if data:
+                self.encode_failures = 0
+                keyframe = getattr(encoder, "reset", keyframe)
         except _Stuck:
             raise
         except Exception as exc:
@@ -2600,7 +2653,7 @@ class Session:
                 await self._send([cursor])
             self.pending.set()
             return
-        if self.on_lane and self.lane is not None and self.lane.usable:
+        if self.on_lane and self.lane is not None and self.lane.usable and self.lane.gen == self.lane_gen:
             # over the UDP lane: the access unit with its size (rfb_splice puts it back into the browser's
             # stream as this very rectangle); the pointer's shape stays in the RFB stream
             self.lane.submit(struct.pack(">HH", encoder.width, encoder.height) + data, keyframe,

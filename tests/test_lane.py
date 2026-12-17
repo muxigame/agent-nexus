@@ -22,6 +22,47 @@ from agent_nexus import lane_wire as lw
 aliases = pytest.mark.skipif(not loopback_aliases(), reason="needs 127.0.0.2/3 (Linux loopback)")
 
 
+@pytest.mark.skipif(not hasattr(asyncio, "ProactorEventLoop"), reason="Windows UDP/IOCP only")
+@pytest.mark.parametrize("ipv6", [False, True])
+def test_an_unused_udp_candidate_does_not_stop_a_live_endpoint_receiving(ipv6):
+    """Probe an ephemeral port we just closed, then confirm valid loopback UDP still arrives."""
+    async def scenario():
+        family, loopback = (socket.AF_INET6, "::1") if ipv6 else (socket.AF_INET, "127.0.0.1")
+        endpoint = await lane.LaneEndpoint.create("0.0.0.0", v6=ipv6)
+        port = endpoint.port6 if ipv6 else endpoint.port
+        if port is None:
+            endpoint.close()
+            pytest.skip("IPv6 unavailable")
+        captured = asyncio.Event()
+        sid = 0x1234
+        keys = lw.keys(b"\x01" * 32, lw.ticket_digest("loopback-test"))
+        sender = lw.LaneCipher(sid, lw.VIEWER, *keys)
+        receiver = lw.LaneCipher(sid, lw.HOST, *keys)
+
+        def receive(data, source):
+            if receiver.open_msg(data):
+                captured.set()
+
+        endpoint.register(sid, receiver.rx_dir, receive)
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as peer:
+                peer.sendto(sender.seal_msg(lw.Probe(1, 1, 0, 0)), (loopback, port))
+                await asyncio.wait_for(captured.wait(), 0.4)
+                captured.clear()
+                with socket.socket(family, socket.SOCK_DGRAM) as unused:
+                    unused.bind((loopback, 0))
+                    refused = unused.getsockname()[1]
+                endpoint.sendto(b"probe", (loopback, refused))
+                await asyncio.sleep(.08)  # localhost returns ICMP before the next live packet
+                peer.sendto(sender.seal_msg(lw.Probe(1, 1, 0, 1)), (loopback, port))
+                await asyncio.wait_for(captured.wait(), 0.4)
+        finally:
+            endpoint.close()
+
+    with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
+        runner.run(scenario())
+
+
 # --------------------------------------------------------------------------- simulated loss
 
 def test_5_percent_loss_at_40_ms_rtt_keeps_99_percent_of_frames_on_time():
@@ -184,6 +225,34 @@ def test_receiver_drops_until_a_key_frame_and_jumps_to_it():
     assert [f.frame for f in rx.pop_frames()] == [4]
     push(5, False, 0.62)
     assert [f.frame for f in rx.pop_frames()] == [5]
+
+
+def test_complete_key_supersedes_an_incomplete_reference_chain_without_waiting():
+    rx = lane.LaneReceiver(now=0.0)
+
+    def push(n, key, t):
+        for frag in lw.fragment(b"ok", n, 0, key=key):
+            rx.on_packet(n, frag, 80, t)
+
+    push(0, True, 0)
+    push(2, False, .02)  # missing 1: no delta may cross this gap
+    assert [f.frame for f in rx.pop_frames()] == [0]
+    parts = lw.fragment(b"x" * 1600, 3, 0, key=True)
+    rx.on_packet(3, parts[0], 1200, .03)
+    assert not rx.pop_frames()  # not until the key is complete
+    rx.on_packet(4, parts[1], 500, .04)
+    assert [f.frame for f in rx.pop_frames()] == [3]
+    assert not rx.key_wanted and not rx.need_key and not rx.meta
+    push(1, False, .045)  # late arrival from before the reset
+    push(4, False, .05)
+    assert [f.frame for f in rx.pop_frames()] == [4]
+    # A long interruption exceeds the 256-frame hole tracker: a delta must still trigger
+    # recovery instead of leaving "next" without a timer until a periodic safety IDR.
+    push(310, False, .06)
+    rx._advance(.3)
+    assert not rx.pop_frames() and rx.key_wanted
+    push(311, True, .31)
+    assert [f.frame for f in rx.pop_frames()] == [311]
 
 
 def _type_body(packet, host_cipher):

@@ -178,6 +178,38 @@ test("inline video again (reset) drops the undrawn picture and waits for a key f
   assert.equal(lane.receive(message(3, { key: true })), false);
 });
 
+test("a late decoder callback and an already resolved promise cannot repaint after switching inline", async () => {
+  const { lane, drawn, animate, decoder } = await setup();
+  lane.receive(message(1, { key: true }));
+  lane.receive(message(2));
+  const previous = decoder();
+  const first = previous.emit(previous.chunks[0].timestamp); // promise settled; microtask pending
+  lane.reset();
+  const late = previous.emit(previous.chunks[1].timestamp);
+  await flush();
+  animate();
+  assert.equal(drawn.length, 0);
+  assert.ok(first.closed && late.closed);
+  lane.receive(message(3, { key: true }));
+  decoder().emitAll();
+  await flush();
+  animate();
+  assert.equal(lane.lastCapTs, 1003);
+});
+
+test("a resize between decode and animation discards the wrong-size slot", async () => {
+  const size = [64, 48];
+  const { lane, drawn, animate, decoder, keys } = await setup({ size });
+  lane.receive(message(1, { key: true }));
+  const [frame] = decoder().emitAll();
+  await flush();
+  size[0] = 128;
+  animate();
+  assert.equal(drawn.length, 0);
+  assert.ok(frame.closed && lane.awaitKey);
+  assert.equal(keys.length, 1);
+});
+
 test("openLaneVideo: binary messages feed the decoder, kf goes as text, a close from the far end reports", async () => {
   const { openLaneVideo } = await load("local/desktop-video.js");
   const { H264Parser } = await load("vendor/novnc/core/decoders/h264.js");

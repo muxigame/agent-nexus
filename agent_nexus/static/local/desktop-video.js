@@ -85,6 +85,7 @@ export class LaneVideo {
     }, now);
     this.decoder.skipBacklog = true;  // behind: deltas skipped to the next key frame, asked for at once
     this.slot = null;
+    this.epoch = 0;
     this.scheduled = false;
     this.awaitKey = true;
     this.keyAsked = -1e9;
@@ -108,6 +109,16 @@ export class LaneVideo {
   /** The lane pictures are the screen's source now (one drawn within ACTIVE_MS). */
   active() { return this.lastDrawn !== null && this.now() - this.lastDrawn < ACTIVE_MS; }
 
+  /** The RFB resize can arrive either side of the video message, even while a frame awaits paint. */
+  fits({ width, height }) {
+    const size = this.size();
+    if (!Array.isArray(size) || !(size[0] > 0) || (size[0] === width && size[1] === height)) return true;
+    this.mismatched++;
+    this.reset();
+    this.askKey();
+    return false;
+  }
+
   /** One message off the socket (an ArrayBuffer or bytes). -> false for one that is not a video message. */
   receive(data) {
     if (this.closed) return false;
@@ -115,18 +126,12 @@ export class LaneVideo {
     if (!message) return false;
     this.received++;
     this.bytes += message.au.length + HEADER_BYTES;
-    const size = this.size();
-    if (Array.isArray(size) && size[0] > 0 && (size[0] !== message.width || size[1] !== message.height)) {
-      // the framebuffer has another size (the RFB stream's resize not here yet, or a stale picture): wait for
-      // a key frame at the right size
-      this.mismatched++;
-      this.awaitKey = true;
-      this.askKey();
-      return true;
-    }
+    if (!this.fits(message)) return true;
+    if (message.reset) this.discard();
     if (message.key) this.awaitKey = false;
     else if (this.awaitKey) { this.askKey(); return true; }
     message.at = this.now();
+    message.epoch = this.epoch;
     const context = this.decoder.context(0, 0, message.width, message.height, message.reset);
     this.decoder.received++;
     this.decoder.bytes += message.au.length;
@@ -137,7 +142,8 @@ export class LaneVideo {
 
   /** A picture came out of the decoder: into the slot (replacing an older one not drawn yet). */
   ready(picture, message) {
-    if (this.closed || picture.blank) { if (this.closed) this.closeFrame(picture.frame); return; }
+    if (this.closed || message.epoch !== this.epoch) { this.closeFrame(picture.frame); return; }
+    if (picture.blank) return;
     if (this.slot) {
       this.closeFrame(this.slot.frame);
       this.skipped++;
@@ -157,7 +163,7 @@ export class LaneVideo {
   paint() {
     this.scheduled = false;
     const slot = this.slot;
-    if (!slot || this.closed) return;
+    if (!slot || this.closed || !this.fits(slot)) return;
     let done = false;
     try { done = this.draw(slot.frame, slot.width, slot.height) !== false; } catch (error) {
       console.warn("remote desktop: drawing a lane picture", error);
@@ -192,10 +198,17 @@ export class LaneVideo {
     try { frame?.close?.(); } catch { /* closed */ }
   }
 
+  discard() {
+    // A decoder callback might be pending, or its promise settled but ready() not run yet.
+    this.epoch++;
+    this.decoder.close();
+    if (this.slot) { this.closeFrame(this.slot.frame); this.slot = null; }
+  }
+
   /** The video went inline again (an H.264 rectangle in the RFB stream): an undrawn lane picture is stale,
    *  and the next lane frame used is a key frame. */
   reset() {
-    if (this.slot) { this.closeFrame(this.slot.frame); this.slot = null; }
+    this.discard();
     this.awaitKey = true;
     this.lastDrawn = null;
   }
@@ -210,8 +223,7 @@ export class LaneVideo {
 
   close() {
     this.closed = true;
-    if (this.slot) { this.closeFrame(this.slot.frame); this.slot = null; }
-    this.decoder.close();
+    this.discard();
   }
 }
 

@@ -151,6 +151,36 @@ def test_a_key_frame_request_does_not_stick_to_the_reused_frame(monkeypatch, fak
     assert encoder._source.pict_type == av.video.frame.PictureType.NONE
 
 
+def test_delayed_idr_is_the_reset_not_the_old_delta_returned_when_requested(monkeypatch, fake_av):
+    from agent_nexus import vnc_h264
+    _platform(monkeypatch, "win32")
+    encoder = vnc_h264.H264Encoder(64, 48, 3_000_000)
+    raw, size = bytes(64 * 48 * 4), (64, 48)
+    delta = b"\x00\x00\x01\x41D"
+    idr = b"\x00\x00\x00\x01\x67S\x00\x00\x01\x68P\x00\x00\x01\x65I"
+    # A driver can hold, then return a pre-request delta, then the actual IDR.
+    results = iter([[idr], [delta], [], [idr], [delta]])
+    encoder.context.encode = lambda frame: next(results)
+    assert encoder.encode(raw, size, True) == idr
+    assert encoder.encode(raw, size, True) == b""
+    assert encoder.encode(raw, size) == b""
+    assert encoder.encode(raw, size) == idr and encoder.reset
+    assert encoder.encode(raw, size) == delta and not encoder.reset
+    # A coalesced return can include the old delta, then the IDR headers in their own packet.
+    encoder.context.encode = lambda frame: [delta, idr[:-5], idr[-5:]]
+    assert encoder.encode(raw, size, True) == idr and encoder.reset
+
+
+def test_an_encoder_ignoring_a_forced_idr_cannot_leave_the_session_waiting_forever(monkeypatch, fake_av):
+    from agent_nexus import vnc_h264
+    _platform(monkeypatch, "win32")
+    encoder = vnc_h264.H264Encoder(64, 48, 3_000_000)
+    encoder.context.encode = lambda frame: [b"\x00\x00\x01\x41D"]
+    with pytest.raises(RuntimeError, match="no IDR"):
+        for n in range(5):
+            assert not encoder.encode(bytes(64 * 48 * 4), (64, 48), n == 0)
+
+
 # --------------------------------------------------------------------------- holds, from the probe
 
 def test_the_probe_says_whether_an_encoder_holds_frames(monkeypatch, fake_av):

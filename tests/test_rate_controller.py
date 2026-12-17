@@ -87,6 +87,24 @@ def test_app_limited_does_not_climb_nor_collapse_to_the_received_rate():
     assert rate == 6_000_000 and ctl.last == "app-limited"
 
 
+def test_a_sparse_feedback_period_does_not_turn_a_fast_link_into_a_15_fps_link():
+    ctl = lane.RateController(4_000_000, now=0)
+    for i in range(5):
+        ctl.on_feedback(_fb(owd=(2.0,), pkts=25, sent=4_000_000), (i + 1) * .05)
+    # What the host saw on a LAN: a few sparse reports with an inflated delay while the sender's
+    # trailing rate still includes the preceding burst, and NO packets actually reported lost.
+    for i in range(4):
+        ctl.on_feedback(_fb(owd=(20.0 + i * 4,), recv=1100, pkts=1, sent=3_700_000), .55 + i * .05)
+    assert ctl.rate >= 2_600_000
+    assert ctl.congested is not None
+    # Once the encoder is content-limited, a sporadic slow sample is not a congested network.
+    limited = ctl.rate
+    for i in range(10):
+        ctl.on_feedback(_fb(owd=(67.0, 68.0), recv=1100, pkts=2, sent=350_000), .80 + i * .05)
+    assert ctl.rate == limited
+    assert ctl.fps() > 15
+
+
 def test_clamps_and_the_frame_rate_ladder():
     assert lane.RateController(10).rate == lane.RateController.MIN_RATE
     assert lane.RateController(1e9).rate == lane.RateController.MAX_RATE

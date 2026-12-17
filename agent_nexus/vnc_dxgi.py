@@ -37,9 +37,8 @@ Behaviour (the interface is :class:`agent_nexus.vnc.Screen`'s):
   input asks for the display again. At connect (once per session: per capture thread) one zero-delta
   ``SendInput`` mouse move wakes monitors that are already off (a duplication of a sleeping display
   delivers nothing: a black screen). No first frame within FIRST_FRAME_TIMEOUT after connect: the GDI
-  capture, with NO_FRAME_RETRIES more tries (monitors take a second or three to light up after the wake;
-  measured on roc-desktop with its displays asleep: the duplication opens, then no frame at all); once
-  DXGI has delivered a picture in the session, no frame later (the displays went off) is passing. A
+  capture. While it serves, poll a new duplication without blocking on its first frame, with capped
+  backoff if it keeps timing out. A slow wake must not pin the whole session to GDI. A
   rotated output or a system that cannot duplicate (no D3D11): the GDI capture for the session; an RDP
   session (``GetSystemMetrics(SM_REMOTESESSION)``: its display driver cannot be duplicated, or duplicates
   a black / stale surface) goes to GDI without trying;
@@ -72,7 +71,7 @@ MERGE_AREA = 0.6
 #: GetSystemMetrics index: nonzero in a Remote Desktop session
 SM_REMOTESESSION = 0x1000
 #: no frame this long after the duplication opened (displays off and not waking, a protected
-#: desktop): the GDI capture for the session
+#: desktop): serve from GDI while waiting for DXGI
 FIRST_FRAME_TIMEOUT = 0.5
 #: after a re-created duplication (a mode change): its first frame, at most this long
 REOPEN_FRAME_TIMEOUT = 0.15
@@ -80,10 +79,8 @@ REOPEN_FRAME_TIMEOUT = 0.15
 RETRY_SECONDS = 2.0
 #: the same "DXGI capture unavailable" reason is logged at most once in this long (DxgiScreen._pin)
 PIN_LOG_SECONDS = 600.0
-#: no first frame (displays off: the wake input lights them in a second or three): duplication is tried
-#: again this many times, RETRY_SECONDS apart, before the session stays on GDI (each try stalls the
-#: capture thread ~0.2 s for the device and REOPEN_FRAME_TIMEOUT for the frame)
-NO_FRAME_RETRIES = 2
+#: a dark display may return at any time; limit how often to rebuild its duplication
+MAX_RETRY_SECONDS = 8.0
 #: one wake input per capture thread (a session), and per this many seconds in the process at most
 WAKE_INTERVAL = 30.0
 #: a kept device whose duplication is refused (the secure desktop) is reused this long after it last
@@ -757,8 +754,9 @@ class DxgiScreen:
         self.held = False         # a frame with a new picture is acquired, not read yet
         self.fresh = False        # self.frame was read at a (re)open: the next grab hands it over (changed unknown)
         self.pinned = False       # GDI for the rest of the session
-        self.framed = False       # DXGI gave a picture in this session: no frame later passes (displays off)
-        self.no_frame_left = NO_FRAME_RETRIES
+        self.probe = None         # a new duplication awaiting its first picture while GDI is serving
+        self.probe_deadline = 0.0
+        self.retry_delay = RETRY_SECONDS
         self.retry_at = 0.0
         self.gdi_retry_at = 0.0   # GDI failing too: when a new GDI capture is tried
         self.gdi_failing = False
@@ -839,16 +837,22 @@ class DxgiScreen:
         with contextlib.suppress(Exception):
             dup.close()
 
-    def _open(self, first_frame: float) -> None:
-        """A duplication and its first picture (read now: ``fresh``), else raise."""
-        dup = self._device()
+    def _open(self, first_frame: float, *, poll: bool = False) -> bool:
+        """Open with a real first picture. During fallback take only nonblocking looks, on the
+        same capture thread; False means keep serving GDI and check the same duplication later."""
+        dup, self.probe = self.probe, None
+        if dup is None:
+            dup = self._device()
+            self.probe_deadline = time.monotonic() + first_frame
         try:
             self.output_rect = (dup.left, dup.top, dup.width, dup.height)
             if getattr(dup, "rotation", 1) not in UPRIGHT:
                 raise DxgiError(DXGI_ERROR_UNSUPPORTED, f"rotated output ({dup.rotation})")
-            deadline = time.monotonic() + first_frame
+            deadline = self.probe_deadline
+            attempts = 0
             while True:
-                got = dup.acquire(max(0, int((deadline - time.monotonic()) * 1000)))
+                got = dup.acquire(0 if poll else max(0, int((deadline - time.monotonic()) * 1000)))
+                attempts += 1
                 if got:
                     break
                 if got is False:
@@ -857,6 +861,9 @@ class DxgiScreen:
                     dup.release()
                 if time.monotonic() >= deadline:
                     raise NoFrame(f"no frame in {first_frame * 1000:.0f} ms (displays off?)")
+                if poll and (got is None or attempts >= 2):
+                    self.probe = dup
+                    return False
             try:
                 frame = dup.read()
             finally:
@@ -864,7 +871,7 @@ class DxgiScreen:
         except BaseException as exc:
             self._shelve(dup, exc)
             raise
-        self.framed = True
+        self.retry_delay = RETRY_SECONDS
         self.device_at = time.monotonic()
         self.dup, self.held, self.fresh = dup, False, True
         self.frame, self.size = frame, (dup.width, dup.height)
@@ -877,12 +884,14 @@ class DxgiScreen:
                 with contextlib.suppress(Exception):
                     gdi.close()
             log.info("remote desktop: DXGI capture again")
+        return True
 
     def _drop(self) -> None:
         """Close the duplication and the spare device (the session ends, or stays on GDI)."""
         dup, self.dup, self.held = self.dup, None, False
         spare, self.spare = self.spare, None
-        for item in (dup, spare):
+        probe, self.probe = self.probe, None
+        for item in (dup, spare, probe):
             if item is not None:
                 with contextlib.suppress(Exception):
                     item.close()
@@ -964,26 +973,24 @@ class DxgiScreen:
         self._shelve(dup, exc)
         if isinstance(exc, DxgiError) and exc.transient:
             try:
-                self._open(REOPEN_FRAME_TIMEOUT)
-                return
+                if self._open(REOPEN_FRAME_TIMEOUT, poll=True):
+                    return
+                exc = NoFrame("waiting for the first frame")
             except Exception as again:
                 exc = again
         self._to_gdi(exc, permanent=is_permanent(exc))
 
     def _retry(self) -> None:
-        if self.pinned or time.monotonic() < self.retry_at:
+        if self.pinned or (self.probe is None and time.monotonic() < self.retry_at):
             return
         try:
-            self._open(REOPEN_FRAME_TIMEOUT)
+            self._open(REOPEN_FRAME_TIMEOUT, poll=True)
         except Exception as exc:
-            self.retry_at = time.monotonic() + RETRY_SECONDS
-            if isinstance(exc, NoFrame):
-                if not self.framed:  # never a picture since connect (the displays did not light up)
-                    self.no_frame_left -= 1
-                    if self.no_frame_left <= 0:
-                        self._pin(f"still no frame: {exc}")
-            elif is_permanent(exc):
+            if is_permanent(exc):
                 self._pin(exc)
+                return
+            self.retry_at = time.monotonic() + self.retry_delay
+            self.retry_delay = min(MAX_RETRY_SECONDS, 2 * self.retry_delay) if isinstance(exc, NoFrame) else RETRY_SECONDS
 
     def _acquire(self, timeout_ms: int) -> bool:
         """True: a frame with a new picture is held. False: nothing new (or the duplication went away)."""
@@ -1005,11 +1012,21 @@ class DxgiScreen:
         now = time.monotonic()
         if now < self.power_at:
             return
-        self.power_at = now + POWER_TICK
+        released = getattr(self.power, "display", True) is False
         tick = getattr(self.power, "tick", None)
         if tick is not None:
             with contextlib.suppress(Exception):
                 tick()
+        display = getattr(self.power, "display", True)
+        self.power_at = now + (POWER_TICK if display else 0.25)
+        if released and display:
+            # Some drivers time out forever after sleep without reporting ACCESS_LOST. Re-arm
+            # once on actual input after idle, not on every timeout of a genuinely still screen.
+            self.retry_at = self.gdi_retry_at = 0.0
+            self.retry_delay = RETRY_SECONDS
+            if self.dup is not None and not self.held and not self.fresh:
+                dup, self.dup = self.dup, None
+                self._shelve(dup, NoFrame("display resumed"))
 
     # ---------------------------------------------------------------- the Screen interface
 

@@ -108,6 +108,29 @@ def clocked(monkeypatch):
     return session, clock, advance
 
 
+def test_route_migration_keeps_ack_debt_but_drops_cross_route_delay_and_bandwidth(clocked):
+    session, clock, advance = clocked
+    flow = session.flow
+    advance(1, rtt=.003, rate_bps=20_000_000, sent_bps=20_000_000)
+    session.feedback.update({"rx": 2_500_000, "fps": 60})
+    old_ack = flow.fence(1234)[-8:]
+    session.full = False
+    clock[0] += .3
+    session._resumed()
+    assert session.full and session.pending.is_set()
+    assert flow.bytes == 1234 and len(flow.inflight) == 1
+    assert flow.rate() is None and flow.sent_rate() is None and session._delivered() is None
+    clock[0] += .4  # a reply that includes time spent detached or replaying
+    flow.ack(old_ack)
+    assert flow.bytes == 0 and not flow.inflight and not flow.rtts and not flow.acked
+    fresh_ack = flow.fence(456)[-8:]
+    clock[0] += .065  # a new, slower path is not 62 ms of congestion on the old one
+    flow.ack(fresh_ack)
+    assert flow.rtt_min() == pytest.approx(.065)
+    assert flow.rtt_recent() == pytest.approx(.065)
+    assert list(flow.acked) == [(clock[0], 456)]
+
+
 def test_the_rate_ramps_every_half_second_while_the_viewer_keeps_up(clocked):
     session, clock, advance = clocked
     session.target = 6_000_000

@@ -41,6 +41,7 @@ import logging
 import math
 import secrets
 import socket
+import sys
 import time
 import typing
 from collections import OrderedDict, deque
@@ -129,9 +130,9 @@ class RateController:
     On each report, in order: DECREASE (qd >= 60 ms, or >= 25 ms and rising 3 reports, or loss > 10 %)
     to 0.85 x the received rate and hold 300 ms; HOLD (the viewer's decode time over 0.8 frame intervals
     or its jitter buffer over 120 ms: also a lower frame rate); INCREASE (qd < 15 ms and loss < 2 %) x1.08
-    every 200 ms, +0.3 Mbit/s a second near the last congested rate. Clamped to [MIN_RATE, min(MAX_RATE,
-    1.5 x received)] -- the received-rate ceiling only while the sender is not app-limited (a still screen
-    sends little, which says nothing about the link). Frame rate: 60 / 30 / 15 by rate."""
+    every 200 ms, +0.3 Mbit/s a second near the last congested rate. The measured delivery rate caps
+    increases, not the current rate (sparse feedback is not loss). A delay-only cut is bounded and
+    ignored when the sender is app-limited. Frame rate: 60 / 30 / 15 by rate."""
 
     MIN_RATE = 300_000
     MAX_RATE = 30_000_000
@@ -207,14 +208,21 @@ class RateController:
         while self.recv and self.recv[0][0] < now - self.RECV_WINDOW and len(self.recv) > 1:
             self.recv.popleft()
         received = self.r_recv()
+        previous_rate = self.rate
         self.app_limited = fb.sent_bps is not None and fb.sent_bps < 0.6 * self.rate
         rising = len(self.qds) == 3 and self.qds[0] < self.qds[1] < self.qds[2]
         decode_slow = fb.decode_ms > 0.8 * self.interval * 1000
-        delayed = not keyed and (self.qd >= self.QD_DECREASE or (self.qd >= self.QD_RISING and rising))
+        delayed = not keyed and not self.app_limited and (
+            self.qd >= self.QD_DECREASE or (self.qd >= self.QD_RISING and rising))
         lossy = loss > self.LOSS_DECREASE and total >= self.LOSS_MIN_PACKETS
         if now >= self.hold_until and (delayed or lossy):
             # what got through says what the path carries -- unless the sender sent little (app-limited)
             base = received if received and not self.app_limited else self.rate
+            if not lossy and self.qd < self.QD_DECREASE:
+                # Sparse delivery samples and a slight delay rise can coincide without loss while
+                # a scene stops moving or an encoder reconfigures. Step down, don't collapse.
+                # A deep queue or substantial loss still needs an immediate, larger cut.
+                base = max(base, 0.8 * self.rate)
             self.congested = base
             self.rate = 0.85 * min(base, self.rate)
             self.hold_until = now + self.HOLD_AFTER_DECREASE
@@ -246,7 +254,7 @@ class RateController:
             self.last = "steady"
         high = self.MAX_RATE
         if received and not self.app_limited:
-            high = min(high, max(1.5 * received, self.MIN_RATE))
+            high = min(high, max(1.5 * received, previous_rate))
         self.rate = _clamp(self.rate, self.MIN_RATE, high)
         if self.fps_cap < self.LADDER[0] and now - self.held_at >= 2.0 and now - self.fps_at >= 2.0:
             higher = [f for f in self.LADDER if f > self.fps_cap]
@@ -499,7 +507,10 @@ class LaneSender:
             if self.owd_base is None:
                 self.owd_base = delay
             owd.append(float(((delay - self.owd_base + (1 << 31)) & _U32) - (1 << 31)))
-        sent_bps = sum(s for _, s in self.wire) * 8 / 0.5 if self.wire else 0.0
+        # Match the controller's delivery window. Older content bursts must not keep reporting
+        # "busy" while only sparse packets are now being encoded/sent.
+        window = RateController.RECV_WINDOW
+        sent_bps = sum(size for at, size in self.wire if now - at <= window) * 8 / window
         old = (self.rate, self.fps)
         self.ctl.interval = self.interval
         rate, fps = self.ctl.on_feedback(FbSample(tuple(owd), d_bytes, d_pkts, d_lost, span, fb.jb_ms,
@@ -625,6 +636,12 @@ class LaneReceiver:
         self._note(frame, msg, now)
         done = self.reasm.push(msg)
         if done is not None:
+            if done.key and self.next is not None and frame > self.next:
+                # A complete, independently decodable picture is already here. Waiting for the
+                # previous gap wastes a jitter budget (and a jump >256 may have no gap timer).
+                self.stats["dropped"] += frame - self.next
+                self._drop_through(frame)
+                self.next = frame
             self.ready[frame] = done
             self.stats["recovered"] += done.recovered
             if self.meta.get(frame) is None:
@@ -714,6 +731,10 @@ class LaneReceiver:
                 continue
             meta = self.meta.get(current)
             if meta is None:
+                if not self.need_key and self.top_frame is not None and current < self.top_frame:
+                    # A long interruption exceeds _note's bounded gap history. Give the first
+                    # missing reference a deadline too, or no PLI is ever generated for it.
+                    self.meta[current] = _Meta(now, now + self.budget(), None)
                 return
             if self.need_key and meta.key is False:
                 self.meta.pop(current, None)  # a delta while waiting for a key frame: useless anyway
@@ -873,7 +894,16 @@ class LaneEndpoint:
     async def create(cls, host: str = "0.0.0.0", port: int = 0, v6: bool = True) -> LaneEndpoint:
         endpoint = cls()
         loop = asyncio.get_running_loop()
-        endpoint.transport, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), local_addr=(host, port))
+        if sys.platform == "win32":
+            with contextlib.ExitStack() as cleanup:
+                sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM)
+                cleanup.callback(sock.close)
+                sock.bind((host, port))
+                _without_udp_connreset(sock)
+                endpoint.transport, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), sock=sock)
+                cleanup.pop_all()  # the event loop owns the socket
+        else:
+            endpoint.transport, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), local_addr=(host, port))
         endpoint.port = endpoint.transport.get_extra_info("sockname")[1]
         _buffers(endpoint.transport)
         if v6 and socket.has_ipv6 and host in ("0.0.0.0", "::"):
@@ -881,8 +911,14 @@ class LaneEndpoint:
                 sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
                 with contextlib.suppress(OSError, AttributeError):
                     sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                sock.bind(("::", 0))
-                endpoint.transport6, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), sock=sock)
+                try:
+                    sock.bind(("::", 0))
+                    if sys.platform == "win32":
+                        _without_udp_connreset(sock)
+                    endpoint.transport6, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), sock=sock)
+                except BaseException:
+                    sock.close()
+                    raise
                 endpoint.port6 = endpoint.transport6.get_extra_info("sockname")[1]
                 _buffers(endpoint.transport6)
             except OSError:
@@ -953,6 +989,30 @@ class LaneEndpoint:
         for transport in (self.transport, self.transport6):
             if transport is not None:
                 transport.close()
+
+
+def _without_udp_connreset(sock: socket.socket) -> None:
+    """Keep ICMP Port Unreachable for one candidate from killing Windows' shared UDP receive loop.
+
+    Older asyncio Proactor transports do not resubmit recvfrom after WinError 10054. This socket
+    expects unreachable candidates; authenticated checks and the silence timer still decide whether
+    a route works. The Winsock option is local to this socket, not a system or firewall change.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    ioctl = ctypes.WinDLL("Ws2_32.dll")
+    configure = ioctl.WSAIoctl
+    configure.argtypes = (ctypes.c_size_t, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                          ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                          ctypes.c_void_p, ctypes.c_void_p)
+    configure.restype = ctypes.c_int
+    # _WSAIOW(IOC_VENDOR, 12), defined by SIO_UDP_CONNRESET in winsock headers.
+    report = wintypes.BOOL(False)
+    used = wintypes.DWORD()
+    if configure(sock.fileno(), 0x9800000C, ctypes.byref(report), ctypes.sizeof(report),
+                 None, 0, ctypes.byref(used), None, None):
+        log.debug("lane: could not turn off UDP port-unreachable reports (Winsock %d)", ioctl.WSAGetLastError())
 
 
 def _buffers(transport) -> None:

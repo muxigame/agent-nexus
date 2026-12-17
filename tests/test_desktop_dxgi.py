@@ -324,22 +324,41 @@ def test_failures_without_a_transient_flag_pin_gdi_everywhere():
     assert not vnc_dxgi.keeps_device(DxgiError(vnc_dxgi.DXGI_ERROR_DEVICE_REMOVED, "x"))
 
 
-def test_no_first_frame_is_gdi_with_a_few_retries_then_for_the_session():
+def test_no_first_frame_keeps_gdi_live_and_recovers_even_after_a_long_sleep():
     power = FakePower()
     dark = FakeDup()
     screen = screen_of(dark, power=power)
     assert power.calls[:3] == ["dpi", "awake", "wake"]
     assert screen.dup is None and isinstance(screen.gdi, FakeGdi) and not screen.pinned
     assert (screen.width, screen.height, screen.refresh_hz) == (2, 2, 60)
-    for _ in range(vnc_dxgi.NO_FRAME_RETRIES):
+    dark.timeouts.clear()
+    for _ in range(5):
         screen.retry_at = 0
         assert screen.grab_raw()[0] == b"G" * 16
-    assert screen.pinned and dark.duplicated == 1 + vnc_dxgi.NO_FRAME_RETRIES and dark.closed
+        screen.probe_deadline = 0  # expire the window without sleeping on the capture thread
+        assert screen.grab_raw()[0] == b"G" * 16
+        assert not screen.pinned and screen.retry_at > 0 and screen.spare is dark
     assert FakeDup.opened == 1  # the retries used the kept device
-    screen.retry_at = 0
-    screen.grab_raw()
-    assert dark.duplicated == 1 + vnc_dxgi.NO_FRAME_RETRIES  # pinned: no more tries
     assert screen.cursor() == ("gdi", None, None)
+    screen.retry_at = 0
+    dark.script = [None, False, None, True]
+    assert screen.grab_raw()[0] == b"G" * 16
+    assert screen.grab_raw()[0] == b"G" * 16
+    assert screen.grab_raw() == (b"A" * 16, (2, 2), None)
+    assert screen.dup is dark and screen.gdi is None
+    assert set(dark.timeouts) == {0} and power.calls.count("wake") == 1
+    screen.close()
+
+
+def test_no_frame_reopen_does_not_block_gdi_or_leak_pending_duplication():
+    dup = FakeDup([True, lost(), None])
+    screen = screen_of(dup)
+    screen.grab_raw()
+    dup.timeouts.clear()
+    assert screen.grab_raw()[0] == b"G" * 16
+    assert set(dup.timeouts) == {0} and not dup.closed
+    screen.close()
+    assert dup.closed and not dup.held
 
 
 def test_no_frame_after_dxgi_worked_is_passing():
@@ -347,7 +366,7 @@ def test_no_frame_after_dxgi_worked_is_passing():
     dup = FakeDup([True, lost()])
     screen = screen_of(dup)
     screen.grab_raw()
-    for _ in range(vnc_dxgi.NO_FRAME_RETRIES + 2):
+    for _ in range(4):
         screen.retry_at = 0
         screen.grab_raw()
     assert not screen.pinned and screen.dup is None
@@ -521,6 +540,50 @@ def test_the_screen_ticks_power_on_the_capture_thread(monkeypatch):
     screen.power_at = 0
     screen.wait_change(0.0)
     assert len(ticks) == 2
+
+
+def test_resume_after_idle_restarts_silent_duplication_only_once():
+    # No ACCESS_LOST from the driver, just endless timeouts after a sleep.
+    power = FakePower()
+    power.display = False
+    power.tick = lambda: setattr(power, "display", True)
+    dup = FakeDup([True, None], frames=[b"1" * 16, b"2" * 16])
+    screen = screen_of(dup, power=power)
+    screen.power_at = float("inf")
+    assert screen.grab_raw()[0] == b"1" * 16
+    screen.power_at = 0
+    assert screen.wait_change(0) and screen.grab_raw()[0] == b"G" * 16
+    dup.script = [True]
+    assert screen.grab_raw()[0] == b"2" * 16
+    assert dup.duplicated == 2 and power.calls.count("wake") == 1
+    screen.close()
+
+
+def test_no_output_or_zero_geometry_is_not_a_usable_framebuffer(monkeypatch):
+    import mss
+    from types import SimpleNamespace
+    from agent_nexus import vnc
+
+    empty = {"left": 0, "top": 0, "width": 0, "height": 0}
+    virtual = dict(empty, width=1920, height=1080)
+    layouts = iter([[], [empty], [virtual, virtual]])
+    closed = []
+    monkeypatch.setattr(mss, "mss", lambda: SimpleNamespace(
+        monitors=next(layouts), close=lambda: closed.append(True)))
+    monkeypatch.setattr(vnc, "_refresh_hz", lambda: 60)
+    monkeypatch.setattr(vnc, "open_screen", lambda: vnc.Screen())
+    monkeypatch.setattr(vnc.sys, "platform", "win32")
+    monkeypatch.setattr(vnc.time, "sleep", lambda seconds: None)
+    session = SimpleNamespace(screen=None, screen_index=None)
+    screen = vnc.Session._open_screen(session)
+    assert (screen.width, screen.height) == (1920, 1080)
+    assert len(closed) == 2
+    screen.close()
+    monkeypatch.setattr(mss, "mss", lambda: SimpleNamespace(
+        monitors=[empty], close=lambda: closed.append(True)))
+    with pytest.raises(vnc._NoMonitor, match="display"):
+        vnc.Session._open_screen(session)
+    assert 4 <= len(closed) <= 16
 
 
 def test_pick_output_takes_the_primary_on_a_real_gpu():

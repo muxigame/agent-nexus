@@ -139,6 +139,18 @@ def order_candidates(names, vendors) -> list[str]:
             if name not in ENCODER_VENDORS or any(v in vendors for v in ENCODER_VENDORS[name])]
 
 
+def _starts_idr(data: bytes) -> bool | None:
+    """Whether the first Annex B slice is an IDR, or None for a packet of headers.
+    Stop at the first slice: no scan of the picture itself on the normal path."""
+    pos = 0
+    while (start := data.find(b"\x00\x00\x01", pos)) >= 0 and start + 3 < len(data):
+        kind = data[start + 3] & 31
+        if 1 <= kind <= 5:
+            return kind == 5
+        pos = start + 4
+    return None
+
+
 class H264Encoder:
     """PyAV (FFmpeg) H.264, the first encoder that opens here; Annex B access units out.
 
@@ -259,6 +271,8 @@ class H264Encoder:
             raise RuntimeError("no H.264 encoder: " + ", ".join(errors))
         self.started = time.monotonic()
         self.pts = -1
+        self.reset = False  # the returned picture (not the input) starts the requested decoder context
+        self.waiting_idr = 0
 
     def _open_444(self, name: str) -> bool:
         """``name`` at 4:4:4 (yuv444p and its High 4:4:4 profile), probed; False (nothing open) when it cannot.
@@ -391,10 +405,33 @@ class H264Encoder:
         # real time stamps: the rate control spends the bits over real time, whatever the frame rate
         self.pts = max(self.pts + 1, int((time.monotonic() - self.started) * 1000))
         frame.pts = self.pts
+        self.reset = False
         if keyframe:
             frame.pict_type = self.av.video.frame.PictureType.I
+            if not self.waiting_idr:
+                self.waiting_idr = 1
         try:
-            data = b"".join(bytes(packet) for packet in self.context.encode(frame))
+            packets = [bytes(packet) for packet in self.context.encode(frame)]
+            if self.waiting_idr:
+                # A buffered encoder can give back an OLD delta on the call asking for an IDR,
+                # or no bytes until a later call. Neither is a reset; never leak the old chain
+                # across a path switch. If it ignores the request reopen it via the session.
+                start = 0
+                for i, packet in enumerate(packets):
+                    idr = _starts_idr(packet)
+                    if idr is False:
+                        start = i + 1  # drop the old picture, but not the next one's SPS/PPS
+                    elif idr:
+                        packets = packets[start:]
+                        self.reset = True
+                        self.waiting_idr = 0
+                        break
+                else:
+                    if self.waiting_idr >= 5:
+                        raise RuntimeError("no IDR after key frame request")
+                    self.waiting_idr += 1
+                    packets = []
+            data = b"".join(packets)
         except Exception:
             # vnc.py clears ``working`` too; this also drops the remembered variant and its pixel format
             type(self).forget(self.name, self.context.pix_fmt if self.context is not None else None)

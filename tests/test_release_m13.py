@@ -117,22 +117,108 @@ def test_release_builds_both_macos_architectures_and_one_feed_for_all():
         assert {"windows", "macos", "linux", "feed"} <= set(jobs[job]["needs"])
 
 
-def test_a_failed_macos_build_does_not_hold_back_the_other_platforms():
-    """macOS is best effort: Windows, Linux, Android and the feed still publish without it."""
+def test_mac_release_never_publishes_an_unsigned_or_partial_upgrade():
     yaml = pytest.importorskip("yaml")
     jobs = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))["jobs"]
     assert jobs["macos"]["strategy"]["fail-fast"] is False
     assert "ANX_RELEASE_MACOS" in jobs["macos"]["if"]
-    assert "!cancelled()" in jobs["feed"]["if"] and "needs.windows.result == 'success'" in jobs["feed"]["if"]
-    assert "needs.macos" not in jobs["feed"]["if"]
-    for job in ("publish-oss", "draft-release"):
+    steps = jobs["macos"]["steps"]
+    checks = next(i for i, s in enumerate(steps) if "verify_macos_release.py" in s.get("run", ""))
+    assert checks < next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact"))
+    assert "matrix.arch" in steps[checks]["run"]
+    for job in ("feed", "publish-oss", "draft-release"):
         condition = jobs[job]["if"]
-        assert "!cancelled()" in condition and "needs.macos" not in condition
-        for need in ("windows", "linux", "android", "feed"):
+        assert "!cancelled()" in condition
+        for need in jobs[job]["needs"]:
             assert f"needs.{need}.result == 'success'" in condition, (job, need)
     publish = jobs["publish-release"]["if"]
     assert "needs.publish-oss.result == 'success'" in publish and "needs.draft-release.result == 'success'" in publish
-    assert "::warning::no macOS" in json.dumps(jobs["feed"])
+    feed = json.dumps(jobs["feed"])
+    assert "::error::missing macOS asset" in feed
+    assert "verify_macos_release.py" in feed and "--feed feed/latest.json" in feed
+
+
+def test_mac_release_checks_the_updater_bytes_and_authenticated_version(tmp_path):
+    import verify_macos_release as mac
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    key_id = b"test-key"
+    encoded = base64.b64encode
+    pubkey = encoded(b"untrusted comment: test\n" + encoded(b"Ed" + key_id + key.public_key().public_bytes_raw()))
+    bundle = tmp_path / "sample.app.tar.gz"
+    bundle.write_bytes(b"macOS updater")
+    signer = key.sign(hashlib.blake2b(bundle.read_bytes()).digest())
+    comment = b"timestamp:1\tfile:sample.app.tar.gz\tversion:1.2.3"
+    lines = [b"untrusted comment: test", encoded(b"ED" + key_id + signer), b"trusted comment: " + comment,
+             encoded(key.sign(signer + comment))]
+    signature = Path(str(bundle) + ".sig")
+    signature.write_bytes(encoded(b"\n".join(lines)))
+    mac.verify_updater(bundle, pubkey.decode(), "1.2.3")
+    with pytest.raises(ValueError, match="version"):
+        mac.verify_updater(bundle, pubkey.decode(), "1.2.4")
+    bundle.write_bytes(b"other updater")
+    with pytest.raises(InvalidSignature):
+        mac.verify_updater(bundle, pubkey.decode(), "1.2.3")
+    bundle.write_bytes(b"macOS updater")
+    signature.write_bytes(encoded(b"\n".join(lines).replace(b"1.2.3", b"1.2.4")))
+    with pytest.raises(InvalidSignature):
+        mac.verify_updater(bundle, pubkey.decode(), "1.2.4")
+
+
+def test_mac_release_rejects_mixed_or_missing_feed_entries(tmp_path):
+    import verify_macos_release as mac
+
+    feed = tmp_path / "latest.json"
+    urls = "https://example.test/releases/1.2.3"
+    entries = {}
+    for arch, target in (("aarch64", "darwin-aarch64"), ("x64", "darwin-x86_64")):
+        name = f"agent-nexus_1.2.3_{arch}.app.tar.gz"
+        (tmp_path / (name + ".sig")).write_text(arch)
+        entries[target] = {"signature": arch, "url": urls + "/" + name}
+    feed.write_text(json.dumps({"version": "1.2.3", "platforms": entries}))
+    mac.verify_feed(tmp_path, "1.2.3", feed, urls)
+    for bad in ({"darwin-aarch64": entries["darwin-aarch64"]},
+                {**entries, "darwin-x86_64": entries["darwin-aarch64"]}):
+        feed.write_text(json.dumps({"version": "1.2.3", "platforms": bad}))
+        with pytest.raises(ValueError, match="darwin-x86_64"):
+            mac.verify_feed(tmp_path, "1.2.3", feed, urls)
+
+
+def test_mac_release_rejects_a_helper_with_a_build_specific_requirement(tmp_path, monkeypatch):
+    import plistlib
+    import verify_macos_release as mac
+    import freeze
+
+    app = tmp_path / "Fixture.app"
+    runtime = app / "Contents/Resources/runtime"
+    core, device = [runtime / name for name in mac.RUNTIME_IDS]
+    for path in (core, device):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"\xcf\xfa\xed\xfe")
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(
+        {"CFBundleShortVersionString": "1.2.3", "CFBundleIdentifier": mac.BUNDLE_ID}))
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda command, **kwargs: calls.append(command))
+    assert freeze.sign_macos(runtime, mac.RELEASE_LEAF, hardened=False) == 2
+    assert {cmd[cmd.index("--identifier") + 1] for cmd in calls} == {mac.BUNDLE_ID + ".core", mac.BUNDLE_ID + ".device"}
+    assert all("--timestamp" not in cmd for cmd in calls)
+
+    def codesign(verb, *args):
+        if verb == "--verify":
+            assert f'-R=certificate leaf = H"{mac.RELEASE_LEAF}"' in args
+            return ""
+        path = args[-1]
+        ident = mac.BUNDLE_ID if path == app else mac.RUNTIME_IDS[path.relative_to(runtime).as_posix()]
+        req = f'identifier "{ident}" and certificate leaf = H"{mac.RELEASE_LEAF.lower()}"'
+        if path == device:
+            req = 'cdhash H"0123"'
+        return f"Identifier={ident}\nCDHash=deadbeef\ndesignated => {req}"
+
+    monkeypatch.setattr(mac, "codesign", codesign)
+    with pytest.raises(ValueError, match="anx-device"):
+        mac.verify_app(tmp_path, "1.2.3", "aarch64")
 
 
 def test_release_builds_the_signed_android_app():

@@ -7,8 +7,7 @@ Without an Apple Developer ID the release signs the .app with this certificate
 every build, so macOS keeps the 屏幕录制 / 辅助功能 grants across updates; an ad hoc
 signature changes with every build and loses them.
 
-Usage (any machine with ``openssl``; tested with OpenSSL 3, expected to work with
-macOS's LibreSSL but not yet run on a Mac)::
+Usage (tested with OpenSSL 3 and macOS LibreSSL 3.3.6)::
 
     python scripts/macos_selfsign.py --out ~/anx-macos-selfsign
 
@@ -36,6 +35,12 @@ import tempfile
 
 #: tauri.conf.json ``identifier``.
 BUNDLE_ID = "io.github.muxigame.agentnexus"
+# A standalone frozen helper otherwise gets a linker/packager-dependent signing identifier.
+# Do not use the parent identifier for helpers: each process needs its own stable identity.
+RUNTIME_IDS = {
+    "core/anx": BUNDLE_ID + ".core",
+    "builtins/device/bin/anx-device": BUNDLE_ID + ".device",
+}
 COMMON_NAME = "Agent Nexus Self-Signed Code Signing"
 DAYS = 3650
 P12_NAME = "agent-nexus-selfsign.p12"
