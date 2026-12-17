@@ -180,15 +180,20 @@ class H264Encoder:
         "h264_amf": {"usage": "ultralowlatency", "quality": "speed", "rc": "cbr", "forced_idr": "1"},
         "h264_mf": {"scenario": "display_remoting", "rate_control": "cbr", "hw_encoding": "1"},
         "h264_vaapi": {"rc_mode": "CBR"},
-        # macOS: the hardware encoder only (allow_sw=0: Apple's software one is slow), in real time, for
-        # speed. FFmpeg's h264_metadata bitstream filter cannot set max_num_reorder_frames ("Option not
-        # found"), so the VUI does not promise "no reordering" and a browser may keep a frame or two:
-        # it counts as holding (FORCED_HOLDS), the session's settle frames push the last change out.
-        "h264_videotoolbox": {"realtime": "1", "prio_speed": "1", "allow_sw": "0", "profile": "high"},
+        # VideoToolbox: realtime alone can hold one input frame and emit an SPS without VUI, so
+        # hardware decoders can hold several *more*. FFmpeg's low_delay requests Apple's low-latency
+        # rate control (requires bit_rate): one-in/one-out with an explicit no-reordering VUI on
+        # supported Macs. Keep the settle frames for older hardware/FFmpeg and the fallback variants.
+        "h264_videotoolbox": {"realtime": "1", "prio_speed": "1", "allow_sw": "0", "profile": "high",
+                              "flags": "+low_delay"},
         "libx264": {"preset": "ultrafast", "tune": "zerolatency", "intra-refresh": "1"},
     }
-    #: the options left out on the second try (an older driver or FFmpeg that refuses them)
-    OPTIONAL = frozenset({"intra-refresh", "prio_speed"})
+    #: Optional NVENC setting. VideoToolbox has its own fallback sequence in _variants.
+    OPTIONAL = frozenset({"intra-refresh"})
+    #: Apple's low-latency rate control can drop consecutive changes after a large IDR when
+    #: bandwidth is tight (1080p text at 0.4-2 Mbps). Below 3 Mbps at 1080p, scaled by area,
+    #: keep the ordinary hardware rate controller. Never raise the link's bit-rate target.
+    VT_LOW_DELAY_1080P = 3_000_000
     #: these follow a new ``bit_rate`` (and VBV buffer) on the next frame (FFmpeg reconfigures them);
     #: the others reopen. VideoToolbox: FFmpeg has no run-time reconfiguration for it, so it reopens.
     DYNAMIC_BITRATE = frozenset({"h264_nvenc", "libx264"})
@@ -215,8 +220,9 @@ class H264Encoder:
     FORCED_HOLDS = frozenset({"h264_videotoolbox", "h264_mf", "h264_qsv", "h264_amf"})
     #: the encoder that worked in this process (tried first, and without a probe)
     working: str | None = None
-    #: what worked for it: (pixel format, options left out, holds)
-    _working_variant: tuple[str, frozenset, bool] | None = None
+    #: what worked for it: (pixel format, options left out, holds, VT rate-limited).
+    #: Re-probe on crossing the VT threshold: a slow link must not pin the next one to legacy mode.
+    _working_variant: tuple[str, frozenset, bool, bool] | None = None
     #: (encoder, pixel format) that failed mid-stream in this process: not tried again (an RGB input that
     #: opens and probes fine but fails later would otherwise be chosen again by every new encoder)
     _failed_formats: set = set()
@@ -245,12 +251,16 @@ class H264Encoder:
         if known in names:
             names.remove(known)
             names.insert(0, known)
+        self._vt_retry = None
+        self._vt_empty = 0
         for name in names:
+            self._vt_limited = (name == "h264_videotoolbox" and
+                                bitrate * 1920 * 1080 < self.VT_LOW_DELAY_1080P * self.width * self.height)
             if chroma == "444" and self._open_444(name):
                 break
             try:
-                if name == known and variant is not None:
-                    pix_fmt, dropped, holds = variant
+                if name == known and variant is not None and variant[3] == self._vt_limited:
+                    pix_fmt, dropped, holds, _ = variant
                     self.context = self._open(name, pix_fmt, dropped)
                 else:
                     pix_fmt, dropped, holds = self._first_open(name)
@@ -260,7 +270,9 @@ class H264Encoder:
                 self.name = name
                 self.holds = holds
                 type(self).working = name
-                type(self)._working_variant = (pix_fmt, dropped, holds)
+                type(self)._working_variant = (pix_fmt, dropped, holds, self._vt_limited)
+                if name == "h264_videotoolbox" and "flags" not in dropped:
+                    self._vt_retry = dropped | {"flags"}
                 break
             except Exception as exc:  # no such GPU / driver: try the next one
                 errors.append(f"{name}: {type(exc).__name__}")
@@ -295,6 +307,12 @@ class H264Encoder:
     def _variants(self, name: str):
         """(pixel format, options left out) to try for ``name``: the best first, then the plain one."""
         plain = "yuv420p" if name == "libx264" else "nv12"
+        if name == "h264_videotoolbox":
+            # Older drivers can reject low-latency rate control; older FFmpeg may not take
+            # prio_speed. Try both independently before giving up on hardware. Never allow_sw.
+            ordinary = [("flags",), ("flags", "prio_speed")]
+            variants = ordinary if self._vt_limited else [(), ("prio_speed",), *ordinary]
+            return [(plain, frozenset(drop)) for drop in variants]
         optional = self.OPTIONAL & set(self.OPTIONS.get(name, {}))
         first = (getattr(self, "rgb_input", {}).get(name, plain), frozenset())
         second = (plain, frozenset(optional))
@@ -412,6 +430,18 @@ class H264Encoder:
                 self.waiting_idr = 1
         try:
             packets = [bytes(packet) for packet in self.context.encode(frame)]
+            if self._vt_retry is not None:
+                self._vt_empty = 0 if packets else self._vt_empty + 1
+                if self._vt_empty >= 3 or self.waiting_idr >= 4:
+                    # Some complex IDRs exhaust even the nominally adequate rate budget.
+                    # Before the settle attempts run out, switch this encoder once to ordinary
+                    # VideoToolbox. Re-submit the current picture and verify a real reset below.
+                    self.close()
+                    self.context = self._open(self.name, "nv12", self._vt_retry)
+                    self._vt_retry = None
+                    self.waiting_idr = 1
+                    frame.pict_type = self.av.video.frame.PictureType.I
+                    packets = [bytes(packet) for packet in self.context.encode(frame)]
             if self.waiting_idr:
                 # A buffered encoder can give back an OLD delta on the call asking for an IDR,
                 # or no bytes until a later call. Neither is a reset; never leak the old chain
@@ -446,8 +476,8 @@ class H264Encoder:
             # session reads ``holds`` each frame, so its settle frames bring this one out), remembered
             self.holds = True
             if type(self).working == self.name and type(self)._working_variant is not None:
-                pix_fmt, dropped, _ = type(self)._working_variant
-                type(self)._working_variant = (pix_fmt, dropped, True)
+                pix_fmt, dropped, _, limited = type(self)._working_variant
+                type(self)._working_variant = (pix_fmt, dropped, True, limited)
         return data
 
     def set_bitrate(self, bitrate: int) -> bool:

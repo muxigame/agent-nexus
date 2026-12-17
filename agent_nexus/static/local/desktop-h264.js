@@ -36,6 +36,11 @@ const RESET_CONTEXT = 1;
 const RESET_ALL = 2;
 /** a decoded picture that has not come out after this long: the decoder is stuck */
 export const STALL_MS = 2000;
+/** Only for an inline first picture that blocks the next RFB update, not a slow individual decode.
+ *  noVNC waits for Display.flush() before reading another picture. A decoder that accepted the
+ *  first one but waits for more (e.g. a legacy VideoToolbox SPS without VUI on D3D11) never gets
+ *  those frames. Keep the ordinary stall and failure thresholds everywhere else. */
+export const BLOCKED_FIRST_MS = 500;
 /** failures within this window that move to software, and that give up */
 export const FAILURE_WINDOW_MS = 30000;
 export const SOFTWARE_AFTER = 2;
@@ -86,6 +91,7 @@ class Context {
     decoder.configure({ codec, codedWidth: this.width, codedHeight: this.height, optimizeForLatency: true,
       hardwareAcceleration: this.owner.software ? "prefer-software" : "no-preference" });
     this.decoder = decoder;
+    this.produced = false;
     this.configuredProfile = this.profile;
   }
 
@@ -98,11 +104,13 @@ class Context {
       this.settle(older, null);
     }
     this.pending.delete(frame.timestamp);
+    this.produced = true;
     this.owner.decoded++;
     this.owner.picture();
     // the decode time: from when the decoder got to this picture (its submission, or the previous picture's
     // output when it queued behind that one), not the time it waited in line
     const now = this.owner.now();
+    this.owner.residence(now - pending.queued);
     this.owner.decodeTime(now - Math.max(pending.queued, this.owner.lastOutput ?? -Infinity));
     this.owner.lastOutput = now;
     this.settle(pending, frame);
@@ -120,10 +128,10 @@ class Context {
   }
 
   /** The decoder failed (or stalled): settle what it owes, drop it, and ask for a key frame. */
-  fail(decoder, error) {
+  fail(decoder, error, kind = "decode") {
     if (decoder !== this.decoder) return;
     this.release();
-    this.owner.failed(error);
+    this.owner.failed(error, kind);
   }
 
   release() {
@@ -159,7 +167,7 @@ class Context {
       }
     } catch (error) {
       this.release();  // one failure, reported once
-      this.owner.failed(error);
+      this.owner.failed(error, "parse");
       return null;
     }
     if (!slices) return null;
@@ -261,7 +269,9 @@ export class SteadyH264Decoder {
     this.contexts = new Map();
     this.tick = 0;
     this.software = false;
+    this.fallbackReason = "";
     this.failures = [];
+    this.residenceMs = [];
     this.decoded = 0;
     this.received = 0;
     this.bytes = 0;
@@ -348,9 +358,18 @@ export class SteadyH264Decoder {
     this.lastPicture = now;
   }
 
-  /** The stats overlay's numbers since the last call: { queue, queueMax, gapMax, dropped } (dropped: in all). */
+  /** Wall time from submission to output, including any time held for reordering. Keep it separate
+   *  from the host's service-time feedback. Bound the window even when a tab's timers are suspended. */
+  residence(ms) {
+    if (this.residenceMs.length >= 256) this.residenceMs.shift();
+    this.residenceMs.push(ms);
+  }
+
   takeWindow() {
-    const window = { queue: this.queueLength(), queueMax: this.queueMax, gapMax: Math.round(this.gapMax), dropped: this.dropped };
+    const samples = this.residenceMs.sort((a, b) => a - b);
+    const outputP95 = samples.length ? Math.round(samples[Math.ceil(samples.length * 0.95) - 1] * 10) / 10 : null;
+    this.residenceMs = [];
+    const window = { queue: this.queueLength(), queueMax: this.queueMax, gapMax: Math.round(this.gapMax), dropped: this.dropped, outputP95 };
     this.queueMax = window.queue;
     this.gapMax = 0;
     return window;
@@ -363,16 +382,20 @@ export class SteadyH264Decoder {
     this.events.keyFrame?.();
   }
 
-  failed(error) {
+  failed(error, kind = "decode") {
     const now = this.now();
-    this.failures = this.failures.filter((at) => now - at < FAILURE_WINDOW_MS);
-    this.failures.push(now);
+    this.failures = this.failures.filter((failure) => now - failure.at < FAILURE_WINDOW_MS);
+    this.failures.push({ at: now, kind });
     console.warn("H.264 decoder failed:", error?.message || error);
-    if (!this.software && this.failures.length >= SOFTWARE_AFTER) {
+    // An invalid access unit never reached VideoDecoder. Request another IDR, but do not blame
+    // hardware for a parse error. Repeated bad bitstreams must still have an escape to JPEG.
+    const decoderErrors = this.failures.filter((f) => f.kind !== "parse").length;
+    if (!this.software && (kind === "blocked" || decoderErrors >= SOFTWARE_AFTER)) {
       this.software = true;
+      this.fallbackReason = kind === "blocked" ? "首帧阻塞" : kind === "stall" ? "出帧超时" : "解码错误";
       this.failures = [];
       this.events.software?.();
-    } else if (this.software && this.failures.length >= GIVE_UP_AFTER && !this.gaveUp) {
+    } else if (this.failures.length >= GIVE_UP_AFTER && !this.gaveUp) {
       this.gaveUp = true;
       this.events.giveUp?.();
     }
@@ -386,16 +409,23 @@ export class SteadyH264Decoder {
     this.contexts.clear();
     this.gaveUp = false;
     this.software = false;
+    this.fallbackReason = "";
     this.failures = [];
     this.keyAsked = -1e9;
     this.needKeyFrame();
   }
 
   /** Called now and then: a decoder that holds pictures too long is treated as failed. */
-  watch() {
+  watch(waitingForDisplay = false) {
     const now = this.now();
     for (const context of this.contexts.values()) {
-      if (context.stalled(now)) context.fail(context.decoder, new Error("the decoder stopped returning pictures"));
+      if (waitingForDisplay && !this.software && !context.produced && context.pending.size === 1
+          && context.decoder?.decodeQueueSize === 0
+          && now - context.pending.values().next().value.queued >= BLOCKED_FIRST_MS) {
+        context.fail(context.decoder, new Error("the first picture is blocking the next RFB update"), "blocked");
+      } else if (context.stalled(now)) {
+        context.fail(context.decoder, new Error("the decoder stopped returning pictures"), "stall");
+      }
     }
   }
 

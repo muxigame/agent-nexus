@@ -92,12 +92,24 @@ export function linkStuck({ silentMs = 0, heartbeats = false, visible = true }) 
   return Boolean(heartbeats && visible && silentMs >= STUCK_MS);
 }
 
+/** WebCodecs exposes a preference, not the actual backend. A still lane remains the source until
+ *  an inline rectangle resets lastDrawn, even after LaneVideo.active() times out for rate feedback. */
+export function displayDecoder(inline, lane) {
+  return lane?.lastDrawn != null ? lane.decoder : inline;
+}
+
+export function codecLabel(h264, decoder) {
+  if (!h264) return "JPEG";
+  return decoder?.software ? `H.264 · 软解优先（${decoder.fallbackReason || "回退"}）` : "H.264 · 自动解码";
+}
+
 /** The stats chip's tooltip: the viewer's own side of the picture (desktop-h264.js takeWindow) -- the
  *  decode queue, the longest gap between two pictures while the screen moved, dropped pictures. */
 export function statsTitle(window) {
   const base = "画面帧率与码率（每秒刷新）";
   if (!window) return base;
-  return `${base}\n解码队列 ${window.queue}（最长 ${window.queueMax}）· 最长帧间隔 ${window.gapMax} ms · 丢帧 ${window.dropped}`;
+  const delay = window.outputP95 == null ? "" : `送解到出帧 P95 ${window.outputP95} ms · `;
+  return `${base}\n${delay}解码队列 ${window.queue}（最长 ${window.queueMax}）· 最长帧间隔 ${window.gapMax} ms · 丢帧 ${window.dropped}`;
 }
 
 /** "code:mac_screen_permission 这台设备…" ->{ code: "mac_screen_permission", text: "这台设备…" }; a reason

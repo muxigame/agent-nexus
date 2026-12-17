@@ -14,8 +14,8 @@
 // 下载 chip for files.
 import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
-import { ENCODING_H264, withH264 } from "/local/desktop-rfb.js";
-import { closeOutcome, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, statsText, statsTitle, STUCK_MS } from "/local/desktop-protocol.js";
+import { ENCODING_H264, armFirstPicture, withH264 } from "/local/desktop-rfb.js";
+import { closeOutcome, codecLabel, displayDecoder, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, statsText, statsTitle, STUCK_MS } from "/local/desktop-protocol.js";
 import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath, draggedOut,
   feedbackMessage, filesChipText, h264444Codec, isPasteKey, pasteChord, screenTabs, shortStatus, soloFeatures, soloURL } from "/local/desktop-ext.js";
 import { laneVideoSid, openLaneVideo, videoSocketURL } from "/local/desktop-video.js";
@@ -562,22 +562,29 @@ export async function desktopPage(ctx, { params, query }) {
     const bytes = rfb.anxBytes || 0;
     const updates = rfb.anxStats.updates;
     const decoded = (rfb.anxDecoder?.decoded ?? 0) + (laneVideo?.video.decoder.decoded ?? 0);
-    rfb.anxDecoder?.watch();
+    const session = rfb;
+    session.anxDecoder?.watch(session._flushing === true);
+    if (rfb !== session) return;  // giving up can synchronously start a JPEG reconnect
     laneVideo?.video.watch();
+    const lane = laneVideo?.video;
+    const decoder = displayDecoder(rfb.anxDecoder, lane);
     if (sample) {
       const seconds = (now - sample.at) / 1000;
       const fps = Math.round(((h264 ? decoded - sample.decoded : updates - sample.updates)) / seconds);
       const bits = ((bytes - sample.bytes) * 8) / seconds;
       // a still screen is 静止 (heartbeats keep the bit rate above 0); 连接中断？ only when a host that
       // sends heartbeats (desktop/3) sent nothing at all for a while
-      statsLine = statsText({ codec: h264 ? (rfb.anxDecoder?.software ? "H.264 软解" : "H.264") : "JPEG", fps, bits,
+      statsLine = statsText({ codec: codecLabel(h264, decoder), fps, bits,
         silentMs: now - (rfb.anxLastByte || now), heartbeats: Boolean(device?.desktop_fps) }, bitrateLabel);
       liveFps = fps;
     }
     // the viewer's side (decode queue, longest gap, dropped pictures), once a second
-    if (rfb.anxDecoder && now - windowAt >= 1000) {
+    if (h264 && decoder && now - windowAt >= 1000) {
       windowAt = now;
-      decodeLine = statsTitle(rfb.anxDecoder.takeWindow()).split("\n")[1] || "";
+      const inlineWindow = rfb.anxDecoder.takeWindow();
+      const laneWindow = lane?.decoder.takeWindow();
+      const current = decoder === rfb.anxDecoder ? inlineWindow : laneWindow;
+      decodeLine = (decoder === rfb.anxDecoder ? "RFB" : "独立视频") + " · " + statsTitle(current).split("\n")[1];
     }
     sample = { at: now, bytes, updates, decoded };
     drawStatus();
@@ -882,7 +889,9 @@ export async function desktopPage(ctx, { params, query }) {
     session.anxSetFps(prefs.fps, device);
     session.background = "#000";
     session.anxEvents.ext = (message) => onExt(session, message);
-    session.anxEvents.software = () => toast("这台电脑的硬件解码出错，已改用软件解码", { type: "warn" });
+    session.anxEvents.software = () => {
+      if (session === rfb && connected) toast(`H.264 ${session.anxDecoder.fallbackReason}，已改为软件解码优先`, { type: "warn" });
+    };
     session.anxEvents.giveUp = () => {
       if (session !== rfb) return;
       if (chromaAsked && connected) {
@@ -902,7 +911,10 @@ export async function desktopPage(ctx, { params, query }) {
       toast("这台电脑解不了 H.264 画面，已改用 JPEG", { type: "warn" });
       connect();
     };
-    let firstPicture = false;
+    armFirstPicture(session, () => session === rfb && connected && !leaving, () => {
+      hideOverlay();
+      session.focus();
+    });
     session.addEventListener("connect", () => {
       if (session !== rfb) return;
       connected = true;
@@ -939,11 +951,8 @@ export async function desktopPage(ctx, { params, query }) {
           reported = { bytes: session.anxBytes || 0, at: now };
           session.anxSendExt(message);
         }
-        if (!firstPicture && (session.anxStats.updates > 0 || session.anxStats.lanePictures > 0)) {
-          firstPicture = true;
-          hideOverlay();
-          session.focus();
-        }
+        // JPEG and legacy hosts can still draw without ever calling our H.264 decoder.
+        if (session.anxStats.updates > 0 && !session.anxDecoder?.received) session.anxEvents.firstPicture?.();
       }, FEEDBACK_MS);
       setTimeout(() => { if (session === rfb && connected) attempts = 0; }, 30000);
     });

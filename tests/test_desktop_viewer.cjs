@@ -375,12 +375,12 @@ test("the decoder's window: queue length, longest gap while moving, dropped pict
   tick(120);
   live.emit(live.chunks[2].timestamp);  // the second never came out: dropped
   let window = decoder.takeWindow();
-  assert.deepEqual(window, { queue: 0, queueMax: 3, gapMax: 120, dropped: 1 });
+  assert.deepEqual(window, { queue: 0, queueMax: 3, gapMax: 120, dropped: 1, outputP95: 136 });
   tick(5000);  // a still screen: no gap counted
   rect(DELTA);
   live.emit(live.chunks[3].timestamp);
   window = decoder.takeWindow();
-  assert.deepEqual(window, { queue: 0, queueMax: 1, gapMax: 0, dropped: 1 });
+  assert.deepEqual(window, { queue: 0, queueMax: 1, gapMax: 0, dropped: 1, outputP95: 0 });
 });
 
 test("linkStuck: only a desktop/3 host silent for STUCK_MS in a visible tab; the tooltip carries the viewer's numbers", async () => {
@@ -413,4 +413,130 @@ test("a disconnected Windows session (RDP closed): guidance first, then reconnec
   assert.equal(first.kind, "refused");
   assert.match(first.info.title, /远程桌面/);
   assert.deepEqual(closeOutcome({ code: CLOSE_REFUSED, reason }, 3), { kind: "retry", hint: REFUSALS.session_disconnected.title });
+});
+
+test("RFB flush blocked by a decoder waiting for more data: unblock once and restart from a new IDR", async () => {
+  const { BLOCKED_FIRST_MS } = await load("local/desktop-h264.js");
+  const { decoder, rect, events, drawn, tick, STALL_MS } = await setup();
+  rect(KEY, 1);
+  const first = FakeDecoder.made.at(-1);
+  first.decodeQueueSize = 0;
+  tick(BLOCKED_FIRST_MS - 1);
+  decoder.watch(true);
+  tick(1);
+  decoder.watch(false);
+  assert.equal(events.software, 0, "a static screen or lane is not a blocked RFB update");
+  first.decodeQueueSize = 1;
+  decoder.watch(true);
+  assert.equal(events.software, 0, "the decoder has not accepted the chunk yet");
+  first.decodeQueueSize = 0;
+  decoder.watch(true);
+  assert.ok(drawn[0].ready && drawn[0].blank && first.state === "closed");
+  assert.equal(events.keyFrames, 1);
+  assert.equal(events.software, 1);
+  assert.equal(decoder.fallbackReason, "首帧阻塞");
+  first.emit(first.chunks[0].timestamp);
+  assert.equal(decoder.decoded, 0, "late output from the abandoned decoder cannot become the first picture");
+  rect(DELTA);
+  assert.equal(FakeDecoder.made.length, 1, "never restart on an old delta");
+  rect(KEY, 1);
+  const next = FakeDecoder.made.at(-1);
+  assert.equal(next.config.hardwareAcceleration, "prefer-software");
+  next.decodeQueueSize = 0;
+  tick(BLOCKED_FIRST_MS);
+  decoder.watch(true);
+  assert.equal(next.state, "configured", "do not loop trying to switch modes");
+  tick(STALL_MS);
+  decoder.watch(true);
+  assert.equal(next.state, "closed", "the normal watchdog remains in force");
+  assert.equal(events.software, 1);
+});
+
+test("ordinary in-flight decoding and the independent lane retain the normal stall limit", async () => {
+  const { BLOCKED_FIRST_MS } = await load("local/desktop-h264.js");
+  for (const inline of [true, false]) {
+    const { decoder, rect, events, tick, STALL_MS } = await setup();
+    rect(KEY, 1);
+    const current = FakeDecoder.made.at(-1);
+    current.decodeQueueSize = 0;
+    if (inline) { current.emit(current.chunks[0].timestamp); rect(DELTA); }
+    tick(BLOCKED_FIRST_MS + 1);
+    decoder.watch(inline);
+    assert.equal(current.state, "configured");
+    tick(STALL_MS - BLOCKED_FIRST_MS);
+    decoder.watch(inline);
+    assert.equal(current.state, "closed");
+    assert.equal(events.software, 0);
+    assert.equal(events.keyFrames, 1);
+  }
+});
+
+test("bad Annex B is not a GPU failure; repeated corrupt streams still have a JPEG exit", async () => {
+  const { decoder, rect, events, GIVE_UP_AFTER } = await setup();
+  for (let i = 0; i < GIVE_UP_AFTER; ++i) rect(Uint8Array.from([1, 2, 3, 4, 5]));
+  assert.equal(decoder.software, false);
+  assert.equal(events.keyFrames, 1);
+  assert.equal(events.software, 0);
+  assert.equal(events.giveUp, 1);
+});
+
+test("the active source and measured output delay are distinct from the browser's decode preference", async () => {
+  const { displayDecoder, codecLabel, statsTitle } = await load("local/desktop-protocol.js");
+  const { decoder } = await setup();
+  const lane = { lastDrawn: null, decoder: { software: true, fallbackReason: "出帧超时" } };
+  assert.equal(codecLabel(true, displayDecoder(decoder, lane)), "H.264 · 自动解码");
+  lane.lastDrawn = 0;
+  assert.equal(codecLabel(true, displayDecoder(decoder, lane)), "H.264 · 软解优先（出帧超时）");
+  lane.lastDrawn = null;
+  assert.equal(displayDecoder(decoder, lane), decoder);
+  assert.equal(codecLabel(false, lane.decoder), "JPEG");
+  for (let n = 1; n <= 20; n++) decoder.residence(n);
+  assert.match(statsTitle(decoder.takeWindow()), /出帧 P95 19 ms/);
+  assert.equal(decoder.takeWindow().outputP95, null, "do not recycle an old measurement on an idle screen");
+  assert.deepEqual(decoder.feedbackWindow().dec, 0, "do not count held time as decoder service time");
+});
+
+test("only a real draw for the current session uncovers the viewer; JPEG keeps the polling fallback", async () => {
+  const { withH264, armFirstPicture } = await load("local/desktop-rfb.js");
+  class RFB {
+    constructor() {
+      this._decoders = {};
+      this._display = { _renderQ: [], _scanRenderQ() { if (this._renderQ[0]?.frame.ready) this._renderQ.shift(); },
+        drawImage() {}, flip() {} };
+      this._fbWidth = 64;
+      this._fbHeight = 48;
+      this._rfbConnectionState = "connected";
+    }
+  }
+  const w = globalThis.window;
+  globalThis.window = { VideoDecoder: FakeDecoder, EncodedVideoChunk: Chunk };
+  try {
+    const Viewer = withH264(RFB, class {});
+    const old = new Viewer(), next = new Viewer(), lane = new Viewer();
+    const shown = [];
+    let current = old;
+    for (const session of [old, next, lane]) armFirstPicture(session, () => session === current, () => shown.push(session));
+    const scan = (session, ready, blank) => {
+      session._display._renderQ = [{ type: "frame", frame: { ready, blank } }];
+      session._display._scanRenderQ();
+    };
+    current = next;
+    scan(old, true, false);
+    scan(next, false, false);
+    scan(next, true, true);
+    assert.equal(shown.length, 0);
+    scan(next, true, false);
+    scan(next, true, false);
+    assert.deepEqual(shown, [next]);
+    current = lane;
+    assert.equal(lane.anxDrawVideo({}, 32, 48), true);
+    assert.equal(shown.length, 1);
+    assert.equal(lane.anxDrawVideo({}, 64, 48), true);
+    assert.deepEqual(shown, [next, lane]);
+    const jpeg = new Viewer();
+    armFirstPicture(jpeg, () => true, () => shown.push(jpeg));
+    jpeg.anxEvents.firstPicture?.();
+    jpeg.anxEvents.firstPicture?.();
+    assert.deepEqual(shown, [next, lane, jpeg]);
+  } finally { globalThis.window = w; }
 });

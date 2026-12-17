@@ -50,7 +50,7 @@ class FakeContext:
     def open(self):
         if self.name in self.refuse or (self.name, self.pix_fmt) in self.refuse:
             raise OSError("no device")
-        if "intra-refresh" in self.options and (self.name, "intra-refresh") in self.refuse:
+        if any((self.name, option) in self.refuse for option in self.options):
             raise OSError("bad option")
         type(self).opened.append((self.name, self.pix_fmt, dict(self.options)))
 
@@ -384,9 +384,10 @@ def test_darwin_tries_videotoolbox_then_x264(monkeypatch, fake_av):
     encoder = vnc_h264.H264Encoder(64, 48, 3_000_000, fps=60)
     assert encoder.name == "h264_videotoolbox" and encoder.context.pix_fmt == "nv12"
     options = fake_av.opened[-1][2]
-    assert options == {"realtime": "1", "prio_speed": "1", "allow_sw": "0", "profile": "high"}
+    assert options == {"realtime": "1", "prio_speed": "1", "allow_sw": "0", "profile": "high", "flags": "+low_delay"}
+    assert encoder.context.bit_rate == 3_000_000  # required for low-latency rate control
     assert encoder.context.max_b_frames == 0 and encoder.context.framerate == 60
-    # the VUI cannot promise "no reordering" (h264_metadata has no such option): settle frames
+    # Older FFmpeg may ignore the low_delay flag: retain the settle frames.
     assert encoder.holds is True
     assert encoder.set_bitrate(4_000_000) is False  # no run-time reconfiguration: reopened
     vnc_h264.H264Encoder.working = vnc_h264.H264Encoder._working_variant = None
@@ -394,11 +395,75 @@ def test_darwin_tries_videotoolbox_then_x264(monkeypatch, fake_av):
     assert vnc_h264.H264Encoder(64, 48, 3_000_000).name == "libx264"
 
 
-def test_videotoolbox_without_prio_speed_on_an_older_ffmpeg(monkeypatch, fake_av):
+@pytest.mark.parametrize("unsupported", [("prio_speed",), ("flags",), ("flags", "prio_speed")])
+def test_videotoolbox_retries_hardware_and_remembers_the_working_options(monkeypatch, fake_av, unsupported):
     from agent_nexus import vnc_h264
-    assert vnc_h264.H264Encoder.OPTIONAL >= {"prio_speed", "intra-refresh"}
-    variants = vnc_h264.H264Encoder._variants(object.__new__(vnc_h264.H264Encoder), "h264_videotoolbox")
-    assert variants == [("nv12", frozenset()), ("nv12", frozenset({"prio_speed"}))]
+    _platform(monkeypatch, "darwin")
+    name = "h264_videotoolbox"
+    fake_av.refuse = {(name, option) for option in unsupported}
+    encoder = vnc_h264.H264Encoder(64, 48, 3_000_000)
+    assert encoder.name == name
+    options = encoder.context.options
+    assert options["allow_sw"] == "0" and options["realtime"] == "1"
+    assert ("flags" in options) == ("flags" not in unsupported)
+    assert ("prio_speed" in options) == ("prio_speed" not in unsupported)
+    fake_av.opened.clear()
+    again = vnc_h264.H264Encoder(64, 48, 1_000_000)
+    assert again.name == name and fake_av.opened == [(name, "nv12", options)]
+
+
+def test_videotoolbox_can_reject_low_delay_on_the_first_encode(monkeypatch, fake_av):
+    """Opening a hardware session alone is not a capability test."""
+    from agent_nexus import vnc_h264
+    _platform(monkeypatch, "darwin")
+    encode = fake_av.encode
+
+    def reject(self, frame):
+        if "flags" in self.options:
+            raise OSError("unsupported low latency session")
+        return encode(self, frame)
+
+    monkeypatch.setattr(fake_av, "encode", reject)
+    encoder = vnc_h264.H264Encoder(64, 48, 3_000_000)
+    assert encoder.name == "h264_videotoolbox"
+    assert encoder.context.options == {"realtime": "1", "prio_speed": "1", "allow_sw": "0", "profile": "high"}
+    assert encoder.encode(bytes(64 * 48 * 4), (64, 48), keyframe=True) and encoder.reset
+
+
+def test_videotoolbox_low_rate_is_per_stream_and_follows_pixel_count(monkeypatch, fake_av):
+    from agent_nexus import vnc_h264
+    _platform(monkeypatch, "darwin")
+    for width, height, rate, low_delay in [
+        (1920, 1080, 6_000_000, True), (1920, 1080, 400_000, False),
+        (1920, 1080, 1_000_000, False), (1920, 1080, 3_000_000, True),
+        (2560, 1440, 3_000_000, False), (1280, 720, 3_000_000, True),
+    ]:
+        encoder = vnc_h264.H264Encoder(width, height, rate)
+        assert encoder.name == "h264_videotoolbox" and encoder.context.bit_rate == rate
+        assert encoder.context.options["allow_sw"] == "0"
+        assert ("flags" in encoder.context.options) == low_delay
+        encoder.close()
+
+
+def test_videotoolbox_retries_a_starved_final_change_once_in_ordinary_mode(monkeypatch, fake_av):
+    from agent_nexus import vnc_h264
+    _platform(monkeypatch, "darwin")
+    encoder = vnc_h264.H264Encoder(64, 48, 3_000_000)
+    raw, size = bytes(64 * 48 * 4), (64, 48)
+    assert encoder.encode(raw, size, keyframe=True) and encoder.reset
+    fast = encoder.context
+    fast.encode = lambda frame: []
+    assert not encoder.encode(raw, size)
+    assert not encoder.encode(raw, size)
+    assert encoder.encode(raw, size) and encoder.reset
+    fallback = encoder.context
+    assert fallback is not fast and fallback.name == fast.name
+    assert "flags" not in fallback.options and fallback.options["allow_sw"] == "0"
+    assert fallback.frames[0][2] == encoder.av.video.frame.PictureType.I
+    fallback.encode = lambda frame: []
+    for _ in range(4):
+        assert not encoder.encode(raw, size)
+    assert encoder.context is fallback  # no reopen loop
 
 
 # --------------------------------------------------------------------------- GPU vendors

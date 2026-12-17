@@ -9,6 +9,16 @@ import { ANX_EXT, EXT_TYPE, encodeExt, readExt } from "./desktop-ext.js";
 
 export const ENCODING_H264 = 50;
 
+/** One successful draw uncovers the current connection. A late event from a previous connection
+ *  must not uncover (or focus) the new one. The polling fallback uses this same guard for JPEG. */
+export function armFirstPicture(session, active, reveal) {
+  session.anxEvents.firstPicture = () => {
+    if (!active()) return;
+    session.anxEvents.firstPicture = null;
+    reveal();
+  };
+}
+
 /** noVNC with H.264 offered whenever this client can decode it, our steady decoder, and counters. */
 export function withH264(RFB, Parser) {
   return class extends RFB {
@@ -52,9 +62,14 @@ export function withH264(RFB, Parser) {
       if (!display || typeof display._scanRenderQ !== "function" || !Array.isArray(display._renderQ)) return;
       const scan = display._scanRenderQ;
       const decoder = this.anxDecoder;
+      const events = this.anxEvents;
       display._scanRenderQ = function scanNewest(...args) {
         decoder.skipped += pruneRenderQueue(this._renderQ);
-        return scan.apply(this, args);
+        const head = this._renderQ[0];
+        const picture = head?.type === "frame" && head.frame?.ready && !head.frame.blank;
+        const result = scan.apply(this, args);
+        if (picture && this._renderQ[0] !== head) events.firstPicture?.();
+        return result;
       };
     }
 
@@ -68,6 +83,7 @@ export function withH264(RFB, Parser) {
       if (width !== this._fbWidth || height !== this._fbHeight) return true;
       display.drawImage(frame, 0, 0, width, height, 0, 0, width, height);
       display.flip();
+      this.anxEvents.firstPicture?.();
       this.anxStats.lanePictures = (this.anxStats.lanePictures || 0) + 1;
       return true;
     }
