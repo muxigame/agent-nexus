@@ -95,7 +95,7 @@ BEGIN, RESULT = 5, 6
 FILES_IDLE_S = 300.0
 #: keepalive interval while a resumed file is hashed
 HASH_KEEPALIVE_S = 5.0
-SERVICES = ("terminal", "desktop", "files", "relay")
+SERVICES = ("terminal", "desktop", "files", "relay", "ports")
 #: streams one relay forwards at the same time
 RELAY_MAX_STREAMS = 32
 #: (target, via, caller) -> reader/writer onto the target's hub (or the next relay)
@@ -225,10 +225,11 @@ class LiveSession:
 
 
 class RemoteHub:
-    def __init__(self, terminals, *, desktop=None, files=None, relay: RelayConnect | None = None):
+    def __init__(self, terminals, *, desktop=None, files=None, relay: RelayConnect | None = None, ports=None):
         self.terminals = terminals
         self.desktop = desktop
         self.files = files
+        self.ports = ports
         #: set on a relay device: connects onward for the ``relay`` service
         self.relay = relay
         #: set on a relay device: keep a standing tunnel to a member that chose us (``warm``)
@@ -255,10 +256,15 @@ class RemoteHub:
         if service not in SERVICES or (service == "desktop" and self.desktop is None) \
                 or (service == "files" and self.files is None) or (service == "relay" and self.relay is None):
             return {"error": f"this device does not offer {service or 'that service'}"}
+        if service == "ports" and (self.ports is None or not self.ports.permits_peer(str(params.get("from") or ""))):
+            return {"error": "port mapping permission is not active"}
         now = time.monotonic()
         self.tickets = {k: v for k, v in self.tickets.items() if v[0] > now}
+        caller = str(params.get("from") or "")
+        if service == "ports" and sum(v[1] == service and v[2] == caller for v in self.tickets.values()) >= 12:
+            return {"error": "too many unclaimed port mapping tickets"}
         ticket = secrets.token_urlsafe(24)
-        self.tickets[ticket] = (now + TICKET_TTL_S, service, str(params.get("from") or ""))
+        self.tickets[ticket] = (now + TICKET_TTL_S, service, caller)
         return {"ticket": ticket, "expires_in": TICKET_TTL_S, "service": service}
 
     def _redeem(self, ticket: str, service: str) -> str | None:
@@ -313,6 +319,8 @@ class RemoteHub:
                 writer.write(frame(ERROR, {"error": "ticket invalid or expired"}))
                 await writer.drain()
                 return
+            if service == "ports" and not secure:
+                return
             if secure:
                 reader, writer = e2e.wrap(reader, writer, ticket, e2e.TARGET)
             log.info("remote %s session from %s%s", service, caller or "?", " (end-to-end)" if secure else "")
@@ -338,6 +346,8 @@ class RemoteHub:
                     await self.desktop.serve(request, reader, writer)
                 elif service == "files" and self.files is not None:
                     await self._files(request, reader, writer)
+                elif service == "ports" and self.ports is not None:
+                    await self.ports.serve(caller, reader, writer)
             finally:
                 self.active[service] = max(0, self.active.get(service, 0) - 1)
                 if live is not None:

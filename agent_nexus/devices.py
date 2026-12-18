@@ -293,6 +293,7 @@ class Devices:
             locked=bool(peer is not None and getattr(peer, "locked", False)),
             # remote-hub/1 + desktop/1: a P2P tunnel agent, and a desktop to share.
             p2p=bool(peer is not None and "remote-hub/1" in getattr(peer, "features", ())),
+            port_mapping=bool(peer is not None and "ports/1" in getattr(peer, "features", ())),
             desktop=bool(peer is not None and "desktop/1" in getattr(peer, "features", ())),
             # desktop/2: flow control, an adaptive bit rate and scaling (the viewer's 自动 quality)
             desktop_auto=bool(peer is not None and "desktop/2" in getattr(peer, "features", ())),

@@ -68,11 +68,7 @@ async def _handshake(reader, writer):
 
 
 def test_h264_frames_carry_the_pointer_shape_and_are_pushed(monkeypatch):
-    from agent_nexus import vnc
-    monkeypatch.setattr(vnc, "Screen", FakeScreen)
-    monkeypatch.setattr(vnc, "make_input", lambda screen: None)
-    monkeypatch.setattr(vnc, "H264Encoder", FakeEncoder)
-    monkeypatch.setattr(vnc, "h264_available", lambda: (True, ""))
+    vnc = _push_session(monkeypatch, FakeScreen)
 
     async def scenario():
         async def serve(reader, writer):
@@ -123,11 +119,8 @@ class BufferingEncoder(FakeEncoder):
 
 
 def test_a_buffering_encoder_still_delivers_the_last_change(monkeypatch):
-    from agent_nexus import vnc
-    monkeypatch.setattr(vnc, "Screen", FakeScreen)
-    monkeypatch.setattr(vnc, "make_input", lambda screen: None)
+    vnc = _push_session(monkeypatch, FakeScreen)
     monkeypatch.setattr(vnc, "H264Encoder", BufferingEncoder)
-    monkeypatch.setattr(vnc, "h264_available", lambda: (True, ""))
 
     async def scenario():
         async def serve(reader, writer):

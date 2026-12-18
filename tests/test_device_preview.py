@@ -1,0 +1,233 @@
+"""Single-frame views: no live desktop, gateway, credentials, sidecar or real input."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import struct
+from types import SimpleNamespace
+
+import pytest
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from agent_nexus import agent, desktop_preview as preview, features, p2p, p2p_firewall, remote, terminal
+from agent_nexus.lock import Lock
+from agent_nexus.supervisor import Supervisor
+from agent_nexus.web import build_app
+
+URL = "/api/remote/devices/pc-b/desktop/"
+HEADERS = {"X-ANX": "1", "X-ANX-Gateway": "epoch"}
+WIRE = preview._PREFIX + struct.pack(">HH", 64, 48)
+
+
+@pytest.fixture
+def console(monkeypatch, tmp_path):
+    link = agent.HubLink()
+    link.features = frozenset((features.HUB_CALL, features.REMOTE, features.P2P))
+    link._send = object()
+    link.connection_id = "epoch"
+    state = SimpleNamespace(link=link, rotate="", target="pc-b", calls=[], sessions=[], lock=Lock(tmp_path))
+
+    def rotate(stage):
+        if stage == state.rotate:
+            link.connection_id = "new"
+
+    async def call(op, args, **kw):
+        state.calls.append(op)
+        rotate(op)
+        if op == "device_admin":
+            return {"devices": [{"device_id": "pc-b", "online": True, "desktop": True}], "gateway_id": "ignored"}
+        if op == "p2p_config":
+            return {}
+        assert op == "remote_ticket" and args == {"device_id": "pc-b", "service": "desktop"}
+        return {"server_id": state.target, "ticket": f"fake-{state.calls.count(op)}", "features": []}
+
+    class Connector:
+        links = {"pc-b": SimpleNamespace(alive=True)}
+
+        async def port_for(self, config, device_id, headers):
+            assert device_id == "pc-b"
+            rotate("port")
+            return 12345, "fixture"
+
+        def hold(self, device_id):
+            assert device_id == "pc-b"
+            return contextlib.nullcontext()
+
+    async def run(self, viewer):
+        state.sessions.append(self.ticket)
+        assert isinstance(viewer, preview.PreviewSocket)
+        assert self.fresh_ticket is self.redial is None and self.lane_mode == "off"
+        if state.rotate == "timeout":
+            await asyncio.sleep(10)
+        await viewer.send_bytes(b"synthetic")
+        rotate("frame")
+        if state.rotate == "lock":
+            state.lock.lock()
+        if state.rotate in {"frame", "lock"}:
+            with pytest.raises(ConnectionError):
+                await viewer.send_bytes(b"stale")
+        await viewer.close()
+
+    link.call = call
+    monkeypatch.setattr(agent, "HubLink", lambda: link)
+    monkeypatch.setattr(terminal, "available", lambda: False)
+    monkeypatch.setattr(p2p_firewall, "launch_path", lambda *_: "synthetic")
+    monkeypatch.setattr(p2p, "binary", lambda *_: None)
+    monkeypatch.setattr(p2p, "Connector", lambda *_, **kw: Connector())
+    monkeypatch.setattr(remote, "credentials", lambda *_: ("https://invalid", "pc-a", "fake"))
+    monkeypatch.setattr(remote.DesktopSession, "run", run)
+    sup = Supervisor(tmp_path)
+    host = f"127.0.0.1:{sup.cfg.port}"
+    client = TestClient(build_app(sup), base_url=f"http://{host}")  # don't start the console lifespan
+    state.client = client
+    state.prepare = lambda headers=HEADERS: client.post(URL + "prepare?preview=1", headers=headers)
+    state.open = lambda query="&gateway_id=epoch": client.websocket_connect(
+        URL + "ws?preview=1" + query, headers={"host": host}, subprotocols=["binary"])
+    yield state
+    client.close()
+
+
+def closed(ws, code):
+    with pytest.raises(WebSocketDisconnect) as peer:
+        ws.receive_bytes()
+    assert peer.value.code == code
+
+
+def test_prepare_scoped_to_listing_and_does_not_take_warm_ticket(console):
+    listing = console.client.get("/api/devices")
+    assert listing.json()["gateway_id"] == "epoch" and listing.headers["cache-control"] == "no-store"
+    assert console.prepare().json() == {"gateway_id": "epoch", "device_id": "pc-b"}
+    assert "remote_ticket" not in console.calls
+    # Normal viewer remains unmodified; its warm ticket isn't borrowed by either preview.
+    normal = console.client.post(URL + "prepare", headers={"X-ANX": "1"})
+    assert normal.json() == {"route": "fixture", "relayed": False}
+    for _ in range(2):
+        with console.open() as ws:
+            assert ws.receive_bytes() == b"synthetic"
+            closed(ws, 1000)
+    assert console.sessions == ["fake-2", "fake-3"]
+    console.rotate = "device_admin"
+    assert console.client.get("/api/devices").json()["gateway_id"] is None
+
+
+def test_preview_requires_binding_and_lock_on_both_routes(console):
+    assert console.prepare({"X-ANX": "1"}).status_code == 409
+    assert console.prepare({**HEADERS, "X-ANX-Gateway": "wrong"}).status_code == 409
+    for query in ["", "&gateway_id=wrong"]:
+        with console.open(query) as ws:
+            closed(ws, 4404)
+    console.lock.lock()
+    assert console.prepare().status_code == 423
+    with console.open() as ws:
+        closed(ws, 4423)
+    assert not console.calls and not console.sessions
+
+
+def test_prepare_rechecks_binding_after_await(console):
+    console.rotate = "p2p_config"
+    assert console.prepare().status_code == 409
+    assert not console.sessions
+
+
+@pytest.mark.parametrize("stage", ["before", "remote_ticket", "device", "port"])
+def test_wrong_ticket_or_gateway_change_never_starts_viewer(console, stage):
+    assert console.prepare().status_code == 200
+    console.rotate = stage
+    if stage == "before":
+        console.link.connection_id = "new"
+    if stage == "device":
+        console.target = "pc-c"
+    with console.open() as ws:
+        closed(ws, 4404)
+    assert not console.sessions
+
+
+@pytest.mark.parametrize("stage", ["frame", "lock"])
+def test_stale_frame_not_returned(console, stage):
+    console.rotate = stage
+    with console.open() as ws:
+        assert ws.receive_bytes() == b"synthetic"
+        closed(ws, 1000)
+
+
+def test_preview_server_deadline(console, monkeypatch):
+    monkeypatch.setattr(preview, "MAX_SECONDS", 0.1)
+    console.rotate = "timeout"
+    with console.open() as ws:
+        closed(ws, 4408)
+
+
+def test_only_one_fragmented_jpeg_request_and_bounded_response():
+    async def check():
+        class Local:
+            async def receive(self):
+                return {"type": "websocket.receive", "bytes": self.chunk}
+
+            async def send_bytes(self, data):
+                pytest.fail("oversized response")
+
+        local = Local()
+        bridge = preview.PreviewSocket(local, lambda: True)
+        for item in WIRE:
+            local.chunk = bytes([item])
+            assert (await bridge.receive())["bytes"] == local.chunk
+        for data in [b"\x04", b"\x05", b"\x06", b"\x03", WIRE]:
+            local.chunk = data
+            with pytest.raises(ConnectionError):
+                await bridge.receive()
+            local.chunk = WIRE[:14] + data
+            with pytest.raises(ConnectionError):
+                await preview.PreviewSocket(local, lambda: True).receive()
+        with pytest.raises(ConnectionError):
+            await bridge.send_bytes(bytes(5 * 1024 * 1024 + 1))
+
+    asyncio.run(check())
+
+
+def test_bundled_host_returns_one_full_jpeg_without_clipboard_or_live_updates(monkeypatch):
+    """Pin the wire fixture from the Edge test to the real host, using a 64x48 in-memory screen."""
+    from PIL import Image
+
+    from agent_nexus import vnc
+
+    class Screen:
+        width, height = 64, 48
+        grabs = 0
+
+        def grab(self):
+            self.grabs += 1
+            return Image.new("RGB", (64, 48), "blue")
+
+        def close(self):
+            pass
+
+    screen = Screen()
+    monkeypatch.setattr(vnc, "open_screen", lambda **kw: screen)
+    monkeypatch.setattr(vnc, "make_input", lambda _: None)
+    monkeypatch.setattr(vnc, "h264_available", lambda: (False, "fixture"))
+    monkeypatch.setattr(vnc, "_timer_resolution", contextlib.nullcontext)
+    monkeypatch.setattr(vnc.Session, "_clipboard", lambda _: pytest.fail("clipboard"))
+
+    async def check():
+        reader = asyncio.StreamReader()
+        reader.feed_data(WIRE)
+        sent = []
+
+        class Reply:
+            def write(self, data):
+                sent.append(data)
+                if data.endswith(b"\xff\xd9"):
+                    reader.feed_eof()
+
+            async def drain(self):
+                pass
+
+        session = vnc.Session(reader, Reply(), "synthetic")
+        with pytest.raises(asyncio.IncompleteReadError):
+            await asyncio.wait_for(session.run(), 5)
+        assert screen.grabs == 1 and not session.continuous and not session.ext
+        assert sent[-1].startswith(struct.pack(">BBHHHHHiB", 0, 0, 1, 0, 0, 64, 48, vnc.TIGHT, 0x90))
+        assert sent[-1].endswith(b"\xff\xd9")
+
+    asyncio.run(check())

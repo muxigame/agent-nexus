@@ -464,9 +464,7 @@ export function createRouter(routes, { fallback = "/", onChange = null } = {}) {
 }
 
 function setExpanded(group, expanded) {
-  const toggle = $(".nav-toggle", group);
-  toggle.setAttribute("aria-expanded", String(expanded));
-  toggle.title = expanded ? "折叠" : "展开";
+  $(".nav-heading", group).setAttribute("aria-expanded", String(expanded));
   $(".nav-children", group).hidden = !expanded;
 }
 
@@ -477,10 +475,9 @@ function setActiveNav(path) {
     link.classList.toggle("active", on);
     if (on) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
   }
-  // Reveal deep links without overwriting a deliberate fold. A landing page does not toggle its group.
+  // Reveal child deep links transiently. Landing on a group must not undo a deliberate fold.
   for (const group of $$(".nav-group")) {
     const child = $(".nav-children .active", group);
-    group.classList.toggle("has-current", !!child);
     if (child) setExpanded(group, true);
   }
 }
@@ -498,7 +495,7 @@ function setActiveNav(path) {
  * Desktop: sidebar. 769–1023px: icon rail. Phone: bottom tab bar with the
  * `primary` items plus "更多", which opens the full sidebar as a drawer.
  */
-export function renderShell(target, { sub = "", nav = [], status = null, footer = [], active = null } = {}) {
+export function renderShell(target, { sub = "", nav = [], home = "/", status = null, footer = [], active = null } = {}) {
   const navAttrs = (item) => ({ href: `#${item.path}`, dataset: { nav: item.path, also: item.also?.join(" ") || "" } });
   const badge = (item) => el("span", { class: "nav-badge", hidden: !item.badge, dataset: { badgeFor: item.badgeFor || item.path } }, item.badge || "");
   const navLink = (item) => el("a", { class: "nav-item", ...navAttrs(item), title: item.label },
@@ -508,22 +505,31 @@ export function renderShell(target, { sub = "", nav = [], status = null, footer 
     if (!item.children) return navLink(item);
     const key = "anx.nav.folded:" + item.path;
     const id = "nav-group-" + index;
-    const toggle = el("button", { type: "button", class: "nav-toggle", "aria-label": item.label + "子菜单",
-      "aria-controls": id, onclick: () => {
-        const folded = toggle.getAttribute("aria-expanded") === "true";
-        group.dataset.folded = String(folded);
-        setExpanded(group, !folded);
-        try { localStorage.setItem(key, String(folded)); } catch { /* private mode */ }
-      } }, icon("chevron-right", { size: 15 }));
-    const group = el("div", { class: "nav-group" },
-      el("div", { class: "nav-heading" }, navLink(item), toggle),
+    const heading = navLink(item);
+    heading.classList.add("nav-heading");
+    heading.setAttribute("aria-controls", id);
+    heading.append(icon("chevron-right", { size: 15, cls: "nav-chevron" }));
+    const group = el("div", { class: "nav-group" }, heading,
       el("div", { class: "nav-children", id }, item.children.map(navLink)));
-    try { group.dataset.folded = String(localStorage.getItem(key) === "true"); } catch { /* private mode */ }
-    setExpanded(group, group.dataset.folded !== "true");
+    let folded = false;
+    try { folded = localStorage.getItem(key) === "true"; } catch { /* private mode */ }
+    setExpanded(group, !folded);
+    // Keep the anchor's normal navigation, including opening deep links in a new tab.
+    heading.addEventListener("click", (event) => {
+      if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      const collapse = heading.getAttribute("aria-expanded") === "true";
+      setExpanded(group, !collapse);
+      try { localStorage.setItem(key, String(collapse)); } catch { /* private mode */ }
+    });
+    heading.addEventListener("keydown", (event) => {
+      if (event.key !== " " || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (!event.repeat) heading.click();
+    });
     return group;
   }
   const sidebar = el("aside", { class: "sidebar", "aria-label": "主导航" },
-    el("div", { class: "sidebar-brand" }, brand({ sub })),
+    el("div", { class: "sidebar-brand" }, brand({ sub, href: "#" + home })),
     el("nav", { class: nav.some((item) => item.children) ? "nav nav-groups" : "nav" }, nav.map(navEntry)),
     el("div", { class: "sidebar-foot" },
       status ? el("div", { class: "sidebar-status", title: status.label }, el("span", { class: `dot ${STATUS[status.state]?.[1] || "neutral"}` }), el("span", { class: "label truncate" }, status.label)) : null,
@@ -531,7 +537,7 @@ export function renderShell(target, { sub = "", nav = [], status = null, footer 
         icon(item.icon, { size: 18 }), el("span", { class: "nav-label" }, item.label)))));
   const title = el("div", { class: "crumbs" });
   const actions = el("div", { class: "topbar-actions" });
-  const topbar = el("header", { class: "topbar" }, el("div", { class: "only-sm brand" }, brand({ size: 26 })), title, actions);
+  const topbar = el("header", { class: "topbar" }, el("div", { class: "only-sm brand" }, brand({ size: 26, href: "#" + home })), title, actions);
   const page = el("main", { class: "page", id: "page" });
   const main = el("div", { class: "main" }, topbar, page);
   const primary = nav.flatMap((item) => [item, ...(item.children || [])]).filter((item) => item.primary);

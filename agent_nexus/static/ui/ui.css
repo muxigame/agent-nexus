@@ -61,28 +61,18 @@ code, kbd, pre, .mono { font-family: var(--font-mono); font-size: .92em; }
 }
 .sidebar-brand { padding: var(--sp-2) var(--sp-2) var(--sp-4); }
 .nav { display: flex; flex-direction: column; gap: 2px; }
-/* Group title and disclosure are separate keyboard targets. Only the list scrolls; settings stay in reach. */
+/* A group has one full-width link. Its children align with it; only the list scrolls. */
 .nav.nav-groups { min-height: 0; overflow-y: auto; scrollbar-width: thin; gap: var(--sp-3); }
 .nav-groups + .sidebar-foot { flex: none; }
 .nav-group { flex: none; }
-.nav-heading { display: flex; align-items: center; gap: 2px; }
-.nav-heading .nav-item { flex: 1; min-width: 0; font-weight: var(--fw-semibold); }
-.nav-group.has-current .nav-heading:has([aria-expanded="false"]) .nav-item { background: var(--accent-subtle); color: var(--accent-text); }
-.nav-toggle {
-  display: grid; place-items: center; border: 0; width: 32px; height: 32px; padding: 0; border-radius: var(--radius-sm);
-  cursor: pointer; color: var(--text-2); background: transparent;
-}
-.nav-toggle:hover { background: var(--surface-2); color: var(--text); }
-.nav-toggle .icon { transition: transform var(--dur-fast); }
-.nav-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
-.nav-children { display: grid; gap: 2px; margin: 2px 0 0 18px; padding-left: 6px; border-left: 1px solid var(--border); }
+.nav-item.nav-heading { font-weight: var(--fw-semibold); }
+.nav-heading .nav-chevron { flex: none; transition: transform var(--dur-fast); }
+.nav-heading[aria-expanded="true"] .nav-chevron { transform: rotate(90deg); }
+.nav-children { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin-top: 2px; }
 .nav-groups :focus-visible { outline-offset: -2px; }
 @media (min-width: 769px) and (max-width: 1023px) {
   .nav.nav-groups { align-self: stretch; align-items: center; padding: 0; }
-  .nav-heading { flex-direction: column; }
-  .nav-heading .nav-item { flex: none; }
-  .nav-toggle { width: 40px; height: 24px; }
-  .nav-children { margin: 0; padding: 0; border: 0; }
+  .nav-heading .nav-chevron { position: absolute; right: 1px; bottom: 3px; width: 11px; height: 11px; }
 }
 .nav-section { padding: var(--sp-4) var(--sp-2) var(--sp-1); color: var(--text-3); font-size: var(--fs-xs); font-weight: var(--fw-medium); }
 .nav-item {

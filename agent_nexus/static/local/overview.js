@@ -6,6 +6,7 @@ import { localAgentApi } from "/ui/agent-wire.js";
 import { deferralText, isDeferred } from "/ui/update-state.js";
 import { remoteHistory } from "/local/remote-history.js";
 import { warmLink } from "/local/devices.js";
+import { osMark } from "/ui/os-icons.js";
 
 const PROBLEM = new Set(["needs_config", "crashed", "conflict", "invalid", "unhealthy"]);
 
@@ -99,11 +100,14 @@ function quickDevice(device, last, allow) {
   const id = device.device_id;
   const label = { desktop: "远程桌面", terminal: "终端" };
   const services = last?.service === "terminal" ? ["terminal", "desktop"] : ["desktop", "terminal"];
+  const mark = osMark(device.os_family);
   return el("div", { class: "list-item quick-device", dataset: { device: id } },
-    el("span", { class: "avatar sm" }, icon("monitor", { size: 16 })),
-    el("div", { class: "stack grow", style: { gap: 0 } },
-      el("span", { class: "title truncate", title: id }, device.display_name || id),
-      el("span", { class: "sub truncate" }, last ? `${label[last.service]} · ${relTime(last.at)}` : device.os || id)),
+    el("button", { type: "button", class: "quick-open row", title: `查看 ${device.display_name || id} 的详情`,
+      onclick: () => { location.hash = `#/devices?device=${encodeURIComponent(id)}`; } },
+      mark ? el("span", { class: "row", html: mark.svg, title: mark.label }) : icon("monitor", { size: 18 }),
+      el("span", { class: "stack", style: { gap: 0 } },
+        el("span", { class: "title truncate" }, device.display_name || id),
+        last ? el("span", { class: "sub truncate" }, `${label[last.service]} · ${relTime(last.at)}`) : null)),
     pill(device.online ? "online" : "offline"),
     device.online && allow ? el("div", { class: "row" }, services.filter((s) => device[s]).map((s) =>
       el("a", { class: "btn btn-sm", href: `#/${s}/${encodeURIComponent(id)}`, onpointerenter: () => warmLink(id, s) }, label[s]))) : null);

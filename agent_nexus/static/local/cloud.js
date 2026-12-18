@@ -90,7 +90,7 @@ function joinForm(info) {
     preview,
     el("div", { class: "field" }, el("label", { for: "agent-id" }, "设备 ID ", el("span", { class: "optional" }, "可选")), agentId),
     el("div", { class: "row wrap", style: { gap: "8px" } }, join,
-      el("a", { class: "btn btn-ghost btn-lg", href: "#/" }, "暂时仅本机使用")));
+      el("a", { class: "btn btn-ghost btn-lg", href: "#/connections" }, "暂时仅本机使用")));
   render();
   return form;
 }

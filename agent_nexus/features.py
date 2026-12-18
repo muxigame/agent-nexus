@@ -114,7 +114,7 @@ AGENT_MAIL = "agent_mail/1"
 AGENT_PROJECT = "agent_project/1"
 AGENT_OPTIONAL_FEATURES: tuple[str, ...] = (PLUGIN_REPO, TERM, TERM_PIPELINED, "remote-hub/1", "desktop/1", "desktop/2",
                                                 "desktop/3", FILES, RELAY, AGENTS, FILES2, FXJOB, RELAY2, AGENT_MAIL,
-                                                AGENT_PROJECT, "resume/1", "desktop/4", "lane/1", RELAY_UDP)
+                                                AGENT_PROJECT, "resume/1", "desktop/4", "lane/1", RELAY_UDP, "ports/1")
 ASK = "ask/1"
 INBOX = "inbox/1"
 WAKE = "wake/1"

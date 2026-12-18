@@ -22,28 +22,32 @@ restoreTheme();
 const GATEWAY_GETS = ["/api/devices", "/api/inbox/threads", "/api/inbox/summary", "/api/plugin-repo"];
 cacheGets(GATEWAY_GETS);
 
+const HOME = "/connections";
 // "/cloud?invite=…" (the old join page) and "#/enroll?invite=…" (agentnexus:// deep links) land on #/cloud.
 if (location.pathname === "/cloud") {
   history.replaceState(null, "", `/#/cloud${location.search}`);
 } else if (location.hash.startsWith("#/enroll")) {
   history.replaceState(null, "", `/#/cloud${location.hash.slice("#/enroll".length)}`);
+} else if (!location.hash) {
+  // A normal desktop/browser launch has no fragment. An explicit #/ still opens Agent 工作台.
+  history.replaceState(history.state, "", "#" + HOME);
 }
 
 const NAV = [
+  { path: HOME, label: "设备与连接", short: "连接", icon: "network", primary: true, children: [
+    { path: "/devices", label: "设备", icon: "monitor", primary: true, also: ["/desktop", "/terminal"] },
+    { path: "/connectors", label: "连接器", icon: "plug" },
+    { path: "/cloud", label: "网关", icon: "cloud" },
+  ] },
   { path: "/", label: "Agent 工作台", short: "工作台", icon: "bot", primary: true, also: ["/inbox"], badgeFor: "/inbox", children: [
     { path: "/chat", label: "对话", icon: "message-square", primary: true },
     { path: "/projects", label: "项目", icon: "folders", primary: true },
     { path: "/agent", label: "Agent 配置", icon: "sliders-horizontal" },
   ] },
-  { path: "/connections", label: "设备与连接", short: "连接", icon: "network", primary: true, children: [
-    { path: "/devices", label: "设备", icon: "monitor", primary: true, also: ["/desktop", "/terminal"] },
-    { path: "/connectors", label: "连接器", icon: "plug" },
-    { path: "/cloud", label: "网关", icon: "cloud" },
-  ] },
 ];
 
 const shell = renderShell(document.body, {
-  sub: "本机", nav: NAV, footer: [{ path: "/settings", label: "设置", icon: "settings" }],
+  sub: "本机", nav: NAV, home: HOME, footer: [{ path: "/settings", label: "设置", icon: "settings" }],
   status: { state: "connecting", label: "正在读取…" },
 });
 shell.setActions(lockButton(), appearanceButton());
@@ -61,7 +65,7 @@ function context(title, { wide = false } = {}) {
   cleanup = [];
   const section = "/" + router.current().path.split("/")[1];
   const group = NAV.find((g) => g.also?.includes(section) || g.children.some((item) => item.path === section || item.also?.includes(section)));
-  shell.setTitle(title, [{ label: group?.label || "本机", href: group ? "#" + group.path : "#/" }]);
+  shell.setTitle(title, [{ label: group?.label || "本机", href: "#" + (group?.path || HOME) }]);
   shell.page.classList.toggle("wide", wide);
   mount(shell.page);
   window.scrollTo(0, 0);
@@ -149,13 +153,13 @@ const router = createRouter({
     (query.size ? "?" + query : ""), { replace: true }),
   "/connectors/plugin/:name": (route) => localConnectorsPage(context("连接器"), route),
   "/cloud": (route) => cloudPage(context("网关"), route),
-  "/devices": (route) => devicesPage(context("设备"), route),
+  "/devices": (route) => devicesPage(context("设备", { wide: true }), route),
   "/terminal/:device": (route) => terminalPage(remoteContext("终端"), route, CLIENT_TERMINAL_API),
   "/desktop/:device": (route) => desktopPage(remoteContext("远程桌面"), route),
   "/connectors": (route) => localConnectorsPage(context("连接器"), route),
   "/inbox/:thread?": inboxPage,
   "/settings": (route) => settingsPage(context("设置"), route),
-}, { fallback: "/" });
+}, { fallback: HOME });
 
 function warm() {
   if (cloudState?.state !== "connected" || !visible()) return;

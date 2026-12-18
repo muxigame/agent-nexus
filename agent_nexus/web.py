@@ -193,6 +193,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                                             transfers=lambda: file_moves["n"])
 
         tasks.append(asyncio.create_task(auto_update.loop(sup.cfg.root, busy=update_busy)))
+        tasks.append(asyncio.create_task(port_maps.watch()))
         if lifecycle is not None:
             tasks.append(asyncio.create_task(lifecycle.beat_loop()))
         mcp_link.start()  # the agent-nexus entries: shortly after start, then every 6 hours
@@ -224,6 +225,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 with contextlib.suppress(Exception):
                     agents_state["hub"].close()  # no agent CLI outlives the manager
             mcp_link.close()
+            port_maps.clear()
             # No orphaned tunnel processes after the manager exits.
             if p2p_state.get("sidecar") is not None:
                 with contextlib.suppress(Exception):
@@ -560,6 +562,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return JSONResponse({"error": "the gateway did not answer"}, status_code=504)
 
     async def list_devices(_request: Request) -> JSONResponse:
+        binding = hub.connection_id
         response = await device_admin({"op": "list", "include_offline": True})
         if response.status_code != 200:
             return response
@@ -570,7 +573,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         body["lock"] = lock.state()
         from .features import REMOTE
         body["remote"] = REMOTE in hub.features
-        return JSONResponse(body)
+        # Never attach a new connection's binding to a preceding gateway's list.
+        body["gateway_id"] = binding if binding == hub.connection_id else None
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
     async def network_topology(_request: Request) -> JSONResponse:
         """Every device's links as the gateway sees them (``links/1``): the 设备 page's 全网 view."""
@@ -602,6 +607,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 return JSONResponse({"error": "action must be lock or unlock"}, status_code=400)
         except LockError as exc:
             return lock_error(exc)
+        port_identity["checked"] = -1.0
+        if state["locked"]:
+            port_maps.clear()
         await report_lock()
         return JSONResponse(state)
 
@@ -1154,7 +1162,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 pass
         return await fetch_ticket(device_id, service)
 
-    async def p2p_link(device_id: str, service: str, direct: bool = True) -> tuple["Path", str, str]:
+    async def p2p_link(device_id: str, service: str, direct: bool = True, *,
+                       ticket: dict | None = None) -> tuple["Path", str, str]:
         """(path, route, ticket) for a stream to ``device_id``'s remote hub.
 
         A direct tunnel when there is one. Otherwise the punch starts in the background and the
@@ -1162,7 +1171,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         through a relay at once and the punch carries on, so the next stream is direct.
         ``direct=False`` (``route=mesh`` on the API, for diagnosis) takes a relay straight away.
         """
-        ticket = await take_ticket(device_id, service)
+        if ticket is None:
+            ticket = await take_ticket(device_id, service)
         target = ticket["server_id"]
         connector = p2p_state["connector"]
         link = connector.links.get(target) if connector is not None else None
@@ -1306,11 +1316,20 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         route = seen.get("route", "") if (seen.get("kind") == "direct") != relayed else ""
         return JSONResponse({"route": route or ("中转" if relayed else "P2P 直连"), "relayed": relayed})
 
+    def preview_binding(binding: str | None) -> None:
+        lock.require_unlocked()
+        if not binding or binding != hub.connection_id or not hub.available or features.REMOTE not in hub.features:
+            raise remote.RemoteError(409, "网关连接已变化，请刷新设备列表", "gateway_changed")
+
     async def remote_desktop_prepare(request: Request) -> JSONResponse:
         """Build (or reuse) the tunnel first, so the page can say which route it got."""
         from .federation import RoutingError
+        preview = "preview" in request.query_params
+        binding = request.headers.get("X-ANX-Gateway")
         try:
             lock.require_unlocked()
+            if preview:
+                preview_binding(binding)
             connector = p2p_state["connector"]
             if connector is None:
                 raise remote.RemoteError(409, "这台电脑缺少直连组件（muxi-p2p-agent）", "no_p2p")
@@ -1318,6 +1337,12 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             if config is None:
                 raise remote.RemoteError(409, "网关未开启直连（需要 0.5.0 以上）", "no_p2p")
             device_id = request.path_params["device_id"]
+            if preview:
+                # A preview asks for its own fresh ticket on the socket, never reusing
+                # the interactive viewer's warm ticket or issuing one on an aborted POST.
+                preview_binding(binding)
+                return JSONResponse({"gateway_id": binding, "device_id": device_id},
+                                    headers={"Cache-Control": "no-store"})
             # The route for the page, and the ticket for the socket that follows (saves a round trip).
             path, route, ticket = await p2p_link(device_id, "desktop")
             stash_ticket(device_id, "desktop", ticket)
@@ -1329,6 +1354,24 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         except RoutingError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 
+    async def preview_desktop(socket, device_id: str) -> None:
+        from .desktop_preview import PreviewSocket
+
+        binding = socket.query_params.get("gateway_id")
+        preview_binding(binding)
+        ticket = await fetch_ticket(device_id, "desktop")
+        preview_binding(binding)
+        if ticket.get("server_id") != device_id:
+            raise remote.RemoteError(409, "设备已变化，请刷新设备列表", "device_changed")
+        path, _route, token = await p2p_link(device_id, "desktop", ticket=ticket)
+        preview_binding(binding)
+        # No redial/migration, video lane or reuse of a live desktop. The local
+        # connection generation is checked on each send, including the JPEG.
+        viewer = PreviewSocket(socket, lambda: binding == hub.connection_id and hub.available and not lock.locked)
+        connector = p2p_state["connector"]
+        with connector.hold(device_id) if connector is not None else contextlib.nullcontext():
+            await remote.DesktopSession(path, token).run(viewer)
+
     async def remote_desktop_socket(socket) -> None:
         from .federation import RoutingError
         protocols = socket.scope.get("subprotocols") or []
@@ -1336,6 +1379,14 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         try:
             lock.require_unlocked()
             device_id = socket.path_params["device_id"]
+            if "preview" in socket.query_params:
+                from .desktop_preview import MAX_SECONDS
+                try:
+                    await asyncio.wait_for(preview_desktop(socket, device_id), MAX_SECONDS)
+                except (asyncio.TimeoutError, ConnectionError):
+                    with contextlib.suppress(RuntimeError, OSError):
+                        await socket.close(code=4408)
+                return
             path, _route, ticket = await p2p_link(device_id, "desktop")
         # The reason is cut by UTF-8 bytes (a close reason is at most 123; Chinese is 3 bytes a character,
         # and a longer one fails the close -- the viewer would see 1006 and no reason) and carries the
@@ -2127,6 +2178,107 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     p2p_exe = p2p_firewall.launch_path(p2p_mod.binary(sup.cfg.root), sup.cfg.root)
     p2p_state: dict[str, Any] = {"config": None, "sidecar": None, "connector": None, "hub": None, "sessions": None}
 
+    from . import port_mapping
+    import time as port_clock
+
+    port_identity: dict[str, Any] = {"binding": None, "me": None, "locked": True, "checked": -1.0}
+
+    def port_context():
+        binding = hub.connection_id
+        if not hub.available or not binding or features.REMOTE not in hub.features:
+            return None
+        now = port_clock.monotonic()
+        if binding != port_identity["binding"] or now - port_identity["checked"] >= 0.25:
+            # E2E data callbacks need an inexpensive guard. The local lock API
+            # invalidates the cache synchronously; externally written state is
+            # observed on the next quarter-second check.
+            port_identity.update(binding=binding, checked=now, locked=lock.locked,
+                                 me=joining.cloud_config(sup.cfg.root).get("agent_id"))
+        me = port_identity["me"]
+        return (binding, me) if me and not port_identity["locked"] else None
+
+    async def port_dial(device_id, context):
+        if port_context() != context:
+            raise port_mapping.PortError("网关连接已变化", "gateway_changed")
+        ticket = await fetch_ticket(device_id, "ports")
+        if port_context() != context or ticket.get("server_id") != device_id:
+            raise port_mapping.PortError("网关连接已变化", "gateway_changed")
+        path, _, token = await p2p_link(device_id, "ports", ticket=ticket)
+        if not path.secure or port_context() != context:
+            raise port_mapping.PortError("缺少端到端连接或网关已变化", "port_unsupported")
+        connector = p2p_state.get("connector")
+        holder = connector.hold(path.relay_id or device_id) if connector else contextlib.nullcontext()
+        with contextlib.ExitStack() as cleanup:
+            cleanup.enter_context(holder)
+            reader, writer = await path.open("ports", token)
+            if port_context() != context:
+                writer.close()
+                raise port_mapping.PortError("网关连接已变化", "gateway_changed")
+            return reader, port_mapping.HeldWriter(writer, cleanup.pop_all())
+
+    def protected_ports():
+        return (sup.cfg.port, getattr(p2p_state.get("hub"), "port", 0))
+
+    port_maps = port_mapping.PortMaps(port_context, port_dial, protected_ports)
+
+    async def port_mapping_api(request: Request) -> JSONResponse:
+        import ipaddress
+        from .federation import RoutingError
+
+        def respond(data, status=200):
+            return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
+
+        try:
+            address = ipaddress.ip_address(request.client.host if request.client else "")
+        except ValueError:
+            return respond({"error": "仅本机可管理端口映射"}, 403)
+        address = getattr(address, "ipv4_mapped", None) or address
+        if not address.is_loopback:
+            return respond({"error": "仅本机可管理端口映射"}, 403)
+        try:
+            lock.require_unlocked()
+            if request.method == "GET":
+                return respond(port_maps.view())
+            kind = request.path_params["kind"]
+            if kind not in ("grants", "mappings"):
+                return respond({"error": "无此操作"}, 404)
+            binding = request.headers.get("X-ANX-Gateway")
+            context = port_context()
+            if not context or binding != context[0]:
+                raise port_mapping.PortError("网关连接已变化，请刷新设备列表", "gateway_changed")
+            if request.method == "DELETE":
+                id = request.path_params["id"]
+                (port_maps.revoke if kind == "grants" else port_maps.stop)(id)
+                return respond(port_maps.view())
+            body = await json_body(request)
+            fields = {"peer", "port"} if kind == "grants" else {"peer", "port", "local_port"}
+            if not isinstance(body, dict) or set(body) != fields:
+                raise port_mapping.PortError("请求参数不符", "bad_request", 400)
+            device_id = port_mapping.peer_id(body["peer"])
+            port = port_mapping.port_number(body["port"])
+            devices = await hub.call("device_admin", {"op": "list", "include_offline": False}, timeout=10)
+            if port_context() != context:
+                raise port_mapping.PortError("网关连接已变化，请刷新设备列表", "gateway_changed")
+            device = next((item for item in devices.get("devices", []) if item.get("device_id") == device_id
+                           and item.get("online") and not item.get("revoked")), None)
+            if device is None or device_id == context[1]:
+                raise port_mapping.PortError("请选择仍在线的已授权设备", "port_device")
+            if kind == "grants":
+                if p2p_state.get("hub") is None:
+                    raise port_mapping.PortError("本机不支持端口映射", "port_unsupported")
+                return respond(port_maps.grant(device_id, port, binding), 201)
+            if not device.get("port_mapping") or p2p_state.get("connector") is None:
+                raise port_mapping.PortError("两端客户端及网关需支持端口映射", "port_unsupported")
+            return respond(await port_maps.create(device_id, port,
+                            port_mapping.port_number(body["local_port"], automatic=True), binding), 201)
+        except LockError as exc:
+            return respond(exc.body(), exc.status)
+        except port_mapping.PortError as exc:
+            return respond({"error": str(exc), "code": exc.code}, exc.status)
+        except (RoutingError, remote.RemoteError, asyncio.TimeoutError, OSError, ValueError, KeyError, AttributeError):
+            return respond({"error": "无法建立映射，请确认设备在线且目标端已授权此端口", "code": "port_unavailable"}, 409)
+
+
     # -- the UDP lane's rollout (lane-metrics/1, lane_metrics.py / lane_rollout.py)
     from . import lane_metrics
     from .lane_metrics import TELEMETRY
@@ -2154,7 +2306,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 desktop_service = vnc.DesktopService(joining.local_hostname(), root=sup.cfg.root)
         if desktop_service is None:
             log.info("remote desktop not offered here: %s", desktop_why or "turned off")
-        remote_hub = RemoteHub(terminals, desktop=desktop_service, files=file_share)
+        remote_hub = RemoteHub(terminals, desktop=desktop_service, files=file_share, ports=port_maps)
         # relay/2: the gateway decides whether this device relays (relay_policy.py, docs/relay-mesh.md);
         # relay/1 as well when its own relay.mode is on, for a gateway older than that
         from .features import RELAY as RELAY_FEATURE, RELAY2 as RELAY2_FEATURE
@@ -2172,7 +2324,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             from .features import RELAY_UDP as RELAY_UDP_FEATURE
             hub.extra_features = (*hub.extra_features, RELAY_UDP_FEATURE)
         # resume/1: end-to-end on direct streams too, resumable desktop sessions (resume.py)
-        hub.extra_features = (*hub.extra_features, REMOTE_HUB_FEATURE, RESUME_FEATURE)
+        hub.extra_features = (*hub.extra_features, REMOTE_HUB_FEATURE, RESUME_FEATURE, port_mapping.FEATURE)
         # lane/1: the desktop's video over a direct UDP lane (lane.py), when remote.udp_lane is lan / on
         # (auto: the stage the gateway names, lane-metrics/1 -- off until it says otherwise)
         remote_hub.lane_mode = lane_mode_now()
@@ -2731,6 +2883,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/lock/password", lock_api, methods=["PUT"]),
         Route("/api/mesh", mesh_status),
         Route("/api/remote/connections", remote_connections),
+        Route("/api/port-mapping", port_mapping_api, methods=["GET"]),
+        Route("/api/port-mapping/{kind}", port_mapping_api, methods=["POST"]),
+        Route("/api/port-mapping/{kind}/{id}", port_mapping_api, methods=["DELETE"]),
         Route("/api/remote/devices/{device_id}/connect", remote_connect, methods=["POST"]),
         Route("/api/agents/local/{op}", agents_local, methods=["POST"]),
         Route("/api/agents/remote/{device_id}/{op}", agents_remote, methods=["POST"]),

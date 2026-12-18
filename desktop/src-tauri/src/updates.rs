@@ -84,6 +84,80 @@ async fn find(app: &AppHandle) -> Result<Option<Update>, String> {
     builder.build().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())
 }
 
+// The Windows service already owns system package updates. Never fall back to
+// the desktop installer for its root, or silently switch a different data root.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowsUpdateScope { User, System, WrongRoot }
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_update_scope(root_matches: bool, service_exe: bool, service_configured: bool) -> WindowsUpdateScope {
+    if root_matches && service_configured { WindowsUpdateScope::System }
+    else if root_matches || service_exe { WindowsUpdateScope::WrongRoot }
+    else { WindowsUpdateScope::User }
+}
+
+#[cfg(target_os = "windows")]
+fn same_path(a: &Path, b: &Path) -> bool {
+    let a = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
+    let b = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+#[cfg(target_os = "windows")]
+fn service_executable() -> Option<PathBuf> {
+    // register_service writes a quoted absolute executable followed by --service.
+    use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(format!(r"SYSTEM\CurrentControlSet\Services\{}", crate::system::SERVICE)).ok()?;
+    let image: String = key.get_value("ImagePath").ok()?;
+    let (exe, args) = image.strip_prefix('"')?.split_once('"')?;
+    (args.trim() == "--service").then(|| PathBuf::from(exe))
+}
+
+#[cfg(target_os = "windows")]
+fn request_system_update(root: &Path, apply: bool) -> Result<(), String> {
+    let url = bootstrap::configured_url(root)?;
+    let manager = bootstrap::ping(&url).ok_or("Agent Nexus 系统服务未就绪")?;
+    if manager["system_service"].as_bool() != Some(true) ||
+        !manager["root"].as_str().is_some_and(|value| same_path(Path::new(value), root))
+    {
+        return Err("当前控制台不是此安装的 Agent Nexus 系统服务".into());
+    }
+    let path = if apply { "/api/app/update/apply" } else { "/api/app/update/check" };
+    // Existing local API and validation; never elevate the shell or run a second installer.
+    match bootstrap::http_with(&url, "POST", path, if apply { 600 } else { 30 }) {
+        Some((200, _)) => Ok(()),
+        Some((status, data)) => Err(data["error"].as_str().map(str::to_owned)
+            .unwrap_or_else(|| format!("更新请求未完成（HTTP {status}）"))),
+        None => Err("系统服务没有返回更新结果，请在设置中查看".into()),
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn use_system_scope(root: &Path, apply: bool) -> Option<i32> {
+    let service_exe = service_executable().zip(std::env::current_exe().ok())
+        .is_some_and(|(service, running)| same_path(&service, &running));
+    let result = match windows_update_scope(same_path(root, &crate::system::system_root()),
+            service_exe, crate::system::system_mode()) {
+        WindowsUpdateScope::User => return None,
+        WindowsUpdateScope::WrongRoot => Err("数据目录与 Windows 系统安装不匹配；请从该安装的设置页更新".into()),
+        WindowsUpdateScope::System => {
+            let root = root.to_path_buf();
+            tauri::async_runtime::spawn_blocking(move || request_system_update(&root, apply))
+                .await.unwrap_or_else(|_| Err("系统更新请求没有完成".into()))
+        }
+    };
+    Some(match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("Agent Nexus: {error}");
+            note_startup_log(root, &format!("Windows system update: {error}"));
+            1
+        }
+    })
+}
+
 /// One check: records the result and returns the update, if any. Never downloads.
 pub async fn check(app: &AppHandle, root: &Path) -> Result<Option<Update>, String> {
     let current = app.package_info().version.to_string();
@@ -140,6 +214,11 @@ pub fn check_now(app: AppHandle, root: PathBuf, exit_after: bool) {
         if bootstrap::private_edition() {
             note_startup_log(&root, "update check skipped: the private edition does not update itself");
         } else {
+            #[cfg(target_os = "windows")]
+            if let Some(code) = use_system_scope(&root, false).await {
+                if exit_after { app.exit(code); }
+                return;
+            }
             let _ = check(&app, &root).await;
         }
         if exit_after { app.exit(0); }
@@ -153,6 +232,11 @@ pub fn apply(app: AppHandle, root: PathBuf, exit_if_none: bool) {
         if bootstrap::private_edition() {
             note_startup_log(&root, "update skipped: the private edition does not update itself");
             if exit_if_none { app.exit(0); }
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(code) = use_system_scope(&root, true).await {
+            if exit_if_none { app.exit(code); }
             return;
         }
         let update = match check(&app, &root).await {
@@ -181,6 +265,77 @@ pub fn apply(app: AppHandle, root: PathBuf, exit_if_none: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_update_never_switches_install_scope() {
+        use WindowsUpdateScope::*;
+        assert_eq!(windows_update_scope(false, false, false), User);
+        // A genuine per-user install coexisting with a machine service.
+        assert_eq!(windows_update_scope(false, false, true), User);
+        // A stale per-user launcher viewing the registered service's root.
+        assert_eq!(windows_update_scope(true, false, true), System);
+        assert_eq!(windows_update_scope(true, true, true), System);
+        assert_eq!(windows_update_scope(false, true, true), WrongRoot);
+        // The system root never falls back to a per-user installer.
+        assert_eq!(windows_update_scope(true, false, false), WrongRoot);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn system_update_posts_only_to_the_matching_local_manager() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        // Serve only inert replies on loopback. No running app, task or installer
+        // is touched, including on a machine that has Agent Nexus installed.
+        for (label, root_ok, service, apply, http_status) in [
+            ("check", true, true, false, 200),
+            ("apply", true, true, true, 200),
+            ("wrong-root", false, true, true, 200),
+            ("not-system", true, false, true, 200),
+            ("service-denied", true, true, true, 409),
+        ] {
+            let root = std::env::temp_dir().join(format!("anx-update-route-{}-{label}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let cfg = json!({"manager": {"port": port}});
+            fs::write(root.join("agent-nexus.json"), cfg.to_string()).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let fake_root = if root_ok { root.clone() } else { root.join("different") };
+            let server = thread::spawn(move || {
+                for i in 0..if root_ok && service { 2 } else { 1 } {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut request = Vec::new();
+                    let mut buf = [0_u8; 512];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let n = sock.read(&mut buf).unwrap();
+                        if n == 0 { break; }
+                        request.extend_from_slice(&buf[..n]);
+                    }
+                    let text = String::from_utf8(request).unwrap();
+                    tx.send(text.lines().next().unwrap().to_owned()).unwrap();
+                    let (status, data) = if i == 0 {
+                        (200, json!({ "anx": "test", "system_service": service, "root": fake_root }))
+                    } else {
+                        (http_status, json!({"error": "known update guard"}))
+                    };
+                    write!(sock, "HTTP/1.1 {status} Test\r\nConnection: close\r\n\r\n{data}").unwrap();
+                }
+            });
+            let result = request_system_update(&root, apply);
+            assert_eq!(result.is_ok(), root_ok && service && http_status == 200, "{label}: {result:?}");
+            if http_status == 409 { assert_eq!(result.unwrap_err(), "known update guard"); }
+            server.join().unwrap();
+            let mut expected = vec!["GET /api/ping HTTP/1.1".to_owned()];
+            if root_ok && service {
+                expected.push(format!("POST /api/app/update/{} HTTP/1.1", if apply { "apply" } else { "check" }));
+            }
+            assert_eq!(rx.into_iter().collect::<Vec<_>>(), expected, "{label}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 
     #[test]
     fn mode_defaults_to_notify_and_auto_is_driven_by_the_manager() {

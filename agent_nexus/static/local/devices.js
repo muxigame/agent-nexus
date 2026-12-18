@@ -3,6 +3,7 @@
 import { el, mount, icon, iconHTML, fetchJSON, toast, modal, confirmDialog, emptyState, errorState, pill, relTime } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
 import { openFiles } from "/local/files.js";
+import { portMappingDialog } from "/local/port-mapping.js";
 import { topology, topologySignature, localEdges, loadWorld, linkText } from "/ui/topology.js";
 import { relayDialog, relayEditable, relayTag } from "/ui/relay.js";
 import { macPermissionGaps, macPermissionText } from "/local/desktop-protocol.js";
@@ -19,13 +20,12 @@ export function warmLink(deviceId, service) {
 }
 
 /** How this device reaches another one right now (/api/remote/connections). */
-function connPill(device, conn) {
-  // no pill until there is a connection: they are built on demand, so "none yet" is the normal case
+function connText(device, conn) {
+  // No route until there is a connection: they are built on demand, so "none yet" is the normal case
   if (!device.online || device.self || !conn) return null;
   const link = { kind: conn.state, via: conn.via, rtt_ms: conn.rtt_ms };
-  const tone = { direct: "ok", relay: "info", punching: "warn pulse", gateway: "warn" }[conn.state] || "neutral";
   const text = conn.state === "direct" && conn.pinned ? linkText(link).replace("直连", "常驻直连") : linkText(link);
-  return el("span", { class: `pill ${tone}`, title: conn.route || "" }, text);
+  return el("span", { title: conn.route || "" }, text);
 }
 
 /** 在线 with this device's round trip to the gateway (links/1), 离线, 已吊销. */
@@ -55,66 +55,110 @@ function avatar(device) {
 }
 
 function menu(anchor, items) {
-  document.querySelector(".menu.floating")?.remove();
   const rect = anchor.getBoundingClientRect();
   const node = el("div", { class: "menu floating", role: "menu" }, items.map((item) => el("button", {
     class: `menu-item ${item.danger ? "danger" : ""}`, type: "button", role: "menuitem", disabled: item.disabled || null,
-    onclick: () => { node.remove(); item.onClick(); } }, icon(item.icon, { size: 14 }), item.label)));
+    onclick: () => { close(); anchor.focus({ preventScroll: true }); item.onClick(); } }, icon(item.icon, { size: 14 }), item.label)));
   document.body.append(node);
   const width = node.offsetWidth || 180;
-  node.style.top = `${window.scrollY + rect.bottom + 4}px`;
+  node.style.top = `${window.scrollY + Math.max(4, Math.min(rect.bottom + 4, innerHeight - node.offsetHeight - 4))}px`;
   node.style.left = `${Math.max(8, Math.min(window.scrollX + rect.right - width, window.scrollX + document.documentElement.clientWidth - width - 8))}px`;
-  const close = (event) => { if (!node.contains(event.target) && event.target !== anchor) { node.remove(); document.removeEventListener("mousedown", close); } };
-  setTimeout(() => document.addEventListener("mousedown", close));
+  const events = new AbortController();
+  function close() {
+    events.abort();
+    node.remove();
+    anchor.setAttribute("aria-expanded", "false");
+  }
+  const outside = (e) => { if (!node.contains(e.target) && !anchor.contains(e.target)) close(); };
+  for (const event of ["pointerdown", "focusin"]) document.addEventListener(event, outside, { signal: events.signal });
+  node.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" || e.key === "Tab") { close(); anchor.focus({ preventScroll: true }); }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const options = Array.from(node.querySelectorAll("button:enabled"));
+      const index = options.indexOf(document.activeElement);
+      options[(index + (e.key === "ArrowDown" ? 1 : -1) + options.length) % options.length]?.focus();
+    }
+  });
+  anchor.setAttribute("aria-expanded", "true");
+  node.querySelector("button:enabled")?.focus();
+  return close;
 }
 
-export async function devicesPage(ctx) {
+export async function devicesPage(ctx, { query } = {}) {
   const { page } = ctx;
-  const head = el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, "设备"),
-    el("p", {}, "同一个网关下的设备组成一个私有网络：任何一台都可以打开其他设备的终端、吊销或删除它们。锁定后这台电脑只能被操作。")));
-  const holder = el("div", { class: "stack lg" });
-  mount(page, head, holder);
+  const tools = el("div", { class: "device-views" });
+  const head = el("div", { class: "row between wrap device-heading" }, el("h1", {}, "设备"), tools);
+  const holder = el("div", { class: "stack lg device-body" });
+  const alerts = el("div", { class: "stack" });
+  mount(page, head, alerts, holder);
 
-  let view = savedView();
-  let scope = savedScope();  // the picture: how this device reaches the others, or the whole network
+  let selected = query?.get("device") || null;
+  let view = selected ? "list" : savedView();
+  let scope = savedScope();
   let last = null;
-  let drawn = "";  // what the topology view currently shows (redraw only when it changed)
+  let drawn = "";
+  let request;
+  let disposed = false;
+  let closeMenu;
+  let preview;
+  let currentKey;
+  const narrow = matchMedia("(max-width: 680px)");
+  const search = el("input", { class: "input", type: "search", placeholder: "搜索设备", "aria-label": "搜索设备", oninput: filterRows });
+  const list = el("div", { class: "device-rows" });
+  const detail = el("section", { class: "device-detail", "aria-label": "设备详情" });
+  const directory = el("div", { class: "device-directory" },
+    el("aside", { class: "device-rail", "aria-label": "设备列表" }, search, list), detail);
+  if (selected) directory.classList.add("picked");
 
+  // A page refresh must see a fresh lock/catalog, not a stale-while-revalidate reply.
   async function load() {
-    let data;
+    if (disposed) return;
+    request?.abort();
+    request = new AbortController();
+    const { signal } = request;
+    const get = (path) => fetchJSON(path, { quiet: true, signal });
     try {
-      const pictured = view !== "list";
       const [devices, conns, network] = await Promise.all([
-        fetchJSON("/api/devices", { quiet: true }),
-        fetchJSON("/api/remote/connections", { quiet: true }).catch(() => ({})),
-        pictured && scope === "global" ? fetchJSON("/api/topology", { quiet: true }).catch((error) => ({ error })) : null,
+        get("/api/devices"),
+        get("/api/remote/connections").catch(() => ({})),
+        view !== "list" && scope === "global" ? get("/api/topology").catch((error) => ({ error })) : null,
       ]);
-      data = { ...devices, conns, network };
-      await freshMacPermissions(data.devices);
+      if (signal.aborted) return;
+      if (conns.gateway?.online === false) throw Object.assign(new Error(), { status: 409 });
+      await freshMacPermissions(devices.devices);
+      if (!signal.aborted) render({ ...devices, conns, network });
     } catch (error) {
+      if (signal.aborted) return;
+      last = null;
+      forgetDetail();
+      mount(alerts);
       if (error.status === 409) {
-        mount(holder, el("section", { class: "card" }, el("div", { class: "card-body" }, emptyState({
-          icon: "cloud-off", title: "还没有连接网关", text: "加入网关后，这里会列出同一个网关下的所有设备。",
-          action: { label: "连接云端", icon: "cloud", href: "#/cloud" } }))));
+        mount(holder, emptyState({ icon: "cloud-off", title: "还没有连接网关", text: "加入网关后，这里会列出同一个网关下的所有设备。",
+          action: { label: "连接网关", icon: "cloud", href: "#/cloud" } }));
       } else mount(holder, errorState(error, load));
-      return;
     }
-    render(data);
   }
 
   async function setView(next) {
+    if (view === next) return;
+    forgetDetail();
     view = next;
     drawn = "";
     if (next === "globe") await loadWorld();
+    if (disposed || view !== next) return;
     try { localStorage.setItem("anx.devices.view", next); } catch { /* private mode */ }
+    if (next !== "list") rememberSelection(null);
+    mount(tools, switcher());
     if (last) render(last);
-    if (scope === "global" && next !== "list") load();  // the network picture comes from the gateway
+    if (scope === "global" && next !== "list") load();
   }
 
   function setScope(next) {
     scope = next;
     drawn = "";
     try { localStorage.setItem("anx.devices.scope", next); } catch { /* private mode */ }
+    mount(tools, switcher());
     load();
   }
 
@@ -126,63 +170,61 @@ export async function devicesPage(ctx) {
     if (view === "list") return views;
     const lens = (key, label, title) => el("button", { type: "button", "aria-pressed": scope === key ? "true" : "false", title,
       onclick: () => setScope(key) }, label);
-    return el("div", { class: "row", style: { gap: "8px" } },
+    return el("div", { class: "row wrap" },
       el("div", { class: "segmented", role: "group", "aria-label": "视角" },
         lens("local", "本机", "本机怎样连到每台设备"), lens("global", "全网", "所有设备之间实际在用的连接（网关汇总）")), views);
   }
 
   /** What this device may do to another one right now, and why not. */
   function abilities(device, locked, remote) {
-    const why = locked ? "这台设备已锁定" : !device.online ? "设备不在线" : !device.terminal ? "对方客户端不支持远程终端（需 0.3.0 以上）" : !remote ? "网关需要 0.4.0 以上" : "";
+    const blocked = locked ? "这台设备已锁定" : device.revoked ? "这台设备已吊销" : !device.online ? "设备不在线"
+      : !remote ? "网关版本较旧" : device.self ? "当前设备" : "";
     return {
-      terminal: device.online && device.terminal && remote && !locked,
-      files: device.online && device.files && remote && !locked,
-      desktop: device.online && device.desktop && remote && !locked,
-      why,
-      whyFiles: locked ? "这台设备已锁定" : !device.online ? "设备不在线" : !device.files ? "对方客户端不支持文件传输（需 0.8.8 以上）" : why,
-      whyDesktop: locked ? "这台设备已锁定" : !device.online ? "设备不在线" : !device.desktop ? "对方没有可共享的桌面" : why,
+      terminal: !blocked && !!device.terminal, why: blocked || "对方不支持远程终端",
+      files: !blocked && !!device.files, whyFiles: blocked || "对方不支持文件传输",
+      desktop: !blocked && !!device.desktop, whyDesktop: blocked || "对方没有可共享的桌面",
     };
   }
 
   function render(data) {
     last = data;
     const { devices = [], lock = {}, remote = true, conns = {}, network = null, gateway: listed = {} } = data;
-    const links = conns.devices || {};
     const locked = !!lock.locked;
-    const global = scope === "global" && network && !network.error;
     const me = devices.find((d) => d.self);
+    mount(alerts,
+      locked ? el("div", { class: "banner warn" }, icon("lock", { size: 18 }), "本机已锁定，解锁后才能操作其他设备。") : null,
+      !remote ? el("div", { class: "banner info" }, icon("info", { size: 18 }), "网关版本较旧，升级后才能远程操作。") : null);
+    if (view === "list") {
+      if (!devices.length) {
+        forgetDetail();
+        mount(holder, emptyState({ icon: "monitor", title: "暂无设备", action: { label: "查看网关", href: "#/cloud" } }));
+        return;
+      }
+      renderList(devices);
+      return;
+    }
+    const global = scope === "global" && network && !network.error;
     const picture = global
       ? { devices: network.devices || devices, edges: network.edges || [], scope: "global",
           gateway: { ...(conns.gateway || {}), geo: network.gateway?.geo || listed.geo || null } }
       : { devices, edges: localEdges(conns, me?.device_id, devices), mesh: conns.mesh, scope: "local",
           gateway: { ...(conns.gateway || {}), geo: listed.geo || null } };
-    // a refresh that changes nothing in the picture keeps it (and its animations, open panel)
+    // A refresh that changes nothing in the picture keeps its animations and open panel.
     const signature = `${view}|${scope}|${locked}|${remote}|${topologySignature(picture)}`;
-    const pictured = view !== "list";
-    if (pictured && signature === drawn && holder.querySelector(".topo")) return;
-    drawn = pictured ? signature : "";
+    if (signature === drawn && holder.querySelector(".topo")) return;
+    drawn = signature;
     const others = devices.filter((d) => !d.self);
     mount(holder,
-      locked ? el("div", { class: "banner warn" }, icon("lock", { size: 18 }),
-        el("div", { class: "banner-body" }, el("div", { class: "banner-title" }, "这台设备已锁定"),
-          el("div", { class: "muted" }, "锁定时不能操作其他设备，其他设备仍然可以操作这台。点右上角的锁解锁。"))) : null,
-      !remote ? el("div", { class: "banner info" }, icon("info", { size: 18 }),
-        el("div", { class: "banner-body" }, el("div", { class: "banner-title" }, "网关版本较旧"),
-          el("div", { class: "muted" }, "网关升级到 0.4.0 以上后，才能从客户端打开其他设备的终端。"))) : null,
-      me ? el("section", { class: "card" }, el("div", { class: "card-body row", style: { gap: "12px" } }, avatar(me),
-        el("div", { class: "stack grow", style: { gap: 0 } }, el("span", { class: "title" }, me.display_name, el("span", { class: "tag", style: { marginLeft: "8px" } }, "本机"),
-          relayTag(me) ? el("span", { style: { marginLeft: "6px" } }, relayTag(me)) : null),
-          el("span", { class: "sub mono" }, me.device_id)),
-        presencePill(me, conns.gateway?.rtt_ms), pill(locked ? "revoked" : "online", locked ? "已锁定" : "未锁定"),
-        macGrant(me),
-        relayEditable(me) ? el("button", { class: "btn btn-ghost btn-sm btn-icon", type: "button", "aria-label": "中转设置", title: locked ? "这台设备已锁定" : "中转设置",
+      me ? el("section", { class: "card" }, el("div", { class: "card-body row wrap" }, avatar(me),
+        el("div", { class: "stack grow" }, el("span", { class: "title" }, me.display_name, " · 本机"), relayTag(me)),
+        presencePill(me, conns.gateway?.rtt_ms), macGrant(me),
+        relayEditable(me) ? el("button", { class: "btn btn-ghost btn-sm btn-icon", type: "button", "aria-label": "中转设置", title: "中转设置",
           disabled: locked || null, html: iconHTML("network", { size: 16 }), onclick: () => editRelay(me) }) : null)) : null,
-      others.length ? el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center" } },
-        el("span", { class: "muted" }, meshSummary(conns)), switcher()) : null,
-      scope === "global" && network?.error && view !== "list" ? el("div", { class: "banner info" }, icon("info", { size: 18 }),
+      meshSummary(conns) ? el("span", { class: "muted small" }, meshSummary(conns)) : null,
+      scope === "global" && network?.error ? el("div", { class: "banner info" }, icon("info", { size: 18 }),
         el("div", { class: "banner-body" }, el("div", { class: "banner-title" }, "暂时看不到全网连接"),
           el("div", { class: "muted" }, network.error.message || "网关需要 0.8.18 以上"))) : null,
-      others.length && view !== "list" ? el("section", { class: "card" }, el("div", { class: "card-body" },
+      others.length ? el("section", { class: "card" }, el("div", { class: "card-body" },
         topology(picture, {
           can: (device) => abilities(device, locked, remote),
           terminal: (device) => { location.hash = `#/terminal/${encodeURIComponent(device.device_id)}`; },
@@ -191,9 +233,7 @@ export async function devicesPage(ctx) {
           connect: (device) => connect(device),
           locate: locked ? null : (device, location) => locate(device, location),
         }, { layout: view === "topology" ? "rings" : view })))
-      : others.length ? el("div", { class: "list" }, others.map((device) => row(device, locked, remote, links[device.device_id])))
-        : el("section", { class: "card" }, el("div", { class: "card-body" }, emptyState({ icon: "monitor", title: "网关里还没有其他设备",
-          text: "在网关控制台或“连接云端”页生成邀请码，让其他电脑加入。", compact: true }))));
+        : emptyState({ icon: "monitor", title: "网关里还没有其他设备", text: "前往网关生成邀请码，让其他电脑加入。", compact: true }));
   }
 
   /** The 本机 card's Mac permissions come from the gateway's presence, which the client refreshes with
@@ -242,16 +282,6 @@ export async function devicesPage(ctx) {
     return (last?.devices || []).find((d) => d.device_id === id)?.display_name || id;
   }
 
-  function focusRow(id) {
-    requestAnimationFrame(() => {
-      const node = holder.querySelector(`[data-device="${CSS.escape(id)}"]`);
-      if (!node) return;
-      node.scrollIntoView({ block: "center", behavior: "smooth" });
-      node.classList.add("flash");
-      setTimeout(() => node.classList.remove("flash"), 1600);
-    });
-  }
-
   async function locate(device, location) {
     try {
       await fetchJSON(`/api/devices/${encodeURIComponent(device.device_id)}/location`, { method: "PUT", body: { location } });
@@ -277,45 +307,236 @@ export async function devicesPage(ctx) {
       icon("triangle-alert", { size: 11 }), gaps.some((g) => g.kind === "screen") ? "需要屏幕录制权限" : "只能查看");
   }
 
-  function row(device, locked, remote, conn) {
-    const canTerminal = device.online && device.terminal && remote && !locked;
-    const canDesktop = device.online && device.desktop && remote && !locked;
-    const canFiles = device.online && device.files && remote && !locked;
-    const whyFiles = locked ? "这台设备已锁定" : !device.online ? "设备不在线" : !device.files ? "对方客户端不支持文件传输（需 0.8.8 以上）" : !remote ? "网关需要 0.8.8 以上" : "";
-    const whyDesktop = locked ? "这台设备已锁定" : !device.online ? "设备不在线" : !device.desktop ? "对方没有可共享的桌面（无桌面服务器只有终端），或客户端低于 0.5.0" : "";
-    const why = locked ? "这台设备已锁定" : !device.online ? "设备不在线" : !device.terminal ? "对方客户端不支持远程终端（需 0.3.0 以上）" : !remote ? "网关需要 0.4.0 以上" : "";
-    return el("div", { class: "list-item", dataset: { device: device.device_id } },
-      avatar(device),
-      el("div", { class: "stack grow", style: { gap: 0, minWidth: 0 } },
-        el("span", { class: "title truncate" }, device.display_name, device.locked ? el("span", { class: "tag", style: { marginLeft: "8px" } }, icon("lock", { size: 11 }), "已锁定") : null,
-          macTag(device),
-          relayTag(device) ? el("span", { style: { marginLeft: "6px" } }, relayTag(device)) : null),
-        el("span", { class: "sub truncate" }, el("span", { class: "mono" }, device.device_id), device.os ? ` · ${device.os}` : "",
-          !device.online && device.last_connected_at ? ` · ${relTime(device.last_seen_at)}在线` : "")),
-      el("div", { class: "meta row", style: { gap: "6px" } },
-        presencePill(device),
-        connPill(device, conn),
-        device.desktop || device.platform !== "linux" ? el("a", { class: `btn btn-sm ${canDesktop ? "" : "disabled"}`,
-          href: canDesktop ? `#/desktop/${encodeURIComponent(device.device_id)}` : null,
-          onpointerenter: canDesktop ? () => warmLink(device.device_id, "desktop") : null,
-          title: canDesktop ? "查看并控制对方桌面（打洞直连）" : whyDesktop, "aria-disabled": canDesktop ? null : "true" },
-          icon("monitor", { size: 14 }), "远程桌面") : null,
-        el("button", { class: `btn btn-sm ${canFiles ? "" : "disabled"}`, type: "button",
-          title: canFiles ? "浏览、下载对方的文件，或发送文件过去" : whyFiles, "aria-disabled": canFiles ? null : "true",
-          onclick: () => { if (canFiles) openFiles(device); } }, icon("folder-open", { size: 14 }), "文件"),
-        el("a", { class: `btn btn-sm ${canTerminal ? "" : "disabled"}`, href: canTerminal ? `#/terminal/${encodeURIComponent(device.device_id)}` : null,
-          onpointerenter: canTerminal ? () => warmLink(device.device_id, "terminal") : null,
-          title: canTerminal ? "在这个窗口里打开终端" : why, "aria-disabled": canTerminal ? null : "true" }, icon("terminal", { size: 14 }), "终端"),
-        el("button", { class: "btn btn-ghost btn-sm btn-icon", type: "button", "aria-label": "更多操作", html: iconHTML("ellipsis", { size: 16 }),
-          onclick: (event) => menu(event.currentTarget, [
-            { label: "启动 Codex", icon: "zap", disabled: !canTerminal,
-              onClick: () => { location.hash = `#/terminal/${encodeURIComponent(device.device_id)}?run=codex`; } },
-            { label: "在本机终端打开", icon: "external-link", disabled: !canTerminal, onClick: () => external(device) },
-            { label: "预先建立连接", icon: "plug", disabled: !canTerminal, onClick: () => connect(device) },
-            ...(relayEditable(device) ? [{ label: "中转设置", icon: "network", disabled: locked, onClick: () => editRelay(device) }] : []),
-            { label: device.revoked ? "已吊销" : "吊销", icon: "circle-x", danger: true, disabled: locked || device.revoked, onClick: () => revoke(device) },
-            { label: "删除", icon: "trash", danger: true, disabled: locked || device.online, onClick: () => remove(device) },
-          ]) })));
+  function rememberSelection(id) {
+    history.replaceState(history.state, "", id ? `#/devices?device=${encodeURIComponent(id)}` : "#/devices");
+  }
+
+  function filterRows() {
+    const term = search.value.trim().toLowerCase();
+    let shown = 0;
+    for (const button of list.querySelectorAll(".device-row")) {
+      button.hidden = !button.title.toLowerCase().includes(term);
+      if (!button.hidden) shown++;
+    }
+    list.lastElementChild.hidden = !!shown;
+  }
+
+  function choose(deviceId) {
+    selected = deviceId;
+    directory.classList.add("picked");
+    rememberSelection(deviceId);
+    renderList(last.devices);
+    if (narrow.matches) detail.querySelector(".device-back")?.focus();
+  }
+
+  function backToList() {
+    preview?.reset();
+    directory.classList.remove("picked");
+    rememberSelection(null);
+    const current = list.querySelector('[aria-current="true"]');
+    (current && !current.hidden ? current : search).focus();
+  }
+
+  function renderList(devices) {
+    // Polling should not reset the filter, keyboard focus, scroll position or a manually requested image.
+    if (!directory.isConnected) mount(holder, directory);
+    let target = devices.find((d) => d.device_id === selected);
+    if (!target) {
+      if (selected) { directory.classList.remove("picked"); rememberSelection(null); }
+      const peers = devices.filter((d) => !d.self && !d.revoked);
+      target = peers.find((d) => d.online && d.desktop) || peers.find((d) => d.online) || peers[0] || devices[0];
+      selected = target.device_id;
+    }
+    const rowsKey = JSON.stringify(devices.map((d) => [d.device_id, d.display_name, d.online, d.revoked, d.os_family, d.platform, d.self]));
+    if (drawn !== rowsKey) {
+      const focus = list.contains(document.activeElement) && document.activeElement.dataset.device;
+      const scroll = list.scrollTop;
+      drawn = rowsKey;
+      mount(list, devices.map((device) => {
+        const name = device.display_name || device.device_id;
+        const state = device.revoked ? "revoked" : device.online ? "online" : "offline";
+        const label = { online: "在线", offline: "离线", revoked: "已吊销" }[state];
+        return el("button", { type: "button", class: "device-row", dataset: { device: device.device_id },
+          title: `${name} · ${device.device_id}`, "aria-label": `${name}${device.self ? " · 本机" : ""} · ${label}`,
+          onclick: () => choose(device.device_id) },
+          el("span", { class: "device-dot", title: label, dataset: { state } }), avatar(device),
+          el("span", { class: "truncate" }, name), device.self ? el("span", { class: "faint xs" }, "本机") : null);
+      }), el("p", { class: "device-no-results muted small" }, "没有匹配的设备"));
+      filterRows();
+      list.scrollTop = scroll;
+      if (focus) Array.from(list.children).find((row) => row.dataset.device === focus)?.focus({ preventScroll: true });
+    }
+    for (const row of list.querySelectorAll(".device-row")) row.setAttribute("aria-current", String(row.dataset.device === selected));
+
+    const { lock, remote = true, conns, gateway_id } = last;
+    const locked = !!lock?.locked;
+    const d = target;
+    // Do not retain a screen across enrollments, reconnects, capability changes or lock transitions.
+    const key = JSON.stringify([gateway_id, conns.gateway?.origin, conns.me, selected, locked, remote,
+      d.self, d.online, d.revoked, d.last_connected_at, d.desktop, d.desktop_mac_permissions, d.files,
+      d.terminal, d.port_mapping, d.display_name, d.locked, d.relay_capable, d.relay_on, d.relay_tier, d.relay_mode, d.relay_allow,
+      d.relay_local, d.relay_managed, d.relay_max_streams, d.relay_max_members, d.enrolled_via]);
+    if (currentKey !== key) {
+      forgetDetail();
+      currentKey = key;
+      mount(detail, deviceDetail(d, abilities(d, locked, remote), locked));
+      detail.scrollTop = 0;
+    }
+    const rtt = d.self ? conns.gateway?.rtt_ms : d.gateway_rtt_ms;
+    mount(detail.querySelector(".device-link"),
+      d.online && !d.revoked && rtt != null ? el("span", {}, `到网关 ${rtt} ms`) : null,
+      d.revoked ? null : connText(d, conns.devices?.[selected]),
+      d.self ? meshSummary(conns) : null);
+  }
+
+  function forgetDetail() {
+    preview?.reset();
+    preview = null;
+    closeMenu?.();
+    closeMenu = null;
+    currentKey = null;
+    mount(detail);
+  }
+
+  function moreButton(device, can, locked, terminal) {
+    const items = [
+      { label: "启动 Codex", icon: "zap", disabled: !can.terminal, onClick: () => { location.hash = `${terminal}?run=codex`; } },
+      { label: "在本机终端打开", icon: "external-link", disabled: !can.terminal, onClick: () => external(device) },
+      { label: "预先建立连接", icon: "plug", disabled: !can.terminal, onClick: () => connect(device) },
+      { label: device.revoked ? "已吊销" : "吊销", icon: "circle-x", danger: true, disabled: locked || device.revoked, onClick: () => revoke(device) },
+      { label: "删除", icon: "trash", danger: true, disabled: locked || device.online, onClick: () => remove(device) },
+    ];
+    return el("button", { class: "device-action device-more", type: "button", "aria-label": "更多操作", title: "更多操作",
+      "aria-expanded": "false", "aria-haspopup": "menu", disabled: items.every((item) => item.disabled),
+      onclick: ({ currentTarget }) => {
+        const wasOpen = currentTarget.getAttribute("aria-expanded") === "true";
+        closeMenu?.();
+        if (!wasOpen) closeMenu = menu(currentTarget, items);
+      } }, icon("grid-2x2", { size: 18 }));
+  }
+
+  function deviceDetail(device, can, locked) {
+    const id = encodeURIComponent(device.device_id);
+    const name = device.display_name || device.device_id;
+    const terminal = `#/terminal/${id}`;
+    const me = device.self ? device : null;
+    const gatewayId = last.gateway_id;
+    const portsBlocked = locked ? "本机已锁定" : !device.online || device.revoked ? "设备不可用"
+      : !gatewayId || last.remote === false || !device.port_mapping ? "这台设备或网关尚不支持端口映射" : "";
+    const showPorts = () => portMappingDialog(device, last.devices, gatewayId, () =>
+      !disposed && view === "list" && selected === device.device_id && last?.gateway_id === gatewayId &&
+      !last.lock?.locked && !!last.devices?.find((d) => d.device_id === selected && d.online && !d.revoked));
+    const button = (label, glyph, { enabled, title, href, action, warm, note }) => el(href ? "a" : "button", {
+      type: href ? null : "button", class: "device-action", href: enabled ? href : null, title,
+      disabled: !href && !enabled, "aria-disabled": enabled ? null : "true",
+      onpointerenter: enabled && warm ? () => warmLink(device.device_id, warm) : null, onclick: enabled ? action : null,
+    }, icon(glyph, { size: 16 }), el("span", { class: "device-action-copy" }, label, note ? el("small", {}, note) : null));
+    // This is gateway-side administration, so an offline relay can still be configured.
+    const relayBlocked = locked ? "本机已锁定"
+      : device.revoked ? "设备已吊销" : !relayEditable(device) ? "对方不支持中转" : "";
+    const host = me ? el("div", { class: "device-local stack lg" },
+      el("div", { class: "row wrap" }, avatar(me), "本机", me.locked || locked ? "已锁定" : null),
+      macGrant(me),
+      el("div", { class: "row wrap" },
+        el("a", { class: "btn", href: "#/cloud" }, icon("cloud", { size: 16 }), "查看网关"),
+        me.port_mapping ? el("button", { class: "btn", type: "button", disabled: !!portsBlocked, title: portsBlocked,
+          onclick: showPorts }, icon("plug", { size: 16 }), "授权本机端口") : null,
+        relayEditable(me) ? el("button", { class: "btn", type: "button", disabled: locked,
+          onclick: () => editRelay(me) }, icon("network", { size: 16 }), "中转设置") : null))
+      : el("div", { class: "device-screen" }, desktopCard(device, can),
+          el("div", { class: "device-actions", role: "group", "aria-label": "设备操作" },
+            button("文件传输", "folder-open", { enabled: can.files, title: can.files ? "浏览与传输文件" : can.whyFiles,
+              action: () => openFiles(device) }),
+            button("终端", "terminal", { enabled: can.terminal, title: can.terminal ? "在这个窗口打开终端" : can.why,
+              href: terminal, warm: "terminal" }),
+            button("端口映射", "plug", { enabled: !portsBlocked, title: portsBlocked || "临时映射目标的本地 TCP 端口",
+              action: showPorts, note: !device.port_mapping ? "暂不支持" : null }),
+            button("中转配置", "network", { enabled: !relayBlocked, title: relayBlocked || "设置这台设备如何为其他设备中转",
+              action: () => editRelay(device) }),
+            moreButton(device, can, locked, terminal)));
+    return el("div", { class: "device-content" },
+      el("button", { class: "btn btn-ghost btn-sm device-back", type: "button", onclick: backToList },
+        icon("arrow-left", { size: 14 }), "设备列表"),
+      el("div", { class: "device-name row" }, pill(device.revoked ? "revoked" : device.online ? "online" : "offline"),
+        el("h2", { class: "truncate", title: `${name} · 设备 ID：${device.device_id}` }, name)),
+      host,
+      el("div", { class: "device-meta row wrap muted small" },
+        device.locked && !me ? el("span", { class: "tag", title: "对方不能主动操作其他设备" }, icon("lock", { size: 12 }), "已锁定") : null,
+        me ? null : macTag(device), relayTag(device),
+        el("div", { class: "device-link row wrap" })));
+  }
+
+  function desktopCard(device, can) {
+    if (!can.desktop) {
+      const away = !device.online && !device.revoked;
+      return el("div", { class: "device-stage unavailable" }, icon(away ? "wifi-off" : "monitor", { size: 34 }),
+        away ? device.last_seen_at ? `上次连接 · ${relTime(device.last_seen_at)}` : "连接后可进入桌面" : can.whyDesktop);
+    }
+    const enter = el("a", { class: "device-enter", href: `#/desktop/${encodeURIComponent(device.device_id)}`,
+      "aria-label": "进入桌面", title: "远程桌面" },
+      el("span", { class: "device-enter-label", onpointerenter: () => warmLink(device.device_id, "desktop") },
+        "进入桌面", icon("arrow-right", { size: 16 })));
+    const stage = el("div", { class: "device-stage" }, enter);
+    const gatewayId = last.gateway_id;
+    if (!gatewayId || device.desktop_mac_permissions?.screen === false) return stage;
+
+    // No capture on selection, hover, polling or page load. One explicitly requested, transient
+    // frame only; no object URLs, browser storage or background reconnects.
+    const message = el("span", { class: "device-preview-note", role: "status" });
+    const refresh = el("button", { type: "button", class: "device-preview-btn", onclick: capture });
+    const clear = el("button", { type: "button", class: "device-preview-btn", title: "清除预览",
+      "aria-label": "清除预览", onclick: reset }, icon("eye-off", { size: 14 }));
+    stage.append(el("div", { class: "device-preview-controls" }, refresh, clear), message);
+    let pending, canvas;
+    function reset() {
+      pending?.abort();
+      pending = null;
+      if (canvas) {
+        canvas.width = canvas.height = 0;
+        canvas.remove();
+        canvas = null;
+      }
+      stage.classList.remove("captured");
+      message.textContent = "";
+      clear.hidden = true;
+      refresh.disabled = false;
+      mount(refresh, icon("eye", { size: 14 }), "预览桌面");
+    }
+    async function capture() {
+      if (document.hidden || window.__mcpmNativeVisible === false || !stage.isConnected || pending) return;
+      reset();
+      pending = new AbortController();
+      const { signal } = pending;
+      refresh.disabled = true;
+      mount(refresh, el("span", { class: "spinner" }), "获取中…");
+      clear.hidden = false;
+      try {
+        const { loadDesktopPreview } = await import("./device-preview.js");
+        if (signal.aborted) return;
+        const frame = await loadDesktopPreview(device, { signal, gatewayId });
+        if (signal.aborted || document.hidden || window.__mcpmNativeVisible === false
+            || !stage.isConnected || last?.gateway_id !== gatewayId) {
+          frame.width = frame.height = 0;
+          if (!signal.aborted) reset();
+          return;
+        }
+        canvas = frame;
+        canvas.setAttribute("aria-hidden", "true");
+        stage.prepend(canvas);
+        stage.classList.add("captured");
+        message.textContent = `快照 · ${new Date().toTimeString().slice(0, 8)}`;
+        mount(refresh, icon("refresh-cw", { size: 14 }), "刷新预览");
+      } catch {
+        if (signal.aborted) return;
+        reset();
+        message.textContent = "暂时无法预览";
+      } finally {
+        if (!signal.aborted) { refresh.disabled = false; pending = null; }
+      }
+    }
+    reset();
+    preview = { reset };
+    return stage;
   }
 
   function editRelay(device) {
@@ -357,11 +578,35 @@ export async function devicesPage(ctx) {
     load();
   }
 
+  const lifetime = new AbortController();
+  const options = { signal: lifetime.signal };
+  function hidePreview() { preview?.reset(); }
+  function visibility() {
+    if (document.hidden || window.__mcpmNativeVisible === false) hidePreview();
+    else load();
+  }
+  ctx.onLeave(() => {
+    disposed = true;
+    lifetime.abort();
+    request?.abort();
+    forgetDetail();
+  });
+  ctx.every(10000, load);
+  window.addEventListener("anx:lockchange", () => {
+    // Don't leave the old controls active until the replacement catalog arrives.
+    if (last) render({ ...last, lock: { locked: true } });
+    load();
+  }, options);
+  window.addEventListener("anx:unauthorized", hidePreview, options);
+  window.addEventListener("offline", hidePreview, options);
+  window.addEventListener("pagehide", hidePreview, options);
+  window.addEventListener("mcpmvisibilitychange", visibility, options);
+  document.addEventListener("visibilitychange", visibility, options);
+  narrow.addEventListener("change", () => { if (narrow.matches && !directory.classList.contains("picked")) hidePreview(); }, options);
+
+  mount(tools, switcher());
   if (view === "globe") await loadWorld();
   await load();
-  ctx.every(10000, load);
-  window.addEventListener("anx:lockchange", load);
-  ctx.onLeave(() => window.removeEventListener("anx:lockchange", load));
 }
 
 // ---------------------------------------------------------------- 锁定

@@ -525,6 +525,16 @@ Function .onInit
 
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_INIT
+    ; Desktop Tauri updates (including older clients) pass /UPDATE without
+    ; /AllUsers. Never inherit a machine scope from the other installation,
+    ; even if the launching user happens to be an administrator.
+    ${If} $UpdateMode = 1
+      ClearErrors
+      ${GetOptions} $CMDLINE "/AllUsers" $R9
+      ${If} ${Errors}
+        Call MultiUser.InstallMode.CurrentUser
+      ${EndIf}
+    ${EndIf}
   !endif
 FunctionEnd
 
