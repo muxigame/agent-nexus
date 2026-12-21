@@ -2,7 +2,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from threading import get_ident
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -36,7 +35,7 @@ class Session(vnc.Session):
         self.screen = Screen(states)
         self.capture = ThreadPoolExecutor(max_workers=1)
         self.encoding = ThreadPoolExecutor(max_workers=1)
-        self.stats = SimpleNamespace(encodes=[])
+        self.stats = vnc.SessionStats()
         self.full = True
         self.relayout = False
         self.switch_to = None
