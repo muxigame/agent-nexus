@@ -53,6 +53,12 @@ def test_windows_ci_and_release_compile_and_verify_same_explicit_dll():
         if file == "ci.yml":
             assert steps[build_index]["if"] == steps[verify_index]["if"] == "runner.os == 'Windows'"
             assert data["permissions"] == {"contents": "read"}
+            # macOS runner Bash 3.2 treats an empty array as unset with set -u.
+            freeze = steps[freeze_index]["run"]
+            assert "[@]" not in freeze
+            windows, other = freeze.split("\nelse\n")
+            assert "--dxgi-nvenc-dll" in windows and "--dxgi-nvenc-dll" not in other
+            assert "scripts/freeze.py --out build/frozen" in other
         else:
             assert "--require-signature" in steps[verify_index]["run"]
             assert data["on"]["push"]["tags"] == ["v*"]

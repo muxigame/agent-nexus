@@ -302,11 +302,12 @@ jobs:
         timeout-minutes: 45
         run: |
           set -eu
-          flags=()
           if [ "$RUNNER_OS" = "Windows" ]; then
-            flags=(--bootloader-from-source --dxgi-nvenc-dll build/dxgi-nvenc/out/anx_dxgi_nvenc.dll)
+            uv run --no-project python scripts/freeze.py --out build/frozen \
+              --bootloader-from-source --dxgi-nvenc-dll build/dxgi-nvenc/out/anx_dxgi_nvenc.dll
+          else
+            uv run --no-project python scripts/freeze.py --out build/frozen
           fi
-          uv run --no-project python scripts/freeze.py --out build/frozen "${flags[@]}"
       - name: Ubuntu package (.deb of the frozen program)
         if: runner.os == 'Linux'
         timeout-minutes: 20
