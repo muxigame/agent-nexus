@@ -18,7 +18,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from starlette.routing import Route
 
-from . import __version__, desktop, features, logs
+from . import __version__, desktop, desktop_route_qa, features, logs
 from . import paths as anx_paths
 from .registry import ICON_TYPES, OBSERVE_EDITABLE_FIELDS, RegistryError, save_override
 from .supervisor import Supervisor, SupervisorError
@@ -1321,6 +1321,19 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if not binding or binding != hub.connection_id or not hub.available or features.REMOTE not in hub.features:
             raise remote.RemoteError(409, "网关连接已变化，请刷新设备列表", "gateway_changed")
 
+    desktop_qa = desktop_route_qa.OneRoute.from_env()
+
+    async def qa_desktop_selection(device_id, mode):
+        if mode == "relay":
+            return await p2p_link(device_id, "desktop", direct=False)
+        # Strict direct: no automatic relay fallback, and no global policy change.
+        ticket = await take_ticket(device_id, "desktop")
+        target = ticket["server_id"]
+        port, label = await tunnel_port(target)
+        resume = await target_resume(target, ticket, wait=True)
+        note_route(device_id, "direct", label)
+        return HubPath(port, resume=resume), label, ticket["ticket"]
+
     async def remote_desktop_prepare(request: Request) -> JSONResponse:
         """Build (or reuse) the tunnel first, so the page can say which route it got."""
         from .federation import RoutingError
@@ -1338,10 +1351,24 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 raise remote.RemoteError(409, "网关未开启直连（需要 0.5.0 以上）", "no_p2p")
             device_id = request.path_params["device_id"]
             if preview:
+                if request.headers.get(desktop_route_qa.HEADER) is not None:
+                    raise remote.RemoteError(409, "QA desktop preview unavailable", "qa_route")
                 # A preview asks for its own fresh ticket on the socket, never reusing
                 # the interactive viewer's warm ticket or issuing one on an aborted POST.
                 preview_binding(binding)
                 return JSONResponse({"gateway_id": binding, "device_id": device_id},
+                                    headers={"Cache-Control": "no-store"})
+            qa_header = request.headers.get(desktop_route_qa.HEADER)
+            if qa_header is not None:
+                try:
+                    mode = desktop_qa.begin(qa_header, request.client.host if request.client else None)
+                    selection = await qa_desktop_selection(device_id, mode)
+                    tag = desktop_qa.issue(device_id, mode, selection)
+                except desktop_route_qa.Denied as exc:
+                    return JSONResponse({"error": str(exc)}, status_code=409,
+                                        headers={"Cache-Control": "no-store"})
+                path, route, _ = selection
+                return JSONResponse({"route": route, "relayed": path.relayed, "qa_protocol": tag},
                                     headers={"Cache-Control": "no-store"})
             # The route for the page, and the ticket for the socket that follows (saves a round trip).
             path, route, ticket = await p2p_link(device_id, "desktop")
@@ -1380,6 +1407,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             lock.require_unlocked()
             device_id = socket.path_params["device_id"]
             if "preview" in socket.query_params:
+                if any(p.startswith(desktop_route_qa.PROTO) for p in protocols):
+                    raise desktop_route_qa.Denied("QA desktop preview unavailable")
                 from .desktop_preview import MAX_SECONDS
                 try:
                     await asyncio.wait_for(preview_desktop(socket, device_id), MAX_SECONDS)
@@ -1387,7 +1416,11 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                     with contextlib.suppress(RuntimeError, OSError):
                         await socket.close(code=4408)
                 return
-            path, _route, ticket = await p2p_link(device_id, "desktop")
+            pinned = desktop_qa.take(protocols, device_id, socket.client.host if socket.client else None)
+            path, _route, ticket = pinned if pinned is not None else await p2p_link(device_id, "desktop")
+        except desktop_route_qa.Denied as exc:
+            await socket.close(code=4404, reason=remote.desktop_close_reason(exc, "qa_route"))
+            return
         # The reason is cut by UTF-8 bytes (a close reason is at most 123; Chinese is 3 bytes a character,
         # and a longer one fails the close -- the viewer would see 1006 and no reason) and carries the
         # error's code, so the viewer tells these passing local failures from a host's refusal
@@ -1426,30 +1459,38 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return relayed[0] if relayed else None
 
         lane_target = path.target or device_id
-        lane_mode = lane_mode_now()
+        # QA uses the desktop stream only: a second UDP/video route would invalidate the control.
+        lane_mode = "off" if pinned is not None else lane_mode_now()
         if lane_mode != "off" and TELEMETRY.suppressed(lane_target):
             log.info("remote desktop: no UDP lane to %s for now (it failed %d sessions in a row)", lane_target,
                      lane_metrics.BREAKER_FAILS)
             lane_mode = "off"
         configured = getattr(sup.cfg, "remote_udp_lane", "off")
         # lane-metrics/1: what this session measures, for links_report (not with remote.udp_lane off)
-        telemetry = TELEMETRY.open(lane_target, lane_mode) if configured != "off" else None
+        telemetry = TELEMETRY.open(lane_target, lane_mode) if configured != "off" and pinned is None else None
         config = p2p_state.get("config") or {}
 
         async def lane_relay() -> dict | None:
             return await take_udp_alloc(lane_target)
         session = remote.DesktopSession(path, ticket, screen=index if index is not None and index < 64 else None,
-                                        fresh_ticket=fresh_ticket if path.resume else None,
-                                        redial=redial if path.resume else None, lane_mode=lane_mode,
+                                        fresh_ticket=fresh_ticket if path.resume and pinned is None else None,
+                                        redial=redial if path.resume and pinned is None else None, lane_mode=lane_mode,
                                         lane_reflectors=[r for r in config.get("reflectors") or [] if isinstance(r, str)],
                                         lane_options={"relay_fn": lane_relay} if lane_mode == "on" else None,
-                                        telemetry=telemetry, measure=configured == "auto")
+                                        telemetry=telemetry, measure=configured == "auto" and pinned is None)
         session.device_id = device_id
+        if pinned is not None:
+            session.qa_route_locked = True
         live = desktop_live.setdefault(path.target or device_id, set())
         live.add(session)
         try:
             with connector.hold(device_id) if connector is not None else contextlib.nullcontext():
                 await session.run(socket)
+        except (ConnectionError, OSError, asyncio.TimeoutError):
+            if pinned is None:
+                raise
+            with contextlib.suppress(RuntimeError, OSError):
+                await socket.close(code=4404, reason="code:qa_route fixed desktop route unavailable")
         finally:
             if telemetry is not None:
                 TELEMETRY.close(telemetry)
@@ -1475,8 +1516,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if 0 < len(sid) <= 64:
             for sessions in list(desktop_live.values()):
                 for live in list(sessions):
-                    if getattr(live, "device_id", None) == device_id and hmac.compare_digest(
-                            str(live.video_sid).encode(), sid.encode()):
+                    if (getattr(live, "device_id", None) == device_id
+                            and not getattr(live, "qa_route_locked", False)
+                            and hmac.compare_digest(str(live.video_sid).encode(), sid.encode())):
                         session = live
         if session is None:
             await socket.close(code=4404, reason="code:no_session no live desktop session")

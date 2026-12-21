@@ -124,8 +124,15 @@ export async function desktopPage(ctx, { params, query }) {
   let device = findDevice(cachedJSON("/api/devices"));
   const filesBase = `/api/remote/devices/${encodeURIComponent(deviceId)}/files`;
   // the tunnel (and the socket's ticket) is prepared while the page loads, not after it
-  let preparing = fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/prepare`, { method: "POST", quiet: true, keepCache: true })
-    .catch((error) => ({ failed: error }));
+  let qaHeader = null;
+  try {
+    qaHeader = sessionStorage.getItem("anx-desktop-qa-once:" + deviceId);
+    if (qaHeader !== null) sessionStorage.removeItem("anx-desktop-qa-once:" + deviceId);
+  } catch { /* ordinary desktop unchanged when storage is unavailable */ }
+  const prepare = () => fetchJSON("/api/remote/devices/" + encodeURIComponent(deviceId) + "/desktop/prepare",
+    { method: "POST", quiet: true, keepCache: true, ...(qaHeader ? { headers: { "X-ANX-Desktop-QA": qaHeader } } : {}) });
+  let preparing = prepare().catch((error) => ({ failed: error }));
+  let qaProtocol = null;
   const h264Check = canDecodeH264();
   const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, clip: true, ...loadPrefs(deviceId) };
   /** 文字锐利 (4:4:4): asked only when this browser decodes it (canDecodeH264444) and the host offers it */
@@ -651,6 +658,11 @@ export async function desktopPage(ctx, { params, query }) {
 
   function scheduleRetry(reason) {
     if (leaving || failed) return;
+    if (qaHeader) {
+      setStatus("offline", "QA 会话已终止");
+      showOverlay("QA 会话已终止", { busy: false, hint: reason || "固定线路不可用，不自动重连。" });
+      return;
+    }
     if (attempts >= RECONNECT_DELAYS.length) {
       setStatus("offline", "连接中断");
       showOverlay("连接中断", { busy: false, hint: reason || "多次重连没有成功：对方可能已离线或网络不通",
@@ -877,9 +889,13 @@ export async function desktopPage(ctx, { params, query }) {
     let RFB;
     try {
       const prepared = preparing ? await preparing
-        : await fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/prepare`, { method: "POST", quiet: true, keepCache: true });
+        : await prepare();
       preparing = null;  // a reconnect prepares again
       if (prepared.failed) throw prepared.failed;
+      if (qaHeader) {
+        if (typeof prepared.qa_protocol !== "string" || !prepared.qa_protocol.startsWith("anx-qa.")) throw new Error("固定线路 QA 入口未启用");
+        qaProtocol = prepared.qa_protocol;
+      }
       link = { relayed: Boolean(prepared.relayed), route: prepared.route || "" };
       drawStatus();
       [RFB, h264] = await Promise.all([loadNoVNC(), h264Check.then((ok) => ok && !jpegOnly)]);
@@ -891,7 +907,7 @@ export async function desktopPage(ctx, { params, query }) {
     }
     if (leaving || turn !== connecting) return;
     showOverlay("正在打开画面…");
-    const session = new RFB(screen, desktopSocketURL(deviceId, location, screenIndex), { wsProtocols: ["binary"] });
+    const session = new RFB(screen, desktopSocketURL(deviceId, location, screenIndex), { wsProtocols: qaProtocol ? ["binary", qaProtocol] : ["binary"] });
     rfb = session;
     ext = new ExtState(screenIndex);
     pendingScreen = null;
@@ -952,7 +968,7 @@ export async function desktopPage(ctx, { params, query }) {
         readStats();
         // a session that moves from a relay to the direct tunnel (resume/1) keeps its socket: the route
         // badge follows what the core says the device's streams use now
-        if (session === rfb && link.relayed && performance.now() - routeAsked >= ROUTE_POLL_MS) {
+        if (!qaHeader && session === rfb && link.relayed && performance.now() - routeAsked >= ROUTE_POLL_MS) {
           routeAsked = performance.now();
           fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/route`, { quiet: true }).then((now) => {
             if (session !== rfb || !now || now.relayed !== false || !now.route) return;

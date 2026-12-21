@@ -337,7 +337,7 @@ class DesktopSession:
 
         self.moving = asyncio.Lock()
         extra = {"screen": self.screen} if self.screen is not None else {}
-        if getattr(self.path, "resume", False):
+        if getattr(self.path, "resume", False) and not getattr(self, "qa_route_locked", False):
             extra["resume"] = 1
         reader, writer = await self.path.open("desktop", self.ticket, **extra)
         meter = None
