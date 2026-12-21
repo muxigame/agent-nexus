@@ -15,7 +15,7 @@ from .vnc_cadence import CADENCE_MESSAGE, COUNT_LIMIT, DURATION_LIMIT_MS, VIEWER
 LOGGER = "agent_nexus.vnc"
 FILENAME = "desktop-helper-cadence.log"
 MAX_BYTES = 256 * 1024
-MAX_SUMMARY = 1280  # additional fixed-size numeric commit record, <= 8 rows
+MAX_SUMMARY = 2048  # bounded canvas and optional per-fence host phase records
 STATES = frozenset(("observed_pending_change", "observed_still", "unknown"))
 ROOT_KEYS = frozenset(("send_gaps", "open_send_gap", "boundaries", "viewer", "fence"))
 KEYS = ROOT_KEYS | STATES | VIEWER_LIMITS.keys() | {
@@ -60,6 +60,13 @@ def _viewer_fence_peak(value):
             and gate_kind in (0, 1, 2, 3) and 0 <= overlap <= parse and bool(overlap) == bool(gate_kind))
 
 
+def _host_phase(value):
+    return (type(value) is list and 1 <= len(value) <= 6 and all(
+        type(row) is list and len(row) == 7 and all(type(v) is int for v in row)
+        and 0 <= row[0] <= 0xffffffff and 0 <= row[1] <= row[-1] <= 10**15
+        and row[1:] == sorted(row[1:]) for row in value))
+
+
 def _safe_values(value, depth=0, section=None):
     if value is None or (type(value) is int and 0 <= value <= COUNT_LIMIT):
         return True
@@ -71,6 +78,7 @@ def _safe_values(value, depth=0, section=None):
         return len(value) == 2 and all(type(item) is int and 0 <= item <= COUNT_LIMIT for item in value)
     return isinstance(value, dict) and all(
         (section is None and key == "viewer_canvas" and valid_commit_report(item))
+        or (section is None and key == "host_phase" and _host_phase(item))
         or (section == "fence" and key == "viewer_fence" and _viewer_fence(item))
         or (section == "fence" and key == "viewer_outer_pair" and type(item) is list and len(item) == 6
             and all(type(v) is int for v in item) and all(0 <= v <= 0xffffffff for v in item[:2])
@@ -89,7 +97,8 @@ def _allow(record):
         summary = json.loads(record.args[0])
     except (ValueError, RecursionError):
         return False
-    return isinstance(summary, dict) and (summary.keys() == ROOT_KEYS or summary.keys() == ROOT_KEYS | {"viewer_canvas"}) and _safe_values(summary)
+    return (isinstance(summary, dict) and ROOT_KEYS <= summary.keys()
+            and summary.keys() <= ROOT_KEYS | {"viewer_canvas", "host_phase"} and _safe_values(summary))
 
 
 def _log_file(home: Path, configured: str) -> Path | None:

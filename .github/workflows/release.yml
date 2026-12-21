@@ -121,7 +121,7 @@ jobs:
   # Developer ID will be an explicit identity migration; do not switch silently when secrets change.
   macos:
     needs: version-gate
-    if: vars.ANX_RELEASE_MACOS != 'false'
+    if: ${{ !endsWith(github.ref_name, '-rc.9001') && vars.ANX_RELEASE_MACOS != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -220,7 +220,7 @@ jobs:
   # latest.json names every platform's signed update, so it is written once all of them exist
   feed:
     needs: [windows, macos]
-    if: ${{ !cancelled() && needs.windows.result == 'success' && needs.macos.result == 'success' }}
+    if: ${{ !endsWith(github.ref_name, '-rc.9001') && !cancelled() && needs.windows.result == 'success' && needs.macos.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -265,6 +265,7 @@ jobs:
   # only installs an update signed by the same key, so without it the job builds nothing.
   android:
     needs: version-gate
+    if: ${{ !endsWith(github.ref_name, '-rc.9001') }}
     runs-on: ubuntu-latest
     env:
       NDK_VERSION: "27.3.13750724"
@@ -348,6 +349,7 @@ jobs:
   # a onedir runs on its build's glibc or newer, and 22.04 is the oldest Ubuntu the package supports.
   linux:
     needs: version-gate
+    if: ${{ !endsWith(github.ref_name, '-rc.9001') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
@@ -412,7 +414,7 @@ jobs:
   # OSS_BUCKET, OSS_ENDPOINT, OSS_PREFIX, OSS_PUBLIC_BASE).
   publish-oss:
     needs: [windows, macos, android, linux, feed]
-    if: ${{ !cancelled() && needs.windows.result == 'success' && needs.macos.result == 'success' && needs.linux.result == 'success' && needs.android.result == 'success' && needs.feed.result == 'success' }}
+    if: ${{ !endsWith(github.ref_name, '-rc.9001') && !cancelled() && needs.windows.result == 'success' && needs.macos.result == 'success' && needs.linux.result == 'success' && needs.android.result == 'success' && needs.feed.result == 'success' }}
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -456,7 +458,7 @@ jobs:
 
   draft-release:
     needs: [windows, macos, android, linux, feed]
-    if: ${{ !cancelled() && needs.windows.result == 'success' && needs.macos.result == 'success' && needs.linux.result == 'success' && needs.android.result == 'success' && needs.feed.result == 'success' }}
+    if: ${{ !endsWith(github.ref_name, '-rc.9001') && !cancelled() && needs.windows.result == 'success' && needs.macos.result == 'success' && needs.linux.result == 'success' && needs.android.result == 'success' && needs.feed.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -493,7 +495,7 @@ jobs:
   # reads <OSS_PUBLIC_BASE>/downloads.json), then the GitHub release leaves draft.
   publish-release:
     needs: [publish-oss, draft-release]
-    if: ${{ !cancelled() && needs.publish-oss.result == 'success' && needs.draft-release.result == 'success' }}
+    if: ${{ !endsWith(github.ref_name, '-rc.9001') && !cancelled() && needs.publish-oss.result == 'success' && needs.draft-release.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -502,3 +504,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+  publish-windows-diagnostic:
+    needs: [windows]
+    if: ${{ endsWith(github.ref_name, '-rc.9001') && needs.windows.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: diagnostic
+      - name: Publish Windows diagnostic without moving latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.9001$ ]]
+          cd diagnostic
+          exe="agent-nexus_${tag#v}_x64-setup.exe"
+          test -s "$exe"
+          test -s "$exe.sig"
+          sha256sum -- "$exe" "$exe.sig" > SHA256SUMS
+          gh release create "$tag" "$exe" "$exe.sig" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false --title "Agent Nexus $tag (Windows diagnostics)" --notes "Manual Windows download. Diagnostics opt-in. Installer and updater signature checksums are in SHA256SUMS. Not distributed via stable updates."
