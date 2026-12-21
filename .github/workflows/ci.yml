@@ -293,12 +293,20 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo install tauri-cli --version "2.11.5" --locked
       - run: uv sync --frozen
+      - name: Build the optional DXGI NVENC DLL (pinned public headers)
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./scripts/prepare_windows_nvenc_ci.ps1 -Out build/dxgi-nvenc
       - name: Freeze the core and the Python builtins
         timeout-minutes: 45
         run: |
           set -eu
-          if [ "$RUNNER_OS" = "Windows" ]; then from_source=--bootloader-from-source; else from_source=; fi
-          uv run --no-project python scripts/freeze.py --out build/frozen $from_source
+          flags=()
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            flags=(--bootloader-from-source --dxgi-nvenc-dll build/dxgi-nvenc/out/anx_dxgi_nvenc.dll)
+          fi
+          uv run --no-project python scripts/freeze.py --out build/frozen "${flags[@]}"
       - name: Ubuntu package (.deb of the frozen program)
         if: runner.os == 'Linux'
         timeout-minutes: 20
@@ -335,6 +343,11 @@ jobs:
           set -eu
           unset TAURI_SIGNING_PRIVATE_KEY APPLE_SIGNING_IDENTITY
           uv run python scripts/build_desktop.py --out artifacts --frozen build/frozen
+      - name: Verify the optional Windows media DLL in the bundled runtime
+        if: runner.os == 'Windows'
+        run: >-
+          uv run python scripts/verify_client_artifacts.py --out artifacts --desktop-only
+          --expect-dxgi-nvenc build/dxgi-nvenc/out/anx_dxgi_nvenc.dll
       - name: Defender scan (fails on any detection)
         if: runner.os == 'Windows'
         timeout-minutes: 20

@@ -63,12 +63,18 @@ jobs:
       - run: uv sync --frozen
       - name: P2P tunnel tools (muxi-p2p-agent + MsQuic) for remote terminal and desktop
         run: uv run --no-project python scripts/build_p2p_tools.py --rid win-x64 --out build/p2p
+      - name: Build the optional DXGI NVENC DLL (pinned public headers)
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./scripts/prepare_windows_nvenc_ci.ps1 -Out build/dxgi-nvenc
       # The frozen program (docs/design.md §9.5.1): nothing on a user's machine builds a Python environment.
       # PyInstaller's bootloader is compiled here from the pinned sdist (fewer antivirus false positives than
       # the prebuilt one); no UPX, onedir only, a version resource on every exe.
       - name: Freeze the core and the Python builtins (bootloader from source)
         timeout-minutes: 45
-        run: uv run --no-project python scripts/freeze.py --out build/frozen --bootloader-from-source
+        run: >-
+          uv run --no-project python scripts/freeze.py --out build/frozen --bootloader-from-source
+          --dxgi-nvenc-dll build/dxgi-nvenc/out/anx_dxgi_nvenc.dll
       - name: Frozen smoke test (system PATH only)
         run: |
           set -eu
@@ -93,7 +99,9 @@ jobs:
           $version = "${{ github.ref_name }}".TrimStart("v")
           ./scripts/defender_scan.ps1 build/frozen artifacts/agent-nexus.exe "artifacts/agent-nexus_${version}_x64-setup.exe"
       - name: Verify desktop artifacts
-        run: uv run python scripts/verify_client_artifacts.py --out artifacts --desktop-only --require-signature
+        run: >-
+          uv run python scripts/verify_client_artifacts.py --out artifacts --desktop-only --require-signature
+          --expect-dxgi-nvenc build/dxgi-nvenc/out/anx_dxgi_nvenc.dll
       - name: Collect
         run: |
           set -eu

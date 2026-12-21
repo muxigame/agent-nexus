@@ -81,6 +81,7 @@ class VerificationTests(unittest.TestCase):
         self.profile = self.root / "enrollment.json"
         self.profile.write_bytes(self.enrollment)
         self.source = {name: ("source: " + name).encode() for name in (*v.CORE_SOURCE, *v.WECHAT_SOURCE, "README.md")}
+        self.source.update({v.VIEWER_STATIC + name: ("viewer: " + name).encode() for name in v.DESKTOP_VIEWER_ASSETS})
         self.source.update({
             "packaging/ubuntu/ubuntu_launcher.py": b"launcher",
             "packaging/ubuntu/agent-nexus": b"launcher-shell",
@@ -107,6 +108,11 @@ class VerificationTests(unittest.TestCase):
             "tools/uv.exe": b"MZ-fixture-uv", "bin/anx.exe": b"MZ-forwarder",
             "default-config.json": b'{"cloud":{"enabled":false}}',
         }
+        self.frozen.update(self.viewer_files())
+
+    def viewer_files(self):
+        return {v.FROZEN_VIEWER_STATIC + name: self.source[v.VIEWER_STATIC + name]
+                for name in v.DESKTOP_VIEWER_ASSETS}
 
     ELF = b"\x7fELF\x02\x01" + b"\0" * 12 + b"\x3e\x00"
 
@@ -123,6 +129,7 @@ class VerificationTests(unittest.TestCase):
                    "default-config.json": (b'{"cloud":{"enabled":false},"services":{"device":{"settings":'
                                            b'{"bash_path":"/bin/bash"}}}}', 0o644),
                    "VERSION": (b"0.1.4\n", 0o644)}
+        program.update({name: (data, 0o644) for name, data in self.viewer_files().items()})
         if private:
             program[v.PRIVATE_PATH] = (self.enrollment, 0o644)
             program[v.PRIVATE_ALLOW_PATH] = (v.expected_endpoint_allow(self.enrollment), 0o644)
@@ -197,6 +204,28 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(len(report["products"]), 12)
         self.assertEqual(len((self.out / "ARTIFACTS.sha256").read_text().splitlines()), 12)
         self.assertNotIn(self.token, (self.out / "client-artifacts.json").read_bytes())
+
+    def test_viewer_assets_require_current_frozen_contents_not_only_a_valid_manifest(self):
+        target = v.FROZEN_VIEWER_STATIC + "vendor/novnc/core/rfb.js"
+        good = v.read_zip(zip_bytes(self.frozen))
+        hashes = v.verify_runtime(good, self.root, None, self.token)
+        self.assertEqual(hashes[target], v.digest(self.frozen[target]))
+        self.assertEqual(len(hashes), len(v.DESKTOP_VIEWER_ASSETS))
+        for case in ("missing", "stale", "case-collision", "wrong-dir"):
+            with self.subTest(case=case):
+                moved = dict(self.frozen)
+                if case == "stale":
+                    moved[target] += b"// previous viewer"
+                elif case == "case-collision":
+                    moved[target.upper()] = moved[target]
+                else:
+                    if case == "wrong-dir":
+                        moved["wrong-install-root/" + target] = moved[target]
+                    del moved[target]
+                stale = v.read_zip(zip_bytes(moved))
+                v.verify_manifest(stale)  # all tests model an internally valid but wrong archive
+                with self.assertRaisesRegex(ValueError, "viewer asset"):
+                    v.verify_runtime(stale, self.root, None, self.token)
 
     def test_valid_private_runtime(self):
         entries = v.read_zip(zip_bytes(dict(self.frozen, **{v.PRIVATE_PATH: self.enrollment,

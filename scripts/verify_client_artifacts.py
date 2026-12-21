@@ -30,6 +30,18 @@ SOURCE_PACKAGES = ("agent_nexus/", "mcpm/")
 WHEEL_BUILTINS = "agent_nexus/"
 CLIENT_CONFIG = "agent-nexus.json"
 DESKTOP_EXE = "agent-nexus.exe"
+NVENC_NATIVE = "core/_internal/agent_nexus/native/"
+NVENC_DLL = "anx_dxgi_nvenc.dll"
+NVENC_LICENSE = "LICENSE-nvEncodeAPI.txt"
+# The product viewer is served by the frozen core's local console, not the
+# shell's frontendDist. These modules jointly define the inline FBU contract.
+DESKTOP_VIEWER_ASSETS = (
+    "local/app.js", "local/desktop.js", "local/desktop-rfb.js", "local/desktop-h264.js",
+    "vendor/novnc/core/rfb.js", "vendor/novnc/core/display.js",
+    "vendor/novnc/core/websock.js", "vendor/novnc/core/decoders/h264.js",
+)
+VIEWER_STATIC = "agent_nexus/static/"
+FROZEN_VIEWER_STATIC = "core/_internal/" + VIEWER_STATIC
 PRIVATE_DESKTOP_EXE = "agent-nexus-private.exe"
 UBUNTU_PACKAGE = "agent-nexus"
 UBUNTU_PRIVATE_PACKAGE = "agent-nexus-private"
@@ -180,6 +192,23 @@ def verify_frozen_runtime(entries, config=DEFAULT_CONFIG, linux=False):
     return json.loads(entries[config])
 
 
+def verify_desktop_viewer_assets(entries, root, *, prefix=FROZEN_VIEWER_STATIC):
+    """Prove that the served viewer modules in this product equal this checkout."""
+    hashes = {}
+    names = {}
+    for name in entries:
+        names.setdefault(name.casefold(), []).append(name)
+    for relative in DESKTOP_VIEWER_ASSETS:
+        member = prefix + relative
+        source = Path(root) / (VIEWER_STATIC + relative)
+        require(names.get(member.casefold()) == [member], "Missing or ambiguous viewer asset: " + member)
+        require(source.is_file(), "Viewer asset is missing from checkout: " + relative)
+        expected = source.read_bytes()
+        require(bool(expected) and entries[member] == expected, "Packaged viewer asset is stale: " + member)
+        hashes[member] = digest(expected)
+    return hashes
+
+
 def verify_runtime(entries, root, enrollment, token, *, private=False, linux=False):
     verify_manifest(entries)
     verify_privacy(entries, enrollment, token, private)
@@ -189,6 +218,7 @@ def verify_runtime(entries, root, enrollment, token, *, private=False, linux=Fal
     if linux:
         require(config.get("services", {}).get("device", {}).get("settings", {}).get("bash_path") == "/bin/bash",
                 "Ubuntu device plugin shell is not /bin/bash")
+    return verify_desktop_viewer_assets(entries, root)
 
 
 def read_ar(data):
@@ -355,6 +385,7 @@ def verify_source_package(data, root, enrollment, token, kind, desktop_sha256):
     if kind == "client":
         # The portable Windows client is the frozen runtime plus the desktop exe (build_release.frozen_files).
         verify_frozen_runtime(entries, CLIENT_CONFIG)
+        verify_desktop_viewer_assets(entries, root)
     else:
         verify_current_source(entries, root, wechat=False, readme=True)
     if kind == "client":
@@ -412,7 +443,26 @@ def verify_signature(data):
     require(len(signature) == 74 and signature[:2] in (b"Ed", b"ED"), "Updater signature has an unexpected algorithm or size")
 
 
-def verify_public_desktop(root, out, *, version, require_installer=True, require_signature=False):
+def verify_windows_nvenc(entries, root, expected_dll):
+    """Verify the declared DLL and its notice at the exact bundled loader location."""
+    dll, license_file = NVENC_NATIVE + NVENC_DLL, NVENC_NATIVE + NVENC_LICENSE
+    for exact, leaf in ((dll, NVENC_DLL), (license_file, NVENC_LICENSE)):
+        matches = [name for name in entries if PurePosixPath(name).name.casefold() == leaf.casefold()]
+        require(matches == [exact], "Missing, duplicate or misplaced native media member: " + exact)
+    expected_dll = Path(expected_dll)
+    require(expected_dll.name == NVENC_DLL and expected_dll.is_file(),
+            "Expected native media build input is missing or incorrectly named")
+    expected = expected_dll.read_bytes()
+    require(bool(expected) and entries[dll] == expected,
+            "Packaged native media DLL differs from this build")
+    license_bytes = (root / "agent_nexus" / "native" / NVENC_LICENSE).read_bytes()
+    require(bool(license_bytes) and entries[license_file].replace(b"\r\n", b"\n") == license_bytes.replace(b"\r\n", b"\n"),
+            "Packaged native media license does not match the source notice")
+    return {"sha256": digest(expected), "archive_path": dll, "license": license_file}
+
+
+def verify_public_desktop(root, out, *, version, require_installer=True, require_signature=False,
+                          expect_dxgi_nvenc=None):
     """The public desktop edition alone: the raw exe embeds this build's public
     runtime (no ``.private`` payload anywhere in it), and the installer and its
     updater signature are present. Needs no enrollment profile."""
@@ -433,7 +483,12 @@ def verify_public_desktop(root, out, *, version, require_installer=True, require
             "Public desktop carries a private enrollment payload")
     # No profile exists for the public edition: a random marker stands in for its
     # token, so every ``.private`` and enrollment check still runs.
-    verify_runtime(read_zip(runtime), root, None, os.urandom(24).hex().encode(), private=False)
+    entries = read_zip(runtime)
+    runtime_product.update(viewer_assets=verify_runtime(
+        entries, root, None, os.urandom(24).hex().encode(), private=False))
+    if expect_dxgi_nvenc is not None:
+        runtime_product.update(dxgi_nvenc=verify_windows_nvenc(entries, root, expect_dxgi_nvenc))
+    del entries
     product.update(embedded_runtime_verified=True)
     runtime_product.update(runtime_manifest_verified=True)
     receipt += [product, runtime_product]
@@ -479,9 +534,9 @@ def verify_products(root, out, enrollment_file, *, complete=False, version=None)
         if not private:
             require(private_runtime not in binary, "Public desktop embeds the private runtime")
         require(token not in binary.replace(runtime, b""), "Enrollment token occurs outside the embedded runtime")
-        verify_runtime(read_zip(runtime), root, enrollment, token, private=private)
+        viewer_assets = verify_runtime(read_zip(runtime), root, enrollment, token, private=private)
         product.update(private=private, embedded_runtime_verified=True)
-        runtime_product.update(private=private, runtime_manifest_verified=True)
+        runtime_product.update(private=private, runtime_manifest_verified=True, viewer_assets=viewer_assets)
         receipt.append(product)
         receipt.append(runtime_product)
         if not private:
@@ -543,12 +598,17 @@ def main(argv=None):
     parser.add_argument("--desktop-only", action="store_true",
                         help="only the public desktop edition: exe, runtime, NSIS installer and updater signature")
     parser.add_argument("--require-signature", action="store_true", help="with --desktop-only: the .sig must exist")
+    parser.add_argument("--expect-dxgi-nvenc", type=Path,
+                        help="with --desktop-only: require this compiled DLL and its notice in the embedded Windows ZIP")
     args = parser.parse_args(argv)
+    if args.expect_dxgi_nvenc is not None and not args.desktop_only:
+        parser.error("--expect-dxgi-nvenc requires --desktop-only")
     if args.desktop_only:
         import sys
         sys.path.insert(0, str(ROOT / "scripts"))
         from build_ubuntu import VERSION
-        report = verify_public_desktop(ROOT, args.out, version=VERSION, require_signature=args.require_signature)
+        report = verify_public_desktop(ROOT, args.out, version=VERSION, require_signature=args.require_signature,
+                                       expect_dxgi_nvenc=args.expect_dxgi_nvenc)
         (Path(args.out) / "desktop-artifacts.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         for product in report["products"]:
             print(f"{product['sha256']}  {product['size']:>10}  {Path(product['path']).name}")

@@ -110,6 +110,43 @@ export function withH264(RFB, Parser) {
       } catch { /* closing */ }
     }
 
+    /** noVNC's header gate (before any rectangle is consumed). A decoder may
+     *  retain one accepted picture until it receives another. Let it read one
+     *  more same-surface inline AU, but keep real draw operations in the render
+     *  queue. At capacity wait for the oldest output, not for all outputs: the
+     *  newest one can still need the next AU even when TCP batched the updates.
+     *
+     *  true: admit; false: stock full flush; null: incomplete header (message
+     *  type rewound by rQwait); Promise: wait for one decoder slot.
+     */
+    _framebufferReadAhead() {
+      const queue = this._display?._renderQ;
+      if (!this.anxDecoder || !Array.isArray(queue) || queue[0]?.type !== "frame" || queue.length > 4) return false;
+      const width = this._fbWidth, height = this._fbHeight;
+      let frames = 0, pending = 0, oldest = null;
+      for (const action of queue) {
+        if (action.type === "flip") continue;
+        if (action.type !== "frame" || !action.frame?.inlineH264 ||
+            action.x !== 0 || action.y !== 0 || action.width !== width || action.height !== height) return false;
+        if (++frames > 2) return false;
+        if (!action.frame.ready) { pending++; oldest ??= action.frame.promise; }
+      }
+      if (!oldest || pending !== this.anxDecoder.queueLength()) return false;
+
+      const sock = this._sock;
+      // The FBU header has already been checked for availability; inspect,
+      // without consuming, exactly one rectangle and its existing AU header.
+      const header = sock.rQpeekBytes(3, false);
+      if (header[1] !== 0 || header[2] !== 1) return false;
+      if (sock.rQwait("inline H.264 read-ahead header", 23, 1)) return null;
+      const bytes = sock.rQpeekBytes(23, false);
+      const fields = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (fields.getInt32(11) !== ENCODING_H264 || fields.getUint16(3) !== 0 || fields.getUint16(5) !== 0 ||
+          fields.getUint16(7) !== width || fields.getUint16(9) !== height ||
+          fields.getUint32(15) === 0 || fields.getUint32(19) !== 0) return false;
+      return pending < 2 ? true : oldest;
+    }
+
     _framebufferUpdate() {
       const done = super._framebufferUpdate();
       if (done) this.anxStats.updates++;

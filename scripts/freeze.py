@@ -48,6 +48,8 @@ ENTITLEMENTS = REPO / "packaging" / "macos" / "core.entitlements"
 MANIFEST = "mcp-service.json"
 WINDOWS = os.name == "nt"
 EXE_SUFFIX = ".exe" if WINDOWS else ""
+NVENC_DLL = "anx_dxgi_nvenc.dll"
+NVENC_FREEZE_ENV = "ANX_FREEZE_DXGI_NVENC_DLL"
 #: A builtin's files that are not copied next to its frozen program: its source and build inputs.
 SKIP = {"src", "tests", ".venv", "__pycache__", ".pytest_cache", "pyproject.toml", "uv.lock", ".python-version",
         "node_modules", "logs", "data", "secrets", "config.json"}
@@ -179,8 +181,33 @@ def _pyinstaller(uv: str, project: Path, flags: list[str], spec: Path, dist: Pat
     subprocess.run(command, cwd=project, env=env, check=True)
 
 
-def freeze_core(out: Path, uv: str, scratch: Path, version: str, env: dict[str, str] | None = None) -> Path:
+def nvenc_freeze_input(path: Path) -> Path:
+    """Validate the explicit build input before replacing any frozen output; do not load it."""
+    if not WINDOWS or path.name != NVENC_DLL:
+        raise FreezeError(f"native media build input must be the Windows x64 {NVENC_DLL}")
+    path = path.resolve()
+    try:
+        with path.open("rb") as source:
+            dos = source.read(64)
+            offset = int.from_bytes(dos[60:64], "little")
+            if dos[:2] != b"MZ" or not 64 <= offset <= 1024 * 1024:
+                raise FreezeError(f"not a PE DLL: {path}")
+            source.seek(offset)
+            pe = source.read(26)
+        if (len(pe) != 26 or pe[:4] != b"PE\0\0" or pe[4:6] != b"\x64\x86" or
+                not (int.from_bytes(pe[22:24], "little") & 0x2000) or pe[24:26] != b"\x0b\x02"):
+            raise FreezeError(f"not a Windows x64 PE DLL: {path}")
+    except OSError as exc:
+        raise FreezeError(f"cannot read native media build input: {path}") from exc
+    return path
+
+
+def freeze_core(out: Path, uv: str, scratch: Path, version: str, env: dict[str, str] | None = None,
+                *, dxgi_nvenc_dll: Path | None = None) -> Path:
     env = dict(os.environ if env is None else env)
+    env.pop(NVENC_FREEZE_ENV, None)  # an inherited value is not an explicit package input
+    if dxgi_nvenc_dll is not None:
+        env[NVENC_FREEZE_ENV] = str(nvenc_freeze_input(dxgi_nvenc_dll))
     if WINDOWS:
         version_file = scratch / "anx-version.txt"
         version_file.write_text(version_file_text(version, "Agent Nexus", "anx"), encoding="utf-8")
@@ -311,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=REPO / "build" / "frozen" / platform_tag())
     parser.add_argument("--uv", default=shutil.which("uv") or "uv")
     parser.add_argument("--only", choices=["core", "builtins"])
+    parser.add_argument("--dxgi-nvenc-dll", type=Path, metavar="DLL",
+                        help="Windows x64 core: include an explicitly built optional native media DLL")
     parser.add_argument("--sign-identity", help="macOS: codesign identity for every Mach-O (build_desktop.py signs the "
                                                 "whole bundled runtime again before Tauri seals the app)")
     parser.add_argument("--hardened", action="store_true", help="macOS: with --sign-identity, the hardened runtime "
@@ -320,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
                              "release and CI builds: fewer antivirus false positives)")
     parser.add_argument("--smoke", type=Path, metavar="TREE", help="only run scripts/frozen_smoke.py on a frozen tree")
     args = parser.parse_args(argv)
+    if args.dxgi_nvenc_dll is not None and (args.only == "builtins" or args.smoke):
+        parser.error("--dxgi-nvenc-dll requires freezing the Windows core")
     try:
         if args.smoke:
             print(json.dumps(smoke(args.smoke.resolve()), ensure_ascii=False, indent=1))
@@ -330,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
         env = bootloader_env(dict(os.environ)) if args.bootloader_from_source else dict(os.environ)
         with tempfile.TemporaryDirectory(prefix="anx-freeze-") as scratch:
             if args.only in (None, "core"):
-                freeze_core(out, args.uv, Path(scratch), version, env)
+                freeze_core(out, args.uv, Path(scratch), version, env, dxgi_nvenc_dll=args.dxgi_nvenc_dll)
             if args.only in (None, "builtins"):
                 for name, project, flags, module in python_builtins():
                     freeze_builtin(name, project, flags, module, out, args.uv, Path(scratch), version, env)

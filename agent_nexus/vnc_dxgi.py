@@ -409,6 +409,7 @@ class Duplication:
         self.rect = rect
         self.factory = self.device = self.context = self.output = self.dup = self.staging = None
         self.resource = None
+        self.adapter_luid = None
         self.left = self.top = self.width = self.height = self.refresh_hz = self.rotation = 0
         self.in_system_memory = False
         self.regions = None
@@ -450,6 +451,7 @@ class Duplication:
                     r = odesc.DesktopCoordinates
                     outputs.append({"ptr": output.value, "adapter_ptr": adapter.value, "vendor": desc.VendorId,
                                     "flags": desc.Flags, "adapter": desc.Description, "name": odesc.DeviceName,
+                                    "luid": ((desc.AdapterLuid.HighPart & 0xffffffff) << 32) | desc.AdapterLuid.LowPart,
                                     "rect": (r.left, r.top, r.right, r.bottom),
                                     "attached": bool(odesc.AttachedToDesktop), "rotation": odesc.Rotation})
             chosen = pick_output(outputs, self.rect)
@@ -470,6 +472,7 @@ class Duplication:
             for adapter in adapters:
                 _release(adapter)
         self.vendor_id, self.adapter, self.output_name = chosen["vendor"], chosen["adapter"], chosen["name"]
+        self.adapter_luid = chosen["luid"]
 
     def duplicate(self) -> None:
         """A new duplication of the output on this device (the old one, if any, let go of first)."""
@@ -539,6 +542,30 @@ class Duplication:
             self._handed = False
         copy_regions(self.picture, pointer, pitch, self.width, self.regions)
         return bytes(self.picture)
+
+    @contextlib.contextmanager
+    def lend_held_texture(self):
+        """Optional, as-yet unused native-media seam on the DXGI owner thread.
+
+        The caller still owns Acquire/ReleaseFrame. A native consumer must
+        schedule a copy to its separate surface before this scope ends.
+        """
+        from .vnc_gpu_bridge import BGRA8, GpuRejected, SurfaceInfo, TextureBorrow
+        if not self.resource or not self.device or self.adapter_luid is None or self.in_system_memory:
+            raise GpuRejected("no borrowed D3D11 desktop texture")
+        ptr = _query(self.resource, IID_ID3D11Texture2D)
+        try:
+            desc = _TEXTURE2D_DESC()
+            _call(ptr, TEXTURE2D_GET_DESC, (ctypes.c_void_p,), ctypes.byref(desc), restype=None)
+            if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM:
+                raise GpuRejected("unsupported D3D11 desktop pixel format")
+            loan = TextureBorrow(SurfaceInfo(self.device, self.adapter_luid, BGRA8, (desc.Width, desc.Height)), ptr)
+            try:
+                yield loan
+            finally:
+                loan.expire()
+        finally:
+            _release(ptr)
 
     def read(self):
         byref = ctypes.byref
@@ -888,6 +915,7 @@ class DxgiScreen:
 
     def _drop(self) -> None:
         """Close the duplication and the spare device (the session ends, or stays on GDI)."""
+        self._close_native_encoder()
         dup, self.dup, self.held = self.dup, None, False
         spare, self.spare = self.spare, None
         probe, self.probe = self.probe, None
@@ -968,6 +996,7 @@ class DxgiScreen:
     def _lost(self, exc: Exception) -> None:
         """A failed acquire/read: duplicate again at once (a mode change, a full-screen app), else GDI
         meanwhile (a desktop switch: UAC, the lock screen) or for good (anything not passing)."""
+        self._close_native_encoder()
         dup, self.dup, self.held = self.dup, None, False
         self.device_at = time.monotonic()  # it worked until now
         self._shelve(dup, exc)
@@ -1049,6 +1078,77 @@ class DxgiScreen:
                 return True  # re-opened or on GDI now: let the session look
             if time.monotonic() >= deadline:
                 return False
+
+    def _close_native_encoder(self):
+        encoder = getattr(self, "_native_encoder", None)
+        self._native_encoder = None
+        if encoder is not None:
+            with contextlib.suppress(Exception):
+                encoder.close()
+
+    def stop_gpu_h264(self, refresh=False):
+        """Capture-owner only. Invalidate an old CPU snapshot after GPU usage."""
+        active = getattr(self, "_native_encoder", None) is not None
+        self._close_native_encoder()
+        if refresh and active and not self.held and not self.fresh:
+            self.frame = None
+            self._drop()
+            self.retry_at = 0
+
+    def gpu_h264_step(self, size, fps, bitrate, keyframe, repeat, wait):
+        """Return (state, media, started, changed, reset) on the capture owner.
+
+        The probe is invoked only by the explicit experiment. Both DXGI and
+        native D3D calls use this executor. If we cannot send the chosen GPU
+        image, the caller keeps the existing CPU path and forces decoder IDR.
+        """
+        from .vnc_gpu_bridge import GpuRejected
+        from .vnc_nvenc_native import NativeEncoder
+
+        started = time.monotonic()
+        encoder = getattr(self, "_native_encoder", None)
+        if getattr(self, "_native_fault", False) or self.dup is None or self.fresh:
+            return "legacy", b"", started, False, bool(encoder)
+        original = self.dup
+        self._power_tick()
+        if not self.held:
+            self._acquire(max(0, int(wait * 1000)))
+        if self.dup is not original or self.fresh:
+            return "legacy", b"", started, False, bool(encoder)
+        started = time.monotonic()
+        changed = self.held
+        if not changed and encoder is None:
+            return "legacy", b"", started, False, False
+        if not changed and not (keyframe or repeat):
+            return "idle", b"", started, False, False
+        try:
+            if changed:
+                with original.lend_held_texture() as native:
+                    if native.info.size != size:
+                        raise GpuRejected("native DXGI requires the exact output dimensions")
+                    # This pilot uses native fixed-rate sessions. Only a
+                    # substantial rate change restarts the encoder, at IDR.
+                    if encoder is not None and (native.info != encoder.info or fps != encoder.fps or
+                                                bitrate < encoder.bitrate * 0.80 or bitrate > encoder.bitrate * 1.25):
+                        self._close_native_encoder()
+                        encoder = None
+                    if encoder is None:
+                        self._native_encoder = encoder = NativeEncoder(native.info, fps, bitrate)
+                    encoder.queue(native, keyframe=keyframe, started=started)
+                self.held = False
+                original.release()
+            else:
+                encoder.queue(None, keyframe=keyframe, started=started)
+            data, idr = encoder.finish()
+            return "frame", data, started, changed, idr
+        except (GpuRejected, DxgiError) as exc:
+            self._native_fault = True
+            log.info("remote desktop: optional native NVENC switched to PyAV (%s)", exc)
+            # In-place failure before ReleaseFrame leaves the original held
+            # picture available for the CPU grab. On a later failure acquire
+            # a new image; never re-label a previously cached CPU picture.
+            self.stop_gpu_h264(refresh=True)
+            return "legacy", b"", started, False, True
 
     def grab_raw(self):
         result = self._grab_raw()

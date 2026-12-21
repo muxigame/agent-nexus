@@ -2617,14 +2617,17 @@ export default class RFB extends EventTargetMixin {
     _framebufferUpdate() {
         if (this._FBU.rects === 0) {
             if (this._sock.rQwait("FBU header", 3, 1)) { return false; }
+            const pending = this._display.pending();
+            const ahead = pending ? this._framebufferReadAhead?.() : false;
+            if (ahead === null) { return false; } // hook has backed up the message type
             this._sock.rQskipBytes(1);  // Padding
             this._FBU.rects = this._sock.rQshift16();
 
-            // Make sure the previous frame is fully rendered first
-            // to avoid building up an excessive queue
-            if (this._display.pending()) {
+            // Normally wait for the display to drain. The inline video extension
+            // can admit one more frame or wait for just one decoder slot.
+            if (pending && ahead !== true) {
                 this._flushing = true;
-                this._display.flush()
+                (ahead || this._display.flush())
                     .then(() => {
                         this._flushing = false;
                         // Resume processing

@@ -47,7 +47,7 @@ hiddenimports += [f"pystray.{p.stem}" for location in _pystray.submodule_search_
 
 datas = [
     # static/, agents/assets, geo_cn_cities.json (the bundled builtins ship beside core, not inside it)
-    *collect_data_files("agent_nexus", excludes=["builtins/**", "**/__pycache__/**"]),
+    *collect_data_files("agent_nexus", excludes=["builtins/**", "native/**", "**/__pycache__/**"]),
     # the versioned contracts, where device_contract.schema_path looks (as build_hooks.py places them in a wheel)
     *[(str(schema), "agent_nexus/schemas") for schema in sorted((REPO / "schemas").glob("*.json"))],
     # packages that read their own version through importlib.metadata
@@ -59,6 +59,10 @@ datas = [
     *collect_data_files("certifi"),
 ]
 binaries = []
+if WINDOWS and (native_media := os.environ.get("ANX_FREEZE_DXGI_NVENC_DLL")):
+    # Explicit input set by freeze_core; same location used by the opt-in ctypes adapter.
+    binaries.append((native_media, "agent_nexus/native"))
+    datas.append((str(REPO / "agent_nexus" / "native" / "LICENSE-nvEncodeAPI.txt"), "agent_nexus/native"))
 for package in ["av", *(["winpty"] if WINDOWS else []), *(["objc", "AppKit", "Foundation", "Quartz"] if MACOS else [])]:
     package_datas, package_binaries, package_hidden = collect_all(package)
     datas += package_datas

@@ -393,7 +393,7 @@ class H264Encoder:
             held = not list(self.context.encode(frame)) or held
         return held
 
-    def _frame(self, raw: bytes, size: tuple[int, int]):
+    def _frame(self, raw: bytes, size: tuple[int, int], *, _trace=None):
         """The screen's BGRA bytes as a frame of the encoder's format and size (scaled if need be).
 
         RGB input (NVENC ``bgr0``) at the encoded size is the reused frame itself, no conversion: the
@@ -406,19 +406,48 @@ class H264Encoder:
         if source is None or (source.width, source.height, source.format.name) != (width, height, layout):
             source = self._source = self.av.VideoFrame(width, height, layout)
         plane = source.planes[0]
-        if plane.line_size == width * 4 and plane.buffer_size == len(raw):
+        direct_copy = plane.line_size == width * 4 and plane.buffer_size == len(raw)
+        if _trace is not None:
+            trace, job = _trace
+            trace.stamp("source_copy_begin", job, value=int(direct_copy))
+        if direct_copy:
             plane.update(raw)
         else:  # padded rows: through PIL
             from PIL import Image
             image = Image.frombytes("RGB", size, raw, "raw", "BGRX")
             source = self.av.VideoFrame.from_image(image)
+        if _trace is not None:
+            trace.stamp("source_copy_end", job)
         if rgb and (width, height) == (self.width, self.height) and source.format.name == layout:
             return source
-        return source.reformat(width=self.width, height=self.height, format=self.context.pix_fmt,
-                               interpolation=SCALE_FILTER if (width, height) != (self.width, self.height) else None)
+        if _trace is not None:
+            trace.stamp("reformat_begin", job)
+        result = source.reformat(width=self.width, height=self.height, format=self.context.pix_fmt,
+                                 interpolation=SCALE_FILTER if (width, height) != (self.width, self.height) else None)
+        if _trace is not None:
+            trace.stamp("reformat_end", job)
+        return result
 
-    def encode(self, raw: bytes, size: tuple[int, int], keyframe: bool = False) -> bytes:
-        frame = self._frame(raw, size)
+    def _trace_codec_packets(self, frame, observation, *, retry: bool = False) -> list[bytes]:
+        trace, job = observation
+        label = "codec_retry_api" if retry else "codec_api"
+        trace.stamp(label + "_begin", job)
+        try:
+            packets = self.context.encode(frame)
+        finally:
+            trace.stamp(label + "_end", job)
+        materialized = [bytes(packet) for packet in packets]
+        trace.stamp(label + "_packets", job, value=len(materialized))
+        return materialized
+
+    def encode(self, raw: bytes, size: tuple[int, int], keyframe: bool = False, *, _trace=None) -> bytes:
+        if _trace is None:
+            frame = self._frame(raw, size)
+        else:
+            trace, job = _trace
+            trace.stamp("pixel_prepare_begin", job)
+            frame = self._frame(raw, size, _trace=_trace)
+            trace.stamp("pixel_prepare_end", job)
         first = self.pts < 0
         # real time stamps: the rate control spends the bits over real time, whatever the frame rate
         self.pts = max(self.pts + 1, int((time.monotonic() - self.started) * 1000))
@@ -429,7 +458,10 @@ class H264Encoder:
             if not self.waiting_idr:
                 self.waiting_idr = 1
         try:
-            packets = [bytes(packet) for packet in self.context.encode(frame)]
+            if _trace is None:
+                packets = [bytes(packet) for packet in self.context.encode(frame)]
+            else:
+                packets = self._trace_codec_packets(frame, _trace)
             if self._vt_retry is not None:
                 self._vt_empty = 0 if packets else self._vt_empty + 1
                 if self._vt_empty >= 3 or self.waiting_idr >= 4:
@@ -441,7 +473,10 @@ class H264Encoder:
                     self._vt_retry = None
                     self.waiting_idr = 1
                     frame.pict_type = self.av.video.frame.PictureType.I
-                    packets = [bytes(packet) for packet in self.context.encode(frame)]
+                    if _trace is None:
+                        packets = [bytes(packet) for packet in self.context.encode(frame)]
+                    else:
+                        packets = self._trace_codec_packets(frame, _trace, retry=True)
             if self.waiting_idr:
                 # A buffered encoder can give back an OLD delta on the call asking for an IDR,
                 # or no bytes until a later call. Neither is a reset; never leak the old chain
@@ -462,6 +497,8 @@ class H264Encoder:
                     self.waiting_idr += 1
                     packets = []
             data = b"".join(packets)
+            if _trace is not None:
+                trace.stamp("packet_bytes_end", job, value=len(data))
         except Exception:
             # vnc.py clears ``working`` too; this also drops the remembered variant and its pixel format
             type(self).forget(self.name, self.context.pix_fmt if self.context is not None else None)

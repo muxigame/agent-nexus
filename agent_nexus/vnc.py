@@ -31,6 +31,7 @@ import struct
 import sys
 import time
 from collections import deque
+from threading import local
 
 # The encoder lives in vnc_h264; these names stay importable (and patchable) here.
 from .vnc_h264 import MAX_SCALED_PIXELS, H264Encoder, encoded_size, h264_available  # noqa: F401
@@ -633,10 +634,17 @@ def _changed_box(image, previous, hint=None):
     return ImageChops.difference(image, previous).getbbox()
 
 
-def _windows_cursor(known=None):
+_windows_cursor_local = local()
+
+
+def _windows_cursor_bindings():
+    """Cache the configured Win32 wrappers and structure types on the calling capture thread."""
+    bindings = getattr(_windows_cursor_local, "bindings", None)
+    if bindings is not None:
+        return bindings
+
     import ctypes
     from ctypes import wintypes
-    from PIL import Image
 
     user32, gdi32 = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
     # 64-bit handles: every function needs its types declared
@@ -673,6 +681,16 @@ def _windows_cursor(known=None):
                     ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
                     ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
 
+    bindings = user32, gdi32, CURSORINFO, ICONINFO, BITMAP, BITMAPINFOHEADER
+    _windows_cursor_local.bindings = bindings
+    return bindings
+
+
+def _windows_cursor(known=None):
+    import ctypes
+    from PIL import Image
+
+    user32, gdi32, CURSORINFO, ICONINFO, BITMAP, BITMAPINFOHEADER = _windows_cursor_bindings()
     info = CURSORINFO(cbSize=ctypes.sizeof(CURSORINFO))
     if not user32.GetCursorInfo(ctypes.byref(info)) or not info.flags & 1 or not info.hCursor:
         return None
@@ -894,6 +912,21 @@ def _compact_length(n: int) -> bytes:
             out[1] |= 0x80
             out.append((n >> 14) & 0xFF)
     return bytes(out)
+
+
+def _cursor_mask(image) -> bytes:
+    """Pack alpha >= 128 as MSB-first bits with zero padding at the end of each row."""
+    alpha = image.getchannel("A").point(lambda a: 255 if a >= 128 else 0).convert("1")
+    return alpha.tobytes("raw", "1")
+
+
+def _framebuffer_update_body(rects: list[bytes]) -> bytes:
+    header = struct.pack(">BxH", 0, len(rects))
+    if len(rects) > 1 and all(type(rect) is bytes for rect in rects):
+        # Join the header and rectangles together so a video+cursor update needs
+        # no intermediate joined copy of the full AU. Fence is still appended later.
+        return b"".join((header, *rects))
+    return header + b"".join(rects)
 
 
 class PixelFormat:
@@ -1334,6 +1367,10 @@ class Session:
         #: a capture / encode did not come back (WORK_TIMEOUT): the session ends without waiting for it
         self.stuck = False
         self.stats = SessionStats()
+        # Private diagnostics are process opt-in, and never start a session of their own.
+        if os.environ.get("ANX_DESKTOP_MEDIA_GAPS", "").strip() == "1":
+            from .vnc_product_media_trace import ProductMediaTrace
+            self._product_media_trace = self._media_trace = ProductMediaTrace()
         #: the monitor the viewer chose (the hello's ``screen``, ``{"t":"screen"}``; a position in
         #: list_screens), None: the main one; a switch asked for, applied before the next capture (_pace)
         self.screen_index = screen
@@ -1349,6 +1386,9 @@ class Session:
         """The stream moved to another transport (resume.py): a key frame next, so the picture is current
         at once on the new path whatever the replay carried."""
         self.flow.new_path()
+        product_trace = getattr(self, "_product_media_trace", None)
+        if product_trace is not None:
+            product_trace.leave_inline()
         if not self.on_lane:
             self.feedback.at = -math.inf
             self.feedback_seen = self.feedback.reports
@@ -1398,6 +1438,12 @@ class Session:
                         await task
         finally:
             timers.__exit__(None, None, None)
+            product_trace = getattr(self, "_product_media_trace", None)
+            if product_trace is not None:
+                with contextlib.suppress(Exception):  # diagnostics do not own shutdown or writes
+                    report = product_trace.summary()
+                    if report is not None:
+                        log.info("remote desktop media gap summary: %s", json.dumps(report, separators=(",", ":")))
             if self.lane is not None:
                 with contextlib.suppress(Exception):
                     if self.lane.link is not None:
@@ -1881,6 +1927,10 @@ class Session:
         one with the same buttons takes its place (only the newest position matters); a click, a release
         and keys always keep theirs. Full (INPUT_QUEUE_MAX, injection blocked): a move or an autorepeat
         makes room, a release is never dropped."""
+        trace = getattr(self, "_media_trace", None)
+        if trace is not None and trace is not getattr(self, "_product_media_trace", None):
+            self._trace_input_id = trace.next_id()
+            trace.stamp("input_received", self._trace_input_id)
         queue = self.inputs
         release = False
         if kind == "pointer":
@@ -2078,20 +2128,39 @@ class Session:
             return H264Encoder(width, height, bitrate, fps=self._encoder_fps())
         return H264Encoder(width, height, bitrate)
 
-    async def _send(self, rects: list[bytes]) -> None:
+    async def _send(self, rects: list[bytes], *, _trace_au: int = 0) -> None:
         """One FramebufferUpdate (and the fence that tracks it)."""
-        body = struct.pack(">BxH", 0, len(rects)) + b"".join(rects)
+        trace = getattr(self, "_media_trace", None) if _trace_au else None
+        if trace is not None:
+            trace.stamp("message_assembly_begin", _trace_au)
+        body = _framebuffer_update_body(rects)
+        if trace is not None:
+            trace.stamp("message_body_ready", _trace_au)
         if self.flow.enabled:
             body += self.flow.fence(len(body))
             self.stats.flow(self.flow)
+        if trace is not None:
+            fence = self.flow.seq if self.flow.enabled else -1
+            trace.stamp("writer_enter", _trace_au, fence, len(body))
         self.writer.write(body)
+        if trace is not None:
+            trace.stamp("writer_return", _trace_au, fence)
         await self._drain()
+        if trace is not None:
+            trace.stamp("drain_return", _trace_au, fence)
         self.last_sent = time.monotonic()
 
     async def _pace(self) -> None:
         """Before a capture: a request is due, the viewer has room, and the frame interval passed."""
         await self.pending.wait()
+        trace = getattr(self, "_media_trace", None)
+        if trace is not None:
+            pace = trace.next_id()
+            self._trace_pace_id = pace
+            trace.stamp("flow_wait_begin", pace)
         await self.flow.wait()
+        if trace is not None:
+            trace.stamp("flow_wait_end", pace)
         if getattr(self, "kf_deferred", False):
             self._key_frame_due()  # (its timer does it too; this is for a frame that comes first)
         self._control()
@@ -2152,8 +2221,20 @@ class Session:
                 return
         if encoder is None or abs(self._bitrate() - encoder.bitrate) < encoder.bitrate * 0.15:
             return
-        if not encoder.set_bitrate(self._bitrate()):
+        trace = getattr(self, "_product_media_trace", None)
+        pace = getattr(self, "_trace_pace_id", 0) if trace is not None else 0
+        rate = self._bitrate()
+        if trace is not None:
+            trace.stamp("rate_explicit_begin", pace, value=rate)
+        accepted = encoder.set_bitrate(rate)
+        if trace is not None:
+            trace.stamp("rate_explicit_end", pace, value=int(accepted))
+        if not accepted:
+            if trace is not None:
+                trace.stamp("rate_close_begin", pace)
             encoder.close()
+            if trace is not None:
+                trace.stamp("rate_close_end", pace)
             self.encoder = None
             self.reopened_at = time.monotonic()
 
@@ -2313,15 +2394,23 @@ class Session:
         want = self._bitrate()
         if encoder is None or abs(want - encoder.bitrate) < encoder.bitrate * 0.15:
             return
+        trace = getattr(self, "_product_media_trace", None)
+        pace = getattr(self, "_trace_pace_id", 0) if trace is not None else 0
         lower = want < encoder.bitrate
         change = max(want, encoder.bitrate) / max(1, min(want, encoder.bitrate))
         if getattr(encoder, "name", None) in getattr(H264Encoder, "RECONFIG_IDR", ()):
             gap = now - self.retuned_at
-            if lower and not ((change >= IDR_LOWER_CHANGE and gap >= IDR_LOWER_GAP) or gap >= IDR_SMALL_LOWER_GAP):
+            if (lower and not ((change >= IDR_LOWER_CHANGE and gap >= IDR_LOWER_GAP)
+                              or gap >= IDR_SMALL_LOWER_GAP)) or (not lower and gap < IDR_RAISE_GAP):
+                if trace is not None:
+                    trace.stamp("rate_idr_held", pace, value=want)
                 return
-            if not lower and gap < IDR_RAISE_GAP:
-                return
-        if encoder.set_bitrate(want):
+        if trace is not None:
+            trace.stamp("rate_set_begin", pace, value=want)
+        accepted = encoder.set_bitrate(want)
+        if trace is not None:
+            trace.stamp("rate_set_end", pace, value=int(accepted))
+        if accepted:
             self.retuned_at = now
             return
         # A fixed-rate encoder (Media Foundation, Quick Sync, AMF, VAAPI) has to be reopened -- a hitch and a
@@ -2330,9 +2419,15 @@ class Session:
         at_cap = want >= cap
         if (lower and change >= REOPEN_LOWER_CHANGE and now - self.reopened_at > REOPEN_LOWER_GAP) or (
                 not lower and now - self.reopened_at > REOPEN_RAISE_GAP and (change >= 2.0 or (at_cap and change >= 1.25))):
+            if trace is not None:
+                trace.stamp("rate_close_begin", pace)
             encoder.close()
+            if trace is not None:
+                trace.stamp("rate_close_end", pace)
             self.encoder = None  # reopened at the new rate (with a key frame) on the next frame
             self.reopened_at = now
+        elif trace is not None:
+            trace.stamp("rate_reopen_held", pace, value=want)
 
     async def _updates(self) -> None:
         while True:
@@ -2344,6 +2439,7 @@ class Session:
                     continue
                 except _NoH264:
                     pass
+            await self._stop_gpu_h264()
             if self.on_lane:
                 self._lane_switch()  # JPEG returns to the RFB stream; retire any queued lane frames
             await self._jpeg_update()
@@ -2382,18 +2478,50 @@ class Session:
 
     async def _grab_raw(self, wait: float):
         ahead, self.ahead = self.ahead, None
+        trace = getattr(self, "_media_trace", None)
+        if trace is not None:
+            ahead_id, self._trace_ahead_id = getattr(self, "_trace_ahead_id", 0), 0
+            self._trace_selected_id = 0
+            pace = getattr(self, "_trace_pace_id", 0)
         carried = False
         if ahead is not None:
+            if trace is not None:
+                trace.stamp("candidate_wait_begin", ahead_id, pace, int(ahead.done()))
             started, picture, size, changed, cost = await self._bounded(ahead, "screen capture")
+            if trace is not None:
+                trace.stamp("candidate_wait_end", ahead_id, pace)
             if picture is not None:
                 self.capture_cost = 0.8 * self.capture_cost + 0.2 * cost
                 self.stats.captures.append(cost)
-                if time.monotonic() - started <= max(0.05, 2 * self._interval()):
+                age = time.monotonic() - started
+                limit = max(0.05, 2 * self._interval())
+                if trace is not None:
+                    trace.stamp("candidate_age_ns", ahead_id, pace, round(age * 1e9))
+                    trace.stamp("candidate_limit_ns", ahead_id, pace, round(limit * 1e9))
+                if age <= limit:
+                    if trace is not None:
+                        trace.stamp("capture_selected", ahead_id, pace)
+                        self._trace_selected_id = ahead_id
                     self.last_capture = started
                     return picture, size, changed  # captured while the last frame was encoded and sent
+                if trace is not None:
+                    trace.stamp("capture_replaced_old", ahead_id, pace, int(changed))
                 carried = changed  # too old to show; its change is not lost with it
-        started, picture, size, changed, cost = await self._bounded(asyncio.get_running_loop().run_in_executor(
-            self.capture, self._capture_job, 0.0, 0.0, wait, self.last_raw), "screen capture")
+            elif trace is not None:
+                trace.stamp("candidate_no_picture", ahead_id, pace)
+        loop = asyncio.get_running_loop()
+        if trace is None:
+            job = loop.run_in_executor(self.capture, self._capture_job, 0.0, 0.0, wait, self.last_raw)
+        else:
+            capture_id = trace.next_id()
+            trace.stamp("capture_queued_fresh", capture_id, pace)
+            job = loop.run_in_executor(self.capture, self._trace_capture, trace, capture_id,
+                                       0.0, 0.0, wait, self.last_raw)
+        started, picture, size, changed, cost = await self._bounded(job, "screen capture")
+        if trace is not None:
+            trace.stamp("capture_no_picture" if picture is None else "capture_selected", capture_id, pace)
+            if picture is not None:
+                self._trace_selected_id = capture_id
         if picture is None:
             return None, None, False
         self.last_capture = started
@@ -2401,7 +2529,7 @@ class Session:
         self.stats.captures.append(cost)
         return picture, size, changed or carried
 
-    def _capture_job(self, slot: float, due: float, wait: float, reference):
+    def _capture_job(self, slot: float, due: float, wait: float, reference, *, _trace=None):
         """On the capture thread: sleep to ``due`` (a precise ``time.sleep``, not the event loop's timer),
         or with ``wait`` and a backend that can, wait there for a change (none: (.., None, None, False, 0));
         grab; and decide ``changed`` -- the backend's own flag, else one byte compare against
@@ -2414,12 +2542,27 @@ class Session:
         if wait > 0 and hasattr(screen, "wait_change") and screen.wait_change(wait) is False:
             return time.monotonic(), None, None, False, 0.0
         started = self.looked_at = time.monotonic()
+        if _trace is not None:
+            trace, capture_id = _trace
+            trace.stamp("screen_grab_begin", capture_id)
         raw, size, changed = _changed_hint(screen.grab_raw())
         cost = time.monotonic() - started
+        if _trace is not None:
+            trace.stamp("screen_grab_end", capture_id)
         if changed is None:
             changed = reference is None or len(raw) != len(reference) or raw != reference
         # a capture started early on purpose (by about one capture) counts as the frame of its slot
         return max(started, slot), raw, size, bool(changed), cost
+
+    def _trace_capture(self, trace, capture_id: int, slot: float, due: float, wait: float, reference):
+        trace.stamp("capture_worker_begin", capture_id, getattr(self, "_trace_input_id", 0))
+        try:
+            result = self._capture_job(slot, due, wait, reference, _trace=(trace, capture_id))
+            if trace is getattr(self, "_product_media_trace", None):
+                trace.observe_capture(capture_id, result[3])
+            return result
+        finally:
+            trace.stamp("capture_worker_end", capture_id, getattr(self, "_trace_input_id", 0))
 
     def _schedule(self) -> None:
         """The pipeline: the next picture is captured on the capture thread while this one is encoded
@@ -2428,8 +2571,16 @@ class Session:
         if self.ahead is not None:
             return
         slot = self.last_capture + self._interval()  # when the next frame is due
-        future = asyncio.get_running_loop().run_in_executor(
-            self.capture, self._capture_job, slot, slot - self.capture_cost, 0.0, self.last_raw)
+        loop = asyncio.get_running_loop()
+        trace = getattr(self, "_media_trace", None)
+        if trace is None:
+            future = loop.run_in_executor(
+                self.capture, self._capture_job, slot, slot - self.capture_cost, 0.0, self.last_raw)
+        else:
+            capture_id = self._trace_ahead_id = trace.next_id()
+            trace.stamp("capture_queued_ahead", capture_id, getattr(self, "_trace_pace_id", 0))
+            future = loop.run_in_executor(self.capture, self._trace_capture, trace, capture_id,
+                                          slot, slot - self.capture_cost, 0.0, self.last_raw)
         future.add_done_callback(lambda f: f.cancelled() or f.exception())
         self.ahead = future
 
@@ -2481,13 +2632,16 @@ class Session:
         self.writer.write(self.flow.fence(0))
         await self._drain()
 
-    def _repeat_due(self) -> bool:
+    def _repeat_due(self, owned_picture: bool = False) -> bool:
         """The optional decoder keep-warm repeat (REPEAT_HZ) is due."""
         now = time.monotonic()
-        return bool(REPEAT_HZ) and self.keepalive and self.repeat_ok and self.last_raw is not None \
+        return bool(REPEAT_HZ) and self.keepalive and self.repeat_ok and (owned_picture or self.last_raw is not None) \
             and now - self.changed_at >= REPEAT_AFTER and now - self.repeat_at >= 1 / REPEAT_HZ
 
     async def _jpeg_update(self) -> None:
+        product_trace = getattr(self, "_product_media_trace", None)
+        if product_trace is not None:
+            product_trace.leave_inline()
         await self._pace()
         while True:
             image = await self._grab(raw=False)
@@ -2547,7 +2701,15 @@ class Session:
                 self.encoding.submit(encoder.close)  # a fixed-rate encoder opened at another rate
                 encoder = None
             if encoder is None:
-                encoder = await loop.run_in_executor(None, self._new_encoder, *self.fb, self._bitrate())
+                trace = getattr(self, "_product_media_trace", None)
+                if trace is None:
+                    encoder = await loop.run_in_executor(None, self._new_encoder, *self.fb, self._bitrate())
+                else:
+                    pace = getattr(self, "_trace_pace_id", 0)
+                    rate = self._bitrate()
+                    trace.stamp("codec_open_queued", pace, value=rate)
+                    encoder = await loop.run_in_executor(None, self._trace_new_encoder, trace, pace, *self.fb, rate)
+                    trace.stamp("codec_open_resume", pace)
         except Exception as exc:
             log.warning("remote desktop: H.264 unavailable (%s); using JPEG", exc)
             self.encoder_failed = True
@@ -2565,10 +2727,124 @@ class Session:
             self._spawn(self._ext_send({"t": "chroma", "mode": chroma}))
         return encoder
 
+    def _trace_new_encoder(self, trace, pace, width, height, rate):
+        trace.stamp("codec_open_worker_begin", pace)
+        try:
+            return self._new_encoder(width, height, rate)
+        finally:
+            trace.stamp("codec_open_worker_end", pace)
+
+    @staticmethod
+    def _trace_encode_job(trace, job: int, encoder, raw, size, keyframe):
+        trace.stamp("encode_worker_begin", job)
+        try:
+            if type(encoder) is H264Encoder:
+                return encoder.encode(raw, size, keyframe, _trace=(trace, job))
+            return encoder.encode(raw, size, keyframe)
+        finally:
+            trace.stamp("encode_worker_end", job)
+
+    def _gpu_h264_eligible(self):
+        return (sys.platform == "win32" and os.environ.get("ANX_DESKTOP_GPU_DIRECT", "").strip() == "1"
+                and self.chroma == "420" and self.fb == (self.screen.width, self.screen.height)
+                and callable(getattr(self.screen, "gpu_h264_step", None))
+                and not getattr(self.screen, "_native_fault", False)
+                and not getattr(self, "_gpu_declined", False))
+
+    async def _stop_gpu_h264(self, force=False):
+        if force or getattr(self, "_gpu_active", False):
+            self._gpu_active = False
+            stop = getattr(self.screen, "stop_gpu_h264", None)
+            if stop is not None:
+                await self._bounded(asyncio.get_running_loop().run_in_executor(self.capture, stop, True),
+                                    "close native media")
+            self.last_raw = None
+            self.full = True
+
+    async def _gpu_h264_update(self):
+        """True means handled (including idle or dropped on renegotiation)."""
+        loop = asyncio.get_running_loop()
+        wait = 0.0
+        while True:
+            self._lane_switch()
+            requested_idr = self.full
+            repeat = self._repeat_due(bool(getattr(self, "_gpu_active", False)))
+            try:
+                state, data, started, changed, idr = await self._bounded(loop.run_in_executor(
+                    self.capture, self.screen.gpu_h264_step, self.fb, self._encoder_fps(), self._bitrate(),
+                    requested_idr, repeat or self.settle > 0, wait), "native capture/encode")
+            except _Stuck:
+                raise  # the existing capture-worker timeout/teardown remains authoritative
+            except Exception as exc:
+                log.warning("remote desktop: optional GPU media failed (%s); using CPU path", exc)
+                self._gpu_declined = True
+                await self._stop_gpu_h264(force=True)
+                return False
+            self._lane_switch()
+            if state == "legacy":
+                if getattr(self, "_gpu_active", False) or idr:
+                    await self._stop_gpu_h264()
+                    self.full = True
+                return False
+            if state == "frame":
+                self._gpu_active = True
+            if self.relayout or self.switch_to is not None or (self.screen.width, self.screen.height) != self._screen_size:
+                self.full = True
+                self.pending.set()
+                return True
+            if state == "frame":
+                if self.encoder is not None:
+                    legacy, self.encoder = self.encoder, None
+                    self.encoding.submit(legacy.close)
+                if self.full and not idr:
+                    # The route requested a new decoder epoch while the GPU worked.
+                    # Do not deliver any AU that depends on the old one.
+                    self.pending.set()
+                    return True
+                self.last_capture = self.looked_at = started
+                self.last_size, self.last_raw = self.fb, None
+                self.stats.encodes.append(time.monotonic() - started)
+                self.encode_failures = 0
+                now = time.monotonic()
+                if changed or idr:
+                    self.changed_at = now
+                    self.settle, self.settle_outputs, self.repeat_ok = SETTLE_FRAMES, 0, True
+                elif repeat:
+                    self.repeat_at = now
+                    if len(data) >= REPEAT_MAX_BYTES:
+                        self.repeat_ok = False
+                elif self.settle:
+                    self.settle -= 1
+                    self.settle_outputs += 1
+                self.pending.clear()
+                self.full = False
+                if "h264-gpu-direct" not in self.announced:
+                    self.announced.add("h264-gpu-direct")
+                    log.info("remote desktop: opt-in DXGI/NVENC native %dx%d H.264 4:2:0", *self.fb)
+                await self._write_h264_au(data, self.fb, idr, started, await self._cursor_rect())
+                return True
+            cursor = await self._cursor_rect()
+            if cursor:
+                if not self.continuous:
+                    self.pending.clear()
+                await self._send([cursor])
+                return True
+            await self._heartbeat()
+            wait = await self._idle_wait()
+
     async def _h264_update(self) -> None:
         """One H.264 access unit for the whole screen, once something changed."""
         loop = asyncio.get_running_loop()
+        trace = getattr(self, "_media_trace", None)
+        product = trace is not None and trace is getattr(self, "_product_media_trace", None)
         await self._pace()
+        experimental = self._gpu_h264_eligible()
+        if experimental and self.ahead is None and await self._gpu_h264_update():
+            if trace is not None and trace is getattr(self, "_product_media_trace", None):
+                trace.leave_inline()
+            return
+        if not experimental:
+            await self._stop_gpu_h264()
         encoder = await self._encoder()
         wait, repeat = 0.0, False
         while True:
@@ -2612,16 +2888,31 @@ class Session:
         self.pending.clear()
         self.full = False
         self.last_raw, self.last_size = raw, size
+        if trace is not None:
+            capture_id = (getattr(self, "_trace_last_raw_id", 0) if repeat
+                          else getattr(self, "_trace_selected_id", 0))
+            self._trace_last_raw_id = capture_id
         # the pointer's shape is asked for on the capture thread before the next capture is queued there,
         # and comes back while the frame is encoded -- not in its way
         shape = self._cursor_query()
-        if changed:
-            self._schedule()  # the screen is moving: the next picture is likely needed soon
+        if changed and (not experimental or getattr(self.screen, "_native_fault", False)
+                        or getattr(self, "_gpu_declined", False)):
+            self._schedule()  # CPU lookahead; the optional native encoder uses the capture owner
 
         try:
             started = time.monotonic()
-            data = await self._bounded(loop.run_in_executor(self.encoding, encoder.encode, raw, size, keyframe),
-                                       f"{encoder.name} encode")
+            if trace is None:
+                future = loop.run_in_executor(self.encoding, encoder.encode, raw, size, keyframe)
+            else:
+                encode_id = trace.next_id()
+                trace.stamp("encode_queued", encode_id, capture_id)
+                future = loop.run_in_executor(self.encoding, self._trace_encode_job, trace, encode_id,
+                                              encoder, raw, size, keyframe)
+                if product:
+                    future.add_done_callback(lambda _done: trace.stamp("encode_ready_callback", encode_id))
+            data = await self._bounded(future, f"{encoder.name} encode")
+            if trace is not None:
+                trace.stamp("encode_resume", encode_id, value=len(data))
             self.stats.encodes.append(time.monotonic() - started)
             if data:
                 self.encode_failures = 0
@@ -2640,7 +2931,12 @@ class Session:
                 raise _NoH264() from None
             self.pending.set()
             return
-        cursor = await self._cursor_rect(shape)
+        if trace is not None:
+            trace.stamp("cursor_wait_begin", encode_id, value=0 if shape is None else 2 if shape.done() else 1)
+        cursor = await (self._cursor_rect(shape, _observation=(trace, encode_id)) if product
+                        else self._cursor_rect(shape))
+        if trace is not None:
+            trace.stamp("cursor_wait_end", encode_id, value=int(bool(cursor)))
         if settling and data:
             self.settle_outputs += 1
         if self.settle > 0 and data and len(data) < SETTLE_SMALL and not repeat \
@@ -2653,10 +2949,22 @@ class Session:
                 await self._send([cursor])
             self.pending.set()
             return
+        if trace is None:
+            await self._write_h264_au(data, (encoder.width, encoder.height), keyframe, started, cursor)
+        else:
+            observation = {"observed_change": changed} if trace is getattr(self, "_product_media_trace", None) else {}
+            await self._write_h264_au(data, (encoder.width, encoder.height), keyframe, started, cursor,
+                                      trace=trace, encode_id=encode_id, **observation)
+
+    async def _write_h264_au(self, data, size, keyframe, started, cursor, *, trace=None, encode_id=None,
+                             observed_change=False):
+        product = trace is not None and trace is getattr(self, "_product_media_trace", None)
+        if product and self.on_lane:
+            trace.leave_inline()
         if self.on_lane and self.lane is not None and self.lane.usable and self.lane.gen == self.lane_gen:
             # over the UDP lane: the access unit with its size (rfb_splice puts it back into the browser's
             # stream as this very rectangle); the pointer's shape stays in the RFB stream
-            self.lane.submit(struct.pack(">HH", encoder.width, encoder.height) + data, keyframe,
+            self.lane.submit(struct.pack(">HH", *size) + data, keyframe,
                              int(started * 1000) & 0xFFFFFFFF)
             if self.continuous:
                 self.pending.set()
@@ -2673,15 +2981,34 @@ class Session:
                 await self._send([cursor])
             self.pending.set()
             return
+        # Only the CPU path supplies its local job ID. GPU AUs never populate CPU timing buckets.
+        trace = trace if encode_id is not None else None
+        if trace is not None:
+            # This identifies an output AU and the call returning it, not the raw it depicts.
+            au_id = trace.next_id()
+            trace.stamp("inline_au_assembly_begin", au_id, encode_id, len(data))
         flags = 1 if keyframe else 0  # bit 0: reset the decoder context
-        header = struct.pack(">HHHHi", 0, 0, encoder.width, encoder.height, H264)
+        header = struct.pack(">HHHHi", 0, 0, *size, H264)
         rects = [header + struct.pack(">II", len(data), flags) + data]
         if cursor:
             rects.append(cursor)
         if self.continuous:
             self.pending.set()
-        await self._send(rects)
+        if trace is None:
+            await self._send(rects)
+        else:
+            await self._send(rects, _trace_au=au_id)
         self.stats.frame(len(data), self._interval())
+        if product and trace is not None:
+            ahead = getattr(self, "_trace_ahead_id", 0) if self.ahead is not None else 0
+            pace = getattr(self, "_trace_pace_id", 0)
+            report = trace.inline_sent(au_id, encode_id, getattr(self, "_trace_last_raw_id", 0),
+                                       pace, ahead, observed_change)
+            if report is not None:
+                log.info("remote desktop media gap: %s", json.dumps(report, separators=(",", ":")))
+            handoff = trace.handoff_report(au_id, encode_id, pace)
+            if handoff is not None:
+                log.info("remote desktop media handoff: %s", json.dumps(handoff, separators=(",", ":")))
 
     async def _recapture(self, exc: Exception) -> None:
         """Capture failed: wait, then start a new capture (the desktop may have switched). The heartbeat
@@ -2726,7 +3053,7 @@ class Session:
         future.add_done_callback(lambda f: f.cancelled() or f.exception())
         return future
 
-    async def _cursor_rect(self, query: asyncio.Future | None | bool = True) -> bytes | None:
+    async def _cursor_rect(self, query: asyncio.Future | None | bool = True, *, _observation=None) -> bytes | None:
         """A Cursor pseudo-rectangle when the pointer's shape changed (and the viewer wants them): from
         ``query`` (a :meth:`_cursor_query` already under way), or asked now."""
         if query is True:
@@ -2734,8 +3061,13 @@ class Session:
         if query is None:
             return None
         shape = await self._bounded(query, "pointer-shape query")
+        if _observation is not None:
+            trace, encode_id = _observation
+            trace.stamp("cursor_future_done", encode_id, value=int(shape is not None))
         if shape is None or shape[0] == self.cursor_key:
             return None
+        if _observation is not None:
+            trace.stamp("cursor_pack_begin", encode_id)
         self.cursor_key, (hot_x, hot_y), image = shape
         scale = self.fb[0] / self.screen.width if self.screen.width else 1.0
         if scale < 0.95:  # the picture is scaled down: so is the pointer
@@ -2745,15 +3077,10 @@ class Session:
             hot_x, hot_y = min(size[0] - 1, round(hot_x * scale)), min(size[1] - 1, round(hot_y * scale))
         width, height = image.size
         pixels = self.format.raw(image.convert("RGB"))
-        alpha = image.getchannel("A").point(lambda a: 255 if a >= 128 else 0).convert("1")
-        row = (width + 7) // 8
-        mask = bytearray(row * height)
-        data = alpha.load()
-        for y in range(height):
-            for x in range(width):
-                if data[x, y]:
-                    mask[y * row + x // 8] |= 0x80 >> (x % 8)
-        return struct.pack(">HHHHi", hot_x, hot_y, width, height, CURSOR) + pixels + bytes(mask)
+        rect = struct.pack(">HHHHi", hot_x, hot_y, width, height, CURSOR) + pixels + _cursor_mask(image)
+        if _observation is not None:
+            trace.stamp("cursor_pack_end", encode_id)
+        return rect
 
     def _rect(self, image, box) -> bytes:
         x0, y0, x1, y1 = box

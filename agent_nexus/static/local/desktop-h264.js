@@ -459,7 +459,10 @@ export class SteadyH264Decoder {
       this.received++;
       this.bytes += length;
       const picture = context.decode(payload);
-      if (picture !== null) display.videoFrame(x, y, width, height, picture);
+      if (picture !== null) {
+        picture.inlineH264 = true;
+        display.videoFrame(x, y, width, height, picture);
+      }
     }
     return true;
   }
