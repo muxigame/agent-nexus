@@ -13,15 +13,8 @@ $Output = [IO.Path]::GetFullPath($Out)
 if (Test-Path -LiteralPath $Output) {
     throw "Use a fresh output directory for the native media build: $Output"
 }
-$VsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-if (-not (Test-Path -LiteralPath $VsWhere -PathType Leaf)) {
-    throw 'Visual Studio installer discovery tool not present on this Windows builder'
-}
-$VS = & $VsWhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath |
-    Select-Object -First 1
-if ($LASTEXITCODE -ne 0 -or -not $VS) { throw 'No Visual Studio x64 C++ build tools were found' }
-$Vcvars = Join-Path $VS 'VC\Auxiliary\Build\vcvars64.bat'
-if (-not (Test-Path -LiteralPath $Vcvars -PathType Leaf)) { throw 'vcvars64.bat is missing' }
+. (Join-Path $PSScriptRoot 'find_windows_vcvars.ps1')
+$Vcvars = Find-AgentNexusVcvars64
 
 $Include = Join-Path $Output 'include'
 $Bin = Join-Path $Output 'out'
