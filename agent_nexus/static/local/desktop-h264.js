@@ -486,15 +486,22 @@ export class SteadyH264Decoder {
       this.cadenceWidth = width;
       this.cadenceHeight = height;
     }
+    if (display._anxCommitObserver && (display._anxLaneBoundary || (flags & (RESET_CONTEXT | RESET_ALL)) || width !== this._anxProbeW || height !== this._anxProbeH)) {
+      display._anxLaneBoundary = false;
+      display._anxCommitObserver.reset(); display._anxInlineEpoch = null;
+      this._anxProbeW = width; this._anxProbeH = height;
+    }
     if (flags & RESET_ALL) { for (const context of this.contexts.values()) context.release(); this.contexts.clear(); }
     const context = this.context(x, y, width, height, (flags & RESET_CONTEXT) !== 0);
     if (length !== 0) {
       const payload = sock.rQshiftBytes(length, false);
       this.received++;
+      display._anxCommitObserver?.input();
       this.bytes += length;
       const picture = context.decode(payload);
       if (picture !== null) {
         picture.inlineH264 = true;
+        picture.anxCommitEpoch = display._anxCommitObserver?.token();
         display.videoFrame(x, y, width, height, picture);
       }
     }

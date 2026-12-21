@@ -19,6 +19,15 @@ export class ViewerFenceProbe {
     this.count = this.missing = 0;
     this.best = null;
     this.rows = [];
+    this.clockRows = null; this.clockEpoch = 0; this.clockOrigin = 0;
+  }
+  clockBoundary(visible = true) {
+    this.clockEpoch = (this.clockEpoch + 1) % 1000000;
+    this.clockRows = visible ? [] : null; this.clockOrigin = this.clock();
+  }
+  takeClockRows() {
+    if (!this.clockRows?.length) return null;
+    const rows = this.clockRows; this.clockRows = []; return [this.clockEpoch, rows];
   }
   receive(bytes) {
     if (!bytes) return;
@@ -59,6 +68,10 @@ export class ViewerFenceProbe {
     // sequence has no local breakdown, not a zero-time breakdown.
     if (this.rows.length >= FENCE_ROWS_CAP) this.rows.shift();
     this.rows.push(row);
+    if (this.clockRows && at >= this.clockOrigin && sentAt - this.clockOrigin <= 0x7fffffff) {
+      if (this.clockRows.length >= FENCE_ROWS_CAP) this.clockRows.shift();
+      this.clockRows.push([seq, Math.round(at - this.clockOrigin), Math.round(sentAt - this.clockOrigin)]);
+    }
     if (!this.best || parse + submit > this.best[1] + this.best[2]) this.best = row;
   }
   takeRows() {

@@ -233,7 +233,7 @@ WARM_QUALITY = 8
 #: ``kf`` -- it takes ``{"t":"kf"}`` (a key frame now: a viewer that skipped deltas behind a decoder backlog;
 #: at most one per KF_GAP, one asked for sooner put off to then); ``stats`` -- it takes ``{"t":"stats"}`` (decode_q, render_lag ms, decoded,
 #: dropped: a viewer more than STATS_QUEUE pictures or STATS_LAG behind gets at most STATS_FPS and no raise)
-VIDEO_FEATURES = ("feedback", "yuv444", "kf", "stats", "fence-join/1")
+VIDEO_FEATURES = ("feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1")
 KF_GAP = 0.3
 #: capture failing: the first retry after this long, doubling up to RECAPTURE_MAX (a lock screen or UAC prompt
 #: comes back within that; a capture that cannot work is not reopened twice a second for hours)
@@ -1702,8 +1702,12 @@ class Session:
             self.feedback.update(message)
             if "viewerFence" in message:
                 self.flow.cadence.viewer_probe(message["viewerFence"])
+            if "viewerFenceClock" in message:
+                self.flow.cadence.clock_edges(message["viewerFenceClock"])
             if "viewerFenceRows" in message:
                 self.flow.cadence.viewer_rows(message["viewerFenceRows"])
+            if "commitGaps" in message:
+                self.stats.cadence.commit_report(message["commitGaps"])
             if "cadence" in message:
                 self.stats.cadence.viewer_report(message["cadence"], time.monotonic())
         elif kind == "kf":

@@ -14,6 +14,7 @@
 // 下载 chip for files.
 import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
+import { InlineCommitGaps } from "/local/desktop-commit-gaps.js";
 import { ENCODING_H264, armFirstPicture, withH264 } from "/local/desktop-rfb.js";
 import { closeOutcome, codecLabel, displayDecoder, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, statsText, statsTitle, STUCK_MS } from "/local/desktop-protocol.js";
 import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath, draggedOut,
@@ -681,11 +682,27 @@ export async function desktopPage(ctx, { params, query }) {
   }
 
   // -- the extension's messages (desktop-ext.js ExtState)
+  function commitBoundary() {
+    const display = rfb?._display;
+    if (!display?._anxCommitObserver) return;
+    display._anxInlineEpoch = null;
+    const visible = document.visibilityState === "visible";
+    display._anxCommitObserver.reset(visible);
+    rfb?._sock?._anxFenceProbe?.clockBoundary?.(visible);
+  }
+  document.addEventListener("visibilitychange", commitBoundary);
+  document.addEventListener("fullscreenchange", commitBoundary);
+  window.addEventListener("resize", commitBoundary);
+  window.addEventListener("pageshow", commitBoundary);
   function onExt(session, message) {
     if (session !== rfb) return;
     for (const action of ext.receive(message)) {
       if (action.send) session.anxSendExt(action.send);
       else if (action.do === "hello") {
+        if (ext.has("commit-gaps/1") && session._display && session.anxDecoder) {
+          session._display._anxCommitObserver = new InlineCommitGaps();
+          commitBoundary();
+        }
         drawClip(); sendChroma();
         if (session.anxDecoder) session.anxDecoder.skipBacklog = ext.has("kf");
         startLaneVideo(session);
@@ -939,6 +956,7 @@ export async function desktopPage(ctx, { params, query }) {
           routeAsked = performance.now();
           fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/route`, { quiet: true }).then((now) => {
             if (session !== rfb || !now || now.relayed !== false || !now.route) return;
+            commitBoundary();
             link = { relayed: false, route: now.route };
             drawStatus();
           }).catch(() => {});
@@ -952,9 +970,16 @@ export async function desktopPage(ctx, { params, query }) {
             : feedbackMessage(session.anxDecoder.feedbackWindow(), session.anxRenderQueue(), session.anxBytes || 0, now, reported);
           if (Boolean(lane) !== laneWasActive) {
             laneWasActive = Boolean(lane);
+            commitBoundary();
             session.anxDecoder.resetCadenceBoundary?.();
           }
           const fenceProbe = session._sock?._anxFenceProbe;
+          if (!lane && ext.has("commit-gaps/1")) {
+            const gaps = session._display?._anxCommitObserver?.take();
+            if (gaps) message.commitGaps = gaps;
+          }
+          const clockRows = fenceProbe?.takeClockRows?.();
+          if (!lane && ext.has("commit-gaps/1") && clockRows) message.viewerFenceClock = clockRows;
           const viewerFence = fenceProbe?.take();
           const fenceRows = fenceProbe?.takeRows();
           if (!lane && viewerFence) message.viewerFence = viewerFence;
@@ -999,6 +1024,10 @@ export async function desktopPage(ctx, { params, query }) {
   ctx.onLeave(() => {
     stop();
     document.removeEventListener("pointerdown", outside, true);
+    document.removeEventListener("visibilitychange", commitBoundary);
+    document.removeEventListener("fullscreenchange", commitBoundary);
+    window.removeEventListener("resize", commitBoundary);
+    window.removeEventListener("pageshow", commitBoundary);
     document.removeEventListener("keydown", escape);
     document.removeEventListener("fullscreenchange", fullscreenChanged);
     window.removeEventListener("focus", focused);

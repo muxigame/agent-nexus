@@ -282,6 +282,8 @@ export default class Display {
                 h = this._viewportLoc.h - vy;
             }
 
+            const inlineEpoch = this._anxInlineEpoch;
+            this._anxInlineEpoch = null;
             if ((w > 0) && (h > 0)) {
                 // FIXME: We may need to disable image smoothing here
                 //        as well (see copyImage()), but we haven't
@@ -289,6 +291,7 @@ export default class Display {
                 this._targetCtx.drawImage(this._backbuffer,
                                           x, y, w, h,
                                           vx, vy, w, h);
+                if (inlineEpoch) this._anxCommitObserver?.commit(inlineEpoch);
             }
 
             this._damageBounds.left = this._damageBounds.top = 65535;
@@ -552,6 +555,8 @@ export default class Display {
                         const dw = sw;
                         const dh = sh;
                         this.drawImage(frame, sx, sy, sw, sh, dx, dy, dw, dh);
+                        if (this._anxCommitObserver)
+                            this._anxInlineEpoch = a.frame.inlineH264 && !a.frame.blank ? a.frame.anxCommitEpoch : null;
                         frame.close();
                     } else {
                         let display = this;

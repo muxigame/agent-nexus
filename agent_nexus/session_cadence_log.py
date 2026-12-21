@@ -10,12 +10,12 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from .vnc_cadence import CADENCE_MESSAGE, COUNT_LIMIT, DURATION_LIMIT_MS, VIEWER_LIMITS
+from .vnc_cadence import CADENCE_MESSAGE, COUNT_LIMIT, DURATION_LIMIT_MS, VIEWER_LIMITS, valid_commit_report
 
 LOGGER = "agent_nexus.vnc"
 FILENAME = "desktop-helper-cadence.log"
 MAX_BYTES = 256 * 1024
-MAX_SUMMARY = 1024
+MAX_SUMMARY = 1280  # additional fixed-size numeric commit record, <= 8 rows
 STATES = frozenset(("observed_pending_change", "observed_still", "unknown"))
 ROOT_KEYS = frozenset(("send_gaps", "open_send_gap", "boundaries", "viewer", "fence"))
 KEYS = ROOT_KEYS | STATES | VIEWER_LIMITS.keys() | {
@@ -70,7 +70,11 @@ def _safe_values(value, depth=0, section=None):
     if isinstance(value, list):
         return len(value) == 2 and all(type(item) is int and 0 <= item <= COUNT_LIMIT for item in value)
     return isinstance(value, dict) and all(
-        (section == "fence" and key == "viewer_fence" and _viewer_fence(item))
+        (section is None and key == "viewer_canvas" and valid_commit_report(item))
+        or (section == "fence" and key == "viewer_fence" and _viewer_fence(item))
+        or (section == "fence" and key == "viewer_outer_pair" and type(item) is list and len(item) == 6
+            and all(type(v) is int for v in item) and all(0 <= v <= 0xffffffff for v in item[:2])
+            and 0 <= item[2] <= 100 and 0 <= item[3] <= 10000 and all(abs(v) <= 20000 for v in item[4:]))
         or (section == "fence" and key == "viewer_fence_peak" and _viewer_fence_peak(item))
         or (key in KEYS and _safe_values(item, depth + 1, key))
         for key, item in value.items()
@@ -85,7 +89,7 @@ def _allow(record):
         summary = json.loads(record.args[0])
     except (ValueError, RecursionError):
         return False
-    return isinstance(summary, dict) and summary.keys() == ROOT_KEYS and _safe_values(summary)
+    return isinstance(summary, dict) and (summary.keys() == ROOT_KEYS or summary.keys() == ROOT_KEYS | {"viewer_canvas"}) and _safe_values(summary)
 
 
 def _log_file(home: Path, configured: str) -> Path | None:

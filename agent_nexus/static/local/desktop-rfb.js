@@ -87,6 +87,10 @@ export function withH264(RFB, Parser) {
       if (!display || this._rfbConnectionState !== "connected") return true;  // nothing to draw on: dropped
       if (Array.isArray(display._renderQ) && display._renderQ.length) return false;
       if (width !== this._fbWidth || height !== this._fbHeight) return true;
+      if (display._anxCommitObserver && !display._anxLaneBoundary) {
+        display._anxLaneBoundary = true; display._anxInlineEpoch = null;
+        display._anxCommitObserver.reset();
+      }
       display.drawImage(frame, 0, 0, width, height, 0, 0, width, height);
       display.flip();
       this.anxEvents.firstPicture?.();
