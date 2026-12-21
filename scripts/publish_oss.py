@@ -31,7 +31,9 @@ import hashlib
 import json
 import mimetypes
 import os
+import ssl
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from urllib.parse import quote
@@ -47,6 +49,8 @@ RESUMABLE_BYTES = 20 * 1024 * 1024
 #: Parallel multipart upload: one stream from a GitHub runner to Hangzhou is slow.
 PART_BYTES = 8 * 1024 * 1024
 UPLOAD_THREADS = 8
+# Backoff only for the failed multipart PUT; leave worker count unchanged.
+PART_RETRY_DELAYS = (1, 2)
 
 
 #: Files OSS will not hand out through its own endpoint (ApkDownloadForbidden: an .apk needs a CNAME):
@@ -157,6 +161,61 @@ def _bucket(bucket_name: str, endpoint: str):
     return oss2, oss2.Bucket(auth, endpoint, bucket_name)
 
 
+def _transport_error(exception: BaseException) -> bool:
+    """Recognize only abrupt TLS EOF or transient socket faults, through SDK wrappers."""
+    pending = [exception]
+    seen = set()
+    retryable = False
+    while pending and len(seen) < 20:
+        error = pending.pop()
+        if not isinstance(error, BaseException) or id(error) in seen:
+            continue
+        seen.add(id(error))
+        if isinstance(error, ssl.SSLCertVerificationError):
+            return False
+        if isinstance(error, (ssl.SSLEOFError, TimeoutError, ConnectionResetError,
+                              ConnectionAbortedError, BrokenPipeError)):
+            retryable = True
+        if getattr(error, "reason", None) == "UNEXPECTED_EOF_WHILE_READING":
+            retryable = True
+        pending.extend((error.__cause__, error.__context__, getattr(error, "reason", None)))
+        pending.extend(arg for arg in error.args if isinstance(arg, BaseException))
+    return retryable
+
+
+class _MultipartPartRetry:
+    """Delegate the SDK's state and retry exactly one idempotent part PUT."""
+
+    def __init__(self, bucket, request_error):
+        self._bucket = bucket
+        self._request_error = request_error
+
+    def __getattr__(self, attr):
+        return getattr(self._bucket, attr)
+
+    def upload_part(self, key, upload_id, part_number, data, *args, **kwargs):
+        # The SDK's sized file adapter is exhausted after a failed request, even if
+        # OSS did not accept it. One immutable part (8 MiB maximum) per SDK worker
+        # keeps all attempts byte-for-byte identical without replaying other parts.
+        size = len(data) if isinstance(data, bytes) else getattr(data, "len", None)
+        if type(size) is not int or not 1 <= size <= PART_BYTES:
+            raise PublishError("unexpected OSS multipart payload size")
+        payload = data if isinstance(data, bytes) else data.read()
+        if not isinstance(payload, bytes) or len(payload) != size:
+            raise PublishError("release file changed while reading an OSS upload part")
+
+        delays = iter(PART_RETRY_DELAYS)
+        while True:
+            try:
+                return self._bucket.upload_part(key, upload_id, part_number, payload, *args, **kwargs)
+            except self._request_error as error:
+                delay = next(delays, None)
+                if delay is None or not _transport_error(error.exception):
+                    raise
+                print(f"OSS multipart part {part_number}: transient transport error; retry in {delay}s", flush=True)
+                time.sleep(delay)
+
+
 def upload(oss2, bucket, path: Path, key: str, cache_control: str | None = None) -> None:
     headers = {"Content-Type": CONTENT_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0]
                or "application/octet-stream"}
@@ -165,7 +224,8 @@ def upload(oss2, bucket, path: Path, key: str, cache_control: str | None = None)
     if cache_control:
         headers["Cache-Control"] = cache_control
     if path.stat().st_size > RESUMABLE_BYTES:
-        oss2.resumable_upload(bucket, key, str(path), headers=headers, multipart_threshold=RESUMABLE_BYTES,
+        retry = _MultipartPartRetry(bucket, oss2.exceptions.RequestError)
+        oss2.resumable_upload(retry, key, str(path), headers=headers, multipart_threshold=RESUMABLE_BYTES,
                               part_size=PART_BYTES, num_threads=UPLOAD_THREADS)
     else:
         bucket.put_object_from_file(key, str(path), headers=headers)

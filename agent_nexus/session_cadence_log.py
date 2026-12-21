@@ -45,6 +45,21 @@ def _viewer_fence(value):
     )
 
 
+def _viewer_fence_peak(value):
+    if type(value) is not list or len(value) != 3:
+        return False
+    seq, rtt, local = value
+    if type(seq) is not int or not 0 <= seq <= 0xffffffff or type(rtt) is not int or not 0 <= rtt <= DURATION_LIMIT_MS:
+        return False
+    if local is None:
+        return True
+    if type(local) is not list or len(local) != 4 or any(type(v) is not int for v in local):
+        return False
+    parse, submit, gate_kind, overlap = local
+    return (0 <= parse <= DURATION_LIMIT_MS and 0 <= submit <= DURATION_LIMIT_MS
+            and gate_kind in (0, 1, 2, 3) and 0 <= overlap <= parse and bool(overlap) == bool(gate_kind))
+
+
 def _safe_values(value, depth=0, section=None):
     if value is None or (type(value) is int and 0 <= value <= COUNT_LIMIT):
         return True
@@ -56,6 +71,7 @@ def _safe_values(value, depth=0, section=None):
         return len(value) == 2 and all(type(item) is int and 0 <= item <= COUNT_LIMIT for item in value)
     return isinstance(value, dict) and all(
         (section == "fence" and key == "viewer_fence" and _viewer_fence(item))
+        or (section == "fence" and key == "viewer_fence_peak" and _viewer_fence_peak(item))
         or (key in KEYS and _safe_values(item, depth + 1, key))
         for key, item in value.items()
     )

@@ -8,6 +8,7 @@ COUNT_LIMIT = 1_000_000
 LONG_GAP = 1.0
 STILL_EDGE = 0.25
 CREDIT_REPORT = 0.10
+FENCE_ROWS_CAP = 64
 
 VIEWER_LIMITS = {"outGapMs": DURATION_LIMIT_MS, "residenceMs": DURATION_LIMIT_MS,
                  "decodeTimeouts": COUNT_LIMIT, "firstBlocked": COUNT_LIMIT, "keyRequests": COUNT_LIMIT}
@@ -88,11 +89,18 @@ class SendCadence:
         }
 
 
+def _valid_fence_row(row):
+    return (type(row) is list and len(row) == 5 and all(type(v) is int for v in row)
+            and 0 <= row[0] <= 0xffffffff
+            and all(0 <= row[i] <= DURATION_LIMIT_MS for i in (1, 2, 4))
+            and row[3] in (0, 1, 2, 3) and row[4] <= row[1] and bool(row[3]) == bool(row[4]))
+
+
 class FenceCadence:
     """Separate confirmation receipt, outstanding debt and local credit waiting."""
 
     __slots__ = ("last_ack", "ack_count", "max_rtt", "open_at", "long_wait", "wait_max", "byte_s", "frame_s",
-                 "receipts", "viewer_seen", "viewer_missing", "viewer_best")
+                 "receipts", "viewer_seen", "viewer_missing", "viewer_best", "rtt_peak", "peak_pending")
 
     def __init__(self):
         self.last_ack = self.open_at = None
@@ -100,20 +108,26 @@ class FenceCadence:
         self.byte_s = self.frame_s = 0.0
         self.receipts = deque(maxlen=256)
         self.viewer_seen = self.viewer_missing = 0
-        self.viewer_best = None
+        self.viewer_best = self.rtt_peak = None
+        self.peak_pending = False
 
     def boundary(self):
         self.last_ack = self.open_at = None
         self.receipts.clear()
+        self.peak_pending = False
         self.viewer_seen = self.viewer_missing = 0
         self.viewer_best = None
 
     def confirmed(self, now, round_trip, seq=None):
+        rtt = ms(round_trip)
         if seq is not None:
-            self.receipts.append((seq, ms(round_trip)))
+            self.receipts.append((seq, rtt))
+        if not self.ack_count or rtt > self.max_rtt:
+            self.rtt_peak = [seq, rtt, None] if seq is not None else None
+            self.peak_pending = self.rtt_peak is not None
         self.last_ack = now
         self.ack_count = min(COUNT_LIMIT, self.ack_count + 1)
-        self.max_rtt = max(self.max_rtt, ms(round_trip))
+        self.max_rtt = max(self.max_rtt, rtt)
 
     def viewer_probe(self, sample):
         # Optional feedback from instrumented viewers only; never a flow-control input.
@@ -125,16 +139,27 @@ class FenceCadence:
         if row is None:
             if n != missing:
                 return
-        elif (missing == n or type(row) is not list or len(row) != 5
-              or any(type(v) is not int for v in row) or not 0 <= row[0] <= 0xffffffff
-              or any(not 0 <= v <= DURATION_LIMIT_MS for v in (row[1], row[2], row[4]))
-              or row[3] not in (0, 1, 2, 3) or row[4] > row[1] or bool(row[3]) != bool(row[4])):
+        elif missing == n or not _valid_fence_row(row):
             return
         self.viewer_seen = min(COUNT_LIMIT, self.viewer_seen + n)
         self.viewer_missing = min(COUNT_LIMIT, self.viewer_missing + missing)
         if row is not None and (self.viewer_best is None or sum(row[1:3]) > sum(self.viewer_best[1:3])):
             rtt = next((v for s, v in reversed(self.receipts) if s == row[0]), None)
             self.viewer_best = [*row, rtt]
+
+    def viewer_rows(self, rows):
+        """Attach browser timings only to the host's actual peak ACK in this route."""
+        if not self.peak_pending or type(rows) is not list or not 1 <= len(rows) <= FENCE_ROWS_CAP:
+            return
+        seq, rtt, _ = self.rtt_peak
+        if (seq, rtt) not in self.receipts:
+            self.peak_pending = False
+            return
+        found = [row for row in rows if type(row) is list and row and
+                 type(row[0]) is int and row[0] == seq]
+        if len(found) == 1 and _valid_fence_row(found[0]):
+            self.rtt_peak = [seq, rtt, found[0][1:]]
+            self.peak_pending = False
 
     def pressure(self, by_bytes, duration):
         attr = "byte_s" if by_bytes else "frame_s"
@@ -149,6 +174,8 @@ class FenceCadence:
     def report(self, now, oldest_inflight=None):
         extra = ({"viewer_fence": {"seen": self.viewer_seen, "unknown_tail": self.viewer_missing,
                                    "max_local_example": self.viewer_best}} if self.viewer_seen else {})
+        if self.rtt_peak is not None:
+            extra["viewer_fence_peak"] = self.rtt_peak
         return {**extra, "acks": self.ack_count, "max_rtt_ms": self.max_rtt,
                 "ack_age_ms": ms(now - self.last_ack) if self.last_ack is not None else None,
                 "oldest_inflight_ms": ms(now - oldest_inflight) if oldest_inflight is not None else None,

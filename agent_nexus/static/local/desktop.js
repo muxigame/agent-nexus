@@ -954,8 +954,11 @@ export async function desktopPage(ctx, { params, query }) {
             laneWasActive = Boolean(lane);
             session.anxDecoder.resetCadenceBoundary?.();
           }
-          const viewerFence = session._sock?._anxFenceProbe?.take();
+          const fenceProbe = session._sock?._anxFenceProbe;
+          const viewerFence = fenceProbe?.take();
+          const fenceRows = fenceProbe?.takeRows();
           if (!lane && viewerFence) message.viewerFence = viewerFence;
+          if (!lane && fenceRows?.length && ext.has("fence-join/1")) message.viewerFenceRows = fenceRows;
           if (!lane) {
             const cadence = session.anxDecoder.takeCadence?.(now);
             if (cadence) message.cadence = cadence;  // older hosts ignore the optional field

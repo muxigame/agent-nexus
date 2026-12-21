@@ -2,6 +2,7 @@
 // retain or scan packets. All times are on the viewer's monotonic clock. The receive edge
 // is JS queue admission (after WebSocket dispatch), not NIC arrival; submit is an enqueue.
 const N = 64;
+export const FENCE_ROWS_CAP = 64;
 const ms = d => Math.min(600000, Math.max(0, Math.round(d)));
 
 export class ViewerFenceProbe {
@@ -17,6 +18,7 @@ export class ViewerFenceProbe {
     this.open = -1;
     this.count = this.missing = 0;
     this.best = null;
+    this.rows = [];
   }
   receive(bytes) {
     if (!bytes) return;
@@ -50,9 +52,19 @@ export class ViewerFenceProbe {
     }
     if (at < 0) { this.missing = Math.min(1000000, this.missing + 1); return; }
     const parse = ms(parsedAt - at), submit = ms(sentAt - parsedAt);
-    if (this.best && parse + submit <= this.best[1] + this.best[2]) return;
     const overlap = this.end >= at ? ms(Math.min(parsedAt, this.end) - Math.max(at, this.start)) : 0;
-    this.best = [seq, parse, submit, overlap ? this.kind : 0, overlap];
+    const row = [seq, parse, submit, overlap ? this.kind : 0, overlap];
+    // Preserve the old local maximum, and also keep a bounded set for the host's
+    // independent RTT maximum. If a throttled tab overruns the bound, an evicted
+    // sequence has no local breakdown, not a zero-time breakdown.
+    if (this.rows.length >= FENCE_ROWS_CAP) this.rows.shift();
+    this.rows.push(row);
+    if (!this.best || parse + submit > this.best[1] + this.best[2]) this.best = row;
+  }
+  takeRows() {
+    const rows = this.rows;
+    this.rows = [];
+    return rows;
   }
   take() {
     if (!this.count) return null;

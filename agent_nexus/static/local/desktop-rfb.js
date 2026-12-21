@@ -9,6 +9,9 @@ import { ANX_VIDEO, MOUSE_MOVE_DELAY, effectiveFps, fpsEncodings, mouseDelay } f
 import { ANX_EXT, EXT_TYPE, encodeExt, readExt } from "./desktop-ext.js";
 
 export const ENCODING_H264 = 50;
+const ENCODING_CURSOR = -239;
+const MIXED_READ_AHEAD_AU_LIMIT = 4 * 1024 * 1024;
+const MIXED_READ_AHEAD_CURSOR_LIMIT = 256;
 
 /** One successful draw uncovers the current connection. A late event from a previous connection
  *  must not uncover (or focus) the new one. The polling fallback uses this same guard for JPEG. */
@@ -137,16 +140,32 @@ export function withH264(RFB, Parser) {
       if (!oldest || pending !== this.anxDecoder.queueLength()) return false;
 
       const sock = this._sock;
-      // The FBU header has already been checked for availability; inspect,
-      // without consuming, exactly one rectangle and its existing AU header.
+      // Peek only. A standard Cursor changes the pointer shape immediately; it does
+      // not draw into the framebuffer or order video. Keep the ordinary full-flush
+      // gate for all other combinations. Our host writes H.264 first, Cursor last.
       const header = sock.rQpeekBytes(3, false);
-      if (header[1] !== 0 || header[2] !== 1) return false;
+      const count = header[1] * 256 + header[2];
+      if (count !== 1 && count !== 2) return false;
       if (sock.rQwait("inline H.264 read-ahead header", 23, 1)) return null;
       const bytes = sock.rQpeekBytes(23, false);
       const fields = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const length = fields.getUint32(15);
       if (fields.getInt32(11) !== ENCODING_H264 || fields.getUint16(3) !== 0 || fields.getUint16(5) !== 0 ||
           fields.getUint16(7) !== width || fields.getUint16(9) !== height ||
-          fields.getUint32(15) === 0 || fields.getUint32(19) !== 0) return false;
+          length === 0 || fields.getUint32(19) !== 0) return false;
+      if (count === 2) {
+        if (length > MIXED_READ_AHEAD_AU_LIMIT) return false;
+        const next = 23 + length;
+        if (sock.rQwait("inline H.264 trailing rectangle", next + 12, 1)) return null;
+        const span = sock.rQpeekBytes(next + 12, false);
+        const cursor = new DataView(span.buffer, span.byteOffset + next, 12);
+        const w = cursor.getUint16(4), h = cursor.getUint16(6);
+        if (cursor.getInt32(8) !== ENCODING_CURSOR || !w || !h ||
+            w > MIXED_READ_AHEAD_CURSOR_LIMIT || h > MIXED_READ_AHEAD_CURSOR_LIMIT ||
+            cursor.getUint16(0) >= w || cursor.getUint16(2) >= h) return false;
+        const cursorBytes = (w * 4 + Math.ceil(w / 8)) * h;
+        if (sock.rQwait("inline H.264 trailing cursor", next + 12 + cursorBytes, 1)) return null;
+      }
       return pending < 2 ? true : oldest;
     }
 
