@@ -1,0 +1,122 @@
+"""Fixed-size numeric cadence observations; this module never owns a media action."""
+
+DURATION_LIMIT_MS = 600_000
+COUNT_LIMIT = 1_000_000
+LONG_GAP = 1.0
+STILL_EDGE = 0.25
+CREDIT_REPORT = 0.10
+
+VIEWER_LIMITS = {"outGapMs": DURATION_LIMIT_MS, "residenceMs": DURATION_LIMIT_MS,
+                 "decodeTimeouts": COUNT_LIMIT, "firstBlocked": COUNT_LIMIT, "keyRequests": COUNT_LIMIT}
+
+
+def ms(seconds):
+    return min(DURATION_LIMIT_MS, max(0, round(1000 * seconds)))
+
+
+class SendCadence:
+    """Classify silence only from an observed change or dense unchanged observations."""
+
+    __slots__ = ("last", "dirty", "still_start", "still_last", "counts", "maxima", "boundaries",
+                 "viewer", "viewer_at")
+
+    def __init__(self):
+        self.last = self.dirty = self.still_start = self.still_last = None
+        self.counts = [0, 0, 0]
+        self.maxima = [0, 0, 0]
+        self.boundaries = 0
+        self.viewer = self.viewer_at = None
+
+    def boundary(self):
+        self.boundaries = min(COUNT_LIMIT, self.boundaries + 1)
+        self.last = self.dirty = self.still_start = self.still_last = None
+        self.viewer = self.viewer_at = None
+
+    def observed(self, changed, now):
+        if self.last is None:
+            return
+        if changed:
+            if self.dirty is None:
+                self.dirty = now
+        elif self.dirty is None:
+            if self.still_last is None or now - self.still_last > STILL_EDGE:
+                self.still_start = now
+            self.still_last = now
+
+    def _kind(self, now):
+        if self.dirty is not None and now - self.dirty >= LONG_GAP:
+            return 0
+        if (self.still_start is not None and self.still_start - self.last <= STILL_EDGE
+                and (now if self.dirty is None else self.dirty) - self.still_last <= STILL_EDGE):
+            return 1
+        return 2
+
+    def sent(self, now):
+        if self.last is not None and now - self.last >= LONG_GAP:
+            kind = self._kind(now)
+            self.counts[kind] = min(COUNT_LIMIT, 1 + self.counts[kind])
+            self.maxima[kind] = max(self.maxima[kind], ms(now - self.last))
+        self.last = now
+        self.dirty = self.still_start = self.still_last = None
+
+    def viewer_report(self, values, now):
+        # Optional old-compatible data only, never affects quality/credit choices.
+        if not isinstance(values, dict) or values.keys() != VIEWER_LIMITS.keys():
+            return
+        if any(type(v) is not int or not 0 <= v <= VIEWER_LIMITS[k] for k, v in values.items()):
+            return
+        if self.viewer is None:
+            self.viewer = dict.fromkeys(VIEWER_LIMITS, 0)
+        for key, value in values.items():
+            if key.endswith("Ms"):
+                self.viewer[key] = max(self.viewer[key], value)
+            else:
+                self.viewer[key] = min(COUNT_LIMIT, self.viewer[key] + value)
+        self.viewer_at = now
+
+    def report(self, now):
+        names = ("observed_pending_change", "observed_still", "unknown")
+        return {
+            "send_gaps": {name: [self.counts[i], self.maxima[i]] for i, name in enumerate(names)},
+            "open_send_gap": ({"state": names[self._kind(now)], "at_least_ms": ms(now - self.last)}
+                              if self.last is not None and now - self.last >= LONG_GAP else None),
+            "boundaries": self.boundaries,
+            "viewer": ({**self.viewer, "age_ms": ms(now - self.viewer_at)} if self.viewer_at is not None else None),
+        }
+
+
+class FenceCadence:
+    """Separate confirmation receipt, outstanding debt and local credit waiting."""
+
+    __slots__ = ("last_ack", "ack_count", "max_rtt", "open_at", "long_wait", "wait_max", "byte_s", "frame_s")
+
+    def __init__(self):
+        self.last_ack = self.open_at = None
+        self.ack_count = self.max_rtt = self.long_wait = self.wait_max = 0
+        self.byte_s = self.frame_s = 0.0
+
+    def boundary(self):
+        self.last_ack = self.open_at = None
+
+    def confirmed(self, now, round_trip):
+        self.last_ack = now
+        self.ack_count = min(COUNT_LIMIT, self.ack_count + 1)
+        self.max_rtt = max(self.max_rtt, ms(round_trip))
+
+    def pressure(self, by_bytes, duration):
+        attr = "byte_s" if by_bytes else "frame_s"
+        setattr(self, attr, min(DURATION_LIMIT_MS / 1000, getattr(self, attr) + max(0, duration)))
+
+    def close_wait(self, duration):
+        self.open_at = None
+        self.wait_max = max(self.wait_max, ms(duration))
+        if duration >= CREDIT_REPORT:
+            self.long_wait = min(COUNT_LIMIT, self.long_wait + 1)
+
+    def report(self, now, oldest_inflight=None):
+        return {"acks": self.ack_count, "max_rtt_ms": self.max_rtt,
+                "ack_age_ms": ms(now - self.last_ack) if self.last_ack is not None else None,
+                "oldest_inflight_ms": ms(now - oldest_inflight) if oldest_inflight is not None else None,
+                "wait_ge_100ms": self.long_wait, "wait_max_ms": self.wait_max,
+                "wait_open_ms": ms(now - self.open_at) if self.open_at is not None else None,
+                "byte_wait_ms": ms(self.byte_s), "frame_wait_ms": ms(self.frame_s)}

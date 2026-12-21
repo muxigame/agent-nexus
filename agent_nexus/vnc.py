@@ -33,6 +33,8 @@ import time
 from collections import deque
 from threading import local
 
+from .vnc_cadence import FenceCadence, SendCadence
+
 # The encoder lives in vnc_h264; these names stay importable (and patchable) here.
 from .vnc_h264 import MAX_SCALED_PIXELS, H264Encoder, encoded_size, h264_available  # noqa: F401
 
@@ -983,12 +985,14 @@ class Flow:
         self.last_ack = time.monotonic()
         self.route_at = 0.0
         self.replayed = 0
+        self.cadence = FenceCadence()
 
     def new_path(self) -> None:
         """A resumed stream still owes all outstanding fences. Their round trips include
         replay and the old route, however, and must not tune the new link's video rate."""
         self.replayed = len(self.inflight)
         self.route_at = self.last_ack = time.monotonic()
+        self.cadence.boundary()
         self.rtts.clear()
         self.acked.clear()
         self.sent.clear()
@@ -1026,7 +1030,9 @@ class Flow:
             if size:  # a heartbeat (a lone fence) carried no bytes: it is no delivery-rate sample
                 self.acked.append((now, size))
             if done == seq:
-                self.rtts.append((now, now - sent))
+                round_trip = now - sent
+                self.rtts.append((now, round_trip))
+                self.cadence.confirmed(now, round_trip)
                 break
         self.last_ack = now
         self._prune(now)
@@ -1086,17 +1092,25 @@ class Flow:
         """Until another update may go out; raises when the viewer stopped answering."""
         if not self.enabled:
             return
-        while self.inflight and (len(self.inflight) >= MAX_INFLIGHT or self.bytes >= self.budget()):
-            now = time.monotonic()
-            if now - self.last_ack > STALL_TIMEOUT:
-                raise ConnectionError("the viewer stopped answering")
-            # only a full byte window says the link is the limit (a full frame count: just a long round trip)
-            by_bytes = self.bytes >= self.budget()
-            self.event.clear()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self.event.wait(), 1.0)
-            if by_bytes:
-                self.blocked += time.monotonic() - max(now, self.route_at)
+        try:
+            while self.inflight and (len(self.inflight) >= MAX_INFLIGHT or self.bytes >= self.budget()):
+                now = time.monotonic()
+                if now - self.last_ack > STALL_TIMEOUT:
+                    raise ConnectionError("the viewer stopped answering")
+                # only a full byte window says the link is the limit (a full frame count: just a long round trip)
+                by_bytes = self.bytes >= self.budget()
+                if self.cadence.open_at is None:
+                    self.cadence.open_at = now
+                self.event.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.event.wait(), 1.0)
+                duration = time.monotonic() - max(now, self.route_at)
+                self.cadence.pressure(by_bytes, duration)
+                if by_bytes:
+                    self.blocked += duration
+        finally:
+            if self.cadence.open_at is not None:
+                self.cadence.close_wait(time.monotonic() - max(self.cadence.open_at, self.route_at))
 
 
 class _Stuck(ConnectionError):
@@ -1126,6 +1140,7 @@ class SessionStats:
         self.total_frames = self.total_bytes = self.total_hitches = 0
         self.worst_gap = 0.0
         self.last_frame = None
+        self.cadence = SendCadence()
         self.reset(self.started)
 
     def reset(self, now: float) -> None:
@@ -1158,6 +1173,7 @@ class SessionStats:
                     self.hitches += 1
                     self.total_hitches += 1
         self.last_frame = now
+        self.cadence.sent(now)
 
     def flow(self, flow: Flow) -> None:
         if flow.bytes > self.inflight_max[1] or len(flow.inflight) > self.inflight_max[0]:
@@ -1386,6 +1402,7 @@ class Session:
         """The stream moved to another transport (resume.py): a key frame next, so the picture is current
         at once on the new path whatever the replay carried."""
         self.flow.new_path()
+        self.stats.cadence.boundary()
         product_trace = getattr(self, "_product_media_trace", None)
         if product_trace is not None:
             product_trace.leave_inline()
@@ -1451,6 +1468,8 @@ class Session:
                     self.lane.close()
             if self.clip is not None:  # the paste folder goes with the session
                 self.clip.close()
+            if self._has_cadence():
+                self._log_cadence(time.monotonic())
             if self.stats.total_frames:
                 cuts = ", ".join(f"{k} {n}" for k, n in sorted(getattr(self, "fast_cuts", {}).items())) or "none"
                 log.info("remote desktop session ended (%s): %s; last %s; fast cuts: %s", ended, self.stats.summary(),
@@ -1681,6 +1700,8 @@ class Session:
         elif kind == "fb":
             # the viewer's report: acted on before the next frame (_pace -> _control), not here
             self.feedback.update(message)
+            if "cadence" in message:
+                self.stats.cadence.viewer_report(message["cadence"], time.monotonic())
         elif kind == "kf":
             self._key_frame_asked()
         elif kind == "stats":
@@ -1779,6 +1800,7 @@ class Session:
         if want == self.on_lane and (not want or self.lane_gen == lane.gen):
             return
         self.on_lane = want
+        self.stats.cadence.boundary()
         self.lane_gen = lane.gen if want else None
         marker = {"t": "lane-video", "on": want, "gen": lane.gen if lane is not None else 0}
         if want:
@@ -2018,6 +2040,17 @@ class Session:
                                 took * 1000, len(self.inputs))
                 self._touched()
 
+    def _has_cadence(self) -> bool:
+        return bool(self.stats.total_frames or self.stats.cadence.viewer_at is not None
+                    or self.flow.cadence.ack_count or self.flow.cadence.open_at is not None)
+
+    def _log_cadence(self, now: float) -> None:
+        report = self.stats.cadence.report(now)
+        flow = self.flow
+        oldest = flow.inflight[0][2] if flow.inflight and not flow.replayed else None
+        report["fence"] = flow.cadence.report(now, oldest) if flow.enabled else None
+        log.info("remote desktop cadence: %s", json.dumps(report, separators=(",", ":")))
+
     async def _watch(self) -> None:
         """Every 0.1 s: how late the event loop ran (a GC pause, a blocking call), the bytes in flight; the
         per-session numbers in the log every STATS_INTERVAL seconds with frames in them."""
@@ -2030,6 +2063,8 @@ class Session:
             last = now
             self.stats.flow(self.flow)
             if now - self.stats.window_at >= STATS_INTERVAL:
+                if self._has_cadence():
+                    self._log_cadence(now)
                 if self.stats.frames:
                     log.info("remote desktop stats: %s", self.stats.line(self.flow, self._bitrate(), now))
                 else:
@@ -2190,6 +2225,7 @@ class Session:
     async def _layout(self) -> None:
         """The quality (above or below "best") or the screen changed: maybe a new framebuffer size."""
         self.relayout = False
+        self.stats.cadence.boundary()
         self._known_screen = (self.screen.width, self.screen.height)
         size = encoded_size(self.screen.width, self.screen.height, self._profile())
         if size == self.fb or DESKTOP_SIZE not in self.encodings:
@@ -2258,10 +2294,11 @@ class Session:
             return
         now = time.monotonic()
         self._read_feedback(now)
+        fast_reason = None
         if now - self.lowered_at >= FAST_LOWER_GAP:
-            reason = self._lagging(now)
-            if reason:
-                self._fast_lower(now, reason)
+            fast_reason = self._lagging(now)
+            if fast_reason:
+                self._fast_lower(now, fast_reason)
         span = now - self.control_at
         if span < CONTROL_PERIOD:
             return
@@ -2271,11 +2308,14 @@ class Session:
         cap = self._cap()
         queued = self.flow.rtt_recent() - self.flow.rtt_min()
         target = self.target
-        congested = blocked > 0.3 or queued > max(0.1, self.flow.rtt_min())
+        fresh_rtt = self.flow.fresh()
+        congested = blocked > 0.3 or (fresh_rtt and queued > max(0.1, self.flow.rtt_min()))
         behind = self.feedback.fresh(now) and self.feedback.behind(self._interval())
         if congested and self._delivered() is not None:
-            target = min(target, self._cut(min(target, cap), blocked > 0.3))
-        elif self.flow.fresh() and not behind and blocked < 0.05 \
+            # The fast link cut above has already used this RTT and the same byte-window debt.
+            if fast_reason != "link":
+                target = min(target, self._cut(min(target, cap), blocked > 0.3))
+        elif fresh_rtt and not behind and blocked < 0.05 \
                 and queued < max(0.04, self.flow.rtt_min() * 0.5) and now - self.raised_at >= CONTROL_PERIOD:
             # (not before the first answer, nor on stale ones: an idle screen sent nothing to measure, and the
             # link of a minute ago says nothing about now) -- RAMP_PER_SECOND a second, at most a second's worth
@@ -2649,6 +2689,7 @@ class Session:
                 box = (0, 0, image.width, image.height)
             else:
                 box = await asyncio.to_thread(_changed_box, image, self.previous, getattr(self, "dirty_hint", None))
+                self.stats.cadence.observed(bool(box), time.monotonic())
             if box:
                 break
             if self.relayout:
@@ -2806,6 +2847,7 @@ class Session:
                 self.stats.encodes.append(time.monotonic() - started)
                 self.encode_failures = 0
                 now = time.monotonic()
+                self.stats.cadence.observed(changed, now)
                 if changed or idr:
                     self.changed_at = now
                     self.settle, self.settle_outputs, self.repeat_ok = SETTLE_FRAMES, 0, True
@@ -2850,12 +2892,14 @@ class Session:
         while True:
             raw, size, changed = await self._grab(raw=True, wait=wait)
             self._lane_switch()  # the path can change during a wait, even on a still desktop
-            wait = 0.0
             if raw is not None and size != self._screen_size:
                 self.screen.width, self.screen.height = size
                 return  # the next _pace() lays the new size out (not encoded into the old one)
             if self.relayout:
                 return  # a new quality: the next _pace() applies it, even on a still screen
+            if raw is not None or wait > 0:
+                self.stats.cadence.observed(changed, time.monotonic())
+            wait = 0.0
             if raw is None:  # waited for a change (wait_change) and none came
                 if self.full:
                     continue  # a key frame was asked for meanwhile: capture now

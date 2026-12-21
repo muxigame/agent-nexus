@@ -54,6 +54,39 @@ async function setup() {
   return { decoder, drawn, rect, events, tick: (ms) => { clock += ms; }, SOFTWARE_AFTER, GIVE_UP_AFTER, STALL_MS };
 }
 
+test("bounded optional cadence separates a decoder watchdog from an unqualified output gap", async () => {
+  const { decoder, rect, events, tick, STALL_MS } = await setup();
+  rect(KEY, 1);
+  const first = FakeDecoder.made.at(-1);
+  first.emit(first.chunks.at(-1).timestamp);
+  assert.deepEqual(decoder.takeCadence(), {
+    outGapMs: 0, residenceMs: 0, decodeTimeouts: 0, firstBlocked: 0, keyRequests: 0,
+  });
+  tick(200);
+  assert.equal(decoder.takeCadence(), null);
+  rect(DELTA);
+  tick(STALL_MS + 1);
+  decoder.watch();
+  const stalled = decoder.takeCadence();
+  assert.equal(stalled.decodeTimeouts, 1);
+  assert.equal(stalled.keyRequests, events.keyFrames);
+  assert.equal(stalled.outGapMs, 0, "there is no output mark before recovery");
+  rect(KEY, 1);
+  const fresh = FakeDecoder.made.at(-1);
+  tick(10);
+  fresh.emit(fresh.chunks.at(-1).timestamp);
+  tick(1000);
+  const recovered = decoder.takeCadence();
+  assert.equal(recovered.outGapMs, 200 + STALL_MS + 1 + 10);
+  assert.equal(recovered.residenceMs, 10);
+  assert.equal(recovered.decodeTimeouts, 0, "already reported once");
+  rect(KEY, 2);  // new full decoder generation
+  tick(2000);
+  const reset = FakeDecoder.made.at(-1);
+  reset.emit(reset.chunks.at(-1).timestamp);
+  assert.equal(decoder.takeCadence().outGapMs, 0, "no interval across a full generation reset");
+});
+
 test("pictures come out in order and the last one of an update is kept", async () => {
   const { drawn, rect } = await setup();
   assert.equal(rect(KEY, 1), true);

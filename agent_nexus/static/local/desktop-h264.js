@@ -277,6 +277,10 @@ export class SteadyH264Decoder {
     this.bytes = 0;
     this.keyAsked = -1e9;
     this.gaveUp = false;
+    this.cadenceAt = -Infinity;
+    this.cadencePicture = null;
+    this.cadenceWidth = this.cadenceHeight = null;
+    this.cadence = { outGapMs: 0, residenceMs: 0, decodeTimeouts: 0, firstBlocked: 0, keyRequests: 0 };
     /** pictures that never came out (dropped or failed: drawn as nothing); the stats window's longest
      *  decode queue and longest gap between two pictures while the screen moved (takeWindow) */
     this.dropped = 0;
@@ -305,6 +309,7 @@ export class SteadyH264Decoder {
     const now = this.now();
     if (now - this.backlogAsked < KF_GAP_MS) return;
     this.backlogAsked = now;
+    this.cadence.keyRequests = Math.min(1000000, this.cadence.keyRequests + 1);
     (this.events.backlog || this.events.keyFrame)?.();
   }
 
@@ -355,7 +360,10 @@ export class SteadyH264Decoder {
   picture() {
     const now = this.now();
     if (this.lastPicture !== null && now - this.lastPicture < MOTION_GAP_MS) this.gapMax = Math.max(this.gapMax, now - this.lastPicture);
-    this.lastPicture = now;
+    if (this.cadencePicture !== null && now - this.cadencePicture >= 1000) {
+      this.cadence.outGapMs = Math.max(this.cadence.outGapMs, Math.min(600000, Math.round(now - this.cadencePicture)));
+    }
+    this.cadencePicture = this.lastPicture = now;
   }
 
   /** Wall time from submission to output, including any time held for reordering. Keep it separate
@@ -363,6 +371,24 @@ export class SteadyH264Decoder {
   residence(ms) {
     if (this.residenceMs.length >= 256) this.residenceMs.shift();
     this.residenceMs.push(ms);
+    if (Number.isFinite(ms) && ms >= 0) {
+      this.cadence.residenceMs = Math.max(this.cadence.residenceMs, Math.min(600000, Math.round(ms)));
+    }
+  }
+
+  resetCadenceBoundary() {
+    this.cadencePicture = null;
+    this.cadenceAt = -Infinity;
+    this.cadence = { outGapMs: 0, residenceMs: 0, decodeTimeouts: 0, firstBlocked: 0, keyRequests: 0 };
+  }
+
+  /** Receiver-clock aggregates only: a long output gap may also mean no incoming pictures. */
+  takeCadence(now = this.now()) {
+    if (now - this.cadenceAt < 1000) return null;
+    this.cadenceAt = now;
+    const snapshot = this.cadence;
+    this.cadence = { outGapMs: 0, residenceMs: 0, decodeTimeouts: 0, firstBlocked: 0, keyRequests: 0 };
+    return snapshot;
   }
 
   takeWindow() {
@@ -379,6 +405,7 @@ export class SteadyH264Decoder {
     const now = this.now();
     if (now - this.keyAsked < 1000) return;
     this.keyAsked = now;
+    this.cadence.keyRequests = Math.min(1000000, this.cadence.keyRequests + 1);
     this.events.keyFrame?.();
   }
 
@@ -386,6 +413,8 @@ export class SteadyH264Decoder {
     const now = this.now();
     this.failures = this.failures.filter((failure) => now - failure.at < FAILURE_WINDOW_MS);
     this.failures.push({ at: now, kind });
+    if (kind === "stall") this.cadence.decodeTimeouts = Math.min(1000000, this.cadence.decodeTimeouts + 1);
+    if (kind === "blocked") this.cadence.firstBlocked = Math.min(1000000, this.cadence.firstBlocked + 1);
     console.warn("H.264 decoder failed:", error?.message || error);
     // An invalid access unit never reached VideoDecoder. Request another IDR, but do not blame
     // hardware for a parse error. Repeated bad bitstreams must still have an escape to JPEG.
@@ -452,6 +481,11 @@ export class SteadyH264Decoder {
     const length = sock.rQshift32();
     const flags = sock.rQshift32();
     if (sock.rQwait("h264 payload", length, 8)) return false;
+    if (width !== this.cadenceWidth || height !== this.cadenceHeight || (flags & RESET_ALL)) {
+      this.cadencePicture = null;  // do not span a resize or a full decoder reset
+      this.cadenceWidth = width;
+      this.cadenceHeight = height;
+    }
     if (flags & RESET_ALL) { for (const context of this.contexts.values()) context.release(); this.contexts.clear(); }
     const context = this.context(x, y, width, height, (flags & RESET_CONTEXT) !== 0);
     if (length !== 0) {
@@ -468,6 +502,7 @@ export class SteadyH264Decoder {
   }
 
   close() {
+    this.cadencePicture = null;
     for (const context of this.contexts.values()) context.release();
     this.contexts.clear();
   }

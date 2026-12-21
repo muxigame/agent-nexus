@@ -99,7 +99,7 @@ class MediaTraceTests(unittest.IsolatedAsyncioTestCase):
         host.settle = host.encode_failures = 0
         host._lane_switch = host._schedule = lambda: None
         host.pending = asyncio.Event()
-        host.stats = SimpleNamespace(encodes=deque(), frame=Mock(), flow=Mock())
+        host.stats = SimpleNamespace(encodes=deque(), frame=Mock(), flow=Mock(), cadence=vnc.SessionStats().cadence)
         host.writer = SimpleNamespace(write=Mock())
         host.flow = vnc.Flow()
         host.flow.enabled = True

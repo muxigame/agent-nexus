@@ -929,6 +929,7 @@ export async function desktopPage(ctx, { params, query }) {
         session.anxLastByte = performance.now();
       });
       let reported = null;
+      let laneWasActive = false;
       let routeAsked = performance.now();
       statsTimer = setInterval(() => {
         readStats();
@@ -949,6 +950,14 @@ export async function desktopPage(ctx, { params, query }) {
           const lane = laneVideo?.video.active() ? laneVideo.video : null;
           const message = lane ? feedbackMessage(lane.feedbackWindow(), lane.renderQueue(), session.anxBytes || 0, now, reported)
             : feedbackMessage(session.anxDecoder.feedbackWindow(), session.anxRenderQueue(), session.anxBytes || 0, now, reported);
+          if (Boolean(lane) !== laneWasActive) {
+            laneWasActive = Boolean(lane);
+            session.anxDecoder.resetCadenceBoundary?.();
+          }
+          if (!lane) {
+            const cadence = session.anxDecoder.takeCadence?.(now);
+            if (cadence) message.cadence = cadence;  // older hosts ignore the optional field
+          }
           reported = { bytes: session.anxBytes || 0, at: now };
           session.anxSendExt(message);
         }

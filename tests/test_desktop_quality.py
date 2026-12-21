@@ -247,6 +247,41 @@ def test_a_round_trip_spike_on_content_limited_traffic_cuts_the_current_rate(clo
     assert session.target == pytest.approx(20_000_000 * 0.85)
 
 
+@pytest.mark.parametrize(("blocked", "expected"), [(0, 17_000_000), (0.4, 6_800_000)])
+def test_one_link_cut_when_the_fast_and_periodic_checks_share_the_sample(clocked, blocked, expected):
+    session, clock, advance = clocked
+    session.target = 20_000_000
+    session.encoder = Encoder(20_000_000)
+    advance(0.125, rtt=0.007)
+    clock[0] += 0.375  # both checks are due at the same control boundary
+    session.flow.rtts.append((clock[0], 1.350))
+    session.flow.blocked = blocked
+    session.feedback.update({"rx": 1_000_000, "fps": 60})
+    session._control()
+    assert session.fast_cuts == {"link": 1}
+    assert session.target == pytest.approx(expected)
+    assert session.encoder.bitrate == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(("sample_age", "blocked", "expected"), [
+    (1.25, 0, 20_000_000),
+    (1.25, 0.80, 6_800_000),  # 40% byte pressure in the two-second interval
+    (0.75, 0, 17_000_000),
+])
+def test_periodic_rate_down_requires_fresh_rtt_or_independent_byte_pressure(clocked, sample_age, blocked, expected):
+    session, clock, _ = clocked
+    session.target = 20_000_000
+    session.encoder = Encoder(20_000_000)
+    clock[0] += 2
+    session.flow.rtts.extend(((clock[0] - 2.0, 0.007), (clock[0] - sample_age, 1.350)))
+    session.flow.blocked = blocked
+    session.feedback.update({"rx": 1_000_000, "fps": 60})
+    session._control()
+    assert not session.fast_cuts, "the newest RTT is outside the fast path's 500 ms window"
+    assert session.target == pytest.approx(expected)
+    assert session.encoder.bitrate == pytest.approx(expected)
+
+
 def test_an_idr_costly_encoder_changes_its_rate_seldom(clocked):
     """NVENC (a key frame per in-place change): up at most every IDR_RAISE_GAP, down every IDR_LOWER_GAP by
     IDR_LOWER_CHANGE x (smaller cuts after IDR_SMALL_LOWER_GAP) -- never two key frames a second."""
