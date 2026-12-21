@@ -1266,11 +1266,8 @@ def host_os(platform: str | None = None) -> str:
 
 class Session:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, name: str,
-                 screen: int | None = None, lane: dict | None = None, *, bridge_cadence=False):
+                 screen: int | None = None, lane: dict | None = None):
         self.reader, self.writer, self.name = reader, writer, name
-        self._source_phases = deque(maxlen=6) if bridge_cadence else None
-        self._source_last_send = 0.0
-        self._source_last_sample = 0.0
         #: the UDP media lane (lane.py, ``lane/1``): what the remote hub allows for this stream (the request's
         #: ``_lane``: the ticket's digest, the mode, the reflectors; None: no lane), the host end once the
         #: viewer core asked (``lane-hello``), and whether the video goes over it now
@@ -2051,15 +2048,6 @@ class Session:
                                 took * 1000, len(self.inputs))
                 self._touched()
 
-    def _record_source_phase(self, source_phase, send_begin, send_end):
-        gap = send_begin - self._source_last_send
-        self._source_last_send = send_begin
-        if (gap >= 0.25 or send_end - source_phase[0] >= 0.25
-                or send_end - self._source_last_sample >= 2.0):
-            row = [self.flow.seq, *(round(mark * 1000) for mark in (*source_phase, send_begin, send_end))]
-            self._source_phases.append(row)
-            self._source_last_sample = send_end
-
     def _has_cadence(self) -> bool:
         return bool(self.stats.total_frames or self.stats.cadence.viewer_at is not None
                     or self.flow.cadence.ack_count or self.flow.cadence.open_at is not None)
@@ -2069,9 +2057,6 @@ class Session:
         flow = self.flow
         oldest = flow.inflight[0][2] if flow.inflight and not flow.replayed else None
         report["fence"] = flow.cadence.report(now, oldest) if flow.enabled else None
-        if self._source_phases:
-            report["host_phase"] = list(self._source_phases)
-            self._source_phases.clear()
         log.info(CADENCE_MESSAGE, json.dumps(report, separators=(",", ":")))
 
     async def _watch(self) -> None:
@@ -2911,12 +2896,9 @@ class Session:
         if not experimental:
             await self._stop_gpu_h264()
         encoder = await self._encoder()
-        phases = getattr(self, "_source_phases", None)
         wait, repeat = 0.0, False
         while True:
-            capture_begin = time.monotonic() if phases is not None else 0.0
             raw, size, changed = await self._grab(raw=True, wait=wait)
-            capture_end = time.monotonic() if phases is not None else 0.0
             self._lane_switch()  # the path can change during a wait, even on a still desktop
             if raw is not None and size != self._screen_size:
                 self.screen.width, self.screen.height = size
@@ -2981,7 +2963,6 @@ class Session:
                 if product:
                     future.add_done_callback(lambda _done: trace.stamp("encode_ready_callback", encode_id))
             data = await self._bounded(future, f"{encoder.name} encode")
-            encode_end = time.monotonic() if phases is not None else 0.0
             if trace is not None:
                 trace.stamp("encode_resume", encode_id, value=len(data))
             self.stats.encodes.append(time.monotonic() - started)
@@ -3020,17 +3001,15 @@ class Session:
                 await self._send([cursor])
             self.pending.set()
             return
-        phase = ({"source_phase": (capture_begin, capture_end, started, encode_end)}
-                 if phases is not None else {})
         if trace is None:
-            await self._write_h264_au(data, (encoder.width, encoder.height), keyframe, started, cursor, **phase)
+            await self._write_h264_au(data, (encoder.width, encoder.height), keyframe, started, cursor)
         else:
             observation = {"observed_change": changed} if trace is getattr(self, "_product_media_trace", None) else {}
             await self._write_h264_au(data, (encoder.width, encoder.height), keyframe, started, cursor,
-                                      trace=trace, encode_id=encode_id, **observation, **phase)
+                                      trace=trace, encode_id=encode_id, **observation)
 
     async def _write_h264_au(self, data, size, keyframe, started, cursor, *, trace=None, encode_id=None,
-                             observed_change=False, source_phase=None):
+                             observed_change=False):
         product = trace is not None and trace is getattr(self, "_product_media_trace", None)
         if product and self.on_lane:
             trace.leave_inline()
@@ -3067,13 +3046,10 @@ class Session:
             rects.append(cursor)
         if self.continuous:
             self.pending.set()
-        send_begin = time.monotonic() if source_phase is not None else 0.0
         if trace is None:
             await self._send(rects)
         else:
             await self._send(rects, _trace_au=au_id)
-        if source_phase is not None and self.flow.enabled:
-            self._record_source_phase(source_phase, send_begin, time.monotonic())
         self.stats.frame(len(data), self._interval())
         if product and trace is not None:
             ahead = getattr(self, "_trace_ahead_id", 0) if self.ahead is not None else 0
@@ -3173,9 +3149,8 @@ class Session:
 class DesktopService:
     """The ``desktop`` service of the remote hub."""
 
-    def __init__(self, name: str, root=None, *, bridge_cadence=False):
+    def __init__(self, name: str, root=None):
         self.name = name
-        self.bridge_cadence = bridge_cadence
         if root is not None and sys.platform == "darwin":
             mac = _backend("vnc_mac")
             if mac is not None:
@@ -3205,8 +3180,6 @@ class DesktopService:
         screen = screen_index(request)
         lane = request.get("_lane") if isinstance(request, dict) else None
         kwargs = {"lane": lane} if isinstance(lane, dict) else {}
-        if self.bridge_cadence:
-            kwargs["bridge_cadence"] = True
         await (Session(reader, writer, self.name, **kwargs) if screen is None else
                Session(reader, writer, self.name, screen=screen, **kwargs)).run()
 

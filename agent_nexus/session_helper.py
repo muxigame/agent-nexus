@@ -226,20 +226,14 @@ async def _read_hello(reader: asyncio.StreamReader) -> dict:
     return json.loads(line[len(MAGIC):])
 
 
-async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, meter=None, direction=0) -> None:
+async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         while True:
-            t = meter.mark(direction, 0) if meter else 0
             chunk = await reader.read(65536)
-            if meter:
-                meter.observe(direction, 0, t, active=bool(chunk))
             if not chunk:
                 break
-            t = meter.mark(direction, 1) if meter else 0
             writer.write(chunk)
             await writer.drain()
-            if meter:
-                meter.observe(direction, 1, t)
     except (ConnectionError, OSError):
         pass
     finally:
@@ -412,12 +406,7 @@ class SessionRegistry:
         future = asyncio.get_running_loop().create_future()
         helper.pending[token] = future
         try:
-            from .desktop_bridge_meter import BridgeMeter
-            # Private core/helper transport metadata, separate from remote request fields.
-            message = {"open": token, "request": request}
-            if BridgeMeter.enabled():
-                message["bridge_cadence"] = True
-            helper.writer.write(json.dumps(message).encode() + b"\n")
+            helper.writer.write(json.dumps({"open": token, "request": request}).encode() + b"\n")
             await helper.writer.drain()
             their_reader, their_writer = await asyncio.wait_for(future, timeout=ATTACH_TIMEOUT)
         except (asyncio.TimeoutError, asyncio.CancelledError, ConnectionError):
@@ -427,12 +416,7 @@ class SessionRegistry:
             return
         finally:
             helper.pending.pop(token, None)
-        meter = BridgeMeter.open(1)
-        try:
-            await asyncio.gather(_pipe(reader, their_writer, meter, 1), _pipe(their_reader, writer, meter, 0))
-        finally:
-            if meter:
-                meter.close()
+        await asyncio.gather(_pipe(reader, their_writer), _pipe(their_reader, writer))
 
 
 # --------------------------------------------------------------------------- helper side
@@ -445,13 +429,13 @@ async def _connect():
     return await asyncio.open_unix_connection(str(socket_path()))
 
 
-async def _serve_one(token: str, request: dict, name: str, *, bridge_cadence=False) -> None:
+async def _serve_one(token: str, request: dict, name: str) -> None:
     from . import vnc
     reader, writer = await _connect()
     writer.write(MAGIC + json.dumps({"attach": token}).encode() + b"\n")
     await writer.drain()
     try:
-        await vnc.DesktopService(name, bridge_cadence=bridge_cadence).serve(request, reader, writer)
+        await vnc.DesktopService(name).serve(request, reader, writer)
     except (ConnectionError, OSError, asyncio.IncompleteReadError):
         pass
     except Exception:
@@ -489,9 +473,7 @@ async def run_helper() -> None:
                     log.info("the core asked this helper to exit (it runs another release)")
                     return
                 if "open" in message:
-                    task = asyncio.create_task(_serve_one(
-                        str(message["open"]), dict(message.get("request") or {}), name,
-                        bridge_cadence=message.get("bridge_cadence") is True))
+                    task = asyncio.create_task(_serve_one(str(message["open"]), dict(message.get("request") or {}), name))
                     tasks.add(task)
                     task.add_done_callback(tasks.discard)
         except (ConnectionError, OSError, ValueError):

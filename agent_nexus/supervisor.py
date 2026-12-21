@@ -41,6 +41,7 @@ from typing import Any
 import psutil
 
 from . import logs, observers, paths, winjob, winspawn
+from .win_process_tree import AncestryUnavailable, ListenerAncestry
 from .plugins import compat_root
 from . import env as anx_env
 from .registry import ServiceSpec, discover, load_manager_config, read_json, write_json
@@ -63,6 +64,10 @@ _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 class SupervisorError(RuntimeError):
     pass
+
+
+class ListenerTableUnavailable(SupervisorError):
+    """Windows ownership could not be read this time; never means an idle port."""
 
 
 @dataclass
@@ -93,8 +98,26 @@ def _loopback(host: str) -> str:
     return "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
 
 
+def _windows_listeners(ports=None):
+    from . import win_listener_table
+    try:
+        return win_listener_table.listener_owners(ports)
+    except win_listener_table.TableUnavailable as exc:
+        raise ListenerTableUnavailable(f"TCP listener ownership unavailable: {exc}") from None
+
+
+def _windows_owner(snapshot, port):
+    from . import win_listener_table
+    try:
+        return win_listener_table.ownership(snapshot,port)
+    except win_listener_table.TableUnavailable as exc:
+        raise SupervisorError(str(exc)) from None
+
+
 def listener_of(host: str, port: int) -> tuple[bool, int | None]:
     """(is something listening on ``port``, its pid if visible)."""
+    if sys.platform == "win32":
+        return _windows_owner(_windows_listeners({port}),port)
     try:
         for conn in psutil.net_connections(kind="tcp"):
             if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port:
@@ -524,8 +547,12 @@ class Supervisor:
                     killed = kill_tree(root)
             self._forget(name, rt)
             rt.status, rt.message, rt.crashes = "stopped", "", []
-            if spec.port is not None and not self._wait_port_free(spec):
-                rt.message = f"port {spec.port} still in use after stop"
+            if spec.port is not None:
+                free = self._wait_port_free(spec)
+                if free is None:
+                    rt.message = f"port {spec.port} ownership unavailable after stop"
+                elif not free:
+                    rt.message = f"port {spec.port} still in use after stop"
             return f"{name} stopped" + (f" ({len(killed)} processes)" if killed else "")
 
     def restart(self, name: str, takeover: bool = False) -> str:
@@ -560,11 +587,12 @@ class Supervisor:
                 continue
             if self._alive(rt):
                 report.append(f"{name}: running (adopted pid {rt.pid})")
-            elif spec.port is not None and listener_of(spec.host, spec.port)[0]:
-                report.append(f"{name}: port {spec.port} already served by another process, left alone")
             else:
                 try:
-                    report.append(self.start(name))
+                    if spec.port is not None and listener_of(spec.host, spec.port)[0]:
+                        report.append(f"{name}: port {spec.port} already served by another process, left alone")
+                    else:
+                        report.append(self.start(name))
                 except SupervisorError as exc:
                     report.append(f"{name}: {exc}")
         return report
@@ -611,14 +639,32 @@ class Supervisor:
 
     def tick(self) -> None:
         now = time.time()
-        for name, spec in list(self.specs.items()):
+        specs = list(self.specs.items())
+        lookup = listener_of
+        ancestry = None
+        if sys.platform == "win32":
+            ancestry = ListenerAncestry()
+            ports = {spec.port for _,spec in specs if spec.port is not None and not spec.observed}
+            data = error = None
+
+            def lookup(_host,port):
+                nonlocal data,error
+                if data is None and error is None:
+                    try:
+                        data = _windows_listeners(ports)
+                    except SupervisorError as exc:
+                        error = exc
+                if error is not None:
+                    raise error
+                return _windows_owner(data,port)
+        for name, spec in specs:
             if self._stop.is_set():
                 return
             rt = self.rt.setdefault(name, Runtime())
             if not rt.lock.acquire(blocking=False):
                 continue  # a start/stop is in flight
             try:
-                self._refresh(name, spec, rt, now)
+                self._refresh(name, spec, rt, now, lookup, ancestry)
             except Exception as exc:  # one broken service must not stop the loop
                 rt.message = f"refresh failed: {exc}"
             finally:
@@ -630,18 +676,35 @@ class Supervisor:
                 rt.restart_at = None
                 try:
                     self.start(name)
+                except ListenerTableUnavailable as exc:
+                    with rt.lock:
+                        if rt.want_running and not self._stop.is_set() and rt.restart_at is None:
+                            rt.restart_at = time.time() + TICK_S
+                            rt.status = "crashed"
+                            rt.message = f"auto-restart deferred: {exc}"
                 except SupervisorError as exc:
                     rt.status, rt.message = "crashed", f"auto-restart failed: {exc}"
 
-    def _refresh(self, name: str, spec: ServiceSpec, rt: Runtime, now: float) -> None:
+    def _refresh(self, name: str, spec: ServiceSpec, rt: Runtime, now: float, lookup=None, ancestry=None) -> None:
         if spec.observed:
             self._observe(name, spec, rt, now)
             return
-        busy, owner = listener_of(spec.host, spec.port) if spec.port is not None else (False, None)
+        rt.listener_pid = None
+        if lookup is None:
+            lookup = listener_of
+        busy, owner = lookup(spec.host, spec.port) if spec.port is not None else (False, None)
         rt.listener_pid = owner
 
         if self._alive(rt):
-            ours = busy and (owner is None or owner in tree_pids(rt.pid))
+            if ancestry is not None and busy:
+                try:
+                    ours = ancestry.owns(rt.pid, rt.create_time, owner)
+                except AncestryUnavailable as exc:
+                    rt.listener_pid = None
+                    rt.status, rt.message = "unhealthy", f"listener ownership unverified: {exc}"
+                    return
+            else:
+                ours = busy and (owner is None or owner in tree_pids(rt.pid))
             if spec.port is None or ours:
                 self._probe(spec, rt, now)
                 ok = not rt.health or rt.health.get("ok")
@@ -751,7 +814,12 @@ class Supervisor:
         try:
             proc = psutil.Process(rt.pid)
             same = rt.create_time is None or abs(proc.create_time() - rt.create_time) < 1.0
-            return same and proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+            if not same or not proc.is_running():
+                return False
+            # psutil on Windows reports only running/stopped. Its suspended
+            # check scans the system process/thread table while holding the GIL.
+            # The creation-time and process-instance checks above still apply.
+            return sys.platform == "win32" or proc.status() != psutil.STATUS_ZOMBIE
         except psutil.Error:
             return False
 
@@ -762,8 +830,10 @@ class Supervisor:
         try:
             info = read_json(path)
             proc = psutil.Process(int(info["pid"]))
-            if abs(proc.create_time() - float(info["create_time"])) < 1.0:
-                rt.pid, rt.create_time = proc.pid, proc.create_time()
+            born, saved = proc.create_time(), float(info["create_time"])
+            match = born == saved if sys.platform == "win32" else abs(born - saved) < 1.0
+            if match:
+                rt.pid, rt.create_time = proc.pid, born
                 rt.started_at = float(info.get("started_at") or rt.create_time)
                 rt.want_running, rt.status = True, "starting"
                 return
@@ -777,11 +847,14 @@ class Supervisor:
         with contextlib.suppress(OSError):
             self._pidfile(name).unlink()
 
-    def _wait_port_free(self, spec: ServiceSpec) -> bool:
+    def _wait_port_free(self, spec: ServiceSpec) -> bool | None:
         deadline = time.monotonic() + STOP_TIMEOUT_S
         while time.monotonic() < deadline:
-            if not listener_of(spec.host, spec.port)[0]:
-                return True
+            try:
+                if not listener_of(spec.host, spec.port)[0]:
+                    return True
+            except SupervisorError:
+                return None
             time.sleep(0.25)
         return False
 

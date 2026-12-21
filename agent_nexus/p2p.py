@@ -178,7 +178,6 @@ class AgentSidecar:
         self.task = asyncio.ensure_future(self._run())
 
     async def _run(self) -> None:
-        from . import native_cadence_log
         delay = 2.0
         warned: dict[str, float] = {}
         config = self.config or {}
@@ -201,11 +200,6 @@ class AgentSidecar:
                 tail: list[str] = []
                 async for raw in self.process.stdout:
                     line = raw.decode("utf-8", "replace").rstrip()
-                    if line.lstrip().startswith(native_cadence_log.PREFIX):
-                        record = native_cadence_log.host_record(line)
-                        if record is not None:
-                            log.info("p2p agent tcp-data-cadence: %s", record)
-                        continue  # Never copy probe text into generic log/tail/live status.
                     if line:
                         log.debug("p2p agent: %s", line)
                         self.status["last"] = line[-200:]

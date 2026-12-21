@@ -337,10 +337,9 @@ class DesktopSession:
 
         self.moving = asyncio.Lock()
         extra = {"screen": self.screen} if self.screen is not None else {}
-        if getattr(self.path, "resume", False) and not getattr(self, "qa_route_locked", False):
+        if getattr(self.path, "resume", False):
             extra["resume"] = 1
         reader, writer = await self.path.open("desktop", self.ticket, **extra)
-        meter = None
         try:
             kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
             if kind == rh.READY and extra.get("resume"):
@@ -359,44 +358,30 @@ class DesktopSession:
             stream = self.stream
             splice = self._lane_splice(local, lambda: stream.writer if stream is not None else writer) \
                 if self.lane_mode != "off" or self.measure else None
-            from .desktop_bridge_meter import BridgeMeter
             sending = asyncio.Lock()
-            meter = BridgeMeter.open(0)
 
             async def down():
                 while True:
-                    t = meter.mark(0, 0) if meter else 0
                     data = await reader.read(256 * 1024)
-                    if meter:
-                        meter.observe(0, 0, t, active=bool(data))
                     if not data:
                         return
-                    t = meter.mark(0, 1) if meter else 0
                     if splice is None:
                         await local.send_bytes(data)
-                    else:
-                        async with sending:  # lane frames go in between whole messages only
-                            for chunk in splice.down(data):
-                                await local.send_bytes(chunk)
-                    if meter:
-                        meter.observe(0, 1, t)
+                        continue
+                    async with sending:  # lane frames go in between whole messages only
+                        for chunk in splice.down(data):
+                            await local.send_bytes(chunk)
 
             async def up():
                 while True:
-                    t = meter.mark(1, 0) if meter else 0
                     message = await local.receive()
-                    if meter:
-                        meter.observe(1, 0, t, active=bool(message.get("bytes")))
                     if message.get("type") == "websocket.disconnect":
                         return
                     if message.get("bytes") is not None:
                         data = message["bytes"] if splice is None else splice.up(message["bytes"])
                         if data:
-                            t = meter.mark(1, 1) if meter else 0
                             writer.write(data)
                             await writer.drain()
-                            if meter:
-                                meter.observe(1, 1, t)
 
             tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
             frames = [asyncio.create_task(self._lane_frames(local, splice, sending))] \
@@ -413,8 +398,6 @@ class DesktopSession:
         except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
-            if meter:
-                meter.close()
             if self.redialing is not None:
                 self.redialing.cancel()
             if self.video is not None:

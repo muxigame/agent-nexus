@@ -57,9 +57,8 @@ class _Sealer:
 
 
 class SecureWriter:
-    def __init__(self, writer: asyncio.StreamWriter, key: bytes, cadence=None):
+    def __init__(self, writer: asyncio.StreamWriter, key: bytes):
         self._writer = writer
-        self._cadence = cadence
         self._sealer = _Sealer(key)
 
     def write(self, data: bytes) -> None:
@@ -70,17 +69,11 @@ class SecureWriter:
             chunk, view = view[:MAX_RECORD - 64], view[MAX_RECORD - 64:]
             sealed = self._sealer.aead.encrypt(self._sealer.nonce(), bytes(chunk), None)
             self._writer.write(struct.pack(">I", len(sealed)) + sealed)
-            if self._cadence is not None:
-                self._cadence.add(len(chunk), 4 + len(sealed))
 
     async def drain(self) -> None:
         await self._writer.drain()
 
     def close(self) -> None:
-        if self._cadence is not None and self._cadence.finish is not None:
-            callback, self._cadence.finish = self._cadence.finish, None
-            with contextlib.suppress(Exception):
-                callback()
         self._writer.close()
 
     async def wait_closed(self) -> None:
@@ -100,10 +93,9 @@ class SecureWriter:
 class SecureReader(asyncio.StreamReader):
     """A StreamReader fed by a task that opens records from the raw reader."""
 
-    def __init__(self, raw: asyncio.StreamReader, key: bytes, cadence=None):
+    def __init__(self, raw: asyncio.StreamReader, key: bytes):
         super().__init__(limit=MAX_RECORD * 2)
         self._raw = raw
-        self._cadence = cadence
         self._opener = _Sealer(key)
         self._pump = asyncio.get_running_loop().create_task(self._run())
 
@@ -115,10 +107,7 @@ class SecureReader(asyncio.StreamReader):
                 if size > MAX_RECORD:
                     raise ValueError("record too large")
                 sealed = await self._raw.readexactly(size)
-                plain = self._opener.aead.decrypt(self._opener.nonce(), sealed, None)
-                if self._cadence is not None:
-                    self._cadence.add(len(plain), 4 + size)
-                self.feed_data(plain)
+                self.feed_data(self._opener.aead.decrypt(self._opener.nonce(), sealed, None))
         except asyncio.IncompleteReadError:
             pass
         except Exception as exc:  # tampering, oversize, connection errors
@@ -133,7 +122,6 @@ class SecureReader(asyncio.StreamReader):
 
 
 def wrap(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, ticket: str,
-         role: str, *, rx_cadence=None, tx_cadence=None) -> tuple[SecureReader, SecureWriter]:
+         role: str) -> tuple[SecureReader, SecureWriter]:
     send, receive = (b"c2t", b"t2c") if role == CALLER else (b"t2c", b"c2t")
-    return (SecureReader(reader, _key(ticket, receive), rx_cadence),
-            SecureWriter(writer, _key(ticket, send), tx_cadence))
+    return SecureReader(reader, _key(ticket, receive)), SecureWriter(writer, _key(ticket, send))

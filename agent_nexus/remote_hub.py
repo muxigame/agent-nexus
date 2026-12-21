@@ -155,7 +155,7 @@ class Path:
         """Whether streams on this path are end-to-end encrypted (always through a relay)."""
         return self.relayed or self.resume
 
-    async def open(self, service: str, ticket: str, *, _record_cadence=None, **extra: Any):
+    async def open(self, service: str, ticket: str, **extra: Any):
         """A reader/writer pair with the hello for ``service`` already sent."""
         reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", self.port), 10)
         if not self.secure:
@@ -173,17 +173,8 @@ class Path:
         except BaseException:
             writer.close()
             raise
-        prelude = hello2(service, ticket, **extra)
-        if _record_cadence is None and service == "desktop" and not self.relayed:
-            from .secure_record_cadence import runtime_factory
-            _record_cadence = runtime_factory(0)
-        if _record_cadence is not None and service == "desktop" and not self.relayed:
-            rx, tx = _record_cadence(writer, 0, len(prelude))
-        else:
-            rx = tx = None
-        secure_reader, secure_writer = e2e.wrap(reader, writer, ticket, e2e.CALLER,
-                                                rx_cadence=rx, tx_cadence=tx)
-        writer.write(prelude)  # plain line, then everything is sealed
+        secure_reader, secure_writer = e2e.wrap(reader, writer, ticket, e2e.CALLER)
+        writer.write(hello2(service, ticket, **extra))  # plain line, then everything is sealed
         await writer.drain()
         return secure_reader, secure_writer
 
@@ -234,11 +225,9 @@ class LiveSession:
 
 
 class RemoteHub:
-    def __init__(self, terminals, *, desktop=None, files=None, relay: RelayConnect | None = None, ports=None, record_cadence=None):
+    def __init__(self, terminals, *, desktop=None, files=None, relay: RelayConnect | None = None, ports=None):
         self.terminals = terminals
         self.desktop = desktop
-        from .secure_record_cadence import runtime_factory
-        self.record_cadence = record_cadence if record_cadence is not None else runtime_factory(1)
         self.files = files
         self.ports = ports
         #: set on a relay device: connects onward for the ``relay`` service
@@ -333,12 +322,7 @@ class RemoteHub:
             if service == "ports" and not secure:
                 return
             if secure:
-                if self.record_cadence is not None and service == "desktop" and not pings:
-                    rx, tx = self.record_cadence(writer, len(line), 0)
-                else:
-                    rx = tx = None
-                reader, writer = e2e.wrap(reader, writer, ticket, e2e.TARGET,
-                                          rx_cadence=rx, tx_cadence=tx)
+                reader, writer = e2e.wrap(reader, writer, ticket, e2e.TARGET)
             log.info("remote %s session from %s%s", service, caller or "?", " (end-to-end)" if secure else "")
             if service == "relay" and self.relay is not None and not secure:
                 await self._relay(request, caller, reader, writer)
