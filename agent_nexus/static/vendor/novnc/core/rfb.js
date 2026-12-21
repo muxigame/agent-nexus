@@ -2528,7 +2528,10 @@ export default class RFB extends EventTargetMixin {
         // BlockBefore and BlockAfter are automatically handled by
         // the fact that we process each incoming message
         // synchronuosly.
+        const probe = this._sock._anxFenceProbe;
+        const parsedAt = probe?.parsed();
         RFB.messages.clientFence(this._sock, flags, payload);
+        probe?.echoed(payload, this._sock.rQlen(), parsedAt);
 
         return true;
     }
@@ -2627,8 +2630,12 @@ export default class RFB extends EventTargetMixin {
             // can admit one more frame or wait for just one decoder slot.
             if (pending && ahead !== true) {
                 this._flushing = true;
+                const probe = this._sock._anxFenceProbe;
+                const gateKind = ahead ? 2 : this._FBU.rects > 1 ? 3 : 1;
+                probe?.gateBegin();
                 (ahead || this._display.flush())
                     .then(() => {
+                        probe?.gateEnd(gateKind);
                         this._flushing = false;
                         // Resume processing
                         if (!this._sock.rQwait("message", 1)) {

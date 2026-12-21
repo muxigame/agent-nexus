@@ -3,6 +3,7 @@
 // close event kept for the page (a host's refusal is 4404 + "code:<x> ..."), and the Agent Nexus extension
 // (ANX_EXT in SetEncodings, type-251 JSON messages both ways: desktop-ext.js). No DOM and no /ui/ imports:
 // node's tests subclass a stub RFB with it (tests/test_desktop_viewer.cjs).
+import { ViewerFenceProbe } from "./desktop-fence-probe.js";
 import { SteadyH264Decoder, pruneRenderQueue } from "./desktop-h264.js";
 import { ANX_VIDEO, MOUSE_MOVE_DELAY, effectiveFps, fpsEncodings, mouseDelay } from "./desktop-protocol.js";
 import { ANX_EXT, EXT_TYPE, encodeExt, readExt } from "./desktop-ext.js";
@@ -25,6 +26,8 @@ export function withH264(RFB, Parser) {
     constructor(...args) {
       super(...args);
       this.anxStats = { updates: 0 };
+      if (typeof this._sock?.rQlen === "function")
+        this._sock._anxFenceProbe = new ViewerFenceProbe(this._sock.rQlen());
       this.anxEvents = {};
       /** pseudo-encodings added to SetEncodings (the 帧率 and heartbeats: anxSetFps) */
       this.anxExtra = [];
@@ -217,11 +220,13 @@ export function withH264(RFB, Parser) {
     }
 
     _socketClose(event) {
+      if (this._sock) this._sock._anxFenceProbe = null;
       this.anxClose = { code: event?.code || 0, reason: event?.reason || "" };
       return super._socketClose(event);
     }
 
     disconnect() {
+      if (this._sock) this._sock._anxFenceProbe = null;
       this.anxDecoder?.close();
       super.disconnect();
     }

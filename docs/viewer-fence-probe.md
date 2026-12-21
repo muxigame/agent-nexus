@@ -1,0 +1,13 @@
+# Viewer Fence timing probe (candidate for v0.8.57)
+
+An optional numeric addition to the existing inline H.264 feedback and host `remote desktop cadence` summary. It does not send extra messages, change flow credits, reorder rectangles, force decoding, or release an ACK early. Packet data and user content are never retained by the probe.
+
+* `fence.viewer_fence.seen`: number of recognized eight-hex-digit Nexus Fence replies covered by received reports. `unknown_tail`: byte offset no longer covered (64 recent JS receive chunks), or already buffered when attached. No fabricated timing for these.
+* `max_local_example = [seq, parse_ms, enqueue_call_ms, gate_kind, gate_overlap_ms, host_rtt_ms_or_null]`. One associated slowest local example; it is not necessarily the host's highest RTT. The window's oldest/highest matching host RTT may be unavailable; sequence is matched by equality within the same flow's newest 256 observed ACKs. Route/reset clears the host's history. Sequence zero after wrap is valid.
+* `parse_ms` starts when the last Fence byte entered the JS receive queue (after browser message dispatch) and ends just before echo serialization. It excludes delay before JS dispatch. It includes time behind earlier records, JS main-thread scheduling after dispatch and parser gates. Queue compaction, type rewind and partial payload do not move the absolute last-byte position.
+* `enqueue_call_ms` is the local duration of the **existing** echo serialization plus socket submission, not the uplink or physical acknowledgement. A short value does not prove prompt dispatch below WebSocket.
+* Gate kind: 0 = no measured overlap; 1 = full display-queue flush with <=1 new rect; 2 = oldest decoder-slot promise; 3 = full flush at a multi-rectangle header (not proof one was Cursor). Overlap is with the **last completed gate only**, within JS tail-to-parse. It is already included in `parse_ms`, not additive.
+* Host RTT uses its own monotonic clock from Fence insertion to ACK parsing; no absolute clocks are subtracted across devices. The unexplained remainder spans forward delivery/JS dispatch, reverse delivery, bridge, and host scheduling. Newer mixed H.264+Cursor admission behavior is outside this patch.
+* A max/zero-watchdog from a different device, direction, route, interval, or software version is not an A/B. Production stutter fixes require fresh real-path evidence. This candidate contains no desktop content, capture, remote-control entry point, trace server, or diagnostic daemon.
+
+Offline checks: `node --test tests/test_viewer_fence_probe.mjs tests/test_desktop_inline_read_ahead.cjs tests/test_desktop_viewer.cjs`; `python -m pytest -q tests/test_viewer_fence_probe.py tests/test_desktop_cadence.py`.

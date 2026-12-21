@@ -359,6 +359,7 @@ export default class Websock {
         }
         this._rQ.set(u8, this._rQlen);
         this._rQlen += u8.length;
+        this._anxFenceProbe?.receive(u8.length);
 
         if (this._rQlen - this._rQi > 0) {
             this._eventHandlers.message();

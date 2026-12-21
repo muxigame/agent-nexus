@@ -33,7 +33,7 @@ import time
 from collections import deque
 from threading import local
 
-from .vnc_cadence import FenceCadence, SendCadence
+from .vnc_cadence import CADENCE_MESSAGE, FenceCadence, SendCadence
 
 # The encoder lives in vnc_h264; these names stay importable (and patchable) here.
 from .vnc_h264 import MAX_SCALED_PIXELS, H264Encoder, encoded_size, h264_available  # noqa: F401
@@ -1032,7 +1032,7 @@ class Flow:
             if done == seq:
                 round_trip = now - sent
                 self.rtts.append((now, round_trip))
-                self.cadence.confirmed(now, round_trip)
+                self.cadence.confirmed(now, round_trip, seq)
                 break
         self.last_ack = now
         self._prune(now)
@@ -1700,6 +1700,8 @@ class Session:
         elif kind == "fb":
             # the viewer's report: acted on before the next frame (_pace -> _control), not here
             self.feedback.update(message)
+            if "viewerFence" in message:
+                self.flow.cadence.viewer_probe(message["viewerFence"])
             if "cadence" in message:
                 self.stats.cadence.viewer_report(message["cadence"], time.monotonic())
         elif kind == "kf":
@@ -2049,7 +2051,7 @@ class Session:
         flow = self.flow
         oldest = flow.inflight[0][2] if flow.inflight and not flow.replayed else None
         report["fence"] = flow.cadence.report(now, oldest) if flow.enabled else None
-        log.info("remote desktop cadence: %s", json.dumps(report, separators=(",", ":")))
+        log.info(CADENCE_MESSAGE, json.dumps(report, separators=(",", ":")))
 
     async def _watch(self) -> None:
         """Every 0.1 s: how late the event loop ran (a GC pause, a blocking call), the bytes in flight; the

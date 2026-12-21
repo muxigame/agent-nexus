@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__, paths
+from .session_cadence_log import helper_cadence_log
 
 log = logging.getLogger("agent_nexus.session")
 
@@ -517,10 +518,11 @@ def main() -> int:
     lock = _single_instance()
     if lock is None:
         return 0  # this session already has its helper
-    try:
-        asyncio.run(run_helper())
-    except KeyboardInterrupt:
-        pass
+    with helper_cadence_log(enabled=WINDOWS):
+        try:
+            asyncio.run(run_helper())
+        except KeyboardInterrupt:
+            pass
     return 0
 
 
