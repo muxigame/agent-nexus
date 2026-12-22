@@ -1,10 +1,11 @@
 // The local console (docs/ui-spec.md §4): shell, routing, polling. Runs in the Tauri window and any local browser.
-import { renderShell, createRouter, fetchJSON, el, mount, restoreTheme, cacheGets, prefetch, appearanceButton } from "/ui/ui.js";
+import { renderShell, createRouter, fetchJSON, el, mount, restoreTheme, cacheGets, prefetch, appearanceButton, emptyState } from "/ui/ui.js";
 import { mountInbox } from "/ui/inbox.js";
 import { hubHost } from "/ui/invite.js";
 import { workbenchHeader, workbenchPage, connectionsPage } from "/local/overview.js";
 import { rememberRemote } from "/local/remote-history.js";
 import { cloudPage } from "/local/cloud.js";
+import { peerNetworkPage } from "/local/peer-network.js";
 import { settingsPage } from "/local/settings.js";
 import { devicesPage, lockButton } from "/local/devices.js";
 import { desktopPage, loadNoVNC } from "/local/desktop.js";
@@ -38,6 +39,7 @@ const NAV = [
     { path: "/devices", label: "设备", icon: "monitor", primary: true, also: ["/desktop", "/terminal"] },
     { path: "/connectors", label: "连接器", icon: "plug" },
     { path: "/cloud", label: "网关", icon: "cloud" },
+    { path: "/peer-network", label: "去中心化网络", icon: "network" },
   ] },
   { path: "/", label: "Agent 工作台", short: "工作台", icon: "bot", primary: true, also: ["/inbox"], badgeFor: "/inbox", children: [
     { path: "/chat", label: "对话", icon: "message-square", primary: true },
@@ -85,30 +87,41 @@ const CLOUD_LABEL = {
   connecting: (c) => ["connecting", `正在连接 ${hubHost(c.hub || c.url) || "网关"}`],
   error: () => ["error", "连接错误"],
   revoked: () => ["revoked", "已被吊销"],
-  not_joined: () => ["offline", "仅本机 · 未加入网关"],
+  not_joined: () => ["offline", "未连接中心化网关"],
 };
 
 let cloudState = null;
+let statusPending = false;
 async function refreshStatus() {
+  if (statusPending) return;
+  statusPending = true;
+  const wasConnected = cloudState?.state === "connected";
   try {
-    const cloud = await fetchJSON("/api/cloud", { quiet: true });
+    const cloud = await fetchJSON("/api/cloud", { quiet: true, signal: AbortSignal.timeout(3000) });
     cloudState = cloud;
     const [state, label] = (CLOUD_LABEL[cloud.state] || CLOUD_LABEL.not_joined)(cloud);
     shell.setStatus(state, label);
   } catch {
     cloudState = null;
-    shell.setStatus("offline", "本机服务不可达");
+    shell.setStatus("offline", "网关状态暂不可用");
   }
+  statusPending = false;
   if (cloudState?.state === "connected") {
-    try {
-      const summary = await fetchJSON("/api/inbox/summary", { quiet: true });
-      shell.setBadge("/inbox", (summary.unread || 0) + (summary.open_asks || 0));
-    } catch { shell.setBadge("/inbox", 0); }
+    // These badges must not delay route startup or repaint local content.
+    const state = cloudState;
+    fetchJSON("/api/inbox/summary", { quiet: true, signal: AbortSignal.timeout(3000) }).then(summary => {
+      if (cloudState === state) shell.setBadge("/inbox", (summary.unread || 0) + (summary.open_asks || 0));
+    }).catch(() => {});
   } else shell.setBadge("/inbox", 0);
-  try {
-    const { plugins } = await fetchJSON("/api/plugins", { quiet: true });
-    shell.setBadge("/connectors", plugins.filter((p) => ["needs_config", "crashed", "conflict", "invalid", "unhealthy"].includes(p.status)).length);
-  } catch { /* the plugins page shows its own error */ }
+  fetchJSON("/api/plugins", { quiet: true, signal: AbortSignal.timeout(3000) }).then(({ plugins }) =>
+    shell.setBadge("/connectors", plugins.filter(p => ["needs_config", "crashed", "conflict", "invalid", "unhealthy"].includes(p.status)).length)
+  ).catch(() => {});
+  const connected = cloudState?.state === "connected";
+  if (connected !== wasConnected) {
+    if (/^\/(projects|inbox)(\/|$)/.test(router.current().path) || router.current().path === "/") router.resolve();
+    warm();
+    mentions();
+  }
 }
 
 function remoteContext(title) {
@@ -123,10 +136,8 @@ function inboxPage({ params }) {
   const actions = workbenchHeader(ctx.page, true);
   const holder = el("div");
   ctx.page.append(holder);
-  if (cloudState && cloudState.state !== "connected") {
-    import("/ui/ui.js").then(({ emptyState }) => mount(holder, el("section", { class: "card" }, el("div", { class: "card-body" },
-      emptyState({ icon: "cloud-off", title: "收件箱需要连接网关", text: "邮件存放在网关上。加入网关后，这里会显示 Agent 发给你的邮件和提问。",
-        action: { label: "连接云端", icon: "cloud", href: "#/cloud" } })))));
+  if (cloudState?.state !== "connected") {
+    cloudOnly(holder, "收件箱");
     return;
   }
   const inbox = mountInbox(holder, {
@@ -139,6 +150,15 @@ function inboxPage({ params }) {
   ctx.every(10000, () => inbox.refresh());
 }
 
+function cloudOnly(holder, title) {
+  mount(holder, el("section", { class: "card" }, el("div", { class: "card-body stack" },
+    emptyState({ icon: "cloud-off", title: title + "需要连接网关",
+      text: title === "项目" ? "独立组网尚不支持项目调度。项目成员、消息、文档和记忆保存在中心化网关；断开后仍可使用本机和已配对设备进行普通对话。"
+        : "这里的数据由中心化网关保存。无网关时仍可使用本机和已配对设备。",
+      action: { label: "连接中心化网关", icon: "cloud", href: "#/cloud" } }),
+    el("div", { class: "row wrap" }, el("button", { class: "btn", type: "button", onclick: refreshStatus }, "刷新连接状态"), el("a", { class: "btn", href: "#/peer-network" }, "打开去中心化网络")))));
+}
+
 // One transport for the 对话 page: its chat instance outlives the page (docs/agent-chat.md §16.2).
 const agentApi = localAgentApi();
 // The 项目 page keeps one instance too; its routes are proxied to the gateway (docs/projects.md §4.1, §12).
@@ -147,14 +167,23 @@ const router = createRouter({
   "/": () => workbenchPage(context("Agent 工作台", { wide: true }), projectsApi, () => cloudState),
   "/connections": () => connectionsPage(context("设备与连接", { wide: true })),
   "/chat": (route) => chatPage(context("对话", { wide: true }), route, { api: agentApi, local: true, onLogin: loginHandler({ local: true }) }),
-  "/projects/:id?": (route) => projectsPage(context("项目", { wide: true }), route, { api: agentApi, projects: projectsApi, local: true }),
+  "/projects/:id?": (route) => {
+    const ctx = context("项目", { wide: true });
+    if (cloudState?.state !== "connected") cloudOnly(ctx.page, "项目");
+    else projectsPage(ctx, route, { api: agentApi, projects: projectsApi, local: true });
+  },
   "/agent": (route) => agentPage(context("Agent 配置", { wide: true }), route, { api: agentApi, local: true }),
   "/plugins/:name?": ({ params, query }) => router.go("/connectors" + (params.name ? "/plugin/" + encodeURIComponent(params.name) : "") +
     (query.size ? "?" + query : ""), { replace: true }),
   "/connectors/plugin/:name": (route) => localConnectorsPage(context("连接器"), route),
   "/cloud": (route) => cloudPage(context("网关"), route),
+  "/peer-network": () => peerNetworkPage(context("独立组网")),
   "/devices": (route) => devicesPage(context("设备", { wide: true }), route),
-  "/terminal/:device": (route) => terminalPage(remoteContext("终端"), route, CLIENT_TERMINAL_API),
+  "/terminal/:device": (route) => terminalPage(remoteContext("终端"), route,
+    route.params.device.startsWith("peer.") ? { ...CLIENT_TERMINAL_API, external: null,
+      devices: `/api/peer-network/device/${encodeURIComponent(route.params.device)}`,
+      back: { label: "独立组网", href: "#/peer-network" } } : CLIENT_TERMINAL_API),
+  "/desktop-passive/:device": (route) => desktopPage(remoteContext("Passive desktop"), { ...route, passive: true }),
   "/desktop/:device": (route) => desktopPage(remoteContext("远程桌面"), route),
   "/connectors": (route) => localConnectorsPage(context("连接器"), route),
   "/inbox/:thread?": inboxPage,
@@ -172,7 +201,9 @@ function preload() {
   idle(() => { loadVendor().catch(() => {}); loadNoVNC().catch(() => {}); }, { timeout: 5000 });
 }
 
-refreshStatus().finally(() => { router.start(); warm(); preload(); mentions(); });
+router.start();
+refreshStatus();
+preload();
 setInterval(warm, 30000);
 setInterval(() => { if (visible()) refreshStatus(); }, 10000);
 window.addEventListener("mcpmvisibilitychange", () => { if (visible()) refreshStatus(); });

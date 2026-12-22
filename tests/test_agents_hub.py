@@ -507,16 +507,19 @@ async def test_two_opens_of_one_session_at_once_start_one_cli(hub, box):
     await handlers["agent_run_close"]({"rid": first["rid"]})
 
 
-async def test_a_fork_moves_the_session_metadata_to_the_new_thread(hub, box, monkeypatch):
+@pytest.mark.parametrize("actor_matches", [True, False])
+async def test_a_fork_moves_the_session_metadata_to_the_new_thread(hub, box, monkeypatch, actor_matches):
     locks = box["tmp"] / "locks"
     locks.mkdir()
     (locks / "busy-thread.lock").write_text("inf")  # the Codex desktop app holds this session
     monkeypatch.setenv("FAKE_CODEX_LOCKS", str(locks))
     handlers = hub.handlers()
     work = str(box["home"] / "proj")
-    hub.meta.set("codex", "busy-thread", alias="我的会话")
-    opened = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "resume_id": "busy-thread",
-                                               "prompt": "hi"})
+    actor = "a" * 64
+    source = actor if actor_matches else "b" * 64
+    hub.meta.set("codex", "busy-thread", alias="我的会话", author=source)
+    opened = await hub.agent_run_open({"kind": "codex", "workdir": work, "resume_id": "busy-thread",
+                                      "prompt": "hi"}, author=actor)
     events = await read_until(handlers, opened["rid"], turns_ended(1))
     assert any(e["type"] == "error" and e.get("code") == "thread_busy" for e in events)
     assert hub.meta.get("codex", "busy-thread")["rid"] == opened["rid"]
@@ -529,6 +532,8 @@ async def test_a_fork_moves_the_session_metadata_to_the_new_thread(hub, box, mon
     meta = hub.meta.get("codex", new)
     assert meta["rid"] == opened["rid"] and meta.get("managed") and meta.get("alias") == "我的会话"
     assert meta.get("forked_from") == "busy-thread", "the list nests the fork under its source (§3)"
+    assert meta.get("author") == (actor if actor_matches else None)
+    assert hub.meta.get("codex", "busy-thread")["author"] == source
     assert not hub.meta.get("codex", "busy-thread").get("rid"), "the old session is no longer this run's"
     # reopening the new id attaches to the run
     again = await handlers["agent_run_open"]({"kind": "codex", "workdir": work, "resume_id": new})

@@ -293,12 +293,12 @@ class ApiConfig:
     def defs(self) -> dict[str, AgentDef]:
         return agent_defs(self.providers())
 
-    def model(self, kind: str) -> tuple[dict, dict] | None:
+    def model(self, kind: str, *, local_only: bool = False) -> tuple[dict, dict] | None:
         """``(provider, model)`` of an API agent kind (enabled ones only)."""
         parsed = parse_kind(kind)
         if parsed is None:
             return None
-        provider = self.get(parsed[0])
+        provider = next((p for p in self.local() if p["id"] == parsed[0]), None) if local_only else self.get(parsed[0])
         if provider is None or not provider.get("enabled", True):
             return None
         model = next((m for m in provider.get("models") or [] if m["id"] == parsed[1]), None)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import os
 import re
 import shutil
@@ -36,6 +37,9 @@ FEATURE_PIPELINED = "term/2"
 #: how long a numbered write waits for the ones before it
 WRITE_ORDER_TIMEOUT_S = 10.0
 MAX_SESSIONS = 8
+#: A slow process must never freeze other services while its terminal is being closed.
+PTY_EXIT_POLL_S = .025
+PTY_TERM_GRACE_S = 2.0
 #: a session nobody has read from for this long is closed (the browser went away)
 IDLE_TTL_S = 15 * 60
 MAX_READ_BYTES = 256 * 1024
@@ -288,7 +292,12 @@ class _Pty:
                                          start_new_session=True, preexec_fn=controlling_tty, close_fds=True,
                                          **(run_as or {}))
             os.close(slave)
-            self.fd = master
+            self.fd: int | None = master
+            self._fd_lock = threading.Lock()  # a write/resize worker may still be using the master
+            self._exit_task: asyncio.Task | None = None
+            self._term_at: float | None = None
+            self._reading_pty = True
+            self._close_requested = False
             os.set_blocking(master, False)
             loop.add_reader(master, self._read_posix)
 
@@ -319,6 +328,8 @@ class _Pty:
         self.loop.call_soon_threadsafe(self.on_exit, code if isinstance(code, int) else None)
 
     def _read_posix(self) -> None:
+        if self.fd is None or not self._reading_pty:
+            return
         try:
             data = os.read(self.fd, 65536)
         except BlockingIOError:
@@ -328,16 +339,64 @@ class _Pty:
         if data:
             self.on_data(data)
             return
-        self.loop.remove_reader(self.fd)
-        code = self.proc.poll()
-        if code is None:
-            try:
-                code = self.proc.wait(2)
-            except subprocess.TimeoutExpired:
-                code = None
+        # A process can close its terminal long before it exits. Waiting here stalls
+        # every other session (including the hub's latency probe) on this event loop.
+        # Leave the master open until the child is gone: closing it at EOF can send the
+        # still-running child SIGHUP and change its real exit status.
+        self._stop_reading()
+        self._watch_exit()
+
+    def _stop_reading(self) -> None:
+        if self._reading_pty:
+            assert self.fd is not None
+            self._reading_pty = False
+            self.loop.remove_reader(self.fd)
+
+    def _close_master(self) -> None:
+        self._stop_reading()
+        with self._fd_lock:
+            fd, self.fd = self.fd, None
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def _watch_exit(self) -> asyncio.Task:
+        if self._exit_task is None:
+            self._exit_task = self.loop.create_task(self._wait_posix_exit())
+        return self._exit_task
+
+    async def _wait_posix_exit(self) -> None:
+        import signal
+
+        while (code := self.proc.poll()) is None:
+            if self._term_at is not None and self.loop.time() >= self._term_at:
+                self._term_at = None  # one escalation, never a repeated kill
+                with contextlib.suppress(OSError):
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+            await asyncio.sleep(PTY_EXIT_POLL_S)
+        self._close_master()
         self.on_exit(code)
 
-    def write(self, data: bytes) -> None:
+    async def write(self, data: bytes) -> None:
+        # The POSIX master is already nonblocking. A short keystroke should not
+        # queue behind unrelated file/desktop work in the default executor.
+        # One nonblocking try only; keep waiting for backpressure off the loop.
+        if not WINDOWS and len(data) <= 4096 and self._fd_lock.acquire(blocking=False):
+            try:
+                if self.fd is None or not self._reading_pty:
+                    return
+                try:
+                    sent = os.write(self.fd, data)
+                except BlockingIOError:
+                    sent = 0
+            finally:
+                self._fd_lock.release()
+            if sent == len(data):
+                return
+            data = data[sent:]
+        await asyncio.to_thread(self._write_blocking, data)
+
+    def _write_blocking(self, data: bytes) -> None:
         if WINDOWS:
             from .winsession import ConPty
             self.proc.write(data if isinstance(self.proc, ConPty) else data.decode("utf-8", "replace"))
@@ -346,7 +405,11 @@ class _Pty:
             deadline = time.monotonic() + 5
             while view:
                 try:
-                    view = view[os.write(self.fd, view):]
+                    with self._fd_lock:
+                        if self.fd is None or not self._reading_pty:
+                            return
+                        n = os.write(self.fd, view)
+                    view = view[n:]
                 except BlockingIOError:
                     if time.monotonic() > deadline:
                         raise TermError("terminal input is not being consumed")
@@ -356,9 +419,11 @@ class _Pty:
         if WINDOWS:
             self.proc.setwinsize(rows, cols)
         else:
-            self._winsize(self.fd, cols, rows)
+            with self._fd_lock:
+                if self.fd is not None:
+                    self._winsize(self.fd, cols, rows)
 
-    def close(self) -> None:
+    def close(self) -> asyncio.Task | None:
         if WINDOWS:
             try:
                 self.proc.terminate(force=True)
@@ -367,25 +432,14 @@ class _Pty:
             return
         import signal
 
-        try:
-            self.loop.remove_reader(self.fd)
-        except Exception:
-            pass
-        try:
-            os.killpg(self.proc.pid, signal.SIGHUP)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
-        try:
-            self.proc.wait(2)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
+        if not self._close_requested:
+            self._close_requested = True
+            if self.proc.poll() is None:
+                self._term_at = self.loop.time() + PTY_TERM_GRACE_S
+                with contextlib.suppress(OSError):
+                    os.killpg(self.proc.pid, signal.SIGHUP)
+        self._close_master()
+        return self._watch_exit()
 
 
 @dataclass
@@ -431,6 +485,7 @@ def _dimension(value: Any, default: int, low: int, high: int) -> int:
 class Terminals:
     def __init__(self, *, home: str | None = None, account=None):
         self.sessions: dict[str, _Session] = {}
+        self._closing: set[asyncio.Task] = set()
         self.home = home or str(Path.home())
         #: () -> accounts.Account | None: the 执行账户 for terminals (as root on Linux)
         self.account = account or (lambda: None)
@@ -489,12 +544,26 @@ class Terminals:
             if now - session.touched > IDLE_TTL_S:
                 self._close(session)
 
-    def _close(self, session: _Session) -> None:
+    def _close(self, session: _Session) -> asyncio.Task | None:
         self.sessions.pop(session.sid, None)
-        if session.pty is not None and not session.exited:
-            session.pty.close()
+        pty = session.pty if not session.exited else None
         session.exited = True
         session.event.set()
+        if pty is None:
+            return None
+        if WINDOWS:
+            pending = asyncio.create_task(asyncio.to_thread(pty.close))  # ConPTY termination may block
+        else:
+            pending = pty.close()
+        if pending is not None:
+            self._closing.add(pending)  # a process that is still going away still occupies a slot
+            pending.add_done_callback(self._closed)
+        return pending
+
+    def _closed(self, pending: asyncio.Task) -> None:
+        self._closing.discard(pending)
+        if not pending.cancelled():
+            pending.result()
 
     def _session(self, params: dict) -> _Session:
         session = self.sessions.get(str(params.get("sid") or ""))
@@ -505,7 +574,7 @@ class Terminals:
 
     async def open(self, params: dict) -> dict:
         self._reap()
-        if len(self.sessions) >= MAX_SESSIONS:
+        if len(self.sessions) + len(self._closing) >= MAX_SESSIONS:
             raise TermError(f"this device already has {MAX_SESSIONS} terminals open")
         shells = await self.shells()
         if not shells:
@@ -574,13 +643,13 @@ class Terminals:
                     return {"ok": True, "duplicate": True}
                 try:
                     if data and not session.exited:
-                        await asyncio.to_thread(session.pty.write, data)
+                        await session.pty.write(data)
                 finally:
                     session.next_write = seq + 1
                     session.turn.notify_all()
             return {"ok": True}
         if data:
-            await asyncio.to_thread(session.pty.write, data)
+            await session.pty.write(data)
         return {"ok": True}
 
     async def read(self, params: dict) -> dict:
@@ -628,7 +697,9 @@ class Terminals:
     async def close(self, params: dict) -> dict:
         session = self.sessions.get(str(params.get("sid") or ""))
         if session is not None:
-            await asyncio.to_thread(self._close, session) if WINDOWS else self._close(session)
+            pending = self._close(session)
+            if WINDOWS and pending is not None:
+                await asyncio.shield(pending)
         return {"ok": True}
 
     def close_all(self) -> None:

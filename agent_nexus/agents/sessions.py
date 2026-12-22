@@ -578,6 +578,13 @@ def _claude_summary(path: Path, stat: os.stat_result) -> list[dict]:
     records = head + tail
     out = _summary(id=path.stem, primary=True)
     _claude_legacy(path, stat.st_size, head, tail, out)
+    from .sidebar import origin_source
+    for record in head:
+        if not record.get("isSidechain") and record.get("sessionId") in (None, out["id"]):
+            source = origin_source(record.get("entrypoint"), None, claude=True)
+            if source:
+                out["native_origin"] = source
+                break
     first_user, first_inherited, forked_from = out.pop("_branch_prompt", None), None, None
     custom, summary = None, None
     messages, seen_assistant = 0, set()
@@ -784,6 +791,10 @@ def _codex_summary(path: Path, stat: os.stat_result) -> list[dict]:
                 out["cwd"] = payload["cwd"]
             out["created_at"] = _ts(payload.get("timestamp")) or _ts(first.get("timestamp"))
             lineage = _codex_lineage(payload)
+            from .sidebar import origin_source
+            source = origin_source(payload.get("originator"), payload.get("source"))
+            if source:
+                out["native_origin"] = source
     if lineage["parent_id"] and lineage["parent_id"] != out["id"]:
         out["parent_id"] = lineage["parent_id"]
         if lineage["nickname"]:
@@ -1161,6 +1172,7 @@ def _merge(kind: str, parts: list[dict], label: str) -> dict:
         stem = Path(reader["file"]).name.split(".")[0] if reader else ""
         title = stem if stem and not _GENERIC_NAMES.match(stem) and stem != session_id else ""
     counts = [p["messages"] for p in parts if isinstance(p.get("messages"), int)]
+    origins = {p["native_origin"] for p in parts if p.get("native_origin") in ("cli", "desktop")}
     created = [p["created_at"] for p in parts if p.get("created_at")]
     return {
         "kind": kind, "id": session_id, "title": title, "cwd": cwd,
@@ -1175,6 +1187,7 @@ def _merge(kind: str, parts: list[dict], label: str) -> dict:
         "readable": bool(reader) or any(p.get("shared") for p in parts),
         **({"project_hash": first("project_hash")} if first("project_hash") else {}),
         **{key: first(key) for key in ("parent_id", "agent_nickname", "forked_from") if first(key)},
+        **({"native_origin": next(iter(origins))} if len(origins) == 1 else {}),
     }
 
 
@@ -1245,16 +1258,29 @@ def _claude_ancestors(items: list[dict], selected: list[dict]) -> None:
 
 
 def _discover_kind(kind: str, globs: list[str], home: Path, env: Mapping[str, str], limit: int,
-                   want: set[str], label: str, deadline: float, links: dict[str, str]) -> list[dict]:
+                   want: set[str], label: str, deadline: float, links: dict[str, str], only_ids=None) -> list[dict]:
     files = _scan(globs, home, env)
-    ordered = sorted(files.values(), key=lambda item: item[1].st_mtime, reverse=True)
+    # Gemini's current session filename ends with a shortened UUID. Its contents must still match the
+    # complete ID below; do not open the all-sessions logs.json or unrelated transcripts for "mine".
+    gemini_short = {sid[:8].lower() for sid in only_ids if _UUID.fullmatch(sid)} if kind == "gemini" and only_ids else set()
+
+    def candidate(path: Path) -> bool:
+        if only_ids is None or _guess_id(kind, path) in only_ids:
+            return True
+        if gemini_short and path.name.startswith("session-"):
+            full = _UUID.search(path.stem)
+            return full.group(0) in only_ids if full else path.stem.rsplit("-", 1)[-1].lower() in gemini_short
+        return False
+
+    ordered = sorted((item for item in files.values() if candidate(item[0])), key=lambda item: item[1].st_mtime, reverse=True)
     # Newest first, a little past the limit: blank and hidden sessions are dropped later, and dsh keeps two files
     # (index + transcript) per session.
     window = limit * 2 + 20 if kind == "dsh" else limit + 20
     groups: dict[str, list[dict]] = {}
 
     def add(path: Path, stat: os.stat_result) -> list[dict]:
-        parts = [part for part in _summaries(kind, path, stat, deadline) if part.get("id")]
+        parts = [part for part in _summaries(kind, path, stat, deadline) if part.get("id")
+                 and (only_ids is None or part["id"] in only_ids)]
         for part in parts:
             groups.setdefault(str(part["id"]), []).append(dict(part))
         return parts
@@ -1328,7 +1354,8 @@ def _env(env: Mapping[str, str] | None) -> Mapping[str, str]:
 
 def discover(defs: Any, home: Path, *, kind: str | None = None, limit: int = 200, env: Mapping[str, str] | None = None,
              meta: SessionMeta | None = None, include_hidden: bool = False, include_blank: bool = False,
-             query: str | None = None, known_dirs: Iterable[str] = (), include_subagents: bool = False) -> list[dict]:
+             query: str | None = None, known_dirs: Iterable[str] = (), include_subagents: bool = False,
+             only_keys: set[str] | None = None) -> list[dict]:
     """Sessions on disk: per kind every pinned one plus the ``limit`` most recent others (renamed or console-started
     ones and visible Claude ancestors are kept beyond that), sorted pinned first, then by ``updated_at`` (newest first).
 
@@ -1352,7 +1379,12 @@ def discover(defs: Any, home: Path, *, kind: str | None = None, limit: int = 200
                 if key.startswith(f"{name}:") and (value.get("pinned") or value.get("alias") or value.get("managed"))}
         links = {key.split(":", 1)[1]: v["forked_from"] for key, v in entries.items()
                  if key.startswith("claude:") and isinstance(v.get("forked_from"), str)} if name == "claude" else {}
-        found[name] = _discover_kind(name, globs[name], home, env, limit, want, labels.get(name, name), deadline, links)
+        prefix = name + ":"
+        ids = {key[len(prefix):] for key in only_keys if key.startswith(prefix)} if only_keys is not None else None
+        if ids is not None and not ids:
+            continue
+        found[name] = _discover_kind(name, globs[name], home, env, limit, ids if ids is not None else want,
+                                     labels.get(name, name), deadline, links, ids)
     every = [s for items in found.values() for s in items]
     _resolve_gemini_cwds(every, list(known_dirs) + [s["cwd"] for s in every if s.get("cwd")])
     if meta:
@@ -2949,6 +2981,17 @@ class SessionMeta:
                     # (dsh) gets the system prompt in front of that message and titles the session from the mix
                     if value.strip() and "first_prompt" not in entry:
                         entry["first_prompt"] = " ".join(value.split())[:TITLE_MAX * 2]
+                elif name == "author":
+                    if "author" not in entry and isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value):
+                        entry[name] = value
+                elif name == "peer_model_binding":
+                    if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value):
+                        entry[name] = value
+                elif name == "peer_owner":
+                    if isinstance(value, str) and re.fullmatch(r"peer\.[a-f0-9]{64}\.[a-f0-9]{64}", value):
+                        entry[name] = value
+                    else:
+                        entry.pop(name, None)
                 elif name == "context":
                     device = value.get("device") if isinstance(value, dict) else None
                     workdir = value.get("workdir") if isinstance(value, dict) else None

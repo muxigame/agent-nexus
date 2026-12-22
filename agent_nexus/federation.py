@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -83,6 +84,7 @@ class Peer:
     relay_facts: dict | None = None
     #: ``links_report``'s ``lanes`` (lane-metrics/1): its desktop sessions as a viewer, per host (lane_rollout.py)
     lanes: list = field(default_factory=list)
+    passive_generation: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     _socket_close_task: asyncio.Task | None = field(default=None, init=False, repr=False)
 
@@ -126,7 +128,7 @@ class Peer:
                 self.disconnect()
                 await self._close_socket(timeout)
 
-    async def call(self, method: str, params: dict) -> Any:
+    async def call(self, method: str, params: dict, *, after_send=None) -> Any:
         self._check_connected()
         timeout = self.timeout
         cleanup_timeout = min(timeout, 1.0)
@@ -148,6 +150,11 @@ class Peer:
                     # manager. Never retry it, even if no reply was received.
                     dispatched = True
                     await self.socket.send_json({"id": request_id, "method": method, "params": params})
+                if after_send is not None:
+                    try:
+                        after_send()  # In-memory observation only, never awaited under the send lock.
+                    except Exception:
+                        pass
                 return await future
 
         operation = _owned_task(request())

@@ -125,6 +125,32 @@ class _StreamDecoder:
         return self._decoder.decode(data, final)
 
 
+_AUDIT_COMMANDS = {
+    "git status", "git status --short", "git diff --check", "git --version",
+    "node --version", "python --version", "python3 --version",
+}
+
+
+@dataclass(frozen=True)
+class ExecAuditBinding:
+    """Internal opt-in binding; only a trusted upstream adapter may construct it.
+
+    Here it is intentionally not wired to MCP tool arguments or the device RPC.
+    Its bounded queue only accepts sanitized lifecycle events and never waits.
+    """
+
+    session_id: str
+    events: asyncio.Queue[dict[str, Any]]
+
+    def emit(self, event: str, execution: str, **data: Any) -> bool:
+        try:
+            self.events.put_nowait({"event": event, "session_id": self.session_id,
+                                     "execution": execution, **data})
+            return True
+        except Exception:
+            return False
+
+
 @dataclass
 class _ExecHandle:
     session_id: int
@@ -150,6 +176,8 @@ class _ExecHandle:
     #: Highest seq dropped from ``chunks`` by the buffer bound (0: nothing lost).
     base_seq: int = 0
     buffered: int = 0
+    audit: ExecAuditBinding | None = None
+    audit_started: float | None = None
 
     def notify(self) -> None:
         event, self.changed = self.changed, asyncio.Event()
@@ -185,6 +213,7 @@ class UnifiedExecManager:
         shell: str | None = None,
         login: bool | None = None,
         stdin: str | None = None,
+        *, audit: ExecAuditBinding | None = None,
     ) -> dict[str, Any]:
         await self._reap_idle()
         # Only live processes count. A finished session waiting for its final
@@ -245,6 +274,7 @@ class UnifiedExecManager:
                 "shell": info.name,
             }
 
+        audit_started = time.monotonic() if audit is not None else None
         sid = await self._allocate_session_id()
         now = time.time()
         handle = _ExecHandle(sid, proc, cmd, cwd, now, now, shell=info.name)
@@ -252,6 +282,11 @@ class UnifiedExecManager:
             asyncio.create_task(self._read_stream(handle, proc.stdout)),
             asyncio.create_task(self._read_stream(handle, proc.stderr)),
         ]
+        if audit is not None and audit.events.maxsize > 0 and audit.emit(
+            "started", handle.uid, summary=cmd if cmd in _AUDIT_COMMANDS else None
+        ):
+            handle.audit = audit
+            handle.audit_started = audit_started
         handle.completion_task = asyncio.create_task(self._track_completion(handle))
         # Registered at once: a call cancelled while it waits (the client gave
         # up) leaves a session that exec_list, exec_wait and exec_kill still see.
@@ -641,6 +676,9 @@ class UnifiedExecManager:
         except asyncio.CancelledError:
             return
         handle.finished = time.time()
+        if handle.audit is not None and handle.audit_started is not None:
+            elapsed = max(0, round((time.monotonic() - handle.audit_started) * 1000))
+            handle.audit.emit("finished", handle.uid, exit_code=code, duration_ms=elapsed)
         self._store_completed(handle, code)
         handle.notify()
 

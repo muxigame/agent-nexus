@@ -73,9 +73,21 @@ if WINDOWS:
     class _TokenUser(ctypes.Structure):
         _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
 
+    class _Luid(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+    class _TokenStatistics(ctypes.Structure):
+        _fields_ = [("TokenId", _Luid), ("AuthenticationId", _Luid),
+                    ("ExpirationTime", ctypes.c_int64), ("TokenType", wintypes.DWORD),
+                    ("ImpersonationLevel", wintypes.DWORD), ("DynamicCharged", wintypes.DWORD),
+                    ("DynamicAvailable", wintypes.DWORD), ("GroupCount", wintypes.DWORD),
+                    ("PrivilegeCount", wintypes.DWORD), ("ModifiedId", _Luid)]
+
     _k32.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
     _k32.ProcessIdToSessionId.argtypes = (wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
     _k32.GetCurrentProcess.restype = HANDLE
+    _k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _k32.OpenProcess.restype = HANDLE
     _k32.CloseHandle.argtypes = (HANDLE,)
     _k32.CreatePipe.argtypes = (ctypes.POINTER(HANDLE), ctypes.POINTER(HANDLE), ctypes.c_void_p, wintypes.DWORD)
     _k32.ReadFile.argtypes = (HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p)
@@ -141,6 +153,68 @@ def is_system() -> bool:
             finally:
                 _k32.CloseHandle(token)
     return _system
+
+
+def _token_logon_scope(token, session: int) -> tuple[str, int, int, int] | None:
+    size = wintypes.DWORD()
+    stats = _TokenStatistics()
+    if not _adv.GetTokenInformation(token, 10, ctypes.byref(stats), ctypes.sizeof(stats), ctypes.byref(size)):
+        return None
+    _adv.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+    if not 0 < size.value <= 65536:
+        return None
+    buffer = ctypes.create_string_buffer(size.value)
+    if not _adv.GetTokenInformation(token, 1, buffer, size.value, ctypes.byref(size)):
+        return None
+    text = wintypes.LPWSTR()
+    if not _adv.ConvertSidToStringSidW(ctypes.cast(buffer, ctypes.POINTER(_TokenUser)).contents.Sid,
+                                       ctypes.byref(text)):
+        return None
+    try:
+        value = stats.AuthenticationId
+        return (text.value, session, int(value.HighPart), int(value.LowPart)) if text.value else None
+    finally:
+        ctypes.windll.kernel32.LocalFree(text)
+
+
+def process_logon_scope(pid: int | None = None) -> tuple[str, int, int, int] | None:
+    """Local-only process-token SID, session ID and authentication LUID evidence."""
+    if not WINDOWS:
+        return None
+    other = pid is not None and pid != os.getpid()
+    pid = pid if other else os.getpid()
+    session = process_session(pid)
+    if session is None:
+        return None
+    process = _k32.OpenProcess(0x1000, False, pid) if other else _k32.GetCurrentProcess()
+    if not process:
+        return None
+    token = HANDLE()
+    try:
+        if not _adv.OpenProcessToken(process, TOKEN_QUERY, ctypes.byref(token)):
+            return None
+        try:
+            return _token_logon_scope(token, session)
+        finally:
+            _k32.CloseHandle(token)
+    finally:
+        if other:
+            _k32.CloseHandle(process)
+
+
+def active_logon_scope() -> tuple[str, int, int, int] | None:
+    """Only the existing trusted SYSTEM token can independently prove WTS identity."""
+    if not WINDOWS or not is_system():
+        return None
+    active = active_session()
+    if active is None:
+        return None
+    session = active["uid"]
+    try:
+        with _Token(session) as token:
+            return _token_logon_scope(token, session)
+    except OSError:
+        return None
 
 
 def _session_text(session: int, kind: int) -> str:

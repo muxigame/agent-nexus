@@ -162,10 +162,8 @@ test("streaming cut: the stable prefix renders exactly as inside the whole text,
 test("the DOM builder never writes HTML, and only safe attributes", () => {
   const chat = read("ui/chat.js");
   const mdjs = read("ui/markdown.js");
-  // the only HTML sink in chat.js is the bundled kind icon (our own SVG source, kind-icons.js), never message text
-  const sinks = (chat.match(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/g) || []).length;
-  assert.equal(sinks, 2, "chat.js: the comment and the kind icon template only");
-  assert.ok(chat.includes("tpl.innerHTML = kindSvg("));
+  const code = chat.replace(/^\s*\/\/.*$/gm, "");
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(code), "chat.js only uses DOM constructors");
   assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(mdjs), "markdown.js has no HTML sinks");
   assert.ok(!/\bhtml:/.test(chat), "el() is never given html:");
   assert.ok(!/document|window/.test(mdjs.replace(/\/\/.*$/gm, "")), "markdown.js is pure");

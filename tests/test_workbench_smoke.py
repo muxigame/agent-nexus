@@ -58,8 +58,8 @@ def console():
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.set_default_timeout(12000)
             page.on("pageerror", lambda e: errors.append(str(e)))
-            page.route("**/*", handle)
-            page.route_web_socket("**/*", lambda ws: ws.send('{"type":"ready"}'))
+            page.context.route("**/*", handle)
+            page.context.route_web_socket("**/*", lambda ws: ws.send('{"type":"ready"}'))
             yield page, data
         finally:
             browser.close()
@@ -99,7 +99,7 @@ def test_workbench_navigation(console):
     page.goto(ORIGIN + "/#/")
     sidebar = page.locator(".sidebar")
     expect(sidebar.locator(".nav-label")).to_have_text(
-        ["设备与连接", "设备", "连接器", "网关", "Agent 工作台", "对话", "项目", "Agent 配置", "设置"])
+        ["设备与连接", "设备", "连接器", "网关", "去中心化网络", "Agent 工作台", "对话", "项目", "Agent 配置", "设置"])
     expect(sidebar.locator(".sidebar-foot a")).to_have_attribute("href", "#/settings")
     expect(page.locator(".chat-card-item")).to_have_attribute("href", "#/chat?device=local&kind=claude&session=c+1")
     expect(page.locator(".chat-card-item")).not_to_contain_text("hidden-dir")
@@ -141,12 +141,14 @@ def test_workbench_navigation(console):
     expect(page.locator("main")).to_contain_text("在线设备 · 1 / 2")
     expect(page.locator("main")).not_to_contain_text("已吊销")
     expect(page.locator("main")).not_to_contain_text("最近远程")
-    page.locator('main a[href="#/terminal/d1"]').click()
-    expect(connections).to_have_attribute("aria-expanded", "true")
-    expect(sidebar.locator(".active")).to_have_attribute("href", "#/devices")
+    with page.expect_popup() as launch:
+        page.locator('main a[href^="#/terminal/d1?viewer=1"]').click()
+    expect(launch.value.locator(".term-status")).to_contain_text("已连接")
+    expect(page).to_have_url(ORIGIN + "/#/connections")
+    expect(sidebar.locator(".active")).to_have_attribute("href", "#/connections")
     page.wait_for_function("Object.keys(localStorage).some(k => k.startsWith('anx.recentRemote:'))")
-    connections.click()
-    expect(connections).to_have_attribute("aria-expanded", "false")
+    launch.value.close()
+    page.reload()
     expect(page.locator("main")).to_contain_text("最近远程")
     expect(page.locator(".quick-device")).to_have_count(1)
     expect(page.locator(".quick-device .sub")).to_contain_text("终端")
@@ -189,3 +191,131 @@ def test_responsive_shell(console):
     expect(page.locator('.sidebar [data-nav="/"]')).to_have_attribute("aria-expanded", "false")
     expect(page.locator(".sidebar")).not_to_be_visible()
     expect(page.locator(".chat-card-item")).to_be_visible()
+
+
+def test_desktop_window_survives_workbench_navigation(console):
+    page, _ = console
+    page.goto(ORIGIN + "/#/connections")
+    with page.expect_popup() as launch:
+        page.locator('main a[href^="#/desktop/d1?viewer=1"]').click()
+    child = launch.value
+    expect(child).to_have_url(ORIGIN + "/#/desktop/d1?viewer=1")
+    expect(child.locator('[data-action="exit"]')).to_be_attached()
+    expect(child.locator('main')).not_to_contain_text('peer is not defined')
+    expect(page).to_have_url(ORIGIN + "/#/connections")
+    page.goto(ORIGIN + "/#/agent?tab=prompts")
+    expect(page).to_have_url(ORIGIN + "/#/agent?tab=prompts")
+    assert not child.is_closed()
+    child.close()
+    assert child.is_closed()
+    expect(page).to_have_url(ORIGIN + "/#/agent?tab=prompts")
+
+
+
+def test_clipboard_transfers_are_scoped_to_one_desktop_session(console):
+    page, _ = console
+    page.goto(ORIGIN + "/#/connections")
+    result = page.evaluate("""async () => {
+      const { desktopTransfers } = await import('/local/desktop-transfers.js');
+      const old = {};
+      const fresh = {};
+      let live = old;
+      const calls = [];
+      const transfers = desktopTransfers(session => session === live);
+      transfers.begin(old);
+      let started;
+      const firstStarted = new Promise(resolve => { started = resolve; });
+      const uploading = transfers.upload(old, ['first', 'unexpected'], (file, signal) => {
+        calls.push('old-upload:' + file);
+        return new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          started();
+        });
+      }).catch(error => error.name);
+      let downloaded;
+      const firstDownloaded = new Promise(resolve => { downloaded = resolve; });
+      transfers.download(old, ['first', 'unexpected'], file => {
+        calls.push('old-download:' + file);
+        downloaded();
+      });
+      await Promise.all([firstStarted, firstDownloaded]);
+      // Closing or switching to passive runs the production teardown. It doesn't
+      // finish an old upload or dispatch the delayed second download.
+      transfers.reset();
+      live = null;
+      const oldResult = await uploading;
+      transfers.download(old, ['unexpected'], file => calls.push('old-download:' + file));
+      transfers.begin(fresh);
+      live = fresh;
+      const freshUpload = await transfers.upload(fresh, ['one', 'two'], async (file, signal) => {
+        if (!signal.aborted) calls.push('new-upload:' + file);
+        return file;
+      });
+      await new Promise(resolve => {
+        transfers.download(fresh, ['one', 'two'], file => {
+          calls.push('new-download:' + file);
+          if (file === 'two') resolve();
+        });
+      });
+      transfers.reset();
+      return { calls, oldResult, freshUpload };
+    }""")
+    assert result == {
+        "calls": ["old-upload:first", "old-download:first", "new-upload:one",
+                  "new-upload:two", "new-download:one", "new-download:two"],
+        "oldResult": "AbortError", "freshUpload": ["one", "two"],
+    }
+
+
+
+
+def test_viewer_route_change_blocks_remaining_clipboard_uploads(console):
+    page, data = console
+    prefix = "/api/remote/devices/d1/desktop/"
+    data[prefix + "prepare"] = {"route": "fixture"}
+    data[prefix + "passive/prepare"] = {"passive_desktop": False}
+    upload_urls = []
+    aborted = []
+    def hold_upload(route):
+        upload_urls.append(route.request.url)
+        # Deliberately leave the first upload in flight when the page exits.
+    page.route("**/files/upload?**", hold_upload)
+    page.on("requestfailed", lambda req: aborted.append(req.url))
+    page.route("**/vendor/novnc/core/rfb.js", lambda route: route.fulfill(
+        content_type="text/javascript", body="""
+            export default class FakeRfb extends EventTarget {
+              constructor() {
+                super();
+                this._decoders = {};
+                this._sock = { sQpushBytes() {}, flush() {} };
+                this._fbWidth = 1440;
+                this._fbHeight = 900;
+                window.fixtureRfb = this;
+                setTimeout(() => {
+                  this._rfbConnectionState = "connected";
+                  this.dispatchEvent(new Event("connect"));
+                  this.anxEvents.ext({t:"hello", features:["clip-files"], clip_dir:"test"});
+                });
+              }
+              disconnect() {
+                this._rfbConnectionState = "disconnected";
+                this.dispatchEvent(new Event("disconnect"));
+              }
+              _sendEncodings() {}
+              focus() {}
+            }
+        """))
+    page.goto(ORIGIN + "/#/desktop/d1")
+    page.wait_for_function("window.fixtureRfb?._rfbConnectionState === 'connected'")
+    with page.expect_request(lambda req: "/files/upload?" in req.url):
+        page.locator(".desktop-screen").evaluate("""node => {
+          const payload = new DataTransfer();
+          for (const name of ['first.txt', 'second.txt'])
+            payload.items.add(new File(['fixture'], name, {type: 'text/plain'}));
+          node.dispatchEvent(new ClipboardEvent('paste', {bubbles: true, clipboardData: payload}));
+        }""")
+    page.goto(ORIGIN + "/#/desktop-passive/d1")
+    expect(page.locator("main")).to_contain_text("Passive desktop unavailable")
+    assert len(upload_urls) == 1
+    assert "first.txt" in upload_urls[0]
+    assert upload_urls[0] in aborted

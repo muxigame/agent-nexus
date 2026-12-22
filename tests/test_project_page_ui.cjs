@@ -27,7 +27,13 @@ test("项目 is primary navigation right after 对话 in both consoles", () => {
     const moved = lines.find((l) => l.includes(`path: "${demoted}"`));
     assert.ok(moved && !moved.includes("primary: true"), `${app}: ${demoted}`);
     assert.ok((text.match(/primary: true/g) || []).length <= 5, app);
-    assert.match(text, /"\/projects\/:id\?": \(route\) => projectsPage\(context\("项目", \{ wide: true \}\), route, \{ api: agentApi, projects: projectsApi, local: (true|false) \}\)/, app);
+    assert.match(text, /"\/projects\/:id\?": /, app);
+    if (app.startsWith("local/")) {
+      assert.match(text, /cloudOnly\(ctx.page, "项目"\)/, app);
+      assert.match(text, /projectsPage\(ctx, route, \{ api: agentApi, projects: projectsApi, local: true \}\)/, app);
+    } else {
+      assert.match(text, /projectsPage\(context\("项目", \{ wide: true \}\), route, \{ api: agentApi, projects: projectsApi, local: false \}\)/, app);
+    }
     assert.ok(text.includes('import { projectsPage, watchProjectMentions } from "/ui/project-page.js"'), app);
     assert.ok(text.includes('import { projectApi } from "/ui/project-wire.js"'), app);
     assert.ok(text.includes("watchProjectMentions({ shell, projects: projectsApi })"), app);

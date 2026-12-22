@@ -807,3 +807,61 @@ async def test_a_locked_device_reads_projects_but_does_not_act_as_the_owner_or_s
     read = await env.hub_call("dev-a", "agent_project_read", {"workspace_id": front["handle"], "what": "info"})
     assert read["you"]["name"] == "前端"
     assert env.service.db.messages(project["id"], kinds=("message",)) == []
+
+
+async def test_project_model_edit_is_persisted_on_the_gateway_and_used_on_next_delivery(env):
+    from agent_nexus.projects import ProjectError
+
+    project, _ = await env.project()
+    args = {"project_id": project["id"]}
+    directory = (await env.service.call("dir_add", {**args, "device_id": "dev-a", "path": "/srv/selected"}))["dir"]
+    member = (await env.service.call("member_add", {**args, "device_id": "dev-b", "kind": "codex",
+        "name": "模型测试", "dir_id": directory["id"], "model": "first-model"}))["member"]
+    opening = env.devices["dev-b"].method_calls("agent_run_open")[-1]
+    assert opening["model"] == "first-model"
+    assert opening["context"] == {"mode": "gateway", "device": "dev-a", "workdir": "/srv/selected"}
+    member_args = {**args, "member_id": member["id"]}
+    edited = (await env.service.call("member_update", {**member_args, "model": "next-model"}))["member"]
+    assert edited["model"] == "next-model" and edited["device_id"] == "dev-b" and edited["dir_id"] == directory["id"]
+    with pytest.raises(ProjectError) as refused:
+        await env.service.call("member_update", {**member_args, "device_id": "dev-a"})
+    assert refused.value.code == "member_binding_locked"
+    with pytest.raises(ProjectError) as refused:
+        await env.service.call("member_add", {**args, "device_id": "peer." + "a" * 64,
+                                              "kind": "codex", "name": "禁止"} )
+    assert refused.value.code == "unsupported_network"
+    await env.send(project, "use the edited model", "模型测试", members={"模型测试": edited})
+    await env.dispatch()
+    taken = await env.take(edited)
+    assert taken["snapshot"]["runtime"] == {"model": "next-model"}
+
+async def test_api_project_members_pass_exact_provider_model_kind(env):
+    project, _ = await env.project()
+    added = (await env.service.call("member_add", {"project_id": project["id"], "device_id": "dev-b",
+        "kind": "api:gw." + "a" * 32 + "/test-model", "name": "API成员"}))["member"]
+    assert added["kind"] == "api:gw." + "a" * 32 + "/test-model"
+    assert env.devices["dev-b"].method_calls("agent_run_open")[-1]["kind"] == added["kind"]
+
+
+async def test_project_preset_is_gateway_owned_and_no_old_runner_fallback(env):
+    from agent_nexus.features import PROMPT_LIBRARY
+    from agent_nexus.projects import ProjectError
+
+    book = env.gateway.prompt_book.read(initialize=True)
+    env.gateway.prompt_book.save({"revision": book["revision"], "digest": book["digest"], "authority": book["authority"],
+        "doc": {"version": 1, "fragments": [{"id": "role", "text": "fixture role"}],
+                "presets": [{"id": "worker", "name": "Worker"}]}})
+    project, members = await env.project("老版本")
+    base = {"project_id": project["id"], "device_id": "dev-b", "kind": "codex", "model": "test-model"}
+    with pytest.raises(ProjectError) as refused:
+        await env.service.call("member_add", {**base, "name": "错预设", "preset": "no-such"})
+    assert refused.value.code == "prompt_preset_missing"
+    result = await env.service.call("member_add", {**base, "name": "需要升级", "preset": "worker"})
+    assert result["member"]["access_reason"] == "prompt_library_unsupported"
+    assert not env.devices["dev-b"].method_calls("agent_run_open")
+    env.devices["dev-b"].features |= frozenset({PROMPT_LIBRARY})
+    result = await env.service.call("member_update", {"project_id": project["id"], "member_id": result["member"]["id"], "retry": True})
+    assert result["member"]["preset"] == "worker"
+    opened = env.devices["dev-b"].method_calls("agent_run_open")[-1]
+    assert opened["preset"] == "worker" and opened["project"]["runtime"]["preset"] == "worker"
+    assert "fixture role" not in str(opened["project"].get("runtime"))  # ID, not expanded text, crosses the project wire

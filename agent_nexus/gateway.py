@@ -499,7 +499,12 @@ class Gateway:
         self.store = store if store is not None else GatewayStore(None)
         from .agents.api.model_gateway import ModelGateway
         self.models = ModelGateway(self.store.path.parent if getattr(self.store, "path", None) else None)
+        from .agents.prompt_library import Book
+        self.prompt_book = Book("gateway", self.store.path.parent / "prompt-library.json"
+                                if getattr(self.store, "path", None) else None)
         self.devices = Devices(hub, self.store)
+        # Installation-owned opt-in; no public route and disabled by default.
+        self._exec_observer = None
         # Hub's routing errors name devices the way the owner sees them.
         hub.display = self.devices.display_name
         self.legacy_tools = legacy_tools
@@ -518,7 +523,7 @@ class Gateway:
             from .projects import ProjectService
             from .projects.delivery import ProjectRouter
             self.project_router = ProjectRouter(self)
-            self.projects = ProjectService(self.store, self.mailbox, self.project_router)
+            self.projects = ProjectService(self.store, self.mailbox, self.project_router, prompt_book=self.prompt_book)
             self.project_router.service = self.projects
         #: DCR client_id -> session kind (set by the cloud app from its OAuth store).
         self.client_kind: Callable[[str | None], str | None] = lambda client_id: None
@@ -896,6 +901,13 @@ class Gateway:
             return "hub"
         return self.devices.resolve(agent_id)
 
+    def _exec_observation_action(self, action, *, device, workspace, task_kind=None, session=None, grant_ref=None):
+        """Private integration point for an explicit, authenticated opt-in."""
+        if self._exec_observer is None:
+            raise RoutingError("execution observation is unavailable")
+        return self._exec_observer.action(_client_id(), action, device=device, workspace=workspace,
+                                          task_kind=task_kind, session=session, grant_ref=grant_ref)
+
     async def call(self, mcp_id: str, tool: str, arguments: dict, workspace_id: str | None = None) -> ToolResult:
         if self.hub.connectors is not None and isinstance(mcp_id, str) and mcp_id.startswith("hub/") and mcp_id.count("/") == 1:
             # Gateway-hosted connector (design §7.5): called in-process; a
@@ -966,8 +978,13 @@ class Gateway:
                 if segmented:
                     result = await self._segmented(peer, name, mcp, upstream_tool, arguments, workspace_name, scope)
                 else:
-                    result = await peer.call("tool_call", {"mcp": name, "tool": upstream_tool, "arguments": arguments,
-                                                           "workspace": workspace_name, "scope": scope})
+                    params = {"mcp": name, "tool": upstream_tool, "arguments": arguments,
+                              "workspace": workspace_name, "scope": scope}
+                    observer = self._exec_observer
+                    if observer is not None and is_device and upstream_tool == "exec_command" and workspace_id:
+                        result = await observer.dispatch(_client_id(), peer, workspace_id, params)
+                    else:
+                        result = await peer.call("tool_call", params)
         except asyncio.TimeoutError:
             raise RoutingError("local MCP call timed out; execution outcome may be unknown") from None
         result = ToolResult.from_mcp_result(CallToolResult.model_validate(result))
@@ -1512,6 +1529,17 @@ class Gateway:
         if op == "agent_scratch":
             # That run's session folder on the device it works on (made, or removed with the session).
             return await self.agent_scratch(args, caller=peer.agent_id)
+        if op == "prompt_library_get":
+            from .agents.prompt_library import LibraryError
+            if peer is None or self.hub.peers.get(peer.agent_id) is not peer or getattr(peer, "locked", False):
+                return {"error": "当前设备已断开或锁定，读不到网关提示词库", "code": "forbidden"}
+            try:
+                result = await asyncio.to_thread(self.prompt_book.read, initialize=True)
+            except LibraryError as exc:
+                return {"error": str(exc), "code": exc.code}
+            if self.hub.peers.get(peer.agent_id) is not peer or getattr(peer, "locked", False):
+                return {"error": "网关连接已改变", "code": "forbidden"}
+            return result
         if op == "api_config_get":
             result = self.api_config_get()
             if args.get("managed") and peer is not None and self.hub.peers.get(peer.agent_id) is peer \

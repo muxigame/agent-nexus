@@ -95,3 +95,18 @@ def test_unverified_listener_does_not_probe_restart_or_forget():
     Supervisor._refresh(sup, "synthetic", spec, rt, 100, lambda *_: (True, 10), ancestry)
     assert rt.status == "unhealthy" and "unverified" in rt.message
     assert rt.listener_pid is None and rt.pid == 10 and rt.want_running and rt.restart_at is None
+
+
+def test_real_wall_jump_still_refuses_claim():
+    walls=iter((100,100.525))
+    monos=iter((1,1,1.5,1.5))
+    t=ListenerAncestry(clock=lambda:next(walls),monotonic=lambda:next(monos),birth=lambda _:90)
+    with pytest.raises(AncestryUnavailable,match="wall clock changed"):
+        t.owns(10,90,10)
+
+
+def test_interrupted_initial_clock_fails_closed_without_stopping_tick():
+    monos=iter((1,1.02))
+    t=ListenerAncestry(clock=lambda:100,monotonic=lambda:next(monos),birth=lambda _:90)
+    with pytest.raises(AncestryUnavailable,match="initial wall clock"):
+        t.owns(10,90,10)

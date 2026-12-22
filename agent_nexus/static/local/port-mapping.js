@@ -8,14 +8,15 @@ function field(label, control) {
   return el("label", { class: "field" }, el("span", {}, label), control);
 }
 
-export function portMappingDialog(device, devices, gatewayId, current) {
+export function portMappingDialog(device, devices, gatewayId, current, peer = null) {
   const grantMode = device.self;
   const kind = grantMode ? "grants" : "mappings";
   const controller = new AbortController();
+  const endpoint = peer?.base || base;
   const call = (path, opts = {}) => fetchJSON(path, { quiet: true, keepCache: true, signal: controller.signal,
-    ...opts, headers: { "X-ANX-Gateway": gatewayId } });
-  const peers = devices.filter((d) => d.online && !d.revoked && !d.self && d.port_mapping);
-  const peer = grantMode ? el("select", { class: "input", required: true },
+    ...opts, headers: peer ? { "X-ANX-Peer": peer.scope } : { "X-ANX-Gateway": gatewayId } });
+  const peers = devices.filter((d) => (peer || d.online) && !d.revoked && !d.self && d.port_mapping);
+  const peerSelect = grantMode ? el("select", { class: "input", required: true },
     el("option", { value: "" }, "选择一台设备"),
     ...peers.map((d) => el("option", { value: d.device_id }, d.display_name || d.device_id))) : null;
   const names = new Map(devices.map((d) => [d.device_id, d.display_name || d.device_id]));
@@ -28,15 +29,15 @@ export function portMappingDialog(device, devices, gatewayId, current) {
   const submit = el("button", { type: "submit", class: "btn btn-primary", disabled: grantMode && !peers.length },
     grantMode ? "授权 15 分钟" : "开启映射");
   const form = el("form", { class: "stack sm" },
-    peer ? field("授权给", peer) : null, field(grantMode ? "本机服务端口（TCP）" : "目标服务端口（TCP）", port),
+    peerSelect ? field("授权给", peerSelect) : null, field(grantMode ? "本机服务端口（TCP）" : "目标服务端口（TCP）", port),
     local ? field("本机监听端口（可选）", local) : null, el("div", { class: "row end" }, submit));
   const dialog = modal({ title: grantMode ? "授权本机端口" : "端口映射",
     description: grantMode
-      ? "只授权同一网关的一台设备访问本机 127.0.0.1 的指定服务。请只开放你信任的服务和设备，授权 15 分钟后自动撤销。"
-      : `把本机 127.0.0.1 的端口连接到 ${device.display_name || device.device_id} 的指定本地服务。请先让对方在「设备 → 本机 → 授权本机端口」允许本机访问。`,
+      ? `只授权${peer ? "此去中心化网络" : "同一网关"}的一台设备访问本机 127.0.0.1 的指定服务。请只开放你信任的服务和设备，授权 15 分钟后自动撤销。`
+      : `把本机 127.0.0.1 的端口连接到 ${device.display_name || device.device_id} 的指定本地服务。请先让对方在「${peer ? "去中心化网络" : "设备 → 本机"} → 授权本机端口」允许本机访问。`,
     body: el("div", { class: "stack" }, form, message, el("strong", {}, grantMode ? "当前授权" : "当前映射"), rows),
     actions: [{ label: "完成", variant: "ghost" }] });
-  if (grantMode && !peers.length) message.textContent = "没有在线且支持端口映射的其他设备。";
+  if (grantMode && !peers.length) message.textContent = peer ? "暂无已配对设备。" : "没有在线且支持端口映射的其他设备。";
   let timer, busy = false, stamp = 0;
   function alive() {
     if (!current()) { dialog.close(); return false; }
@@ -59,7 +60,7 @@ export function portMappingDialog(device, devices, gatewayId, current) {
     const version = ++stamp;
     try {
       if (!alive()) return;
-      const data = await call(base);
+      const data = await call(endpoint);
       if (version === stamp && alive()) draw(data);
     } catch (e) {
       if (!controller.signal.aborted) message.textContent = e.message || "无法读取，请稍后重试";
@@ -69,7 +70,7 @@ export function portMappingDialog(device, devices, gatewayId, current) {
     if (!alive() || busy) return;
     busy = true;
     try {
-      await call(`${base}/${kind}/${encodeURIComponent(entry.id)}`, { method: "DELETE" });
+      await call(`${endpoint}/${kind}/${encodeURIComponent(entry.id)}`, { method: "DELETE" });
       if (alive()) { message.textContent = grantMode ? "已撤销授权" : "已停止映射"; await refresh(); }
     } catch (e) {
       if (!controller.signal.aborted) message.textContent = e.message;
@@ -82,9 +83,9 @@ export function portMappingDialog(device, devices, gatewayId, current) {
     submit.disabled = true;
     message.textContent = grantMode ? "正在授权…" : "正在连接目标设备…";
     try {
-      const body = { peer: grantMode ? peer.value : device.device_id, port: port.valueAsNumber };
+      const body = { peer: grantMode ? peerSelect.value : device.device_id, port: port.valueAsNumber };
       if (!grantMode) body.local_port = local.value ? local.valueAsNumber : 0;
-      const item = await call(`${base}/${kind}`, { method: "POST", body });
+      const item = await call(`${endpoint}/${kind}`, { method: "POST", body });
       if (!alive()) return;
       if (typeof item?.id !== "string" || (!grantMode && !Number.isInteger(item.local_port))) {
         throw new Error("无法确认操作结果，请查看列表");

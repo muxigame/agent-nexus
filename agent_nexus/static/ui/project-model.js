@@ -194,6 +194,8 @@ const REASON_TEXT = {
   missing: "会话已删除", expired: "已过期", left: "已移出项目", backlog: "积压过多", archived: "项目已归档", gone: "会话已不在项目里",
   self: "不发给自己", open_failed: "设备上打不开这个会话", send_failed: "没能开始这一轮，稍后重试", busy: "对话正忙",
   agents_remote_off: "设备关闭了远程使用 Agent", no_session: "设备上没有这个会话",
+  prompt_library_unsupported: "设备需要更新后才能使用网关预设", prompt_library_unavailable: "当前无法验证网关预设",
+  prompt_preset_missing: "所选的网关预设已不存在",
 };
 const STATE_TEXT = { queued: "排队", notified: "已通知", leased: "正在开始", taken: "已送达", held: "暂停中", skipped: "未送达" };
 
@@ -235,6 +237,8 @@ const ACCESS_REASON = {
   in_other_project: "会话已在别的项目里",
   no_session: "设备上没有这个会话",
   device_error: "设备没有回答",
+  prompt_library_unsupported: "设备需要更新后才能使用网关预设", prompt_library_unavailable: "当前无法验证网关预设",
+  prompt_preset_missing: "所选的网关预设已不存在",
 };
 
 /**

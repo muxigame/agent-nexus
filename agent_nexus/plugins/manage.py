@@ -308,8 +308,10 @@ class Jobs:
 
     KEEP_S = 3600
 
-    def __init__(self, sup: Any):
+    def __init__(self, sup: Any, *, drive_install_health: bool = False, install_fence=None):
         self.sup = sup
+        self.drive_install_health = drive_install_health
+        self.install_fence = install_fence
         self.jobs: dict[str, dict[str, Any]] = {}
         self.lock = threading.Lock()
         self.install_lock = threading.Lock()
@@ -374,7 +376,8 @@ class Jobs:
 
         def run() -> None:
             nonlocal source
-            inst = installer.Installer(self.sup.cfg.root, self.sup, log=job["log"].append, lock=self.install_lock)
+            inst = installer.Installer(self.sup.cfg.root, self.sup, log=job["log"].append, lock=self.install_lock,
+                                           drive_health=self.drive_install_health, install_fence=self.install_fence)
             try:
                 if prepare is not None:
                     source = prepare(inst.log)

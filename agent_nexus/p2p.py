@@ -279,6 +279,9 @@ class Connector:
 
     async def port_for(self, config: dict, target: str, headers: dict) -> tuple[int, str]:
         """A loopback port whose connections are streams to ``target``; raises OSError/RuntimeError."""
+        return await self.port_for_bound(config, target, headers)
+
+    async def port_for_bound(self, config: dict, target: str, headers: dict, *, diagnostic_generation=None) -> tuple[int, str]:
         lock = self.locks.setdefault(target, asyncio.Lock())
         async with lock:
             self.reap()
@@ -287,6 +290,7 @@ class Connector:
                 link.used = time.monotonic()
                 return link.port, link.route
             link = await self._open(config, target, headers)
+            link.diagnostic_generation = diagnostic_generation
             self.links[target] = link
             return link.port, link.route
 

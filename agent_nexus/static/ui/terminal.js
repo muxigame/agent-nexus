@@ -53,6 +53,8 @@ function refusal(list, device) {
  */
 export async function terminalPage(ctx, { params, query }, api = GATEWAY_TERMINAL_API) {
   const deviceId = params.device;
+  const independent = deviceId.startsWith("peer.");
+  const requests = new AbortController();
   const { page, shell: appShell } = ctx;
   appShell.setTitle("终端", [api.back]);
   page.classList.add("wide");
@@ -66,6 +68,7 @@ export async function terminalPage(ctx, { params, query }, api = GATEWAY_TERMINA
   const nameNode = el("span", { class: "title truncate" }, device?.display_name || deviceId);
   const markNode = el("span", { class: "avatar" }, icon("monitor", { size: 16 }));
   const drawMark = () => {
+    if (ctx.detached) document.title = `${device?.display_name || deviceId} · 终端`;
     const mark = device ? osMark(device.os_family) : null;
     if (mark) { markNode.className = "avatar os-mark"; markNode.innerHTML = mark.svg; markNode.title = mark.label; }
   };
@@ -94,11 +97,12 @@ export async function terminalPage(ctx, { params, query }, api = GATEWAY_TERMINA
       el("button", { class: "btn btn-sm", type: "button", title: "重新连接", onclick: () => connect() }, icon("refresh-cw", { size: 14 }), "重连"),
       el("button", { class: "btn btn-sm btn-icon", type: "button", title: "全屏", "aria-label": "全屏",
         onclick: () => (document.fullscreenElement ? document.exitFullscreen() : frame.parentElement.requestFullscreen?.()) }, icon("maximize", { size: 14 })),
-      el("button", { class: "btn btn-sm btn-danger", type: "button", title: "结束会话并返回设备列表", "data-action": "exit",
+      el("button", { class: "btn btn-sm btn-danger", type: "button", title: ctx.detached ? "结束此终端并关闭窗口" : "结束会话并返回设备列表", "data-action": "exit",
         onclick: () => {
           closedByUs = true;
           socket?.close();
           if (document.fullscreenElement) document.exitFullscreen();
+          if (ctx.detached) { window.close(); return; }
           location.hash = api.back?.href || "#/devices";
         } }, icon("log-out", { size: 14 }), "退出")));
   const cliHolder = el("div", { class: "card-body" }, el("p", { class: "muted small" }, "正在读取这台设备上的命令行工具…"));
@@ -120,6 +124,7 @@ export async function terminalPage(ctx, { params, query }, api = GATEWAY_TERMINA
   let left = false;
   ctx.onLeave(() => {
     left = true;
+    requests.abort();
     closedByUs = true;
     observer?.disconnect();
     socket?.close();
@@ -153,7 +158,9 @@ export async function terminalPage(ctx, { params, query }, api = GATEWAY_TERMINA
     term.reset();
     routeTag.hidden = true;
     setStatus("connecting", "连接中");
-    const ws = new WebSocket(terminalSocketURL(deviceId, { shell: shellId, cols: term.cols, rows: term.rows }, location, api.socketBase));
+    const address = new URL(terminalSocketURL(deviceId, { shell: shellId, cols: term.cols, rows: term.rows }, location, api.socketBase));
+    if (ctx.gatewayId) address.searchParams.set("gateway_id", ctx.gatewayId);
+    const ws = new WebSocket(address.href);
     ws.binaryType = "arraybuffer";
     socket = ws;
     ws.onmessage = (event) => {
@@ -163,8 +170,9 @@ export async function terminalPage(ctx, { params, query }, api = GATEWAY_TERMINA
       try { message = JSON.parse(event.data); } catch { return; }
       if (message.type === "route") {
         routeTag.hidden = false;
-        routeTag.textContent = message.p2p ? `直连 · ${message.route}` : message.route;
-        routeTag.title = message.p2p ? "打洞直连：数据不经过网关" : "经网关转发；直连可用时会自动优先使用";
+        routeTag.textContent = independent ? "去中心化网络" : message.p2p ? `直连 · ${message.route}` : message.route;
+        routeTag.title = independent ? "端到端加密，不经过中心化网关"
+          : message.p2p ? "打洞直连：数据不经过网关" : "经网关转发；直连可用时会自动优先使用";
         routeTag.classList.toggle("is-p2p", !!message.p2p);
       } else if (message.type === "ready") {
         ready = true;
@@ -238,13 +246,14 @@ export async function terminalPage(ctx, { params, query }, api = GATEWAY_TERMINA
   let infoRequest = null;
   function loadInfo(refresh = false) {
     if (refresh) mount(cliHolder, el("p", { class: "muted small" }, "正在重新检测…"));
-    infoRequest = fetchJSON(api.info(deviceId) + (refresh ? "?refresh=1" : ""), { quiet: true }).then((fetched) => {
+    infoRequest = fetchJSON(api.info(deviceId) + (refresh ? "?refresh=1" : ""), { quiet: true, signal: requests.signal }).then((fetched) => {
+      if (left) return null;
       info = fetched;
       showShells();
       showClis();
       return info;
     }, (error) => {
-      mount(cliHolder, el("p", { class: "muted small" }, `读取命令行工具失败：${error.message}`));
+      if (!left) mount(cliHolder, el("p", { class: "muted small" }, `读取命令行工具失败：${error.message}`));
       return null;
     });
     return infoRequest;
@@ -271,7 +280,8 @@ export async function terminalPage(ctx, { params, query }, api = GATEWAY_TERMINA
   }
 
   loadInfo();
-  fetchJSON(api.devices, { quiet: true }).then((list) => {
+  fetchJSON(api.devices, { quiet: true, signal: requests.signal }).then((list) => {
+    if (left) return;
     device = findDevice(list, deviceId) || device;
     nameNode.textContent = device?.display_name || deviceId;
     drawMark();
@@ -282,7 +292,7 @@ export async function terminalPage(ctx, { params, query }, api = GATEWAY_TERMINA
   try {
     await loadVendor();
   } catch (error) {
-    fail(error);
+    if (!left) fail(error);
     return;
   }
   if (failed || left) return;

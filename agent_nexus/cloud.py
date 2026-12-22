@@ -25,6 +25,7 @@ from . import __version__
 from . import env as anx_env
 from . import features as anx_features
 from .devices import catalog_hostname, device_block
+import re
 from .federation import Hub, MAX_MESSAGE_BYTES, RoutingError, valid_id, valid_media_token
 from .connectors import ConnectorHost
 from .connectors.web import ConnectorsWeb
@@ -216,6 +217,60 @@ def build_cloud_app(config: dict, root: Path):
     else:
         server.auth = StaticBearer([env_secret(anx_env.resolve_token_env(config.get("token_env"), "SERVER_TOKEN"))],
                                    ["tools"], required_scopes=["tools"])
+
+    shares = section.get("active_exec_shares", {})
+    if (type(shares) is not dict or len(shares) > 64 or any(
+            not isinstance(actor, str) or not 1 <= len(actor) <= 200 or actor.startswith("device:")
+            or actor in {"local-bearer", "anx-inbox"}
+            or type(allowed) is not list or not 1 <= len(allowed) <= 64
+            or not all(isinstance(device, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", device)
+                       for device in allowed)
+            for actor, allowed in shares.items())):
+        raise ConfigError("gateway.active_exec_shares must map allowed MCP client IDs to enrolled devices")
+    if shares:
+        if not isinstance(config.get("auth"), dict) or config["auth"].get("mode") != "oauth":
+            raise ConfigError("active execution sharing requires individually identified OAuth clients")
+        from .live_exec_audit_gateway import GatewayExecObserver
+
+        def may_share(actor, device):
+            if device not in shares.get(actor, []):
+                return False
+            peer = hub.peers.get(device)
+            record = store.device(device)
+            return bool(record and not record.get("revoked_at") and peer and not peer.locked)
+
+        from .inbox_web import oauth_provider as share_oauth_provider
+        from fastmcp.server.dependencies import get_access_token
+        from mcpkit.oauth import digest
+        provider = share_oauth_provider(server.auth)
+        if provider is None:
+            raise ConfigError("cannot verify OAuth execution sharing grants")
+
+        def valid_share_grant(actor, ref):
+            grant = provider.state.get("access", ref) if ref else None
+            return bool(grant and grant.get("client_id") == actor and grant.get("resource") == provider.resource
+                        and (grant.get("expires_at") is None or grant["expires_at"] > time.time())
+                        and provider.scopes_ok(grant.get("scopes", [])))
+
+        facade._exec_observer = GatewayExecObserver(
+            facade, may_observe=may_share, enabled=True, valid_grant=valid_share_grant,
+        )
+
+        @server.tool
+        def active_exec_share(action: str, device_id: str, workspace_id: str, *,
+                              task_kind: str | None = None, session_id: str | None = None):
+            """Explicit owner sharing. open shares allowlisted command summaries and status,
+            not arguments/output, with the owner of this gateway for at most 5 minutes.
+            Use close with session_id when the task ends. list shows your exact scope.
+            task_kind is diagnostics, device-check, latency or maintenance."""
+            if action not in ("open", "close", "list"):
+                raise RoutingError("invalid execution sharing action")
+            token = get_access_token()
+            grant_ref = digest(token.token) if action == "open" and token is not None else None
+            return facade._exec_observation_action(
+                "open_shared" if action == "open" else action, device=device_id,
+                workspace=workspace_id, task_kind=task_kind, session=session_id, grant_ref=grant_ref,
+            )
 
     mcp_path = str(config.get("path", "/mcp")).rstrip("/") or "/mcp"
 
@@ -459,6 +514,10 @@ def build_cloud_app(config: dict, root: Path):
     console = Console(config=config, facade=facade, hub=hub, store=store, server=server, inbox_web=inbox_web,
                       enrollment=enrollment, downloads=downloads)
     app.router.routes[0:0] = console.routes()
+    if shares:
+        from .live_exec_owner_share import owner_exec_share_route, owner_exec_share_page
+        app.router.routes[0:0] = [owner_exec_share_route(console, facade._exec_observer),
+                                 owner_exec_share_page(console, facade._exec_observer)]
     if facade.projects is not None:
         # 项目 (docs/projects.md §4.1): /api/projects/*, in-process; the local console reaches the same operations
         # through hub_call project_local.

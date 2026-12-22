@@ -16,10 +16,12 @@ import { queueTerminalInput } from "./terminal.js";
 const enc = encodeURIComponent;
 
 /** POST an op; transport failures (4xx/5xx, network) come back as {error, code} like a handler's own error. */
-async function post(path, params) {
+async function post(path, params, signal) {
   try {
     // keepCache: the chat polls every few seconds; a POST must not throw away the cached device list
-    return await fetchJSON(path, { method: "POST", body: params || {}, quiet: true, keepCache: true });
+    const { from_chat, ...body } = params || {};
+    const headers = path.endsWith("/agent_run_open") && from_chat === true ? { "X-ANX-Chat": "1" } : {};
+    return await fetchJSON(path, { method: "POST", body, quiet: true, keepCache: true, headers, signal });
   } catch (error) {
     const data = error?.data;
     if (data && typeof data === "object" && data.error) return { error: String(data.error), code: data.code || `http_${error.status || 0}` };
@@ -82,11 +84,21 @@ async function sliceBody(response, offset, length) {
   return { bytes, eof, size: eof ? seen : null };
 }
 
+async function readPromptLibrary(path) {
+  try { return await fetchJSON(path, { quiet: true, signal: AbortSignal.timeout(10000) }); }
+  catch (error) { return error.data?.error ? error.data : { error: "提示词库暂时不可用", code: "prompt_library_unavailable" }; }
+}
+
 export function cloudAgentApi() {
   return {
+    promptScopes: () => Promise.resolve({ gateway: true, gateway_connected: true, networks: [], gateway_owner: true }),
+    promptScope: () => "gateway",
+    promptLibrary: (scope, action, params) => action === "read" ? readPromptLibrary("/api/gateway/prompt-library/read")
+      : post(`/api/gateway/prompt-library/${enc(action)}`, params),
     call: (op, params, device) => (device
       ? post(`/api/devices/${enc(device)}/agents/${enc(op)}`, params)
       : Promise.resolve({ error: "先选择一台设备", code: "no_device" })),
+    sidebar: (device, params, signal) => post(`/api/devices/${enc(device)}/agents/agent_sidebar`, params, signal),
     async devices() {
       const list = await fetchJSON("/api/devices", { quiet: true });
       return (list.devices || []).filter((d) => !d.revoked).map((d) => {
@@ -111,21 +123,36 @@ export function cloudAgentApi() {
 }
 
 export function localAgentApi() {
-  let note = "";
+  let note = "", gateway = false;
   return {
+    promptScopes: () => readPromptLibrary("/api/agents/prompt-libraries"),
+    promptScope: (id) => String(id).startsWith("peer.") ? String(id).split(".")[1] : (gateway || id ? "gateway" : "local"),
+    promptLibrary: (scope, action, params) => {
+      const path = `/api/agents/prompt-libraries/${enc(scope)}/${enc(action)}`;
+      return action === "read" ? readPromptLibrary(path) : post(path, params);
+    },
     call: (op, params, device) => post(device ? `/api/agents/remote/${enc(device)}/${enc(op)}` : `/api/agents/local/${enc(op)}`, params),
+    sidebar: (device, params, signal) => post(device ? `/api/agents/remote/${enc(device)}/agent_sidebar` : "/api/agents/local/agent_sidebar", params, signal),
     async devices() {
       const self = { id: null, name: "本机", online: true, self: true };
       note = "";
-      let cloud = null;
-      try { cloud = await fetchJSON("/api/cloud", { quiet: true }); } catch { cloud = null; }
+      const [cloud, peerData] = await Promise.all([
+        fetchJSON("/api/cloud", { quiet: true, signal: AbortSignal.timeout(2200) }).catch(() => null),
+        fetchJSON("/api/agents/peer-catalog", { quiet: true }).catch(() => null),
+      ]);
+      const peers = peerData?.devices || [];
+      gateway = cloud?.state === "connected";
+      try {
+        const local = await fetchJSON("/api/peer-network", { quiet: true, signal: AbortSignal.timeout(1200) });
+        self.models = Array.isArray(local.local_models) ? local.local_models : [];
+      } catch { /* local models still appear in agent_info */ }
       if (!cloud || cloud.state !== "connected") {
-        note = !cloud ? "" : cloud.state === "not_joined" ? "加入网关后，也能在其他设备上运行 Agent" : "云端未连接：暂时只能用本机";
+        note = peers.length ? "" : !cloud ? "" : cloud.state === "not_joined" ? "也可创建/加入去中心化网络或连接网关" : "网关未连接：可使用本机或已配对的去中心化设备";
         if (cloud?.display_name || cloud?.hostname) self.name = cloud.display_name || cloud.hostname;
-        return [self];
+        return [self, ...peers];
       }
       let list;
-      try { list = await fetchJSON("/api/devices", { quiet: true }); } catch { note = "读不到网关的设备列表：暂时只能用本机"; return [self]; }
+      try { list = await fetchJSON("/api/devices", { quiet: true, signal: AbortSignal.timeout(2500) }); } catch { note = peers.length ? "" : "读不到网关的设备列表：暂时只能用本机"; return [self, ...peers]; }
       const locked = !!list.lock?.locked;
       if (locked) note = "这台设备已锁定，解锁后才能用其他设备";
       const devices = list.devices || [];
@@ -137,9 +164,9 @@ export function localAgentApi() {
       }
       const others = devices.filter((d) => !d.self && !d.revoked).map((d) => {
         const hint = deviceHint(d, locked);
-        return { id: d.device_id, name: d.display_name || d.device_id, online: !hint, hint, ...targetFacts(d, locked) };
+        return { id: d.device_id, name: d.display_name || d.device_id, online: !hint, hint, gatewayScope: cloud.hub || cloud.url || list.gateway_id, ...targetFacts(d, locked) };
       });
-      return [self, ...others];
+      return [self, ...others, ...peers];
     },
     devicesNote: () => note,
     files: listFiles("/api/remote/devices"),
@@ -251,6 +278,81 @@ function recall(key, fallback) { try { const raw = localStorage.getItem(PAGE_KEY
  * #/agent?tab=prompts|cli|tmp&device=<id>. The device picker sits above the tabs: prompts, CLIs and temp
  * folders all live on the runner device (本机 = this console's device in the local console).
  */
+function mountPromptLibraries(container, api, { local, device, asked }) {
+  const body = el("div", { class: "stack" });
+  const title = el("p", { class: "hint", role: "status" });
+  const choose = el("select", { class: "select", "aria-label": "提示词库范围" });
+  const stage = el("div", { class: "stack lg" });
+  mount(container, el("div", { class: "card-body stack" }, el("label", { class: "field" },
+    el("span", { class: "field-label" }, "提示词库范围"), choose), title), stage);
+  let alive = true, seq = 0, editor = null;
+  let scopes = new Map();
+  async function update() {
+    const token = ++seq, scope = choose.value;
+    editor?.destroy?.(); editor = null;
+    mount(stage, el("p", { class: "hint" }, "正在读取提示词库…"));
+    if (scope === "local") {
+      title.textContent = "只保存在本机，不会上传旧模板、路径或凭据。";
+      editor = mountPromptEditor(stage, { call: (op, params) => api.call(op, params, null) }, {});
+      return;
+    }
+    const result = await api.promptLibrary(scope, "read");
+    if (!alive || token !== seq) return;
+    if (!result || result.error || !result.revision || !result.digest) {
+      title.textContent = scopes.get(scope);
+      mount(stage, el("p", { class: "hint" }, result?.error || "该范围的提示词库不可用。没有改用其他库。"),
+        el("button", { class: "btn btn-sm", type: "button", onclick: update }, "重新读取"));
+      return;
+    }
+    title.textContent = scopes.get(scope) + " · 第 " + result.revision + " 版" + (result.stale ? " · 离线缓存" : "") +
+      (result.writable ? " · 发布前不会同步；不要填写密钥、私有绝对路径或具体会话内容。" :
+        scope === "gateway" ? " · 在网关网页以所有者身份编辑" : " · 成员只读，由网络所有者发布");
+    if (!result.writable) {
+      mount(stage, el("section", { class: "card-body stack" },
+        el("h3", {}, "可选预设"), el("ul", {}, (result.presets || []).map(p => el("li", {}, p.name || p.id))),
+        el("h3", {}, "模板原文"), (result.fragments || []).map(f =>
+          el("details", {}, el("summary", {}, f.title), el("pre", { style: { whiteSpace: "pre-wrap" } }, f.text)))));
+      return;
+    }
+    let base = result;
+    editor = mountPromptEditor(stage, { async call(op, params) {
+      if (op === "agent_prompts") return base = await api.promptLibrary(scope, "read");
+      if (!alive || token !== seq) return { error: "提示词库范围已改变", code: "prompt_scope" };
+      if (op === "agent_prompt_preview") return api.promptLibrary(scope, "preview", {
+        preset: params.preset, context: params.context, doc: { version: 1, ...params.draft },
+      });
+      if (op === "agent_prompt_save") {
+        const saved = await api.promptLibrary(scope, "save", { revision: base.revision, digest: base.digest,
+          ...(base.authority ? { authority: base.authority } : {}),
+          doc: { version: 1, fragments: params.fragments, presets: params.presets } });
+        if (!saved?.error && saved?.revision) {
+          base = saved;
+          title.textContent = scopes.get(scope) + " · 第 " + base.revision + " 版 · 已发布";
+        }
+        return saved;
+      }
+      return { error: "不支持的提示词操作", code: "unknown_op" };
+    } }, { explicitPublish: true });
+  }
+  api.promptScopes().then(result => {
+    if (!alive) return;
+    if (local) scopes.set("local", "本机私有");
+    if (!local || result?.gateway_connected || asked === "gateway" || api.promptScope(device) === "gateway")
+      scopes.set("gateway", "中心化网关");
+    for (const network of result?.networks || []) scopes.set(network.id, (network.name || network.id.slice(0, 10)) + " · 独立网络");
+    const previous = asked || recall("prompt.scope", "");
+    const current = scopes.has(previous) ? previous : scopes.has(api.promptScope(device)) ? api.promptScope(device) : scopes.keys().next().value;
+    mount(choose, [...scopes].map(([id, label]) => el("option", { value: id, selected: id === current }, label)));
+    update();
+  }).catch(() => { if (alive) mount(stage, el("p", { class: "hint" }, "没有读到提示词作用域。请重新打开页面。")); });
+  choose.onchange = () => {
+    remember("prompt.scope", choose.value);
+    history.replaceState(null, "", `#/agent?tab=prompts&scope=${enc(choose.value)}`);
+    update();
+  };
+  return { destroy() { alive = false; editor?.destroy?.(); } };
+}
+
 export async function agentPage(ctx, { query } = {}, { api, local = false } = {}) {
   const { page } = ctx;
   let tab = TABS.some(([id]) => id === query?.get?.("tab")) ? query.get("tab") : recall("tab", "prompts");
@@ -289,7 +391,8 @@ export async function agentPage(ctx, { query } = {}, { api, local = false } = {}
     remember("tab", tab);
     if (device !== undefined) remember(local ? "device.local" : "device.cloud", device);
     const params = new URLSearchParams({ tab });
-    if (device) params.set("device", device);
+    if (tab === "prompts" && query?.get?.("scope")) params.set("scope", query.get("scope"));
+    else if (device) params.set("device", device);
     history.replaceState(null, "", `#/agent?${params}`);
     renderTabs();
     current?.destroy?.();
@@ -297,14 +400,15 @@ export async function agentPage(ctx, { query } = {}, { api, local = false } = {}
     const holder = el("section", { class: "card" }, el("div", { class: "card-body" }));
     mount(body, holder);
     const inner = holder.firstElementChild;
-    if (device === undefined && tab !== "api") {
+    select.closest("label").hidden = tab === "prompts";
+    if (device === undefined && !["api", "prompts"].includes(tab)) {
       mount(inner, emptyState({ icon: "monitor", title: "还没有能运行 Agent 的设备", compact: true,
         text: "设备需要在线，且客户端版本支持 Agent 对话。", action: { label: "查看设备", icon: "monitor", href: "#/devices" } }));
       return;
     }
     if (tab === "prompts") {
       holder.classList.add("flush");
-      current = mountPromptEditor(inner, bound(), {});
+      current = mountPromptLibraries(inner, api, { local, device, asked: query?.get?.("scope") });
     } else if (tab === "cli") {
       current = mountCliManager(inner, api, { device, onLogin: loginHandler({ local }) });
     } else if (EXTRA_TABS.some((t) => t.id === tab)) {

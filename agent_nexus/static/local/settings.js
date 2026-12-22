@@ -12,28 +12,113 @@ function setting(title, desc, control) {
     desc ? el("span", { class: "setting-desc" }, desc) : null), control);
 }
 
-// 执行账户 (agent_nexus/accounts.py): only a root core on Linux (the Ubuntu system service) switches.
-async function accountsCard() {
+// Account policy edits are single-shot. Only a read can re-enable a stale or
+// uncertain owner-mode form; a completed response after leaving is discarded.
+export async function accountsCard(ctx = {}) {
+  const lifecycle = new AbortController();
+  const onLeave = () => lifecycle.abort();
+  ctx.onLeave?.(onLeave);
+  window.addEventListener("pagehide", onLeave, { signal: lifecycle.signal });
   let data;
-  try { data = await fetchJSON("/api/accounts", { quiet: true }); } catch { return null; }
-  if (!data.supported) return null;
+  const read = () => fetchJSON("/api/accounts", { quiet: true, signal: lifecycle.signal });
+  try { data = await read(); } catch { return null; }
+  if (!data.supported || lifecycle.signal.aborted) return null;
+
+  let busy = false, blocked = false;
   const purposes = [["mcp", "Agent 和 MCP 插件", "插件进程（设备插件的命令、文件读写）以这个账户运行"],
     ["terminal", "远程终端", "其他设备打开这台电脑的终端时，登录这个账户的 shell"]];
+  const selects = new Map();
+  const message = el("p", { class: "muted small", role: "status" });
+  const details = el("ul", { class: "stack sm", hidden: true });
+  const reload = el("button", { class: "btn btn-sm", type: "button", hidden: true, onclick: refresh }, "刷新账户状态");
+  const outcomes = { failed: "重启失败", unverified: "未能验证原运行进程，未重启", session_changed: "登录会话已变化，未重启" };
+
+  function render() {
+    for (const [key, select] of selects) {
+      mount(select, (data.users || []).map((user) => el("option", { value: user.name },
+        user.label || (user.uid === 0 ? `${user.name}（管理员，不切换）` : user.name))));
+      select.value = data.accounts?.[key] ?? "";
+      select.disabled = busy || blocked || lifecycle.signal.aborted;
+    }
+    reload.hidden = !blocked;
+    reload.disabled = busy;
+  }
+
+  async function refresh() {
+    if (busy || !blocked || lifecycle.signal.aborted) return;
+    busy = true;
+    render();
+    try {
+      const fresh = await read();
+      if (lifecycle.signal.aborted) return;
+      if (!fresh.supported || !fresh.accounts || typeof fresh.revision !== "string") throw Error("Unavailable");
+      data = fresh;
+      blocked = false;
+      message.textContent = "已刷新账户状态。此前的修改没有重试。";
+      mount(details);
+      details.hidden = true;
+    } catch {
+      if (!lifecycle.signal.aborted) message.textContent = "暂时无法刷新账户状态。请稍后再试；没有重新提交。";
+    } finally {
+      busy = false;
+      if (!lifecycle.signal.aborted) render();
+    }
+  }
+
+  async function change(key, value) {
+    if (busy || blocked || lifecycle.signal.aborted) return;
+    const revisionAware = typeof data.revision === "string";
+    const changes = { [key]: value };
+    const body = revisionAware ? { expected_revision: data.revision, changes } : changes;
+    busy = true;
+    for (const select of selects.values()) select.disabled = true;
+    mount(details);
+    details.hidden = true;
+    message.textContent = "正在保存…";
+    try {
+      const result = await fetchJSON("/api/accounts", { method: "PUT", body, quiet: revisionAware });
+      if (lifecycle.signal.aborted) return;
+      if (revisionAware && (!result.accounts || typeof result.revision !== "string"
+          || !["committed", "partial"].includes(result.outcome))) throw Error("Unknown account result");
+      if (!result.accounts) throw Error("Unknown account result");
+      data = { ...data, ...result };
+      if (revisionAware && result.outcome === "partial") {
+        const failures = (result.services || []).filter((svc) => svc.outcome !== "restarted");
+        mount(details, failures.map((svc) => el("li", {}, svc.name, "：", outcomes[svc.outcome] || "未完成")));
+        details.hidden = !failures.length;
+        blocked = Boolean(result.error);
+        message.textContent = blocked ? "账户策略保存结果未确认。请先刷新核对；没有回滚或重试。"
+          : "账户策略已保存，但部分服务未成功切换；没有回滚或重试。";
+      } else {
+        message.textContent = "账户策略已保存。";
+        toast(key === "mcp" ? `插件执行账户已设为 ${data.accounts[key]}` : `远程终端改为登录 ${data.accounts[key]}`);
+      }
+    } catch (error) {
+      if (lifecycle.signal.aborted) return;
+      if (revisionAware) {
+        blocked = true;
+        message.textContent = error.status === 409 && error.data?.outcome === "refused"
+          && typeof error.data.revision === "string" && error.data.revision !== body.expected_revision
+          ? "账户策略版本已变化。本次修改未保存；请先刷新账户状态。"
+          : "账户变更未确认。请先刷新账户状态；没有重试。";
+      } else {
+        message.textContent = "";
+      }
+    } finally {
+      busy = false;
+      if (!lifecycle.signal.aborted) render();
+    }
+  }
+
   const rows = purposes.map(([key, title, desc]) => {
-    const select = el("select", { class: "input", style: { maxWidth: "220px" }, onchange: async () => {
-      select.disabled = true;
-      try {
-        const result = await fetchJSON("/api/accounts", { method: "PUT", body: { [key]: select.value } });
-        select.value = result.accounts[key];
-        toast(key === "mcp" ? `插件改为以 ${select.value} 运行（正在运行的插件已重启）` : `远程终端改为登录 ${select.value}`);
-      } catch { select.value = data.accounts[key]; }
-      select.disabled = false;
-    } }, data.users.map((user) => el("option", { value: user.name }, user.label || (user.uid === 0 ? `${user.name}（管理员，不切换）` : user.name))));
-    select.value = data.accounts[key];
+    const select = el("select", { class: "input", "aria-label": title,
+      style: { maxWidth: "220px" }, onchange: (event) => change(key, event.currentTarget.value) });
+    selects.set(key, select);
     return setting(title, desc, select);
   });
-  return card("执行账户", ...rows,
-    el("p", { class: "faint xs" }, "核心服务以 root 运行（网关连接、自动更新、远程桌面）；这里决定它替你运行的东西用哪个账户。"));
+  render();
+  return card("执行账户", ...rows, el("div", { class: "stack sm" }, message, details, reload),
+    el("p", { class: "faint xs" }, "这里决定 Agent Nexus 运行插件和远程终端时使用的账户。"));
 }
 
 // 本机 MCP (agent_nexus/local_mcp.py, agents/mcp_link.py): the gateway's MCP for this computer's CLIs, no credential.
@@ -414,7 +499,7 @@ export async function settingsPage(ctx) {
     try { await fetchJSON("/api/manager/shutdown", { method: "POST" }); toast("Agent Nexus 正在退出"); } catch { /* toasted */ }
   } }, icon("power", { size: 16 }), "退出 Agent Nexus");
 
-  const accounts = await accountsCard();
+  const accounts = await accountsCard(ctx);
   const mcp = await mcpCard();
   const cliConfig = mcp ? await cliConfigCard() : null;
   const cliPath = await cliPathCard();

@@ -97,6 +97,17 @@ class AgentsBridge(TerminalBridge):
             peer = self._peer(request.path_params["device_id"])
         except RoutingError as exc:
             return JSONResponse({"error": str(exc), "code": "unavailable"}, status_code=409, headers=NO_STORE)
+        if op == "agent_run_open" and params.get("prompt_ref") is not None:
+            from .features import PROMPT_LIBRARY
+            if PROMPT_LIBRARY not in getattr(peer, "features", ()):
+                return JSONResponse({"error": "运行设备尚不支持网关提示词版本；未发送消息", "code": "prompt_library_unsupported"},
+                                    status_code=409, headers=NO_STORE)
+        # Network identity is derived from a verified device credential or the
+        # explicit owner console. A request body may not impersonate a viewer.
+        params.pop("_session_identity", None)
+        if op in ("agent_run_open", "agent_sidebar"):
+            params["_session_identity"] = {"role": "device" if _device else "owner", "device": _device,
+                                           "start": request.headers.get("X-ANX-Chat") == "1"}
         finished, result = await settle(peer.call(op, params), call_timeout(op, params))
         if not finished:
             return JSONResponse({"error": "设备没有及时回应，请稍后再试", "code": "timeout"}, status_code=504,
@@ -193,8 +204,28 @@ class AgentsBridge(TerminalBridge):
         return StreamingResponse(registry.stream(resolved, args, live), media_type="application/x-ndjson",
                                  headers={**NO_STORE, "X-Accel-Buffering": "no"})
 
+    async def prompt_library(self, request: Request) -> Response:
+        from .agents import prompt_library
+        if await self.console.owner(request) is None:
+            return self.console.unauthorized()
+        action = request.path_params["action"]
+        try:
+            if request.method == "GET" and action == "read":
+                result = await asyncio.to_thread(self.console.facade.prompt_book.read, writable=True, initialize=True)
+            elif request.method == "POST" and action in ("save", "preview"):
+                body = await prompt_library.request_body(request)
+                fn = self.console.facade.prompt_book.save if action == "save" else prompt_library.preview
+                result = await asyncio.to_thread(fn, body)
+            else:
+                return JSONResponse({"error": "不支持的提示词操作"}, status_code=404, headers=NO_STORE)
+        except prompt_library.LibraryError as exc:
+            return JSONResponse({"error": str(exc), "code": exc.code},
+                                status_code=409 if exc.code == "prompt_revision_changed" else 400, headers=NO_STORE)
+        return JSONResponse(result, headers=NO_STORE)
+
     def routes(self) -> list:
-        return [Route("/api/gateway/model-providers", self.models, methods=["GET", "POST"]),
+        return [Route("/api/gateway/prompt-library/{action}", self.prompt_library, methods=["GET", "POST"]),
+                Route("/api/gateway/model-providers", self.models, methods=["GET", "POST"]),
                 Route("/api/gateway/model-providers/turn", self.models, methods=["POST"]),
                 Route("/api/devices/{device_id}/agents/{op}", self.call, methods=["POST"]),
                 Route("/api/agents/handle", self.handle, methods=["POST"]),

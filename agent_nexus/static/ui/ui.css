@@ -731,6 +731,10 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .term-toolbar .sub { font-size: 11px; color: var(--text-3); }
 .term-toolbar .select { height: 30px; min-width: 160px; }
 .term-frame { height: calc(100vh - var(--winbar-h) - 280px); min-height: 320px; padding: 6px 0 0 8px; background: #0c0c0c; }
+:root[data-viewer] body { padding: 0; }
+.detached-page { margin: 0; max-width: none; min-height: 100dvh; }
+:root[data-viewer="terminal"] .term-shell { display: flex; flex-direction: column; min-height: min(92dvh, 960px); }
+:root[data-viewer="terminal"] .term-frame { flex: 1; }
 .term-shell:fullscreen .term-frame { height: auto; flex: 1; }
 .term-frame .xterm { height: 100%; }
 .term-keys { display: none; gap: 6px; padding: 6px 8px; overflow-x: auto; background: var(--surface); border-top: 1px solid var(--border); }
@@ -1034,7 +1038,18 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .chat-chip-value { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
 .chat-chip-value > .truncate { min-width: 0; }
 .chat-chip-status { flex: none; color: var(--text-3); }
-.chat-chip-agent { color: var(--text); font-weight: var(--fw-medium); }
+.chat-chip-agent, .chat-chip-setup { color: var(--text); font-weight: var(--fw-medium); }
+.chat-chip-setup { flex: 0 1 auto; }
+.chat-setup-pop { width: min(430px, calc(100vw - 24px)); }
+.chat-sidebar-filter-pop { width: min(300px, calc(100vw - 24px)); }
+.chat-side-filter[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-subtle); }
+.chat-side-status, .chat-more-sessions { margin: var(--sp-2); }
+.chat-config { padding: var(--sp-3); }
+.chat-config [hidden] { display: none; }
+.chat-config-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2); }
+.chat-config-value { min-width: 0; overflow-wrap: anywhere; gap: 2px; }
+.chat-config .select { width: 100%; min-width: 0; }
+.chat-config .menu-item { white-space: normal; overflow-wrap: anywhere; }
 /* wide layouts: the device, Agent and folder chips give way (ellipsis) so 权限 stays in view; phones scroll instead */
 .chat-chip-device, .chat-chip-agent, .chat-chip-dir { flex: 0 1 auto; min-width: 48px; }
 /* the folder and a long device name give way first; the Agent keeps a readable name */

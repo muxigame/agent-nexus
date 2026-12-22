@@ -24,6 +24,7 @@ from .desktop import open_console
 from .hooks import hook_payload  # noqa: F401  (``anx hook``'s payload, design §8.3; tests import it from here)
 from .registry import CONFIG_NAME, ManagerConfig, RegistryError, discover, load_manager_config, save_override
 from .supervisor import Supervisor, SupervisorError
+from .supervisor_root import RootOwnerUnavailable, exclusive_root
 
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -100,19 +101,48 @@ def server_config(app, host: str, port: int):
 
 
 def cmd_serve(args: argparse.Namespace, cfg: ManagerConfig) -> int:
+    if getattr(args, "preview_supervisor_process", False):
+        from .supervisor_trial import preview_main
+        return preview_main(cfg, args)
+    if getattr(args, "qa_supervisor_owner", False) or getattr(args, "qa_supervisor_product", False):
+        from . import supervisor_trial
+        return supervisor_trial.main(cfg,args)
     if Api(cfg).alive():
         print(f"agent-nexus is already running at {cfg.base_url}")
         return 0
+    with exclusive_root(cfg.root):
+        from .enrollment import enroll_if_needed
+        if enroll_if_needed(cfg.root):
+            cfg = load_manager_config(cfg.root)
+        return _serve_owned(args, cfg)
+
+
+def _serve_owned(args: argparse.Namespace, cfg: ManagerConfig) -> int:
     import uvicorn
 
     from .lifecycle import Lifecycle
     from .web import build_app
 
-    life = Lifecycle(cfg.root)
-    life.install()
-    from . import owner_cli
-    owner_cli.on_start(cfg.root)  # macOS: <root>/bin/anx for the owner's own terminals
-    sup = Supervisor(cfg.root)
+    life = Lifecycle(cfg.root, strict_owner=os.name == "nt")
+    sup = None
+    installed = False
+    try:
+        life.install()
+        installed = True
+        from . import owner_cli
+        owner_cli.on_start(cfg.root)  # macOS: <root>/bin/anx for the owner's own terminals
+        sup = Supervisor(cfg.root)
+        return _run_console(args, cfg, life, sup, uvicorn, build_app)
+    finally:
+        try:
+            if sup is not None:
+                sup.shutdown()
+        finally:
+            if installed:
+                life.finish()
+
+
+def _run_console(args, cfg, life, sup, uvicorn, build_app) -> int:
     if not args.no_autostart:
         for line in sup.autostart():
             print(f"  {line}", flush=True)
@@ -140,49 +170,45 @@ def cmd_serve(args: argparse.Namespace, cfg: ManagerConfig) -> int:
     print(f"agent-nexus console: {cfg.base_url}   (managed servers stop when the manager exits)", flush=True)
     if args.open:
         threading.Timer(1.5, open_console, [cfg.base_url]).start()
-    try:
-        if tray is None:
-            server.run()
-            life.note_exit("console server returned")
-            return 0
-
-        # The tray owns the main thread (macOS requires it); HTTP runs beside it.
-        http = threading.Thread(target=server.run, name="anx-http", daemon=True)
-        http.start()
-        while not server.started and http.is_alive():
-            time.sleep(0.1)
-        if not server.started:  # uvicorn ends its thread when it cannot bind
-            print(f"console could not listen on {cfg.base_url}", file=sys.stderr)
-            return 1
-
-        tray_done = threading.Event()
-
-        def stop_tray_with_console() -> None:
-            http.join()
-            life.note_exit("console HTTP server stopped")
-            tray.stop()
-            # pystray's Windows message loop has been seen to keep running after stop(): the process
-            # then lingers with its tray icon and no console, and the next manager shows a second
-            # icon. Do not linger: stop the plugins, take the icon away and end the process.
-            if not tray_done.wait(TRAY_STOP_GRACE_S):
-                life.note_exit(f"tray did not stop within {TRAY_STOP_GRACE_S:.0f}s; ending the process")
-                try:
-                    sup.shutdown()
-                    tray.hide()
-                finally:
-                    life.finish()
-                    os._exit(0)
-
-        threading.Thread(target=stop_tray_with_console, name="anx-http-watch", daemon=True).start()
-        tray.run()
-        tray_done.set()
-        life.note_exit("tray message loop ended")
-        server.should_exit = True
-        http.join(timeout=10)
+    if tray is None:
+        server.run()
+        life.note_exit("console server returned")
         return 0
-    finally:
-        sup.shutdown()
-        life.finish()
+
+    # The tray owns the main thread (macOS requires it); HTTP runs beside it.
+    http = threading.Thread(target=server.run, name="anx-http", daemon=True)
+    http.start()
+    while not server.started and http.is_alive():
+        time.sleep(0.1)
+    if not server.started:  # uvicorn ends its thread when it cannot bind
+        print(f"console could not listen on {cfg.base_url}", file=sys.stderr)
+        return 1
+
+    tray_done = threading.Event()
+
+    def stop_tray_with_console() -> None:
+        http.join()
+        life.note_exit("console HTTP server stopped")
+        tray.stop()
+        # pystray's Windows message loop has been seen to keep running after stop(): the process
+        # then lingers with its tray icon and no console, and the next manager shows a second
+        # icon. Do not linger: stop the plugins, take the icon away and end the process.
+        if not tray_done.wait(TRAY_STOP_GRACE_S):
+            life.note_exit(f"tray did not stop within {TRAY_STOP_GRACE_S:.0f}s; ending the process")
+            try:
+                sup.shutdown()
+                tray.hide()
+            finally:
+                life.finish()
+                os._exit(0)
+
+    threading.Thread(target=stop_tray_with_console, name="anx-http-watch", daemon=True).start()
+    tray.run()
+    tray_done.set()
+    life.note_exit("tray message loop ended")
+    server.should_exit = True
+    http.join(timeout=10)
+    return 0
 
 
 def cmd_status(args: argparse.Namespace, cfg: ManagerConfig) -> int:
@@ -191,9 +217,10 @@ def cmd_status(args: argparse.Namespace, cfg: ManagerConfig) -> int:
         services = api.call("GET", "/api/services")[1]["services"]
         where = f"manager: {cfg.base_url}"
     else:
-        sup = Supervisor(cfg.root)
-        sup.tick()
-        services = sup.snapshots()
+        with exclusive_root(cfg.root):
+            sup = Supervisor(cfg.root)
+            sup.tick()
+            services = sup.snapshots()
         where = "manager: not running (local view)"
     if args.json:
         print(json.dumps(services, ensure_ascii=False, indent=2))
@@ -240,6 +267,12 @@ def cmd_lifecycle(args: argparse.Namespace, cfg: ManagerConfig) -> int:
                 failed = True
         return 1 if failed else 0
 
+    with exclusive_root(cfg.root):
+        return _offline_lifecycle(args, cfg, takeover)
+
+
+def _offline_lifecycle(args, cfg, takeover: bool) -> int:
+    failed = False
     sup = Supervisor(cfg.root)
     names = [n for n, s in sup.specs.items() if s.runnable] if args.service == "all" else [args.service]
     for name in names:
@@ -262,12 +295,14 @@ def cmd_port(args: argparse.Namespace, cfg: ManagerConfig) -> int:
             return 1
         print(f"{args.service}: port -> {args.port}" + ("; restart it to apply" if data.get("restart_needed") else ""))
         return 0
-    specs = discover(cfg)
-    if args.service not in specs:
-        raise RegistryError(f"unknown service: {args.service}")
-    if specs[args.service].observed:
-        raise RegistryError(f"{args.service} is observe-only: it has no port of its own to change")
-    save_override(cfg, args.service, {"port": args.port})
+    with exclusive_root(cfg.root):
+        cfg = load_manager_config(cfg.root)
+        specs = discover(cfg)
+        if args.service not in specs:
+            raise RegistryError(f"unknown service: {args.service}")
+        if specs[args.service].observed:
+            raise RegistryError(f"{args.service} is observe-only: it has no port of its own to change")
+        save_override(cfg, args.service, {"port": args.port})
     print(f"{args.service}: port -> {args.port} (saved to {cfg.write_path}); restart it to apply")
     return 0
 
@@ -275,7 +310,15 @@ def cmd_port(args: argparse.Namespace, cfg: ManagerConfig) -> int:
 def cmd_logs(args: argparse.Namespace, cfg: ManagerConfig) -> int:
     from . import logs
 
-    path = Supervisor(cfg.root).log_path(args.service, args.source)
+    # Log lookup must not construct a Supervisor (the constructor reconciles pidfiles).
+    spec = discover(cfg).get(args.service)
+    if spec is None:
+        raise SupervisorError(f"unknown service: {args.service}")
+    sources = {"stdout": cfg.state_dir / "logs" / f"{args.service}.log"}
+    sources.update((str(i), item) for i, item in enumerate(spec.extra_log_files(cfg.root)))
+    if args.source not in sources:
+        raise SupervisorError(f"unknown log source {args.source!r} for {args.service}")
+    path = sources[args.source]
     if not path.exists():
         print(f"(no log yet: {path})", file=sys.stderr)
     text, offset = logs.tail(path, args.lines)
@@ -303,7 +346,8 @@ def cmd_open(args: argparse.Namespace, cfg: ManagerConfig) -> int:
 def cmd_shutdown(args: argparse.Namespace, cfg: ManagerConfig) -> int:
     api = Api(cfg)
     if not api.alive():
-        stopped = Supervisor(cfg.root).shutdown()
+        with exclusive_root(cfg.root):
+            stopped = Supervisor(cfg.root).shutdown()
         print("agent-nexus is not running; managed servers stopped" + (f" ({len(stopped)})" if stopped else ""))
         return 0
     code, data = api.call("POST", "/api/manager/shutdown")
@@ -388,9 +432,10 @@ def cmd_plugin(args: argparse.Namespace, cfg: ManagerConfig) -> int:
             if online:
                 plugins = api.call("GET", "/api/plugins")[1]["plugins"]
             else:
-                sup = Supervisor(cfg.root)
-                sup.tick()
-                plugins = manage.plugin_views(sup)
+                with exclusive_root(cfg.root):
+                    sup = Supervisor(cfg.root)
+                    sup.tick()
+                    plugins = manage.plugin_views(sup)
             if args.json:
                 print(json.dumps(plugins, ensure_ascii=False, indent=2))
                 return 0
@@ -436,8 +481,9 @@ def cmd_plugin(args: argparse.Namespace, cfg: ManagerConfig) -> int:
                     return 1
                 result = job["result"]
             else:
-                inst = installer.Installer(cfg.root, None, log=lambda line: print(line, flush=True))
-                outcome = inst.install(source, enable=enable, port=args.port)
+                with exclusive_root(cfg.root):
+                    inst = installer.Installer(cfg.root, None, log=lambda line: print(line, flush=True))
+                    outcome = inst.install(source, enable=enable, port=args.port)
                 result = {"name": outcome.name, "state": outcome.state, "message": outcome.message}
             if result["state"] == "needs_config":
                 print(f"下一步：在控制台“插件 → {result['name']} → 配置”里填写必填项")
@@ -449,7 +495,8 @@ def cmd_plugin(args: argparse.Namespace, cfg: ManagerConfig) -> int:
                     print(f"{PROG} plugin: {data.get('error')}", file=sys.stderr)
                     return 1
             else:
-                installer.Installer(cfg.root, None, log=print).uninstall(args.name, purge=args.purge)
+                with exclusive_root(cfg.root):
+                    installer.Installer(cfg.root, None, log=print).uninstall(args.name, purge=args.purge)
                 return 0
             print(f"已卸载 {args.name}" + ("" if args.purge else "；数据和凭据保留（--purge 才删除）"))
             return 0
@@ -462,7 +509,8 @@ def cmd_plugin(args: argparse.Namespace, cfg: ManagerConfig) -> int:
                 return 1
             print(data.get("message") or "ok")
             return 0
-        installer.update_entry(cfg.root, args.name, enabled=enabled, autostart=True if enabled else None)
+        with exclusive_root(cfg.root):
+            installer.update_entry(cfg.root, args.name, enabled=enabled, autostart=True if enabled else None)
         print(f"{args.name}: {'已启用' if enabled else '已停用'}（manager 未运行；下次启动时生效）")
         return 0
     except (installer.InstallError, manage.PluginError) as exc:
@@ -807,7 +855,31 @@ def cmd_term(args: argparse.Namespace, root: Path) -> int:
     return run(args, root)
 
 
-ROOT_COMMANDS = {"migrate": cmd_migrate, "secrets": cmd_secrets, "device": cmd_device, "wake": cmd_wake,
+def cmd_peer_relay(args: argparse.Namespace, _root: Path) -> int:
+    import asyncio
+    import ssl
+    from .peer_relay import Relay
+    from .peer_trust import PeerError
+
+    async def run() -> None:
+        relay = Relay(os.environ.get("ANX_PEER_RELAY_TOKEN") or "")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(args.cert, args.key)
+        async with relay.serve(args.host, args.port, context) as server:
+            await server.serve_forever()
+
+    try:
+        asyncio.run(run())
+    except (PeerError, OSError) as exc:
+        print(f"peer relay: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+ROOT_COMMANDS = {"peer-relay": cmd_peer_relay, "migrate": cmd_migrate, "secrets": cmd_secrets, "device": cmd_device, "wake": cmd_wake,
                  "hook": cmd_hook, "integrate": cmd_integrate, "term": cmd_term, "mcp": cmd_mcp,
                  "devices": cmd_remote, "exec": cmd_remote, "wait": cmd_remote, "kill": cmd_remote,
                  "cp": cmd_remote}
@@ -829,10 +901,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("serve", help="run the supervisor and the web console")
+    p.add_argument("--qa-supervisor-product", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--preview-supervisor-process", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--qa-supervisor-owner", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-autostart", action="store_true", help="do not start autostart services")
     p.add_argument("--open", action="store_true", help="open the console in a browser")
     p.add_argument("--tray", action="store_true",
                    help="show a system tray icon (left click: console; right click: services, quit)")
+
+    p = sub.add_parser("peer-relay", help="run an independent encrypted peer rendezvous and relay")
+    p.add_argument("--host", default="127.0.0.1", help="listener address (explicitly configure for public use)")
+    p.add_argument("--port", type=int, default=8443)
+    p.add_argument("--cert", required=True, help="trusted PEM certificate, including intermediates")
+    p.add_argument("--key", required=True, help="PEM key; relay access token is read from ANX_PEER_RELAY_TOKEN")
 
     p = sub.add_parser("status", help="list services")
     p.add_argument("--json", action="store_true")
@@ -1097,6 +1178,9 @@ def main(argv: list[str] | None = None) -> int:
     _frozen_windows_startup()
     paths.restore_library_path()
     raw = sys.argv[1:] if argv is None else list(argv)
+    if raw[:1] == ["__qa-supervisor-owner"]:
+        from .supervisor_trial import child_main
+        return child_main(raw[1:])
     if raw and raw[0] in HIDDEN_COMMANDS:
         return HIDDEN_COMMANDS[raw[0]](raw[1:])
     if raw[:1] == ["--version"]:
@@ -1138,14 +1222,12 @@ def main(argv: list[str] | None = None) -> int:
             # First start of an installed root next to a legacy one (design 4.1 step 4).
             from .migrate import MigrationError, migrate_legacy_root
             try:
-                migrate_legacy_root()
+                with exclusive_root(root):
+                    migrate_legacy_root()
             except (MigrationError, OSError) as exc:
                 print(f"{PROG}: could not copy the legacy root: {exc}", file=sys.stderr)
-        if args.cmd == "serve":
-            from .enrollment import enroll_if_needed
-            enroll_if_needed(root)
         return COMMANDS[args.cmd](args, load_manager_config(root))
-    except (RegistryError, SupervisorError) as exc:
+    except (RegistryError, SupervisorError, RootOwnerUnavailable) as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

@@ -26,7 +26,7 @@ def console(monkeypatch, tmp_path):
     link.features = frozenset((features.HUB_CALL, features.REMOTE, features.P2P))
     link._send = object()
     link.connection_id = "epoch"
-    state = SimpleNamespace(link=link, rotate="", target="pc-b", calls=[], sessions=[], lock=Lock(tmp_path))
+    state = SimpleNamespace(link=link, rotate="", target="pc-b", calls=[], sessions=[], lock=Lock(tmp_path), passive=False)
 
     def rotate(stage):
         if stage == state.rotate:
@@ -36,9 +36,18 @@ def console(monkeypatch, tmp_path):
         state.calls.append(op)
         rotate(op)
         if op == "device_admin":
-            return {"devices": [{"device_id": "pc-b", "online": True, "desktop": True}], "gateway_id": "ignored"}
+            from agent_nexus import __version__
+            capability = {"version":__version__, "passive_desktop_version":__version__, "passive_generation":"x"*32}
+            return {"devices": [{"device_id": "pc-b", "online": True, "desktop": True,
+                                  **(capability if state.passive else {})}], "gateway_id": "ignored"}
         if op == "p2p_config":
             return {}
+        if op == "remote_ticket" and args["service"] == features.PASSIVE_SERVICE:
+            from agent_nexus import __version__
+            assert args == {"device_id":"pc-b", "service":features.PASSIVE_SERVICE, "target_version":__version__,
+                            "target_generation":"x"*32}
+            return {"server_id":state.target, "ticket":"fixture", "features":["resume/1"],
+                    "passive_desktop_version":__version__, "passive_generation":"x"*32}
         assert op == "remote_ticket" and args == {"device_id": "pc-b", "service": "desktop"}
         return {"server_id": state.target, "ticket": f"fake-{state.calls.count(op)}", "features": []}
 
@@ -56,7 +65,7 @@ def console(monkeypatch, tmp_path):
 
     async def run(self, viewer):
         state.sessions.append(self.ticket)
-        assert isinstance(viewer, preview.PreviewSocket)
+        assert isinstance(viewer, preview.PreviewSocket) or self.passive
         assert self.fresh_ticket is self.redial is None and self.lane_mode == "off"
         if state.rotate == "timeout":
             await asyncio.sleep(10)
@@ -81,6 +90,8 @@ def console(monkeypatch, tmp_path):
     host = f"127.0.0.1:{sup.cfg.port}"
     client = TestClient(build_app(sup), base_url=f"http://{host}")  # don't start the console lifespan
     state.client = client
+    state.open_passive = lambda: client.websocket_connect(
+        URL+"passive/ws", headers={"host":host}, subprotocols=["binary"])
     state.prepare = lambda headers=HEADERS: client.post(URL + "prepare?preview=1", headers=headers)
     state.open = lambda query="&gateway_id=epoch": client.websocket_connect(
         URL + "ws?preview=1" + query, headers={"host": host}, subprotocols=["binary"])
@@ -92,6 +103,18 @@ def closed(ws, code):
     with pytest.raises(WebSocketDisconnect) as peer:
         ws.receive_bytes()
     assert peer.value.code == code
+
+
+def test_detached_viewers_refuse_previous_gateway_before_connect(console):
+    stale = {"X-ANX": "1", "X-ANX-Gateway": "old-epoch"}
+    assert console.client.post(URL + "prepare", headers=stale).status_code == 409
+    host = {"host": console.client.base_url.netloc.decode()}
+    with console.client.websocket_connect(URL + "ws?gateway_id=old-epoch", headers=host, subprotocols=["binary"]) as ws:
+        closed(ws, 4404)
+    with console.client.websocket_connect("/api/remote/devices/pc-b/terminal/ws?gateway_id=old-epoch", headers=host) as ws:
+        assert ws.receive_json()["type"] == "error"
+        closed(ws, 4409)
+    assert not console.sessions and not console.calls
 
 
 def test_prepare_scoped_to_listing_and_does_not_take_warm_ticket(console):
@@ -231,3 +254,39 @@ def test_bundled_host_returns_one_full_jpeg_without_clipboard_or_live_updates(mo
         assert sent[-1].endswith(b"\xff\xd9")
 
     asyncio.run(check())
+
+def test_passive_manager_endpoint_never_falls_back_to_interactive(console):
+    with console.open_passive() as ws:
+        closed(ws,4404)
+    assert "remote_ticket" not in console.calls and console.sessions == []
+    console.passive = True
+    assert console.client.post(URL+"passive/prepare", headers=HEADERS).json() == {"passive_desktop":True}
+    assert "remote_ticket" not in console.calls
+    with console.open_passive() as ws:
+        assert ws.receive_bytes() == b"synthetic"
+    assert console.sessions == ["fixture"]
+    console.rotate = "remote_ticket"
+    with console.open_passive() as ws:
+        closed(ws,4404)
+    assert console.sessions == ["fixture"]
+
+
+def test_passive_independent_peer_rejected_before_any_normal_route(console):
+    root = "/api/remote/devices/peer.fixture/desktop/passive/"
+    assert console.client.post(root + "prepare", headers=HEADERS).status_code == 409
+    from urllib.parse import urlsplit
+    headers = {"host": urlsplit(str(console.client.base_url)).netloc}
+    with console.client.websocket_connect(root + "ws", headers=headers, subprotocols=["binary"]) as viewer:
+        closed(viewer, 4404)
+    assert not console.calls and not console.sessions
+
+
+def test_passive_detached_stale_gateway_binding_never_reaches_remote(console):
+    from urllib.parse import urlsplit
+    console.passive = True
+    host = urlsplit(str(console.client.base_url)).netloc
+    assert console.client.post(URL+"passive/prepare", headers={**HEADERS, "X-ANX-Gateway": "stale"}).status_code == 409
+    with console.client.websocket_connect(URL+"passive/ws?gateway_id=stale",
+                                          headers={"host": host}, subprotocols=["binary"]) as viewer:
+        closed(viewer, 4404)
+    assert not console.calls and not console.sessions

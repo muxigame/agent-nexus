@@ -7,12 +7,16 @@ const shell = { setStatus: (state, label) => ctx.shell.setStatus(state, label), 
 let prefill = route.query.get("invite") || "";
 let current = null;
 let busy = false;
+let loading = false;
+const controller = new AbortController();
+ctx.onLeave(() => controller.abort());
+const peerLink = () => el("a", { class: "btn", href: "#/peer-network" }, icon("network"), "创建/加入去中心化网络");
 
 const STATE_TEXT = { connected: "已连接", connecting: "连接中", error: "连接错误", revoked: "已被吊销", not_joined: "未加入", disabled: "未加入" };
 
 function statusLine(info) {
   if (info.state === "connected") shell.setStatus("online", `已连接 ${hubHost(info.hub)}`);
-  else if (info.state === "not_joined") shell.setStatus("offline", "仅本机 · 未加入网关");
+  else if (info.state === "not_joined") shell.setStatus("offline", "未连接中心化网关");
   else if (info.state === "revoked") shell.setStatus("revoked", "已被吊销");
   else if (info.state === "error") shell.setStatus("error", "连接错误");
   else shell.setStatus("connecting", `正在连接 ${hubHost(info.hub)}`);
@@ -127,30 +131,35 @@ function render_(info) {
   const page = shell.page;
   if (info.state === "not_joined" || info.state === "revoked") {
     mount(page,
-      el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, "加入你的 Agent Nexus"),
+      el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, "连接中心化网关"),
         el("p", {}, "把这台电脑接入网关后，ChatGPT、Claude 和其他设备上的 Agent 就能使用这里的插件，并互相收发邮件。"))),
+      peerLink(),
       info.state === "revoked" ? el("div", { class: "banner bad" }, icon("circle-x", { size: 18 }), el("div", { class: "banner-body" },
         el("div", { class: "banner-title" }, "此设备已被吊销"), el("div", { class: "muted" }, "网关不再接受这台设备的凭据。可以用新的邀请码重新加入。"))) : null,
       el("div", { class: "grid side" }, el("section", { class: "card" }, el("div", { class: "card-body stack xl", style: { paddingTop: "24px" } }, joinForm(info))), stepsCard()));
     return;
   }
   mount(page,
-    el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, "网关"),
-      el("p", {}, "这台电脑已经加入网关。它的插件会出现在 ChatGPT、Claude 等客户端的 device_list 和 toolsearch 里。"))),
+    el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, "连接中心化网关"),
+      el("p", {}, "这台电脑已配置网关。网关可用时可以统一管理设备、API 连接、项目和收件箱。")), peerLink()),
     el("div", { class: "grid side" }, joinedCard(info), nextCard(info)));
 }
 
 async function load() {
-  if (busy) return;
+  if (busy || loading || controller.signal.aborted) return;
+  loading = true;
   try {
-    const info = await fetchJSON("/api/cloud", { quiet: true });
+    const info = await fetchJSON("/api/cloud", { quiet: true, signal: controller.signal });
+    if (controller.signal.aborted) return;
     // Don't throw away what the user is typing in the join form.
     if (current && current.state === info.state && (info.state === "not_joined" || info.state === "revoked")) { statusLine(info); return; }
     render_(info);
   } catch (error) {
-    mount(shell.page, emptyState({ icon: "circle-alert", title: "读取云端连接失败", text: error.message, action: { label: "重试", onClick: load } }));
-  }
+    if (!controller.signal.aborted) mount(shell.page, emptyState({ icon: "circle-alert", title: "读取云端连接失败", text: error.message, action: { label: "重试", onClick: load } }), peerLink());
+  } finally { loading = false; }
 }
+mount(shell.page, el("div", { class: "page-head" }, el("h1", {}, "连接中心化网关"), peerLink()),
+  el("p", { class: "muted small", role: "status" }, "正在读取网关状态…"));
 load();
 ctx.every(4000, load);
 }

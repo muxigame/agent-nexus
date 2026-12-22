@@ -334,7 +334,10 @@ def repair_stale_venv(project: Path) -> str | None:
     return f"{venv}: its Python is gone (an update or the user removed it); removed, uv builds it again now"
 
 
-def _spawn(argv: list[str], cwd: Path, env: dict[str, str], log, run_as: dict | None = None) -> subprocess.Popen:
+def _spawn(argv: list[str], cwd: Path, env: dict[str, str], log, run_as: dict | None = None,
+           *, require_job: bool = False) -> subprocess.Popen:
+    if require_job and (os.name != "nt" or run_as is not None or winjob.job() is None):
+        raise SupervisorError("recovery requires a same-token Windows Job")
     common = dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     if os.name != "nt":
         # run_as: the 执行账户 (accounts.mcp) when the core runs as root.
@@ -354,7 +357,7 @@ def _spawn(argv: list[str], cwd: Path, env: dict[str, str], log, run_as: dict | 
                 proc.kill()
                 raise
         return proc
-    holder = winspawn.holder_pid()
+    holder = winspawn.holder_pid() if not require_job else None
     if holder is not None:
         try:
             return winspawn.spawn_under(holder, argv, cwd, env if env is not None else dict(os.environ), log, flags)
@@ -373,7 +376,12 @@ def _spawn(argv: list[str], cwd: Path, env: dict[str, str], log, run_as: dict | 
     except OSError:
         proc = subprocess.Popen(argv, creationflags=flags, **common)
     if in_job:
-        winjob.assign(int(proc._handle))  # type: ignore[attr-defined]  # Popen's process handle
+        assigned = winjob.assign(int(proc._handle))  # type: ignore[attr-defined]  # Popen's process handle
+        if require_job and not assigned:
+            # This is our still-suspended child, never an existing listener.
+            proc.kill()
+            proc.wait(timeout=5)
+            raise SupervisorError("could not bind the recovery child to its Windows Job")
         try:
             psutil.Process(proc.pid).resume()
         except psutil.Error:
@@ -440,7 +448,7 @@ class Supervisor:
         if spec.observed:
             raise SupervisorError(f"{spec.name} is observe-only: mcpm shows it but never starts or stops it")
 
-    def start(self, name: str) -> str:
+    def start(self, name: str, *, recovery_guard=None) -> str:
         spec, rt = self.spec(name), self.rt[name]
         self._refuse_observed(spec)
         with rt.lock:
@@ -510,6 +518,9 @@ class Supervisor:
                 log.write(f"\n===== mcpm start {stamp} :: {' '.join(argv)}  (cwd {cwd})\n".encode("utf-8"))
                 log.flush()
                 switch = {"run_as": account.popen_args()} if account is not None else {}
+                if recovery_guard is not None:
+                    recovery_guard(account)
+                    switch["require_job"] = True
                 proc = _spawn([exe, *argv[1:]], cwd, env, log, **switch)
 
             try:
@@ -813,7 +824,11 @@ class Supervisor:
             return False
         try:
             proc = psutil.Process(rt.pid)
-            same = rt.create_time is None or abs(proc.create_time() - rt.create_time) < 1.0
+            born = proc.create_time()
+            if sys.platform == "win32":
+                same = rt.create_time is not None and born == rt.create_time
+            else:
+                same = rt.create_time is None or abs(born - rt.create_time) < 1.0
             if not same or not proc.is_running():
                 return False
             # psutil on Windows reports only running/stopped. Its suspended

@@ -214,6 +214,13 @@ async def test_http_endpoints_are_loopback_gated_and_generation_bound(monkeypatc
         assert (await c.post(prefix + "/grants", json={**body, "peer": "gone"}, headers=headers)).status_code == 409
         assert (await c.post(prefix + "/mappings", json={"peer": "old", "port": 3000, "local_port": 0},
                              headers=headers)).json()["code"] == "port_unsupported"
+        for invalid in (None, True, 480.0, 481):
+            response = await c.post(prefix + "/grants", json={**body, "ttl_seconds": invalid}, headers=headers)
+            assert response.status_code == 400 and response.json()["code"] == "bad_ttl"
+        short = await c.post(prefix + "/grants", json={**body, "ttl_seconds": 4}, headers=headers)
+        assert short.status_code == 201 and 1 <= short.json()["remaining_s"] <= 4
+        assert (await c.delete(prefix + f"/grants/{short.json()['id']}", headers=headers)).status_code == 200
+        assert (await c.post(prefix + "/mappings", json={**body, "local_port": 0, "ttl_seconds": 4}, headers=headers)).status_code == 400
         granted = await c.post(prefix + "/grants", json=body, headers=headers)
         assert granted.status_code == 201, granted.text
         assert granted.headers["cache-control"] == "no-store"
@@ -233,3 +240,49 @@ async def test_http_endpoints_are_loopback_gated_and_generation_bound(monkeypatc
         assert (await c.get(prefix)).status_code == 423
         assert (await c.post("/api/lock", json={"action": "unlock"}, headers=headers)).status_code == 200
         assert not (await c.get(prefix)).json()["grants"]
+
+
+@pytest.mark.parametrize("value", [None, True, False, 0, -1, 481, 2.0, "3", [], {}])
+async def test_optional_ttl_rejects_noninteger_or_over_limit(value):
+    with pytest.raises(ports.PortError) as exc:
+        ports.short_ttl(value)
+    assert exc.value.code == "bad_ttl" and exc.value.status == 400
+    assert ports.short_ttl(1) == 1 and ports.short_ttl(480) == 480
+
+
+async def test_short_ttl_expires_without_request_receipts_or_sweep(mesh):
+    target, client, app_port, connections, contexts, *_ = mesh
+    neighbor = target.grant("neighbor", app_port, contexts["target"][0])
+    assert target.grants[neighbor["id"]].expiry is None
+    assert 895 <= neighbor["remaining_s"] <= 900
+    target.grant("client", app_port, contexts["target"][0], ttl_seconds=3)  # receipt intentionally discarded
+    entry = next(g for g in target.grants.values() if g.peer == "client")
+    assert entry.expiry is not None
+    await client.create("target", app_port, 0, contexts["client"][0])  # receipt deliberately discarded
+    mapping = next(iter(client.mappings.values()))
+    assert mapping.expiry is not None and mapping.until <= entry.until
+    address = mapping.server.sockets[0].getsockname()
+    reader, writer = await asyncio.open_connection(*address)
+    try:
+        writer.write(b"\x05hello")
+        await writer.drain()
+        assert await asyncio.wait_for(reader.readexactly(11), 1) == b"reply:hello"
+        # Disable sweep after active flow: exact timers and control EOF must
+        # work with no polling, no HTTP, and the original caller absent.
+        original_target_sweep, original_client_sweep = target.sweep, client.sweep
+        target.sweep = client.sweep = lambda: None
+        try:
+            assert await asyncio.wait_for(reader.read(1), 4) == b""
+            with pytest.raises(OSError):
+                await asyncio.open_connection(*address)
+            while entry.id in target.grants:
+                await asyncio.wait_for(asyncio.sleep(.025), .2)
+                if ports.time.monotonic() > entry.until + .5:
+                    pytest.fail("hard target expiry did not fire")
+            assert mapping.id not in client.mappings and connections[0].is_closing()
+            assert list(target.grants) == [neighbor["id"]]
+        finally:
+            target.sweep, client.sweep = original_target_sweep, original_client_sweep
+    finally:
+        writer.close()
+        await writer.wait_closed()

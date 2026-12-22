@@ -44,7 +44,7 @@ test("kindMark draws the mark everywhere a kind is shown; the brand marks are cr
   const chat = fs.readFileSync(path.join(UI, "chat.js"), "utf8");
   assert.match(chat, /kindMark as baseMark/);
   assert.match(chat, /function kindMark\(kind, opts = \{\}\) \{ return baseMark\(kind, opts\); \}/);
-  assert.match(chat, /kindSvg\(key === "api" \? "api:" : key, \{ size: 12 \}\)/, "the session tabs carry the mark");
+  assert.match(chat, /kindMark\(s.kind, \{ label: kindLabel\(s.kind, agentInfo\(s.kind\)\) \}\)/, "session rows carry the kind mark");
   assert.match(chat, /kindMark\(S\.kind, \{ size: "xs" \}\)/, "the Agent chip carries the mark");
   const css = fs.readFileSync(path.join(UI, "ui.css"), "utf8");
   for (const kind of ["claude", "codex", "dsh", "gemini", "custom", "api"]) assert.ok(css.includes(`.aa-mark[data-kind="${kind}"]`), kind);
@@ -88,7 +88,7 @@ test("the chat sends the model with the run and remembers it per CLI", () => {
   const chat = fs.readFileSync(path.join(UI, "chat.js"), "utf8");
   assert.match(chat, /model: model \|\| undefined,/, "agent_run_open carries the model");
   assert.match(chat, /sendParams\.model = model/, "agent_run_send carries a changed model");
-  assert.match(chat, /store\.write\(\{ modelByKind: S\.modelByKind \}\)/);
+  assert.match(chat, /store\.write\(\{ modelByRunner: S\.modelByRunner \}\)/);
   assert.match(chat, /function modelKey\(kind\) \{ return `\$\{S\.device \?\? ""\}:\$\{kind\}`; \}/, "model lists are per device");
   assert.doesNotMatch(chat, /S\.lastModel = ev\.model/, "an ACP start-of-session report is not the session's last model");
   assert.match(chat, /call\("agent_models", \{ kind/);

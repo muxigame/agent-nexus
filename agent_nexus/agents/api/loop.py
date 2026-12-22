@@ -67,6 +67,8 @@ class ApiAdapter(Adapter):
         self._prefix_pending = False  # the system prompt goes into the protocol's system field
         spec = opts.extra.get("api") if isinstance(opts.extra.get("api"), dict) else {}
         self._managed_turn = spec.get("managed_turn")
+        self.restricted = spec.get("restricted") is True
+        self._peer_permit = spec.get("peer_permit")
         self.provider: dict = spec.get("provider") or {}
         self.model: dict = spec.get("model") or {}
         self._key: Callable[[], str | None] = spec.get("key") or (lambda: None)
@@ -103,7 +105,8 @@ class ApiAdapter(Adapter):
     # -- wiring
     def attach(self, runs: Any, run: Any) -> None:
         self._runs, self._run = runs, run
-        self._toolbox = tools.Toolbox(run.workdir, run.tmpdir, env=run.env, run_as=run.run_as, deny=self.deny)
+        if not self.restricted:
+            self._toolbox = tools.Toolbox(run.workdir, run.tmpdir, env=run.env, run_as=run.run_as, deny=self.deny)
 
     def argv(self, prompt: str | None = None) -> list[str]:  # never spawned
         return []
@@ -171,6 +174,8 @@ class ApiAdapter(Adapter):
         if self.model.get("tools") is False:
             return []
         mcp = self._mcp_specs or []
+        if self.restricted:
+            return list(mcp)
         if mcp:
             if self.mode == "gateway":  # the target is another device: only the gateway's tools act on it
                 return list(mcp)
@@ -227,15 +232,19 @@ class ApiAdapter(Adapter):
             self._mcp_retry_at = time.monotonic() + MCP_RETRY_S
             if not self._mcp_warned:
                 self._mcp_warned = True
-                why = f"没能连接 Agent Nexus 本机 MCP（{error}）" if listed is None else "Agent Nexus 本机 MCP 暂时不可用"
+                why = "发起端授权目录暂不可用" if self.restricted else (
+                    f"没能连接 Agent Nexus 本机 MCP（{error}）" if listed is None else "Agent Nexus 本机 MCP 暂时不可用")
                 log.info("agents: the 本机 MCP is unavailable for an API run (%s)", error or "degraded")
-                self._emit([{"type": "error", "level": "warn", "text": f"{why}，先只用本地工具，稍后自动重试"}])
+                note = f"{why}，暂不使用文件工具" if self.restricted else f"{why}，先只用本地工具，稍后自动重试"
+                self._emit([{"type": "error", "level": "warn", "text": note}])
             return
         specs: list[dict] = []
         local = {spec["name"] for spec in tools.SPECS}
         for tool in listed:
             name = getattr(tool, "name", "")
             if not name or name in ("workspace_list", "set_workspace", "nexus_status"):
+                continue
+            if self.restricted and name not in ("file_read", "file_list", "file_write"):
                 continue
             schema = dict(getattr(tool, "input_schema", None) or getattr(tool, "inputSchema", None)
                           or {"type": "object", "properties": {}})
@@ -287,6 +296,27 @@ class ApiAdapter(Adapter):
                                                     device=self.handle or None, diff_max=DIFF_MAX)
         return tools.Outcome(output, error=error, events=changes, images=images)
 
+    async def _scoped_stream(self, result):
+        if not self.restricted:
+            return await result
+
+        async def check():
+            while await self._peer_permit():
+                await asyncio.sleep(0.5)
+            raise ApiError("模型授权已撤销、设备切换或模型配置已变化", code="peer_model_revoked")
+
+        stream, check_task = asyncio.create_task(result), asyncio.create_task(check())
+        try:
+            completed, _ = await asyncio.wait((stream, check_task), return_when=asyncio.FIRST_COMPLETED)
+            if check_task in completed:
+                await check_task
+            return await stream
+        finally:
+            for task in (stream, check_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stream, check_task, return_exceptions=True)
+
     async def _request(self, http: Any, history: list[dict], ids: dict, partial: dict) -> TurnResult:
         """One streamed request, retried once on 429 after ``retry-after``."""
         def on_delta(kind: str, text: str) -> None:
@@ -300,15 +330,17 @@ class ApiAdapter(Adapter):
             try:
                 if self._managed_turn is not None:
                     return await self._managed_turn(self.opts.system_prompt, history, self._offered(), on_delta)
-                return await protocols.stream_turn(http, self.provider, self.model, self._key(),
-                                                   self.opts.system_prompt, history, self._offered(), on_delta)
+                if self.restricted and not await self._peer_permit():
+                    raise ApiError("模型未获授权或不可用", code="peer_model_revoked")
+                return await self._scoped_stream(protocols.stream_turn(http, self.provider, self.model, self._key(),
+                    self.opts.system_prompt, history, self._offered(), on_delta))
             except ApiError as exc:
                 if exc.status != 429 or attempt == 2:
                     raise
                 wait = exc.retry_after if exc.retry_after is not None else RETRY_AFTER_DEFAULT_S
                 wait = max(0.0, min(wait, self.retry_cap_s))
                 self._emit([{"type": "error", "level": "warn",
-                             "text": f"{exc}；{wait:.0f} 秒后自动重试一次"}])
+                             "text": f"{'模型服务繁忙' if self.restricted else exc}；{wait:.0f} 秒后自动重试一次"}])
                 await asyncio.sleep(wait)
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -374,10 +406,14 @@ class ApiAdapter(Adapter):
             self._stopped(history, step_state, partial)
             raise
         except ApiError as exc:
-            self._fail(str(exc), totals, code=exc.code)
+            self._fail(str(exc) if not self.restricted or exc.code == "peer_model_revoked" else "所选设备调用模型失败，请检查本机模型设置。", totals, code=exc.code)
         except Exception as exc:
-            log.exception("agents: API turn failed")
-            self._fail(f"出错了：{exc}", totals, code="internal")
+            if self.restricted:
+                log.warning("agents: independent API turn failed (%s)", type(exc).__name__)
+                self._fail("所选设备调用模型失败", totals, code="internal")
+            else:
+                log.exception("agents: API turn failed")
+                self._fail(f"出错了：{exc}", totals, code="internal")
 
     def _usage_events(self, totals: dict, model: str) -> list[dict]:
         from .. import sessions
@@ -439,7 +475,7 @@ class ApiAdapter(Adapter):
                                                                     "project_doc_write")):
                 denied = await self._approve(name, args, call_id)
             outcome = tools.Outcome(denied, error=True) if denied is not None else await self._mcp_call(entry, args)
-        elif not tools.allowed(name, permission) or (self.model.get("tools") is False):
+        elif self.restricted or not tools.allowed(name, permission) or (self.model.get("tools") is False):
             outcome = tools.Outcome(f"当前权限模式下不能使用 {name}", error=True)
         else:
             denied = None

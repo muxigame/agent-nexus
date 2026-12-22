@@ -23,6 +23,7 @@ function join(dir, name, sep) {
 
 function routeTag(route) {
   if (!route) return null;
+  if (route === "独立组网") return el("span", { class: "pill ok" }, "独立组网");
   if (route.startsWith("网关中转")) return el("span", { class: "pill warn", title: route }, "网关中转");
   // 经某台设备中转（中转组网，端到端加密）："经 X 中转（…）" 只显示前半句
   const relayed = route.match(/^经 (.+?) 中转/);
@@ -58,7 +59,7 @@ export function openFiles(device) {
         icon("folder-open", { size: 14 }), "主目录"),
       drives,
       el("span", { style: { marginLeft: "auto" } }, route),
-      el("button", { class: "btn btn-sm btn-primary", type: "button", onclick: () => picker.click() },
+      el("button", { class: "btn btn-sm btn-primary", type: "button", disabled: device.files_write === false, onclick: () => picker.click() },
         icon("upload", { size: 14 }), "发送文件到这里")),
     picker);
 
@@ -72,7 +73,7 @@ export function openFiles(device) {
   listBox.addEventListener("drop", (event) => {
     event.preventDefault();
     listBox.style.outline = "";
-    upload([...(event.dataTransfer?.files || [])]);
+    if (device.files_write !== false) upload([...(event.dataTransfer?.files || [])]);
   });
 
   async function load(path) {

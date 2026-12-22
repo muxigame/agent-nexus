@@ -327,7 +327,7 @@ class RecordingPty:
     def __init__(self):
         self.written: list[bytes] = []
 
-    def write(self, data):
+    async def write(self, data):
         self.written.append(data)
 
 

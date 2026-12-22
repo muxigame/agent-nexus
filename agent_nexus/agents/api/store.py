@@ -141,10 +141,12 @@ class SessionStore:
 
     def discover(self, *, kind: str | None = None, meta: cli_sessions.SessionMeta | None = None,
                  include_hidden: bool = False, include_blank: bool = False, query: str | None = None,
-                 limit: int = 200, labels: dict[str, str] | None = None) -> list[dict]:
+                 limit: int = 200, labels: dict[str, str] | None = None, only_keys: set[str] | None = None) -> list[dict]:
         """The API sessions (``kind``: one ``api:…`` kind, ``"api"`` or None = all), newest first, pinned first."""
         try:
-            entries = [(p, p.stat()) for p in self.dir.glob("*.jsonl") if p.is_file() and not p.is_symlink()]
+            ids = {key.rpartition(":")[2] for key in only_keys if key.startswith("api:")} if only_keys is not None else None
+            entries = [(p, p.stat()) for p in self.dir.glob("*.jsonl")
+                       if (ids is None or p.stem in ids) and p.is_file() and not p.is_symlink()]
         except OSError:
             return []
         entries.sort(key=lambda item: item[1].st_mtime, reverse=True)
@@ -154,6 +156,8 @@ class SessionStore:
             if summary is None:
                 continue
             if kind and kind != "api" and summary["kind"] != kind:
+                continue
+            if only_keys is not None and cli_sessions.SessionMeta.key(summary["kind"], summary["id"]) not in only_keys:
                 continue
             if labels and summary["kind"] in labels:
                 summary["label"] = labels[summary["kind"]]

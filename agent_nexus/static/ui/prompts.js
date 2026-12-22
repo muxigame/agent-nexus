@@ -20,6 +20,7 @@ export const VARIABLES = [
   ["context_workdir", "要操作的目录（经网关）"],
 ];
 const SCOPES = [["all", "所有模式"], ["direct", "仅同设备直接"], ["gateway", "仅经网关"]];
+const protectedShared = new Set(["workdir", "nexus_mcp", "gateway", "devices_cli", "project_team"]);
 const VAR_RE = /\$\$|\$([A-Za-z_][A-Za-z0-9_]*)/g;
 
 export function mountPromptEditor(container, api, init = {}) {
@@ -39,6 +40,7 @@ export function mountPromptEditor(container, api, init = {}) {
       const doc = await call("agent_prompts", {});
       if (!alive) return;
       adopt(doc);
+      S.saveState = "idle";
     } catch (error) {
       if (alive) mount(root, errorState(error, load));
       return;
@@ -110,6 +112,10 @@ export function mountPromptEditor(container, api, init = {}) {
     const map = {
       idle: null, saving: [el("span", { class: "spinner" }), "保存中…"], saved: [icon("check", { size: 14 }), "已保存"],
       failed: [icon("circle-alert", { size: 14 }), "没有保存", el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => saveNow() }, "重试")],
+      pending: [el("button", { class: "btn btn-sm btn-primary", type: "button", onclick: () => saveNow() }, "发布模板")],
+      conflict: [icon("circle-alert", { size: 14 }), "版本已变化，草稿未覆盖其他设备",
+        el("button", { class: "btn btn-sm", type: "button", onclick: () => copy(JSON.stringify(draftDoc(), null, 2)) }, "复制草稿"),
+        el("button", { class: "btn btn-sm", type: "button", onclick: () => load() }, "重新读取")],
     };
     saveNote.className = `pe-save ${S.saveState}`;
     mount(saveNote, map[S.saveState]);
@@ -165,7 +171,8 @@ export function mountPromptEditor(container, api, init = {}) {
     const index = all.indexOf(f);
     const on = isOn(f);
     const inPreview = included(f);
-    const check = el("input", { type: "checkbox", checked: on, "aria-label": `启用“${f.title}”`, onchange: () => setEnabled(f, check.checked) });
+    const locked = init.explicitPublish && protectedShared.has(f.id);
+    const check = el("input", { type: "checkbox", checked: on, disabled: locked, "aria-label": `启用“${f.title}”`, onchange: () => setEnabled(f, check.checked) });
     const firstLine = String(f.text || "").split("\n").find((line) => line.trim()) || "（空）";
     const row = el("div", { class: `pe-item ${on ? "" : "off"}`, role: "listitem", dataset: { id: f.id }, draggable: "false" },
       el("span", { class: "pe-grip", title: "拖动排序", "aria-hidden": "true" }, xicon("grip-vertical", { size: 16 })),
@@ -175,7 +182,8 @@ export function mountPromptEditor(container, api, init = {}) {
         el("div", { class: "pe-item-peek truncate" }, firstLine),
         on && inPreview === false ? el("div", { class: "pe-item-skip" }, icon("info", { size: 12 }), "当前预览的 CLI / 模式不包含这一段") : null),
       el("div", { class: "pe-item-actions" },
-        el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => startEdit(f) }, "编辑"),
+        locked ? el("span", { class: "faint xs", title: "运行环境和安全上下文不由共享提示词更改" }, "运行时保留") :
+          el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => startEdit(f) }, "编辑"),
         f.builtin && isModified(f) ? el("button", { class: "btn btn-ghost btn-sm", type: "button", title: "恢复为内置内容", onclick: () => resetFragment(f) }, "还原") : null,
         el("span", { class: "pe-move" },
           el("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", "aria-label": "上移", disabled: index === 0, onclick: () => move(f, -1) }, xicon("arrow-up", { size: 14 })),
@@ -312,6 +320,7 @@ export function mountPromptEditor(container, api, init = {}) {
       toast(`已还原“${f.title}”`, { timeout: 1800 });
       return;
     }
+    if (init.explicitPublish) return;
     try {
       adopt(await call("agent_prompt_save", { reset: f.id }));
       renderAll();
@@ -342,24 +351,34 @@ export function mountPromptEditor(container, api, init = {}) {
 
   // ---------------------------------------------------------------- save + preview
 
-  let saveTimer = null;
+  let saveTimer = null, edits = 0;
   function changed() {
+    edits += 1;
     renderAll();
     preview();
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(saveNow, 500);
+    if (init.explicitPublish) {
+      if (!["conflict", "saving"].includes(S.saveState)) S.saveState = "pending";
+      renderSave();
+    } else saveTimer = setTimeout(saveNow, 500);
   }
   async function saveNow() {
+    if (init.explicitPublish && S.saveState === "saving") return;
+    const writtenAt = edits;
     clearTimeout(saveTimer);
     S.saveState = "saving"; renderSave();
     try {
       const clean = { fragments: S.doc.fragments.filter((f) => !f._new).map(({ _new, ...f }) => f), presets: S.doc.presets };
-      await call("agent_prompt_save", clean);
+      const result = await call("agent_prompt_save", clean);
       if (!alive) return;
-      S.saveState = "saved";
+      if (init.explicitPublish && writtenAt !== edits) S.saveState = "pending";
+      else {
+        if (init.explicitPublish) adopt(result);
+        S.saveState = "saved";
+      }
     } catch (error) {
       if (!alive) return;
-      S.saveState = "failed";
+      S.saveState = error.code === "prompt_revision_changed" ? "conflict" : "failed";
       toast(error.message, { type: "bad", title: "提示词没有保存" });
     }
     renderSave();

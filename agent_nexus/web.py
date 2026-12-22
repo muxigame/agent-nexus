@@ -15,12 +15,12 @@ from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from . import __version__, desktop, features, logs
 from . import paths as anx_paths
-from .registry import ICON_TYPES, OBSERVE_EDITABLE_FIELDS, RegistryError, save_override
+from .registry import ICON_TYPES, RegistryError
 from .supervisor import Supervisor, SupervisorError
 from .ui_assets import static_dir_route, ui_route, vendor_route
 
@@ -29,7 +29,6 @@ ACTIONS = {"start", "stop", "restart"}
 #: How long a P2P request waits for a dropped gateway link to come back (a keepalive
 #: timeout reconnects in a few seconds) before it gives up.
 HUB_RECONNECT_WAIT_S = 10.0
-CONFIG_FIELDS: dict[str, type] = {"port": int, "autostart": bool, "autorestart": bool, "enabled": bool}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 ICON_HEADERS = {
     "Cache-Control": "max-age=300",
@@ -59,7 +58,7 @@ class LocalOnly:
         self.hosts = {f"{name}:{port}" for name in ("127.0.0.1", "localhost", "[::1]", host)}
         #: the 本机 MCP's path: MCP clients send no X-ANX, so its own, stricter guard decides there
         #: (agent_nexus.local_mcp.LocalMcp.guard: loopback peer, exact loopback Host, Origin, JSON only)
-        self.mcp_paths = {mcp_path, mcp_path + "/", mcp_path + "/self"} if mcp_path else set()
+        self.mcp_paths = {mcp_path, mcp_path + "/", mcp_path + "/self", mcp_path + "/peers"} if mcp_path else set()
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope["type"] == "websocket":
@@ -68,7 +67,8 @@ class LocalOnly:
             if headers.get("host") not in self.hosts or (origin and origin.split("://", 1)[-1] not in self.hosts):
                 await send({"type": "websocket.close", "code": 1008})
                 return
-        if scope["type"] == "http" and scope.get("path") not in self.mcp_paths:
+        if scope["type"] == "http" and scope.get("path") not in self.mcp_paths and not (
+                self.mcp_paths and scope.get("path", "").startswith("/mcp/peer-run/")):
             headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
             reason = self._reject(scope["method"], headers)
             if reason:
@@ -138,7 +138,11 @@ def _system_service() -> bool:
         return False
 
 
-def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, lifecycle: Any = None) -> LocalOnly:
+def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, lifecycle: Any = None, *, supervisor_control=None, supervisor_preview=False) -> LocalOnly:
+    from .supervisor_accounts_caller import OwnerAccountCaller
+    owner_accounts = (OwnerAccountCaller(supervisor_control,
+                      capable=getattr(supervisor_control,"accounts_revision",False))
+                      if supervisor_control is not None else None)
     cloud_status: dict[str, Any] = {"state": "disabled"}
     from .wait_urls import install_log_redaction
     install_log_redaction()  # wait URL tokens (/wait/<token>) never reach an access log
@@ -181,7 +185,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     @asynccontextmanager
     async def lifespan(_app):
-        link["task"] = asyncio.create_task(connector())
+        if not supervisor_preview:
+            await peer_runtime.boot()
+            link["task"] = asyncio.create_task(connector())
         tasks = []
         # desktop.update.mode = auto (the default): check and install by itself, but not while this
         # device is in use -- installing restarts the manager (auto_update.busy_reasons, design §9.4)
@@ -192,11 +198,13 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                                             terminals=terminals, copies=copy_jobs, share=file_share,
                                             transfers=lambda: file_moves["n"])
 
-        tasks.append(asyncio.create_task(auto_update.loop(sup.cfg.root, busy=update_busy)))
+        if not supervisor_preview:
+            tasks.append(asyncio.create_task(auto_update.loop(sup.cfg.root, busy=update_busy)))
         tasks.append(asyncio.create_task(port_maps.watch()))
         if lifecycle is not None:
             tasks.append(asyncio.create_task(lifecycle.beat_loop()))
-        mcp_link.start()  # the agent-nexus entries: shortly after start, then every 6 hours
+        if not supervisor_preview:
+            mcp_link.start()  # the agent-nexus entries: shortly after start, then every 6 hours
         if agents_state.get("hub") is not None:
             agents_state["hub"].start()  # sweeps old temp folders now and every few hours
         if p2p_state.get("sessions") is not None:
@@ -211,6 +219,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         try:
             yield
         finally:
+            if owner_accounts is not None:
+                owner_accounts.close()
+            if not supervisor_preview:
+                await peer_runtime.stop()
             if link.get("task") is not None:
                 tasks.append(link["task"])
             for task in tasks:
@@ -305,6 +317,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     from .local_mcp import LocalMcp
     from .agents import mcp_link as mcp_link_mod
     local_mcp = LocalMcp(sup.cfg, cloud_status, hub, lock)
+    from .peer_console import PEER_MCP, PeerRuntime
+    peer_runtime = PeerRuntime(sup.cfg.root, local_mcp, lock)
 
     def link_accounts() -> list:
         from . import accounts as anx_accounts
@@ -608,13 +622,17 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         except LockError as exc:
             return lock_error(exc)
         port_identity["checked"] = -1.0
+        peer_runtime.ports.lock_checked = -1.0
         if state["locked"]:
             port_maps.clear()
+            peer_runtime.ports.clear()
         await report_lock()
         return JSONResponse(state)
 
     # -- 执行账户: who plugins and remote terminals run as, when the core is root (accounts.py) --
     def restart_running_plugins() -> None:
+        if supervisor_control is not None:
+            raise RuntimeError("Owner-managed sessions must not use legacy runtime")
         """Running plugins start again as the account they should run as now."""
         for name in list(sup.specs):
             try:
@@ -629,9 +647,18 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         last = await asyncio.to_thread(winsession.active_session)
         if last is not None:  # an update closed the windows: bring back the one at the screen
             await asyncio.to_thread(winsession.ensure_window, os.environ.get("ANX_GUI_EXE"), last["uid"])
+        stamp = await asyncio.to_thread(winsession.active_logon_scope) if owner_accounts is not None else None
         while True:
             await asyncio.sleep(5)
             try:
+                if owner_accounts is not None:
+                    # This trusted SYSTEM listener supplies only an edge. The
+                    # owner independently rechecks WTS; no route accepts a UID.
+                    current = await asyncio.to_thread(winsession.active_logon_scope)
+                    if current != stamp:
+                        stamp = current
+                        await owner_accounts.active_session_changed()
+                    continue
                 now = await asyncio.to_thread(winsession.active_session)
                 if (now or {}).get("uid") != (last or {}).get("uid"):
                     log.info("the active session changed (%s -> %s)", (last or {}).get("user"), (now or {}).get("user"))
@@ -643,6 +670,15 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     async def accounts_api(request: Request) -> JSONResponse:
         from . import accounts as anx_accounts
+        if owner_accounts is not None:
+            if request.method == "PUT":
+                body = await json_body(request)
+                if type(body) is not dict or set(body) != {"expected_revision","changes"}:
+                    return JSONResponse({"error":"Account revision and changes required"}, status_code=400)
+                result = await owner_accounts.accounts_apply(body["expected_revision"],body["changes"])
+            else:
+                result = await owner_accounts.accounts_state()
+            return JSONResponse(result["body"],status_code=result["status"],headers={"Cache-Control":"no-store"})
         if request.method == "PUT":
             if not anx_accounts.switching_supported():
                 return JSONResponse({"error": "只有以系统服务（root）运行的 Linux 核心可以切换执行账户"}, status_code=409)
@@ -668,6 +704,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         try:
             lock.require_unlocked()
             device_id = request.path_params["device_id"]
+            if device_id.startswith("peer."):
+                path = peer_path(device_id, request)
+                return peer_runtime.response(await path.peer_service.probe(path.network, path.target, "terminal_info"))
             refresh = request.query_params.get("refresh") == "1"
             prefetch_ticket(device_id, "terminal")  # the page opens its socket next
             connector = p2p_state["connector"]
@@ -692,6 +731,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return lock_error(exc)
         except remote.RemoteError as exc:
             return JSONResponse(exc.body(), status_code=exc.status)
+        except PeerError as exc:
+            return peer_runtime.response({"error": str(exc)}, 409)
 
     async def remote_terminal_socket(socket) -> None:
         await socket.accept()
@@ -703,12 +744,35 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return
         device_id = socket.path_params["device_id"]
         query = dict(socket.query_params)
+        if device_id.startswith("peer."):
+            try:
+                path = peer_path(device_id, socket)
+                await remote.p2p_terminal(socket, path, "", query, "独立组网")
+            except (PeerError, OSError, asyncio.TimeoutError):
+                with contextlib.suppress(Exception):
+                    await socket.send_text(json.dumps({"type": "error", "error": "独立终端不可用或未授权"}, ensure_ascii=False))
+                    await socket.close(code=4404)
+            return
+        # A detached central viewer belongs to the selected enrollment, including on reconnect.
+        binding = query.pop("gateway_id", None)
+
+        async def current_viewer():
+            if binding is None or (hub.available and hub.connection_id == binding):
+                return True
+            await socket.send_text(json.dumps({"type": "error", "error": "网关连接已变化，请从设备列表重新打开终端"}, ensure_ascii=False))
+            await socket.close(code=4409)
+            return False
+
+        if not await current_viewer():
+            return
         relay_note = "网关中转"
         connector = p2p_state["connector"]
         if connector is not None and query.get("route") != "relay":
             # Direct first (or through a relay device), then the gateway relay.
             try:
                 path, route, ticket = await p2p_link(device_id, "terminal")
+                if not await current_viewer():
+                    return
                 with connector.hold(device_id):
                     await remote.p2p_terminal(socket, path, ticket, query, route)
                 return
@@ -718,6 +782,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 note_route(device_id, "gateway", relay_note)
                 connector.forget(device_id)
         try:
+            if not await current_viewer():
+                return
             await remote.proxy_terminal(socket, sup.cfg.root, device_id, query, relay_note)
         except remote.RemoteError as exc:
             with contextlib.suppress(Exception):
@@ -734,7 +800,12 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             raise remote.RemoteError(409, "网关未开启直连（需要 0.5.0 以上）", "no_p2p")
         _origin, agent_id, token = remote.credentials(sup.cfg.root)
         try:
-            return await connector.port_for(config, device_id, remote.headers(agent_id, token))
+            generation = (hub.connection_id, agent_id) if hub.available and hub.connection_id else None
+            headers = remote.headers(agent_id, token)
+            bound = getattr(connector, "port_for_bound", None)
+            if bound is None:
+                return await connector.port_for(config, device_id, headers)
+            return await bound(config, device_id, headers, diagnostic_generation=generation)
         except (RuntimeError, OSError, asyncio.TimeoutError) as exc:
             connector.forget(device_id)
             raise remote.RemoteError(502, f"无法直连：{exc}", "p2p_failed") from None
@@ -1124,43 +1195,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     relay_path = relay_path_any
 
-    #: (device, service) -> a ticket fetched ahead: the 终端 page asks for one while it loads, the
-    #: desktop's prepare keeps the one it got for the socket. A ticket is a gateway round trip
-    #: (two, through the device: ~0.7 s with the gateway abroad), valid 60 s and good for one stream.
-    ticket_stash: dict[tuple[str, str], asyncio.Future] = {}
-    TICKET_FRESH_S = 40.0
-
-    async def fetch_ticket(device_id: str, service: str) -> dict:
-        import time as _time
-        started = _time.monotonic()
-        ticket = await hub.call("remote_ticket", {"device_id": device_id, "service": service}, timeout=20)
-        return {**ticket, "_at": started}
-
-    def prefetch_ticket(device_id: str, service: str) -> None:
-        if (device_id, service) in ticket_stash or not hub.available:
-            return
-        task = asyncio.ensure_future(fetch_ticket(device_id, service))
-        task.add_done_callback(lambda done: done.cancelled() or done.exception())  # never "unretrieved"
-        ticket_stash[(device_id, service)] = task
-
-    def stash_ticket(device_id: str, service: str, ticket: str) -> None:
-        import time as _time
-        future = asyncio.get_running_loop().create_future()
-        future.set_result({"ticket": ticket, "server_id": device_id, "_at": _time.monotonic()})
-        ticket_stash[(device_id, service)] = future
-
-    async def take_ticket(device_id: str, service: str) -> dict:
-        """The stashed ticket when it is still fresh, else a new one."""
-        import time as _time
-        stashed = ticket_stash.pop((device_id, service), None)
-        if stashed is not None:
-            try:
-                ticket = await stashed
-                if _time.monotonic() - ticket["_at"] < TICKET_FRESH_S:
-                    return ticket
-            except Exception:
-                pass
-        return await fetch_ticket(device_id, service)
+    from .remote_tickets import WarmTickets
+    # Warm tickets are one-use and tied to the current authenticated gateway link.
+    warm_tickets = WarmTickets(hub)
+    fetch_ticket, prefetch_ticket, take_ticket = warm_tickets.fetch, warm_tickets.prefetch, warm_tickets.take
 
     async def p2p_link(device_id: str, service: str, direct: bool = True, *,
                        ticket: dict | None = None) -> tuple["Path", str, str]:
@@ -1321,6 +1359,21 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if not binding or binding != hub.connection_id or not hub.available or features.REMOTE not in hub.features:
             raise remote.RemoteError(409, "网关连接已变化，请刷新设备列表", "gateway_changed")
 
+    async def passive_desktop_binding(device_id: str) -> tuple[str, str]:
+        generation = hub.connection_id
+        if not generation or not hub.available:
+            raise remote.RemoteError(409, "passive desktop unavailable", "unsupported_passive_desktop")
+        rows = await mesh_devices()
+        matching = [row for row in rows if isinstance(row, dict) and row.get("device_id") == device_id]
+        if (generation != hub.connection_id or not hub.available or len(matching) != 1
+                or matching[0].get("online") is not True or matching[0].get("desktop") is not True
+                or matching[0].get("passive_desktop_version") != __version__
+                or matching[0].get("version") != __version__
+                or not isinstance(matching[0].get("passive_generation"), str)
+                or len(matching[0]["passive_generation"]) != 32):
+            raise remote.RemoteError(409, "passive desktop unavailable", "unsupported_passive_desktop")
+        return generation, matching[0]["passive_generation"]
+
     async def remote_desktop_prepare(request: Request) -> JSONResponse:
         """Build (or reuse) the tunnel first, so the page can say which route it got."""
         from .federation import RoutingError
@@ -1328,7 +1381,23 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         binding = request.headers.get("X-ANX-Gateway")
         try:
             lock.require_unlocked()
-            if preview:
+            device_id = request.path_params["device_id"]
+            if request.url.path.endswith("/desktop/passive/prepare"):
+                if preview or device_id.startswith("peer."):
+                    raise remote.RemoteError(409, "invalid passive desktop request", "unsupported_passive_desktop")
+                if binding is not None:
+                    preview_binding(binding)
+                await passive_desktop_binding(device_id)
+                if binding is not None:
+                    preview_binding(binding)
+                return JSONResponse({"passive_desktop": True}, headers={"Cache-Control": "no-store"})
+            if device_id.startswith("peer."):
+                path = peer_path(device_id, request)
+                caps = await path.peer_service.probe(path.network, path.target, "capabilities")
+                if preview or "desktop" not in caps.get("services", []):
+                    raise PeerError("独立远程桌面未授权或不可用")
+                return peer_runtime.response({"route": "独立组网", "relayed": False})
+            if preview or binding is not None:
                 preview_binding(binding)
             connector = p2p_state["connector"]
             if connector is None:
@@ -1344,14 +1413,17 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 return JSONResponse({"gateway_id": binding, "device_id": device_id},
                                     headers={"Cache-Control": "no-store"})
             # The route for the page, and the ticket for the socket that follows (saves a round trip).
+            ticket_binding = hub.connection_id
             path, route, ticket = await p2p_link(device_id, "desktop")
-            stash_ticket(device_id, "desktop", ticket)
+            if binding is not None:
+                preview_binding(binding)
+            warm_tickets.stash(device_id, "desktop", ticket, ticket_binding)
             return JSONResponse({"route": route, "relayed": path.relayed})
         except LockError as exc:
             return lock_error(exc)
         except remote.RemoteError as exc:
             return JSONResponse(exc.body(), status_code=exc.status)
-        except RoutingError as exc:
+        except (RoutingError, PeerError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 
     async def preview_desktop(socket, device_id: str) -> None:
@@ -1379,6 +1451,52 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         try:
             lock.require_unlocked()
             device_id = socket.path_params["device_id"]
+            if socket.url.path.endswith("/desktop/passive/ws"):
+                if "preview" in socket.query_params or device_id.startswith("peer."):
+                    raise remote.RemoteError(409, "invalid passive desktop request", "unsupported_passive_desktop")
+                binding = socket.query_params.get("gateway_id")
+                if binding is not None:
+                    preview_binding(binding)
+                generation, target_generation = await passive_desktop_binding(device_id)
+                service = features.PASSIVE_SERVICE
+                bound = await hub.call("remote_ticket", {"device_id": device_id, "service": service,
+                                                         "target_version": __version__,
+                                                         "target_generation": target_generation}, timeout=20)
+                if (generation != hub.connection_id or not hub.available or not isinstance(bound, dict)
+                        or bound.get("server_id") != device_id or bound.get("passive_desktop_version") != __version__
+                        or bound.get("passive_generation") != target_generation
+                        or RESUME_FEATURE not in (bound.get("features") or ()) or not bound.get("ticket")):
+                    raise remote.RemoteError(409, "passive desktop ticket unavailable", "unsupported_passive_desktop")
+                passive_path, _route, token = await p2p_link(device_id, service, ticket=bound)
+                if generation != hub.connection_id or not hub.available:
+                    raise remote.RemoteError(409, "gateway changed", "gateway_changed")
+                lock.require_unlocked()
+                connector = p2p_state["connector"]
+                session = remote.DesktopSession(passive_path, token, passive=True)
+                live = desktop_live.setdefault(device_id, set())
+                live.add(session)
+                try:
+                    with connector.hold(device_id) if connector is not None else contextlib.nullcontext():
+                        await session.run(socket)
+                except (ConnectionError, OSError):
+                    with contextlib.suppress(RuntimeError, OSError):
+                        await socket.close(code=4408)
+                finally:
+                    live.discard(session)
+                    if not live:
+                        desktop_live.pop(device_id, None)
+                return
+            if device_id.startswith("peer."):
+                try:
+                    if "preview" in socket.query_params:
+                        raise PeerError("独立远程桌面暂不支持快照")
+                    path = peer_path(device_id, socket)
+                    from .vnc import screen_index
+                    await remote.DesktopSession(path, "", screen=screen_index(dict(socket.query_params))).run(socket)
+                except (PeerError, OSError, asyncio.TimeoutError):
+                    with contextlib.suppress(Exception):
+                        await socket.close(code=4404, reason="peer desktop unavailable")
+                return
             if "preview" in socket.query_params:
                 from .desktop_preview import MAX_SECONDS
                 try:
@@ -1387,7 +1505,12 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                     with contextlib.suppress(RuntimeError, OSError):
                         await socket.close(code=4408)
                 return
+            binding = socket.query_params.get("gateway_id")
+            if binding is not None:
+                preview_binding(binding)
             path, _route, ticket = await p2p_link(device_id, "desktop")
+            if binding is not None:
+                preview_binding(binding)
         # The reason is cut by UTF-8 bytes (a close reason is at most 123; Chinese is 3 bytes a character,
         # and a longer one fails the close -- the viewer would see 1006 and no reason) and carries the
         # error's code, so the viewer tells these passing local failures from a host's refusal
@@ -1406,7 +1529,12 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         index = int(screen) if screen.isascii() and screen.isdigit() and len(screen) <= 2 else None
 
         async def fresh_ticket() -> str:
-            return (await take_ticket(device_id, "desktop"))["ticket"]
+            if binding is not None:
+                preview_binding(binding)
+            new_ticket = (await take_ticket(device_id, "desktop"))["ticket"]
+            if binding is not None:
+                preview_binding(binding)
+            return new_ticket
 
         async def redial(failed):
             """A new path for a session whose transport dropped: the direct tunnel when it is up, else
@@ -1414,6 +1542,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             # the relay that carried it is skipped for this re-dial only: a drop is as likely the host or the
             # viewer's network as the relay, and relay_failed would take that relay from every other stream
             # (relay_path_any marks a relay whose tunnel or ticket really fails)
+            if binding is not None:
+                preview_binding(binding)
             skip = set()
             if failed is not None and failed.relayed and failed.relay_id:
                 skip.add(failed.relay_id)
@@ -1524,6 +1654,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         path = request.query_params.get("path", "")
         try:
             lock.require_unlocked()
+            if device_id.startswith("peer."):
+                peer = peer_path(device_id, request)
+                listing = await file_transfer.p2p_list(peer, "", path)
+                return peer_runtime.response({**listing, "route": "独立组网"})
             link, route = await files_link(device_id, request.query_params.get("route", ""))
             if link is not None:
                 try:
@@ -1559,17 +1693,22 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         path = request.query_params.get("path", "")
         try:
             lock.require_unlocked()
-            link, route = await files_link(device_id, request.query_params.get("route", ""))
+            if device_id.startswith("peer."):
+                link, route = (peer_path(device_id, request), None, ""), "独立组网"
+            else:
+                link, route = await files_link(device_id, request.query_params.get("route", ""))
             opened = None
             if link is not None:
                 try:
                     opened = await file_transfer.p2p_get(link[0], link[2], path)
                 except file_transfer.TransferError as exc:
-                    if exc.status == 422:
+                    if exc.status == 422 or device_id.startswith("peer."):
                         raise
                     files_drop(device_id)
                     route = f"网关中转（直连中断：{exc.message[:60]}）"
                 except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as exc:
+                    if device_id.startswith("peer."):
+                        raise
                     files_drop(device_id)
                     route = f"网关中转（直连中断：{type(exc).__name__}）"
             if opened is None:
@@ -1608,6 +1747,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
         try:
             lock.require_unlocked()
+            if device_id.startswith("peer."):
+                path = peer_path(device_id, request)
+                answer = await file_transfer.p2p_put(path, "", query.get("dir", ""), name, size, body())
+                return peer_runtime.response({**answer, "route": "独立组网"})
             link, route = await files_link(device_id, request.query_params.get("route", ""))
             if link is not None:
                 try:
@@ -1858,7 +2001,12 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                             background=BackgroundTask(request_exit, "console API /api/manager/shutdown"))
 
     async def list_services(request: Request) -> JSONResponse:
-        services = await run_in_threadpool(sup.snapshots)
+        if supervisor_control is not None:
+            services = supervisor_control.cached()
+            if services is None:
+                return JSONResponse({"error":"Supervisor unavailable"},status_code=503)
+        else:
+            services = await run_in_threadpool(sup.snapshots)
         update = await run_in_threadpool(desktop.read_update, sup.cfg.root)
         from . import auto_update
         update = {**update, "deferral": auto_update.deferral_status(sup.cfg.root)}  # the Overview's 应用 card
@@ -1982,6 +2130,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                              **await run_in_threadpool(vnc_mac.permissions)})
 
     async def rescan(request: Request) -> JSONResponse:
+        if supervisor_control is not None:
+            return await owner_plugins("rescan_snapshot")
         await run_in_threadpool(sup.rescan)
         return JSONResponse({"services": await run_in_threadpool(sup.snapshots)})
 
@@ -1997,7 +2147,17 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return JSONResponse({"error": str(exc), "code": exc.code}, status_code=status)
         return _error(exc)
 
+    async def owner_plugins(op, **args):
+        from .supervisor_pipe import WorkerUnavailable
+        try:
+            result = await supervisor_control.plugins(op,**args)
+        except WorkerUnavailable as exc:
+            return JSONResponse({"error":str(exc)},status_code=503)
+        return JSONResponse(result["body"],status_code=result["status"])
+
     async def plugins_list(_request: Request) -> JSONResponse:
+        if supervisor_control is not None:
+            return await owner_plugins("plugins_list")
         return JSONResponse({"plugins": await run_in_threadpool(plugin_manage.plugin_views, sup)})
 
     # -- the gateway's plugin repository (插件库, design §6.12) --
@@ -2019,8 +2179,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         job = jobs.get(str(params.get("job_id") or ""), _bounded_int(str(params.get("since", 0)), 0, 0, 10**6))
         return job if job is not None else {"error": "没有这个安装任务（设备重启后任务记录会清空）"}
 
-    hub.handlers.update(plugin_repo_install=repo_install_rpc, plugin_repo_job=repo_job_rpc)
-    hub.extra_features = ("plugin_repo/1",)
+    if supervisor_control is None:
+        hub.handlers.update(plugin_repo_install=repo_install_rpc, plugin_repo_job=repo_job_rpc)
+        hub.extra_features = ("plugin_repo/1",)
 
     # -- remote terminal (term/1): the gateway console's 终端 and `agent-nexus term` --
     from . import terminal as anx_terminal
@@ -2075,9 +2236,13 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             """``hub_call`` for the hub (agent_handle); None when the gateway is away or too old."""
             if not hub.available or agents_hub_mod.FEATURE not in hub.features:
                 return None
+            if op == "prompt_library_get" and features.PROMPT_LIBRARY not in hub.features:
+                return None
             try:
                 binding = hub.connection_id
                 result = await hub.call(op, args, timeout=15)
+                if op == "prompt_library_get" and binding != hub.connection_id:
+                    return None
                 if op == "api_config_get" and isinstance(result, dict):
                     if binding != hub.connection_id:
                         return None
@@ -2116,8 +2281,23 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 # devices may drive the chat here -- a device with agents.remote off hosts no project member
                 {**agents_state["handlers"], **agents.project_handlers()}, allow_full=allow_full_remote,
                 # files.enabled off: remote file views only reach the chat's attachments (managed tmp area)
-                files=None if getattr(sup.cfg, "files", True) else agents.files))
-            hub.extra_features = (*hub.extra_features, agents_hub_mod.FEATURE, agents_hub_mod.PROJECT_FEATURE)
+                files=None if getattr(sup.cfg, "files", True) else agents.files,
+                session_hub=agents, session_identity=lambda mark: verify_gateway_session_actor(mark)))
+            hub.extra_features = (*hub.extra_features, agents_hub_mod.FEATURE, agents_hub_mod.PROJECT_FEATURE,
+                                  features.PROMPT_LIBRARY)
+
+    def verify_gateway_session_actor(mark):
+        from .agents.sidebar import gateway_actor
+        return gateway_actor(mark, hub.gateway_origin) if features.SESSION_OWNER in hub.features else None
+
+    from .peer_agents import PeerAgents
+    from .peer_trust import PeerError
+    peer_runtime.agents = PeerAgents(peer_runtime, agents_state["hub"] if getattr(sup.cfg, "agents_remote", True) else None, lock)
+
+    async def peer_agents_catalog(request: Request):
+        if not peer_runtime._private(request):
+            return peer_runtime.response({"devices": []}, 403)
+        return peer_runtime.response(await peer_runtime.agents.catalog())
 
     async def agents_body(request: Request) -> dict | None:
         raw = await request.body()
@@ -2128,6 +2308,49 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         except ValueError:
             return None
         return body if isinstance(body, dict) else None
+
+    async def prompt_libraries(request: Request):
+        from .agents import prompt_library as library
+        from .federation import RoutingError
+        from .lock import LockError
+        if not peer_runtime._private(request):
+            return peer_runtime.response({"error": "只能在本机管理提示词库", "code": "forbidden"}, 403)
+        action, scope = request.path_params.get("action"), request.path_params.get("scope")
+        try:
+            lock.require_unlocked()
+            has_gateway = bool(hub.available and features.PROMPT_LIBRARY in hub.features)
+            if scope is None:
+                status = await asyncio.to_thread(peer_runtime.store.status)
+                return peer_runtime.response({"gateway": has_gateway, "gateway_connected": bool(hub.available),
+                    "networks": [{"id": n["id"], "name": n["name"], "owner": n["owner"]} for n in status["networks"]]})
+            if action == "read" and request.method == "GET":
+                if scope == "gateway":
+                    if not has_gateway:
+                        return peer_runtime.response({"error": "网关未连接或版本不支持共享提示词；不会改用其他库",
+                            "code": "prompt_library_unsupported" if hub.available else "prompt_library_unavailable"}, 409)
+                    epoch = hub.connection_id
+                    result = await hub.call("prompt_library_get", {}, timeout=7)
+                    if epoch != hub.connection_id or not isinstance(result, dict):
+                        raise library.LibraryError("网关连接已改变", "prompt_library_unavailable")
+                else:
+                    result = await peer_runtime.prompts.read(scope)
+            elif request.method == "POST" and action in ("save", "preview"):
+                body = await library.request_body(request)
+                if scope == "gateway":
+                    raise library.LibraryError("请通过网关管理页面的所有者账户编辑共享模板", "forbidden")
+                await peer_runtime.prompts.book(scope)
+                result = await peer_runtime.prompts.save(scope, body) if action == "save" else await asyncio.to_thread(library.preview, body)
+            else:
+                return peer_runtime.response({"error": "不支持的提示词操作"}, 404)
+            lock.require_unlocked()
+            return peer_runtime.response(result, 409 if result.get("error") else 200)
+        except LockError as exc:
+            return peer_runtime.response(exc.body(), exc.status)
+        except library.LibraryError as exc:
+            return peer_runtime.response({"error": str(exc), "code": exc.code}, 403 if exc.code == "forbidden"
+                                         else 409 if exc.code in ("prompt_library_unavailable", "prompt_revision_changed") else 400)
+        except (PeerError, RoutingError, OSError, TimeoutError):
+            return peer_runtime.response({"error": "无法确认此范围的提示词库", "code": "prompt_library_unavailable"}, 409)
 
     async def gateway_models(request: Request) -> JSONResponse:
         from .agents.api.managed import local_admin
@@ -2145,6 +2368,32 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         params = await agents_body(request)
         if params is None:
             return JSONResponse({"error": "请求内容必须是 JSON 对象", "code": "bad_request"}, status_code=400)
+        if op in ("agent_sidebar", "agent_run_open") and peer_runtime._private(request):
+            from .agents.sidebar import LOCAL_ACTOR
+            agent = agents_state["hub"]
+            if op == "agent_sidebar":
+                return peer_runtime.response(await agent.agent_sidebar(params, actor=LOCAL_ACTOR, can_read_external=True))
+            reference = params.get("prompt_ref")
+            net = reference.get("scope") if isinstance(reference, dict) else None
+            if isinstance(net, str) and net != "gateway":
+                from .agents.prompt_library import LibraryError
+                from .lock import LockError
+                if params.get("project") is not None:
+                    return peer_runtime.response({"error": "项目不能使用独立网络的提示词库", "code": "prompt_scope"}, 403)
+                try:
+                    doc = await peer_runtime.prompts.for_run(net, reference)
+                except LockError as exc:
+                    return peer_runtime.response(exc.body(), exc.status)
+                except LibraryError as exc:
+                    return peer_runtime.response({"error": str(exc), "code": exc.code}, 409)
+                except PeerError:
+                    return peer_runtime.response({"error": "未加入所选提示词网络", "code": "prompt_scope"}, 409)
+                params.pop("prompt_ref")
+                return peer_runtime.response(await agent.agent_run_open(params,
+                    author=LOCAL_ACTOR if request.headers.get("X-ANX-Chat") == "1" else None,
+                    shared_prompt={"doc": doc, "preset": reference["preset"], "peer": True}))
+            if request.headers.get("X-ANX-Chat") == "1":
+                return peer_runtime.response(await agent.agent_run_open(params, author=LOCAL_ACTOR))
         return JSONResponse(await agents_state["handlers"][op](params), headers={"Cache-Control": "no-store"})
 
     async def agents_remote(request: Request) -> JSONResponse:
@@ -2161,7 +2410,19 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if params is None:
             return JSONResponse({"error": "请求内容必须是 JSON 对象", "code": "bad_request"}, status_code=400)
         try:
-            result = await remote.agents_call(sup.cfg.root, request.path_params["device_id"], op, params)
+            device_id = request.path_params["device_id"]
+            if device_id.startswith("peer."):
+                if not peer_runtime._private(request):
+                    return JSONResponse({"error": "只能通过本机控制台使用独立组网"}, status_code=403)
+                result = await peer_runtime.agents.owner_call(device_id, op, params)
+            else:
+                chat = op == "agent_run_open" and request.headers.get("X-ANX-Chat") == "1" and peer_runtime._private(request)
+                if chat:
+                    result = await remote.agents_call(sup.cfg.root, device_id, op, params, chat=True)
+                else:
+                    result = await remote.agents_call(sup.cfg.root, device_id, op, params)
+        except PeerError as exc:
+            return peer_runtime.response({"error": str(exc), "code": "peer_unavailable"}, 409)
         except remote.RemoteError as exc:
             return JSONResponse(exc.body(), status_code=exc.status)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
@@ -2175,7 +2436,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     # Windows: from <root>\tools\p2p, a path that survives updates (Windows Firewall asks per program path)
     from . import p2p_firewall
-    p2p_exe = p2p_firewall.launch_path(p2p_mod.binary(sup.cfg.root), sup.cfg.root)
+    p2p_exe = None if supervisor_preview else p2p_firewall.launch_path(p2p_mod.binary(sup.cfg.root), sup.cfg.root)
     p2p_state: dict[str, Any] = {"config": None, "sidecar": None, "connector": None, "hub": None, "sessions": None}
 
     from . import port_mapping
@@ -2252,8 +2513,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 return respond(port_maps.view())
             body = await json_body(request)
             fields = {"peer", "port"} if kind == "grants" else {"peer", "port", "local_port"}
-            if not isinstance(body, dict) or set(body) != fields:
+            allowed = (fields, fields | {"ttl_seconds"}) if kind == "grants" else (fields,)
+            if not isinstance(body, dict) or set(body) not in allowed:
                 raise port_mapping.PortError("请求参数不符", "bad_request", 400)
+            ttl = port_mapping.short_ttl(body["ttl_seconds"]) if "ttl_seconds" in body else None
             device_id = port_mapping.peer_id(body["peer"])
             port = port_mapping.port_number(body["port"])
             devices = await hub.call("device_admin", {"op": "list", "include_offline": False}, timeout=10)
@@ -2266,7 +2529,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             if kind == "grants":
                 if p2p_state.get("hub") is None:
                     raise port_mapping.PortError("本机不支持端口映射", "port_unsupported")
-                return respond(port_maps.grant(device_id, port, binding), 201)
+                return respond(port_maps.grant(device_id, port, binding, ttl_seconds=ttl), 201)
             if not device.get("port_mapping") or p2p_state.get("connector") is None:
                 raise port_mapping.PortError("两端客户端及网关需支持端口映射", "port_unsupported")
             return respond(await port_maps.create(device_id, port,
@@ -2315,6 +2578,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             hub.extra_features = (*hub.extra_features, RELAY_FEATURE)
         if desktop_service is not None:
             hub.extra_features = (*hub.extra_features, "desktop/1", "desktop/2", "desktop/3", "desktop/4")
+            if sys.platform == "win32":
+                hub.extra_features = (*hub.extra_features, features.PASSIVE_DESKTOP)
         p2p_state["hub"] = remote_hub
         apply_relay_role({"relay": relay_state["local"] == "on"})  # until the gateway says otherwise
         hub.handlers.update(remote_hub.handlers())
@@ -2337,6 +2602,43 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         from .lifecycle import log_path as manager_log_path
         p2p_state["connector"] = p2p_mod.Connector(
             p2p_exe, log_dir=manager_log_path(sup.cfg.root).parent / "p2p-connect")
+
+    from .peer_streams import PeerPath, RemoteStreams, nonprivileged_terminal
+    from .peer_agents import parse_ref
+
+    def peer_path(ref, request):
+        if supervisor_preview:
+            raise PeerError("Peer networking is unavailable in Supervisor preview")
+        if not peer_runtime._private(request):
+            raise PeerError("只能通过本机控制台操作独立组网设备")
+        network, target = parse_ref(ref)
+        return PeerPath(peer_runtime.require_service(), network, target)
+
+    async def peer_device_catalog(request):
+        ref = request.path_params["ref"]
+        try:
+            lock.require_unlocked()
+            path = peer_path(ref, request)
+            caps = await path.peer_service.probe(path.network, path.target, "capabilities")
+            services = caps.get("services", [])
+            return peer_runtime.response({"devices": [{"device_id": ref, "display_name": caps.get("name") or path.target[:8],
+                "online": True, "terminal": "terminal" in services, "desktop": "desktop" in services,
+                "files": "files.read" in services, "files_write": "files.write" in services,
+                "port_mapping": "ports" in services,
+                "os_family": caps.get("os_family")}], "lock": lock.state()})
+        except (PeerError, LockError):
+            return peer_runtime.response({"devices": [], "lock": lock.state()}, 409)
+
+    peer_desktop = getattr(p2p_state.get("hub"), "desktop", None)
+    if peer_desktop is None and getattr(sup.cfg, "desktop", True):
+        from . import vnc
+        ok, _, code = vnc.available()
+        if ok or code in vnc.GRANTABLE:
+            peer_desktop = vnc.DesktopService(joining.local_hostname(), root=sup.cfg.root)
+    from .peer_ports import PeerPorts
+    peer_runtime.ports = PeerPorts(peer_runtime, lambda: (*protected_ports(), (peer_runtime.listener or (None, 0))[1]))
+    peer_runtime.remote = RemoteStreams(sup.cfg.root, terminals=nonprivileged_terminal(sup.cfg.root, terminals),
+                                        desktop=peer_desktop, files=file_share is not None, ports=peer_runtime.ports)
 
     async def p2p_config() -> dict | None:
         if not await hub.wait_available(HUB_RECONNECT_WAIT_S):
@@ -2511,6 +2813,39 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                              "mesh": mesh.status() if mesh is not None else None,
                              "devices": devices})
 
+    peer_diagnostic_active = False
+
+    async def remote_peer_diagnostic(request: Request) -> JSONResponse:
+        from . import peer_diagnostic
+        from .mesh import ping as mesh_ping
+        nonlocal peer_diagnostic_active
+
+        def reply(data, status=200):
+            return JSONResponse(data, status_code=status, headers={"Cache-Control":"no-store"})
+
+        if not peer_diagnostic.local_only(request.client.host if request.client else None):
+            return reply(peer_diagnostic.unavailable("local_only"), 403)
+        try:
+            lock.require_unlocked()
+        except LockError:
+            return reply(peer_diagnostic.unavailable("locked"), 423)
+        if peer_diagnostic_active:
+            return reply(peer_diagnostic.unavailable("busy"), 429)
+
+        async def permitted(peer):
+            devices = await hub.call("device_admin", {"op":"list","include_offline":False}, timeout=2)
+            return any(d.get("device_id")==peer and d.get("online") and not d.get("revoked")
+                       for d in devices.get("devices", ()))
+
+        peer_diagnostic_active = True
+        try:
+            return reply(await peer_diagnostic.measure(
+                request.path_params["device_id"], request.headers.get("X-ANX-Gateway"),
+                current=port_context, get_connector=lambda:p2p_state["connector"],
+                permitted=permitted, ping=mesh_ping))
+        finally:
+            peer_diagnostic_active = False
+
     async def remote_connect(request: Request) -> JSONResponse:
         """Build (or reuse) the connection to a device now, so the first 终端 / 文件 / 桌面 is instant."""
         try:
@@ -2549,10 +2884,14 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return None, JSONResponse({"available": False, "packages": [], **exc.body()}, status_code=exc.status)
 
     async def repo_list(_request: Request) -> JSONResponse:
+        if supervisor_control is not None:
+            return JSONResponse({"error":"Owner repository listing not migrated"},status_code=503)
         data, failure = await repo_listing()
         return failure if failure is not None else JSONResponse(data)
 
     async def repo_install(request: Request) -> JSONResponse:
+        if supervisor_control is not None:
+            return JSONResponse({"error":"Owner repository installation not migrated"},status_code=503)
         """``POST /api/plugin-repo/install {name, version?}``: install from the 插件库 on this device."""
         body = await json_body(request)
         if body is None or not isinstance(body.get("name"), str):
@@ -2577,6 +2916,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         return JSONResponse({"job_id": job_id, "name": package["name"], "version": package["version"]}, status_code=202)
 
     async def plugin_get(request: Request) -> JSONResponse:
+        if supervisor_control is not None:
+            return await owner_plugins("plugin_view",name=request.path_params["name"])
         try:
             return JSONResponse({"plugin": await run_in_threadpool(plugin_manage.plugin_view, sup, request.path_params["name"])})
         except SupervisorError as exc:
@@ -2610,6 +2951,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         body = await json_body(request)
         if body is None:
             return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
+        if supervisor_control is not None:
+            return await owner_plugins("archive_job",body=body)
         try:
             source = plugin_installer.source_from_body(body, jobs.uploads_dir())
             port = body.get("port")
@@ -2622,6 +2965,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         return JSONResponse({"job_id": job_id}, status_code=202)
 
     async def plugin_job(request: Request) -> JSONResponse:
+        if supervisor_control is not None:
+            return await owner_plugins("job_status",job_id=request.path_params["job_id"],
+                                       since=_bounded_int(request.query_params.get("since"),0,0,10**6))
         job = jobs.get(request.path_params["job_id"], _bounded_int(request.query_params.get("since"), 0, 0, 10**6))
         if job is None:
             return JSONResponse({"error": "没有这个安装任务"}, status_code=404)
@@ -2629,6 +2975,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     async def plugin_act(request: Request) -> JSONResponse:
         name, action = request.path_params["name"], request.path_params["action"]
+        if supervisor_control is not None:
+            if action not in ("enable","disable"):
+                return JSONResponse({"error":"Plugin operation not migrated"},status_code=503)
+            return await owner_plugins("plugin_activate",name=name,enabled=action=="enable")
         try:
             if action in ("enable", "disable"):
                 return JSONResponse(await run_in_threadpool(plugin_manage.set_enabled, sup, name, action == "enable"))
@@ -2646,6 +2996,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         names = body.get("names") if body else None
         if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
             return JSONResponse({"error": "body must be {\"names\": [...]}"}, status_code=400)
+        if supervisor_control is not None:
+            return await owner_plugins("plugins_enable_many",names=names)
         done, errors = [], []
         for name in names:
             try:
@@ -2655,6 +3007,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         return JSONResponse({"plugins": done, "errors": errors})
 
     async def plugin_config(request: Request) -> JSONResponse:
+        if supervisor_control is not None:
+            return JSONResponse({"error":"Owner plugin config not migrated"},status_code=503)
         name = request.path_params["name"]
         try:
             if request.method == "GET":
@@ -2667,6 +3021,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return plugin_failure(exc)
 
     async def plugin_delete(request: Request) -> JSONResponse:
+        if supervisor_control is not None:
+            return JSONResponse({"error":"Owner plugin removal not migrated"},status_code=503)
         purge = request.query_params.get("purge") in ("1", "true")
         try:
             return JSONResponse(await run_in_threadpool(jobs.uninstall, request.path_params["name"], purge))
@@ -2678,12 +3034,37 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
 
     async def get_service(request: Request) -> JSONResponse:
+        if supervisor_control is not None:
+            rows = supervisor_control.cached()
+            if rows is None:
+                return JSONResponse({"error":"Supervisor unavailable"},status_code=503)
+            name = request.path_params["name"]
+            row = next((item for item in rows if item["name"] == name),None)
+            return JSONResponse(row) if row is not None else _error(SupervisorError(f"unknown service: {name}"))
         try:
             return JSONResponse(await run_in_threadpool(sup.snapshot, request.path_params["name"]))
         except SupervisorError as exc:
             return _error(exc)
 
-    async def get_icon(request: Request) -> FileResponse | JSONResponse:
+    async def owner_asset(request: Request, kind: str):
+        from .supervisor_pipe import WorkerUnavailable
+        try:
+            result, current = await supervisor_control.asset(
+                request.path_params["name"], kind, request.query_params.get("source", "stdout"))
+        except WorkerUnavailable:
+            return JSONResponse({"error": "Supervisor unavailable"}, status_code=503), None
+        if result["status"] != 200:
+            return JSONResponse({"error": result["error"]}, status_code=result["status"]), None
+        return result, current
+
+    async def get_icon(request: Request) -> Response:
+        if supervisor_control is not None:
+            from base64 import b64decode
+            result, current = await owner_asset(request, "icon")
+            if current is None:
+                return result
+            return Response(b64decode(result["content"], validate=True),
+                            media_type=ICON_TYPES[result["suffix"]], headers=ICON_HEADERS)
         try:
             spec = sup.spec(request.path_params["name"])
         except SupervisorError as exc:
@@ -2698,6 +3079,15 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if action not in ACTIONS:
             return JSONResponse({"error": f"unknown action: {action}"}, status_code=404)
         kwargs = {} if action == "start" else {"takeover": request.query_params.get("takeover") in ("1", "true")}
+        if supervisor_control is not None:
+            from .supervisor_pipe import WorkerRejected, WorkerUnavailable
+            try:
+                result = await supervisor_control.act(action, name, kwargs)
+            except WorkerRejected as exc:
+                return _error(SupervisorError(str(exc)))
+            except WorkerUnavailable as exc:
+                return JSONResponse({"error":str(exc)},status_code=503)
+            return JSONResponse(result)
         try:
             message = await run_in_threadpool(getattr(sup, action), name, **kwargs)
             await run_in_threadpool(sup.tick)
@@ -2706,51 +3096,52 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return _error(exc)
 
     async def put_config(request: Request) -> JSONResponse:
+        from .service_config import configure_service
+        from .supervisor_pipe import WorkerUnavailable
         name = request.path_params["name"]
         try:
-            spec = sup.spec(name)
             body = await request.json()
-        except SupervisorError as exc:
-            return _error(exc)
         except ValueError:
             return JSONResponse({"error": "body must be JSON"}, status_code=400)
-        if not isinstance(body, dict) or not body:
-            return JSONResponse({"error": "body must be a non-empty object"}, status_code=400)
-        if spec.observed and set(body) - OBSERVE_EDITABLE_FIELDS:
-            return JSONResponse({"error": f"{name} is observe-only: only 'enabled' can be changed"}, status_code=409)
-        for key, value in body.items():
-            kind = CONFIG_FIELDS.get(key)
-            if kind is None:
-                return JSONResponse({"error": f"not editable here: {key}"}, status_code=400)
-            if kind is bool and not isinstance(value, bool):
-                return JSONResponse({"error": f"{key} must be true or false"}, status_code=400)
-            if kind is int and (isinstance(value, bool) or not isinstance(value, (int, str))):
-                return JSONResponse({"error": f"{key} must be a number"}, status_code=400)
-        try:
-            await run_in_threadpool(save_override, sup.cfg, name, dict(body))
-            await run_in_threadpool(sup.rescan)
-            await run_in_threadpool(sup.tick)
-            snap = await run_in_threadpool(sup.snapshot, name)
-        except (RegistryError, SupervisorError) as exc:
-            return _error(exc)
-        return JSONResponse({"service": snap, "restart_needed": bool(snap.get("pending_restart"))})
+        if supervisor_control is not None:
+            try:
+                result = await supervisor_control.configure(name, body)
+            except WorkerUnavailable as exc:
+                return JSONResponse({"error":str(exc)},status_code=503)
+        else:
+            result = await run_in_threadpool(configure_service,sup,name,body)
+        return JSONResponse(result["body"],status_code=result["status"])
 
     async def get_logs(request: Request) -> JSONResponse:
-        name = request.path_params["name"]
-        try:
-            path = sup.log_path(name, request.query_params.get("source", "stdout"))
-        except SupervisorError as exc:
-            return _error(exc)
+        current = None
+        if supervisor_control is not None:
+            result, current = await owner_asset(request, "log")
+            if current is None:
+                return result
+            path = Path(result["path"])
+        else:
+            try:
+                path = sup.log_path(request.path_params["name"], request.query_params.get("source", "stdout"))
+            except SupervisorError as exc:
+                return _error(exc)
         lines = _bounded_int(request.query_params.get("lines"), 400, 1, 5000)
         text, offset = await run_in_threadpool(logs.tail, path, lines)
+        if current is not None and not current():
+            return JSONResponse({"error": "Supervisor unavailable"}, status_code=503)
         return JSONResponse({"path": str(path), "text": text, "offset": offset})
 
     async def stream_logs(request: Request) -> StreamingResponse | JSONResponse:
-        name = request.path_params["name"]
-        try:
-            path = sup.log_path(name, request.query_params.get("source", "stdout"))
-        except SupervisorError as exc:
-            return _error(exc)
+        current = None
+        if supervisor_control is not None:
+            result, current = await owner_asset(request, "log")
+            if current is None:
+                return result
+            path = Path(result["path"])
+        else:
+            try:
+                path = sup.log_path(request.path_params["name"], request.query_params.get("source", "stdout"))
+            except SupervisorError as exc:
+                return _error(exc)
         lines = _bounded_int(request.query_params.get("lines"), 400, 1, 5000)
 
         def size() -> int:
@@ -2759,17 +3150,28 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             except OSError:
                 return 0
 
+        def available():
+            return current is None or current()
+
         async def events():
+            if not available():
+                return
             text, offset = await run_in_threadpool(logs.tail, path, lines)
+            if not available():
+                return
             yield _sse({"reset": True, "text": text, "offset": offset, "path": str(path)})
             quiet = 0.0
-            while not await request.is_disconnected():
+            while available() and not await request.is_disconnected():
                 if await run_in_threadpool(size) < offset:  # rotated or truncated
                     text, offset = await run_in_threadpool(logs.tail, path, lines)
+                    if not available():
+                        return
                     yield _sse({"reset": True, "text": text, "offset": offset, "path": str(path)})
                     quiet = 0.0
                     continue
                 text, offset = await run_in_threadpool(logs.read_from, path, offset)
+                if not available():
+                    return
                 if text:
                     yield _sse({"text": text, "offset": offset})
                     quiet = 0.0
@@ -2866,6 +3268,17 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/mcp/", local_mcp),
         # this computer's own device plugin for `anx exec .` (same guard; works without the gateway)
         Route("/mcp/self", local_mcp.self_app),
+        Route(PEER_MCP, peer_runtime.mcp, methods=["POST"]),
+        Route("/mcp/peer-run/{handle}", peer_runtime.mcp, methods=["POST"]),
+        Route("/api/agents/peer-catalog", peer_agents_catalog, methods=["GET"]),
+        Route("/api/agents/prompt-libraries", prompt_libraries, methods=["GET"]),
+        Route("/api/agents/prompt-libraries/{scope}/{action}", prompt_libraries, methods=["GET", "POST"]),
+        Route("/api/peer-network/device/{ref}", peer_device_catalog, methods=["GET"]),
+        Route("/api/peer-network/ports/{network}", peer_runtime.ports.admin, methods=["GET"]),
+        Route("/api/peer-network/ports/{network}/{kind}", peer_runtime.ports.admin, methods=["POST"]),
+        Route("/api/peer-network/ports/{network}/{kind}/{id}", peer_runtime.ports.admin, methods=["DELETE"]),
+        Route("/api/peer-network", peer_runtime.admin, methods=["GET"]),
+        Route("/api/peer-network/{op}", peer_runtime.admin, methods=["POST"]),
         # wait URLs handed out through the 本机 MCP: relayed to the gateway with this device's credential
         Route("/wait/{token}", local_mcp.wait_app),
         Route("/api/mcp/local", mcp_local_api, methods=["GET", "PUT"]),
@@ -2883,6 +3296,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/lock/password", lock_api, methods=["PUT"]),
         Route("/api/mesh", mesh_status),
         Route("/api/remote/connections", remote_connections),
+        Route("/api/remote/connections/{device_id}/diagnostic", remote_peer_diagnostic),
         Route("/api/port-mapping", port_mapping_api, methods=["GET"]),
         Route("/api/port-mapping/{kind}", port_mapping_api, methods=["POST"]),
         Route("/api/port-mapping/{kind}/{id}", port_mapping_api, methods=["DELETE"]),
@@ -2893,15 +3307,20 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/remote/devices/{device_id}/terminal/external", remote_terminal_external, methods=["POST"]),
         WebSocketRoute("/api/remote/devices/{device_id}/terminal/ws", remote_terminal_socket),
         Route("/api/remote/devices/{device_id}/desktop/prepare", remote_desktop_prepare, methods=["POST"]),
+        Route("/api/remote/devices/{device_id}/desktop/passive/prepare", remote_desktop_prepare, methods=["POST"]),
         Route("/api/remote/devices/{device_id}/desktop/route", remote_desktop_route),
         Route("/api/remote/devices/{device_id}/warm", remote_warm, methods=["POST"]),
         Route("/api/remote/devices/{device_id}/files", remote_files_list),
         Route("/api/remote/devices/{device_id}/files/download", remote_files_download),
         Route("/api/remote/devices/{device_id}/files/upload", remote_files_upload, methods=["POST"]),
         WebSocketRoute("/api/remote/devices/{device_id}/desktop/ws", remote_desktop_socket),
+        WebSocketRoute("/api/remote/devices/{device_id}/desktop/passive/ws", remote_desktop_socket),
         WebSocketRoute("/api/remote/devices/{device_id}/desktop/video", remote_desktop_video),
         vendor_route("novnc", STATIC_DIR / "vendor" / "novnc"),
     ]
+    if supervisor_preview:
+        routes = [route for route in routes if not (route.path.startswith(("/api/peer-", "/mcp/peer-run"))
+                                                     or route.path == PEER_MCP)]
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.sup = sup
     app.state.hub = hub
@@ -2909,5 +3328,6 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     app.state.p2p = p2p_state
     app.state.desktop_live = desktop_live
     app.state.local_mcp = local_mcp
+    app.state.peer_runtime = peer_runtime
     app.state.mcp_link = mcp_link
     return LocalOnly(app, sup.cfg.host, sup.cfg.port)

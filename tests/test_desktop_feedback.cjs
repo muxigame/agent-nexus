@@ -94,13 +94,17 @@ test("the {t:fb} report: the receive rate from the socket's bytes, numbers only"
 
 test("the hello's video list gates feedback and 4:4:4; an older host offers neither; chroma answers", async () => {
   const { ExtState, VIDEO_FEATURES } = await load("local/desktop-ext.js");
-  assert.deepEqual(VIDEO_FEATURES, ["feedback", "yuv444", "kf", "stats"]);
+  assert.deepEqual(VIDEO_FEATURES, ["feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1"]);
   const fresh = new ExtState();
   fresh.receive({ t: "hello", v: 1, features: ["screens"], video: ["feedback", "yuv444", "nonsense"], host_os: "win32" });
   assert.ok(fresh.has("feedback") && fresh.has("yuv444") && !fresh.has("nonsense") && fresh.has("screens"));
   const old = new ExtState();
   old.receive({ t: "hello", v: 1, features: ["screens", "feedback"] });
   assert.ok(!old.has("feedback") && !old.has("yuv444"), "only the video list says so");
+  assert.ok(!old.has("fence-join/1") && !old.has("commit-gaps/1") && !fresh.has("fence-join/1"), "observation features require explicit video negotiation");
+  const diagnostics = new ExtState();
+  diagnostics.receive({ t: "hello", v: 1, video: VIDEO_FEATURES });
+  assert.ok(diagnostics.has("fence-join/1") && diagnostics.has("commit-gaps/1"));
   assert.deepEqual(fresh.receive({ t: "chroma", mode: "444" }), [{ do: "chroma", mode: "444" }]);
   assert.deepEqual(fresh.receive({ t: "chroma", mode: "x" }), [{ do: "chroma", mode: "420" }]);
 });

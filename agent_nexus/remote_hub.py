@@ -95,7 +95,9 @@ BEGIN, RESULT = 5, 6
 FILES_IDLE_S = 300.0
 #: keepalive interval while a resumed file is hashed
 HASH_KEEPALIVE_S = 5.0
-SERVICES = ("terminal", "desktop", "files", "relay", "ports")
+from .features import PASSIVE_SERVICE
+
+SERVICES = ("terminal", "desktop", "files", "relay", "ports", PASSIVE_SERVICE)
 #: streams one relay forwards at the same time
 RELAY_MAX_STREAMS = 32
 #: (target, via, caller) -> reader/writer onto the target's hub (or the next relay)
@@ -253,7 +255,7 @@ class RemoteHub:
     # -- tickets (reverse RPC from the gateway)
     async def issue(self, params: dict) -> dict:
         service = str(params.get("service") or "")
-        if service not in SERVICES or (service == "desktop" and self.desktop is None) \
+        if service not in SERVICES or (service in ("desktop", PASSIVE_SERVICE) and self.desktop is None) \
                 or (service == "files" and self.files is None) or (service == "relay" and self.relay is None):
             return {"error": f"this device does not offer {service or 'that service'}"}
         if service == "ports" and (self.ports is None or not self.ports.permits_peer(str(params.get("from") or ""))):
@@ -319,7 +321,11 @@ class RemoteHub:
                 writer.write(frame(ERROR, {"error": "ticket invalid or expired"}))
                 await writer.drain()
                 return
-            if service == "ports" and not secure:
+            if service in ("ports", PASSIVE_SERVICE) and not secure:
+                return
+            if service == PASSIVE_SERVICE and request.get("passive_desktop") is not True:
+                return
+            if service == "desktop" and "passive_desktop" in request:
                 return
             if secure:
                 reader, writer = e2e.wrap(reader, writer, ticket, e2e.TARGET)
@@ -342,7 +348,7 @@ class RemoteHub:
             try:
                 if service == "terminal":
                     await self._terminal(request, reader, writer)
-                elif service == "desktop" and self.desktop is not None:
+                elif service in ("desktop", PASSIVE_SERVICE) and self.desktop is not None:
                     await self.desktop.serve(request, reader, writer)
                 elif service == "files" and self.files is not None:
                     await self._files(request, reader, writer)

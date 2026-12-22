@@ -280,7 +280,10 @@ class Devices:
         nested = block.get("device") if isinstance(block.get("device"), dict) else {}
         version = (peer.anx_version if peer else None) or block.get("agent_version") or stored.get("version")
         enrolled = stored.get("enrolled_via") or getattr(peer, "enrolled_via", None)
+        from .features import PASSIVE_DESKTOP
+        passive = peer is not None and PASSIVE_DESKTOP in peer.features and peer.anx_version
         entry.update(
+            **({"passive_desktop_version": peer.anx_version, "passive_generation": peer.passive_generation} if passive else {}),
             version=version, os=block.get("os") or nested.get("os"),
             platform=entry.get("platform") or nested.get("platform"),
             arch=block.get("arch") or nested.get("arch"),

@@ -359,7 +359,10 @@ class Console:
         if await self.owner(request) is None:
             return self.unauthorized()
         if request.method == "GET":
-            return self._json({"devices": self.facade.devices.console_list()})
+            result = {"devices": self.facade.devices.console_list()}
+            if getattr(self.facade, "_exec_observer", None) is not None:
+                result["active_exec_shares"] = True
+            return self._json(result)
         if request.method == "DELETE":
             try:
                 agent_id = self.facade.devices.delete(request.path_params["device_id"])

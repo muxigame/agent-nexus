@@ -179,17 +179,65 @@ static POPUPS: AtomicU64 = AtomicU64::new(1);
 
 /// The navigation a popup's `window.close()` becomes (POPUP_CLOSE_SCRIPT): never loaded, it closes the window.
 const POPUP_CLOSE_URL: &str = "about:blank#anx-close-window";
-const POPUP_CLOSE_SCRIPT: &str = "window.close = function () { location.href = 'about:blank#anx-close-window'; };";
+const POPUP_CLOSE_SCRIPT: &str = "window.__ANX_NATIVE_POPUPS__ = true; window.close = function () { location.href = 'about:blank#anx-close-window'; };";
 
 /// The console page `url` in a window of its own, `size` as the page asked (window.open's features). It follows
 /// only that console; its pages have no window bar here (no bridge), so the window keeps the native title bar.
-fn open_popup(app: AppHandle, url: Url, size: Option<LogicalSize<f64>>, profile: Option<PathBuf>) {
-    let label = format!("popup-{}", POPUPS.fetch_add(1, Ordering::SeqCst));
+fn viewer_label(url: &Url) -> Option<String> {
+    let frag = url.fragment()?;
+    let (route, query) = frag.split_once('?')?;
+    if !(route.starts_with("/desktop/") || route.starts_with("/terminal/")) ||
+       !query.split('&').any(|s| s == "viewer=1" || s == "solo=1") { return None; }
+    if url.as_str().len() > 4096 { return None; }
+    // Full canonical local URL: service, device, network binding, optional display and explicit launch intent.
+    // A reversible encoding gives unequal viewers unequal Tauri labels (even for punctuation in device IDs).
+    use std::fmt::Write;
+    let mut label = String::from("viewer-");
+    for b in url.as_str().bytes() { let _ = write!(&mut label, "{b:02x}"); }
+    Some(label)
+}
+
+static POPUP_BUILD: Mutex<()> = Mutex::new(());
+
+fn open_popup(app: AppHandle, url: Url, size: Option<LogicalSize<f64>>, profile: Option<PathBuf>, parent: String) {
+    // All callers run on worker threads. Serialize check-and-create; Tauri cancels the original popup
+    // and returns no WindowProxy, so the opener's JS reference alone cannot prevent duplicates.
+    let _creating = POPUP_BUILD.lock().unwrap_or_else(|err| err.into_inner());
+    let label = viewer_label(&url).unwrap_or_else(|| format!("popup-{}", POPUPS.fetch_add(1, Ordering::SeqCst)));
+    if let Some(view) = app.get_webview_window(&label) {
+        let _ = view.unminimize();
+        let _ = view.show();
+        let _ = view.set_focus();
+        return;
+    }
     let size = size.filter(|s| s.width >= 320.0 && s.height >= 240.0).unwrap_or(LogicalSize::new(1100.0, 700.0));
     let console = url.clone();
     let (closer, own) = (app.clone(), label.clone());
+    let source = app.get_webview_window(&parent);
+    let mut owner_monitor = source.as_ref().and_then(|win| win.current_monitor().ok().flatten());
+    // Keep the main console visible. Prefer a secondary display for its viewers; a monitor-specific
+    // child, or a console already on a secondary display, stays on the originating display.
+    if parent == LABEL {
+        if let (Some(view), Some(current)) = (&source, &owner_monitor) {
+            if view.primary_monitor().ok().flatten().is_some_and(|p| p.position() == current.position()) {
+                if let Some(other) = view.available_monitors().ok().and_then(|monitors| monitors.into_iter()
+                    .filter(|m| m.position() != current.position()).min_by_key(|m| (m.position().x, m.position().y))) {
+                    owner_monitor = Some(other);
+                }
+            }
+        }
+    }
+    let (sub_app, sub_parent, sub_profile, sub_origin) = (app.clone(), label.clone(), profile.clone(), console.clone());
     let mut builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url))
-        .title("Agent Nexus · 远程桌面")
+        .title("Agent Nexus · 远程会话")
+        .visible(false)
+        .on_new_window(move |next, features| {
+            if same_origin(&next, &sub_origin) && viewer_label(&next).is_some() {
+                let (app, profile, parent, size) = (sub_app.clone(), sub_profile.clone(), sub_parent.clone(), features.size());
+                thread::spawn(move || open_popup(app, next, size, profile, parent));
+            }
+            NewWindowResponse::Deny
+        })
         .inner_size(size.width.min(4000.0), size.height.min(3000.0))
         .min_inner_size(400.0, 300.0)
         // the WebView ignores window.close() in a window it did not open: the page's close goes to POPUP_CLOSE_URL,
@@ -207,7 +255,32 @@ fn open_popup(app: AppHandle, url: Url, size: Option<LogicalSize<f64>>, profile:
         })
         .on_document_title_changed(|window, title| { let _ = window.set_title(&title); });
     if let Some(profile) = profile { builder = builder.data_directory(profile); }
-    if let Err(error) = builder.build() { eprintln!("无法打开新窗口：{error}"); }
+    match builder.build() {
+        Ok(view) => {
+            // Place on the originating console/viewer's monitor (including negative desktop coordinates).
+            if let Some(monitor) = owner_monitor {
+                let area = monitor.work_area();
+                let pad = (24.0 * monitor.scale_factor()) as i32;
+                let count = app.webview_windows().keys().filter(|key| key.starts_with("viewer-")).count();
+                let offset = pad * (1 + (count.saturating_sub(1) % 5) as i32);
+                let available = view.outer_size().ok();
+                let inset = |extent: u32, len: u32| offset.min(extent.saturating_sub(len) as i32).max(0);
+                let x = available.map_or(pad, |s| inset(area.size.width, s.width));
+                let y = available.map_or(pad, |s| inset(area.size.height, s.height));
+                let _ = view.set_position(PhysicalPosition::new(area.position.x + x, area.position.y + y));
+                if let Some(size) = available {
+                    if size.width > area.size.width.saturating_sub(pad as u32) ||
+                       size.height > area.size.height.saturating_sub(pad as u32) {
+                        let _ = view.set_size(tauri::PhysicalSize::new(
+                            size.width.min(area.size.width.saturating_sub(2 * pad as u32)),
+                            size.height.min(area.size.height.saturating_sub(2 * pad as u32))));
+                    }
+                }
+            }
+            let _ = view.show();
+        }
+        Err(error) => eprintln!("无法打开新窗口：{error}"),
+    }
 }
 
 impl ConsoleWindowState {
@@ -354,7 +427,7 @@ fn create_window(app: AppHandle, generation: u64) {
             match popup_kind(&url, console_target(&handle).as_ref()) {
                 Popup::Window => {
                     let (app, profile, size) = (handle.clone(), popup_profile.clone(), features.size());
-                    thread::spawn(move || open_popup(app, url, size, profile));
+                    thread::spawn(move || open_popup(app, url, size, profile, LABEL.into()));
                 }
                 Popup::Browser => if let Some(external) = external { external(&url); },
                 Popup::Ignore => {}
@@ -579,6 +652,19 @@ mod tests {
 
     fn console(tab: &str) -> Target {
         Target::Console(format!("http://127.0.0.1:8399/#tab={tab}").parse().unwrap())
+    }
+
+    #[test]
+    fn viewer_keys_distinguish_owner_service_enrollment_and_screen() {
+        let addr = |suffix: &str| -> Url { format!("http://127.0.0.1:8399/{suffix}").parse().unwrap() };
+        let paths = ["#/terminal/a?viewer=1&gateway=1", "#/desktop/a?viewer=1&gateway=1",
+            "#/terminal/b?viewer=1&gateway=1", "#/terminal/a?viewer=1&gateway=2",
+            "#/desktop/a?screen=1&solo=1&gateway=1", "#/desktop/a?screen=2&solo=1&gateway=1"];
+        let labels: std::collections::HashSet<_> = paths.iter().map(|s| viewer_label(&addr(s)).unwrap()).collect();
+        assert_eq!(labels.len(), paths.len());
+        assert!(labels.contains(&viewer_label(&addr(paths[0])).unwrap()));
+        assert!(viewer_label(&addr("#/settings?viewer=1")).is_none());
+        assert!(viewer_label(&addr("#/terminal/a")).is_none());
     }
 
     #[test]

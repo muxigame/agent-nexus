@@ -24,7 +24,7 @@ from . import __version__
 #: ``ask/1``: the device plugin's request_user_input goes through ``hub_call ask_*``.
 #: ``session_wake/1`` / ``session_probe/1``: the wake adapters and the liveness probe (M7, §8.7).
 AGENT_FEATURES: tuple[str, ...] = ("device-contract/1", "mcp-alias/1", "hub_call/1", "ask/1", "toast_actions/1",
-                                   "session_wake/1", "session_probe/1")
+                                   "session_wake/1", "session_probe/1", "exec-audit/1")
 #: Features the gateway announces in ``ready.params.anx.features``.
 #: ``mail/1``: the mailbox tools; ``ask/1``: ``hub_call ask_create/ask_get/ask_answer``;
 #: ``inbox/1``: ``hub_call mail_local`` (the local console's inbox page).
@@ -48,8 +48,10 @@ AGENT_FEATURES: tuple[str, ...] = ("device-contract/1", "mcp-alias/1", "hub_call
 GATEWAY_FEATURES: tuple[str, ...] = ("hub_call/1", "mcp-alias/1", "mail/1", "ask/1", "inbox/1", "wake/1", "invites/1",
                                      "plugin_repo/1", "remote/1", "p2p/1", "links/1", "agents/1", "files/2",
                                      "mcp_device/1", "projects/1", "relay-tier/1", "relay-udp/1",
-                                     "lane-metrics/1", "connector_registry/1", "model_gateway/1")
+                                     "lane-metrics/1", "connector_registry/1", "model_gateway/1", "session-owner/1", "prompt-library/1")
 MODEL_GATEWAY = "model_gateway/1"
+SESSION_OWNER = "session-owner/1"
+PROMPT_LIBRARY = "prompt-library/1"
 #: Device-safe access to the gateway connector registry, including lock and secret guards.
 CONNECTOR_REGISTRY = "connector_registry/1"
 #: ``lane-metrics/1`` (gateway): ``links_report`` takes ``lanes`` / ``lane_totals`` (lane_metrics.py: the viewer's
@@ -112,9 +114,12 @@ AGENT_MAIL = "agent_mail/1"
 #: ``agent_project/1`` (device): its agent chat hosts project members (docs/projects.md §4.2): the gateway's
 #: ``agent_project_join/leave/notice`` and ``agent_run_open`` with ``project``; announced only with ``agents.remote``.
 AGENT_PROJECT = "agent_project/1"
+PASSIVE_DESKTOP = "desktop-passive/1"
+PASSIVE_SERVICE = "desktop-passive"
+
 AGENT_OPTIONAL_FEATURES: tuple[str, ...] = (PLUGIN_REPO, TERM, TERM_PIPELINED, "remote-hub/1", "desktop/1", "desktop/2",
                                                 "desktop/3", FILES, RELAY, AGENTS, FILES2, FXJOB, RELAY2, AGENT_MAIL,
-                                                AGENT_PROJECT, "resume/1", "desktop/4", "lane/1", RELAY_UDP, "ports/1")
+                                                AGENT_PROJECT, "resume/1", "desktop/4", "lane/1", RELAY_UDP, "ports/1", PASSIVE_DESKTOP, PROMPT_LIBRARY)
 ASK = "ask/1"
 INBOX = "inbox/1"
 WAKE = "wake/1"

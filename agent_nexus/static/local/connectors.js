@@ -158,7 +158,7 @@ export function localConnectorsPage(ctx, route) {
   async function loadGateway() {
     const current = ++generation;
     try {
-      const data = await fetchJSON(CLIENT_REGISTRY, { quiet: true });
+      const data = await fetchJSON(CLIENT_REGISTRY, { quiet: true, signal: AbortSignal.timeout(2500) });
       if (current !== generation) return;
       access = gatewayAccess(data);
       gateway = data.connectors.map((item) => ({ ...connectorInfo(item, "gateway"),

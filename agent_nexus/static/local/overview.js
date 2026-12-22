@@ -1,6 +1,6 @@
 // Local landing pages (docs/ui-spec.md §4.1). Keep the actual chat and inbox on their own routes.
+import { viewerLink } from "/ui/viewer-window.js";
 import { el, mount, icon, fetchJSON, toast, pill, relTime, errorState, skeletonRows } from "/ui/ui.js";
-import { hubHost } from "/ui/invite.js";
 import { chatCard } from "/ui/chat-page.js";
 import { localAgentApi } from "/ui/agent-wire.js";
 import { deferralText, isDeferred } from "/ui/update-state.js";
@@ -96,7 +96,7 @@ export function workbenchPage(ctx, projects, cloudState) {
   });
 }
 
-function quickDevice(device, last, allow) {
+function quickDevice(device, last, allow, binding) {
   const id = device.device_id;
   const label = { desktop: "远程桌面", terminal: "终端" };
   const services = last?.service === "terminal" ? ["terminal", "desktop"] : ["desktop", "terminal"];
@@ -109,8 +109,10 @@ function quickDevice(device, last, allow) {
         el("span", { class: "title truncate" }, device.display_name || id),
         last ? el("span", { class: "sub truncate" }, `${label[last.service]} · ${relTime(last.at)}`) : null)),
     pill(device.online ? "online" : "offline"),
-    device.online && allow ? el("div", { class: "row" }, services.filter((s) => device[s]).map((s) =>
-      el("a", { class: "btn btn-sm", href: `#/${s}/${encodeURIComponent(id)}`, onpointerenter: () => warmLink(id, s) }, label[s]))) : null);
+    device.online && allow ? el("div", { class: "row" }, services.filter((s) => device[s]).map((s) => {
+      const link = viewerLink(s, id, binding);
+      return el("a", { class: "btn btn-sm", ...link.attrs,
+        onpointerenter: () => warmLink(id, s) }, label[s]); })) : null);
 }
 
 function remoteCards(cloud, data) {
@@ -124,9 +126,9 @@ function remoteCards(cloud, data) {
     allow ? null : el("div", { class: "banner warn" }, data.lock?.locked
       ? "本机已锁定，解锁后才能操作其他设备。" : "网关版本过旧，不支持远程操作。"),
     recent.length ? card("最近远程", null, el("div", { class: "list inset" },
-      recent.map(({ entry, device }) => quickDevice(device, entry, allow)))) : null,
+      recent.map(({ entry, device }) => quickDevice(device, entry, allow, data.gateway_id)))) : null,
     card(`在线设备 · ${online.length} / ${peers.length}`, "#/devices", others.length
-      ? el("div", { class: "list inset" }, others.slice(0, 5).map((d) => quickDevice(d, null, allow)))
+      ? el("div", { class: "list inset" }, others.slice(0, 5).map((d) => quickDevice(d, null, allow, data.gateway_id)))
       : hint(online.length ? "所有在线设备都在最近远程中。" : "当前没有其他在线设备。")),
   ];
 }
@@ -140,6 +142,13 @@ export function connectionsPage(ctx) {
       el("div", { class: "actions" },
         el("a", { class: "btn", href: "#/devices" }, icon("monitor", { size: 16 }), "全部设备"),
         el("a", { class: "btn btn-primary", href: "#/connectors?open=add-connector" }, icon("plus", { size: 16 }), "添加连接器"))),
+    el("nav", { class: "grid cols-2", "aria-label": "连接模式" },
+      card("中心化网关", null, el("div", { class: "card-body stack" },
+        el("p", { class: "muted small" }, "用网关统一管理设备、项目、收件箱和 API 连接。"),
+        el("a", { class: "btn", href: "#/cloud" }, icon("cloud"), "连接中心化网关"))),
+      card("去中心化网络", null, el("div", { class: "card-body stack" },
+        el("p", { class: "muted small" }, "设备直接配对和授予权限，不依赖中心化网关。两种方式可同时配置。"),
+        el("a", { class: "btn", href: "#/peer-network" }, icon("network"), "创建/加入去中心化网络")))),
     el("div", { class: "grid side" }, remote, local));
 
   poll(ctx, remote, 10000, async (signal) => {
@@ -151,28 +160,13 @@ export function connectionsPage(ctx) {
   });
   poll(ctx, local, 10000, async (signal) => {
     const get = (path) => fetchJSON(path, { quiet: true, signal });
-    const [{ manager = {} }, { plugins = [] }, cloud, autostart] = await Promise.all([
-      get("/api/services"), get("/api/plugins"), get("/api/cloud"), get("/api/app/autostart").catch(() => ({})),
+    const [{ manager = {} }, { plugins = [] }, autostart] = await Promise.all([
+      get("/api/services"), get("/api/plugins"), get("/api/app/autostart").catch(() => ({})),
     ]);
     const installed = plugins.filter((p) => p.installed);
     const running = installed.filter((p) => p.status === "running");
     const problems = installed.filter((p) => PROBLEM.has(p.status));
     const update = manager.app_update || {};
-    const joined = cloud.state !== "not_joined" && cloud.state !== "revoked";
-    const cloudCard = el("section", { class: "card" },
-      el("div", { class: "card-head" }, el("h2", {}, "网关"),
-        pill(cloud.state === "connected" ? "online" : cloud.state === "not_joined" ? "not_joined" : cloud.state === "revoked" ? "revoked" : cloud.state === "error" ? "error" : "connecting",
-          { connected: "已连接", not_joined: "未加入", revoked: "已被吊销", error: "连接错误" }[cloud.state] || "连接中")),
-      el("div", { class: "card-body stack" },
-        joined ? el("dl", { class: "kv" },
-          el("dt", {}, "网关"), el("dd", {}, cloud.hub ? hubHost(cloud.hub) : "—"),
-          el("dt", {}, "设备 ID"), el("dd", { class: "mono" }, cloud.agent_id || "—"),
-          el("dt", {}, "显示名"), el("dd", {}, cloud.display_name || cloud.hostname || "—"))
-          : el("p", { class: "muted small" }, "加入网关后，ChatGPT、Claude 和其他设备上的 Agent 就能用这台电脑的插件，并给你发邮件。"),
-        el("div", { class: "row wrap" }, joined
-          ? el("a", { class: "btn btn-sm", href: "#/cloud" }, "查看连接", icon("chevron-right", { size: 14 }))
-          : el("a", { class: "btn btn-primary btn-sm", href: "#/cloud" }, icon("link", { size: 14 }), "加入网关"))));
-
     const appCard = el("section", { class: "card" },
       el("div", { class: "card-head" }, el("h2", {}, "应用"), el("span", { class: "tag mono" }, `v${manager.anx}`)),
       el("div", { class: "card-body stack" },
@@ -198,6 +192,6 @@ export function connectionsPage(ctx) {
       el("a", { class: "small", href: "#/connectors?tab=running" }, `${running.length} / ${installed.length} 运行中`),
       problems.length ? el("a", { class: "small", href: "#/connectors?tab=attention" }, `${problems.length} 个需要处理`) : null,
       plugins.some((p) => !p.installed) ? el("a", { class: "small", href: "#/connectors?open=install" }, "安装插件") : null));
-    return [cloudCard, connectors, manager.anx ? appCard : null];
+    return [connectors, manager.anx ? appCard : null];
   });
 }

@@ -154,22 +154,21 @@ test("the settings are one chip row under the composer; a light head line replac
   assert.ok(!chat.includes("stopBtn") && !chat.includes("chat-stop"), "no separate stop button");
   // each chip: a button with the full text as its name, reusing the existing menus
   assert.match(chat, /class: `chat-chip \$\{cls\}`, type: "button", "aria-haspopup": "true", "aria-expanded": "false", title: name, "aria-label": name/);
-  for (const [cls, opener] of [["chat-chip-device", "deviceMenu("], ["chat-chip-agent", "agentMenu("], ["chat-chip-dir", "dirMenu("], ["chat-chip-perm", "permissionMenu("]]) {
-    const at = chat.indexOf(`"${cls}`) >= 0 ? chat.indexOf(`"${cls}`) : chat.indexOf(`\`${cls}`);
-    assert.ok(at > 0, cls);
-    assert.ok(chat.slice(at, at + 600).includes(opener), `${cls} opens ${opener}`);
+  const panel = chat.slice(chat.indexOf("function configurationPanel("), chat.indexOf("function agentChipMark("));
+  for (const action of ["deviceMenu(", "agentMenu(", "dirMenu(", "cliByModel()", "模型运行设备", "提示词预设", "临时目录"]) {
+    assert.ok(panel.includes(action), action);
   }
-  assert.match(chat, /mount\(chips, device, agent, dir, perm\);\s*mount\(chipsEnd, modelChip, effortChip\)/);
+  assert.ok(chat.includes("mount(chips, tools, perm)") && chat.includes("mount(chipsEnd, effortChip)"));
   assert.match(chat, /agentChipMark\(status\)/, "the Agent chip shows the CLI's mark");
   assert.match(chat, /mark\.dataset\.tone = status\.tone/, "with a status dot when the CLI is not ready");
   // head line: session toggle · current title · ⋯ (the ⋯ menu keeps presets / temp dirs / 新对话; the work context
   // moved into the 目录 chip)
   assert.match(chat, /const head = el\("div", \{ class: "chat-head" \}, sideBtn, headTitle, moreBtn\)/);
   assert.match(chat, /const main = el\("section", \{ class: "chat-main", "aria-label": "对话" \}, head, ctxLine,/);
-  for (const item of ["编辑提示词片段…", "临时目录…"]) assert.ok(chat.includes(item), item);
+  assert.ok(panel.includes("打开提示词库") && panel.includes("工作目录"), "presets and work context are separate rows");
   assert.ok(!chat.includes("工作上下文…") && !chat.includes("contextDialog"), "no separate work-context dialog");
   const css = read("ui/ui.css");
-  for (const rule of [".chat-head {", ".chat-chips {", ".chat-chip {", ".chat-chips.fade-end", ".chat-chip.danger", ".chat-chip-dir.no-dir"]) assert.ok(css.includes(rule), rule);
+  for (const rule of [".chat-head {", ".chat-chips {", ".chat-chip {", ".chat-chips.fade-end", ".chat-chip.danger", ".chat-setup-pop"]) assert.ok(css.includes(rule), rule);
   assert.ok(!/\.chat-bar|\.chat-pick\b/.test(css), "no leftover toolbar rules");
 });
 
@@ -213,7 +212,7 @@ test("chip text ellipsizes; on wide layouts the chips shrink instead of scrollin
   assert.match(chat, /typeof value === "string" \? el\("span", \{ class: "truncate" \}, value\) : value/);
   const css = read("ui/ui.css");
   assert.ok(css.includes(".chat-chip-device, .chat-chip-agent, .chat-chip-dir { flex: 0 1 auto; min-width: 48px; }"));
-  assert.ok(css.includes(".chat-chip.fit { flex-shrink: 0; }") && chat.includes('deviceName().length <= 6 ? "fit" : ""'));
+  assert.ok(css.includes(".chat-chip-setup { flex: 0 1 auto; }") && css.includes(".chat-config-value { min-width: 0;"));
   // phones keep the chips at size and scroll the row sideways
   const phone = css.slice(css.indexOf("@container chat (max-width: 640px)"));
   assert.ok(phone.slice(0, phone.indexOf("\n}")).includes(".chat-chip, .chat-chip-device, .chat-chip-agent, .chat-chip-dir { flex: none;"));
@@ -288,7 +287,7 @@ test("picking a folder on another device is gateway mode; the run, the session a
   assert.ok(chat.includes("function useDirect(path) {") && chat.slice(chat.indexOf("function useDirect(path) {"), chat.indexOf("function useTarget(")).includes("S.context = directContext()"));
   // send: the context goes to agent_run_open; the runner's cwd is the session's when resuming, else the hub's default
   assert.ok(chat.includes('context: gatewayCtx() ? { mode: "gateway", device: S.context.device, workdir: S.context.workdir } : { mode: "direct" }'));
-  assert.ok(chat.includes('workdir: relocate || (gatewayCtx() ? S.session?.cwd || "" : S.workdir)'));
+  assert.ok(chat.includes('workdir: peerModel() ? "" : relocate || (gatewayCtx() ? S.session?.cwd || "" : S.workdir)'));
   // a session / run brings its context back; per-device prefs (§16.2) keep it
   const open = chat.slice(chat.indexOf("async function openSession("), chat.indexOf("function attachRun("));
   assert.ok(open.includes("adoptContext(s.context)"));
@@ -304,7 +303,7 @@ test("picking a folder on another device is gateway mode; the run, the session a
   // browsing another device: its AgentHub, or files/1 for a device without agents/1
   assert.ok(chat.includes('callOp(api, "agent_dirs", params, t.call)') && chat.includes("api.files(t.id"));
   // The folder remains searchable and in the tooltip but never consumes a second line.
-  assert.ok(chat.includes("title: rowTitle(sessionTitle(s), s.context, s.cwd, s.where)") && chat.includes("title: rowTitle(title, run.context, run.workdir, run.where)"));
+  assert.ok(chat.includes("title: rowTitle(sessionTitle(s), s.context, s.cwd, s.where || s.sidebarName)") && chat.includes("title: rowTitle(title, run.context, run.workdir, run.where)"));
   assert.ok(chat.includes("s.cwd, s.context?.workdir") && !chat.includes("whereText("));
 });
 
@@ -411,7 +410,7 @@ test("a session whose folder is gone: 选择新目录续接 only where the CLI c
   const chat = read("ui/chat.js");
   assert.ok(chat.includes('supports?.relocate === true'));
   assert.ok(chat.includes("选择新目录续接") && chat.includes("在其他目录新开对话"));
-  assert.ok(/workdir: relocate \|\|/.test(chat), "the picked folder is the run's workdir, the resume id unchanged");
+  assert.ok(chat.includes('workdir: peerModel() ? "" : relocate ||'), "the picked folder is the run's workdir, the resume id unchanged");
   assert.ok(chat.includes("relocateTo: null"), "a new chat / another session forgets the picked folder");
 });
 
@@ -485,7 +484,7 @@ test("an open run's permission mode: the chip shows the session's choice, a chan
   assert.ok(!chat.includes('S.ownPermission !== "full"'), "the old 'full only when confirmed in this window' guards are gone");
   // a new run: the chip as it is, what the gate lowers as permission_wanted, `permission_explicit` only for a change
   // made here (a window that merely opened the session never lowers a live run, hub._attach)
-  assert.ok(send.includes('permission: S.project ? "ask" : S.permission, preset: S.preset,'));
+  assert.ok(send.includes('permission: S.project ? "ask" : S.permission, ...promptSetup,'));
   assert.ok(send.includes("permission_wanted: !S.project && S.permissionCapped ? S.permissionCapped : undefined,"));
   assert.ok(send.includes("permission_explicit: S.project ? undefined : !!S.chosenPermission,"));
   assert.match(chat, /S\.runPermission = PERMISSION_LABEL\[result\.permission\] \? result\.permission : S\.permission;/);

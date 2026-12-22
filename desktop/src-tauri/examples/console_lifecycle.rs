@@ -46,7 +46,10 @@ fn main() {
                         if id > last_id {
                             last_id = id;
                             let action = command["action"].as_str().unwrap_or("");
-                            let window = app.get_webview_window(LABEL);
+                            let window = if let Some(target) = command["fragment"].as_str() {
+                                app.webview_windows().into_values().find(|w| w.url().ok().and_then(|u|
+                                    u.fragment().map(|s| s == target)).unwrap_or(false))
+                            } else { app.get_webview_window(LABEL) };
                             let result: tauri::Result<()> = match action {
                                 "open" => {
                                     let target = command["url"].as_str().and_then(|value| value.parse::<Url>().ok()).unwrap_or_else(|| url.clone());

@@ -11,7 +11,7 @@
 // gateway's …/view page (its own CSP sandbox header): never allow-scripts or allow-same-origin, never srcdoc / blob:.
 
 import { el, mount, icon, toast, modal as uiModal, drawer as uiDrawer, confirmDialog, copy, relTime, emptyState, skeletonRows } from "./ui.js";
-import { renderMarkdown } from "./chat.js";
+import { renderMarkdown, isApiKind, verifiedCliModels } from "./chat.js";
 import { chatHref } from "./chat-page.js";
 import { kindMark, kindShort, kindLabel, callOp, normalizeAgents, shortPath } from "./agent-admin.js";
 import { mountSideResize } from "./side-resize.js";
@@ -185,7 +185,7 @@ function mountProjects({ api, projects, local, want: firstWant }) {
     if (!force && S.devices && Date.now() - S.devicesAt < DEVICES_FOR_MS) return S.devices;
     let list = [];
     try { list = (await api.devices()) || []; } catch { list = []; }
-    S.devices = list.map((d) => ({ gid: d.self ? d.gid || (local ? null : d.id) : d.id, call: d.id, name: d.self ? d.name || "本机" : d.name || d.id,
+    S.devices = list.filter(d => !d.peerNetwork && !String(d.id).startsWith("peer.")).map((d) => ({ gid: d.self ? d.gid || (local ? null : d.id) : d.id, call: d.id, name: d.self ? d.name || "本机" : d.name || d.id,
       online: d.online !== false, self: !!d.self, hint: d.hint || "" })).filter((d) => d.gid);
     S.devicesAt = Date.now();
     return S.devices;
@@ -454,10 +454,10 @@ function mountProjects({ api, projects, local, want: firstWant }) {
       const noGateway = S.listCode === "no_gateway" || S.listCode === "http_503";
       mount(mainBox, el("div", { class: "proj-empty" }, emptyState({
         icon: "cloud-off",
-        title: noGateway ? "项目需要连接云端" : "项目暂时用不了",
-        text: noGateway ? "项目里的成员分布在多台设备上，消息、文档和记忆都存在网关里。"
+        title: noGateway ? "项目需要中心化网关" : "项目暂时用不了",
+        text: noGateway ? "独立组网可以使用对话和远程功能，但尚不支持项目调度。项目成员、消息、文档和记忆由所连接的中心化网关保管。"
           : S.listCode === "http_404" ? "这个网关没有开启项目功能（需要开启邮箱）。" : S.listError || "",
-        action: noGateway && local ? { label: "连接云端", icon: "cloud", href: "#/cloud" } : { label: "重试", icon: "refresh-cw", onClick: () => refreshList() },
+        action: noGateway && local ? { label: "连接中心化网关", icon: "cloud", href: "#/connections" } : { label: "重试", icon: "refresh-cw", onClick: () => refreshList() },
       })));
       root.classList.add("empty");
       return;
@@ -1039,7 +1039,8 @@ function mountProjects({ api, projects, local, want: firstWant }) {
     const status = M.memberStatus(m);
     const missing = m.state === "missing";
     const link = missing ? null : sessionLink(m);
-    const retryable = m.state === "missing" || (m.access === "pending" && ["too_many_runs", "device_offline", "device_error"].includes(m.access_reason));
+    const retryable = m.state === "missing" || (m.access === "pending" && ["too_many_runs", "device_offline", "device_error", "prompt_library_unsupported",
+      "prompt_library_unavailable", "prompt_preset_missing"].includes(m.access_reason));
     const accessTitle = access.detail && m.access === "ask" && m.access_reason === "permission_disabled"
       ? `「${m.device}」不允许远程完全信任（agents.allow_full_remote 关闭），项目轮次在这台设备上需要审批。` : access.detail;
     const waiting = m.status?.waiting;
@@ -1048,7 +1049,7 @@ function mountProjects({ api, projects, local, want: firstWant }) {
         kindMark(m.kind, { label: kindLabel(m.kind) }),
         el("span", { class: "proj-member-name truncate" }, m.name),
         el("span", { class: `dot ${m.online === false ? "" : "ok"}`, role: "img", "aria-label": m.online === false ? "离线" : "在线", title: m.online === false ? "设备离线" : "设备在线" })),
-      el("div", { class: "proj-member-sub truncate" }, `${kindShort(m.kind)} · ${m.device}`),
+      el("div", { class: "proj-member-sub truncate" }, [kindShort(m.kind), m.model, m.device].filter(Boolean).join(" · ")),
       el("div", { class: "proj-member-tags" },
         el("span", { class: `pill ${access.tone} plain`, title: accessTitle || null }, access.label),
         access.detail ? el("span", { class: "faint xs proj-member-why truncate", title: accessTitle || null }, access.detail) : null),
@@ -1080,16 +1081,21 @@ function mountProjects({ api, projects, local, want: firstWant }) {
     refreshDetail();
   }
 
-  function memberEditDialog(m) {
+  async function memberEditDialog(m) {
     const taken = members().filter((x) => x.id !== m.id).map((x) => x.name);
     const name = el("input", { class: "input", value: m.name, maxlength: "32", "aria-describedby": "proj-me-name-hint" });
     const hint = el("span", { class: "hint", id: "proj-me-name-hint" }, "群聊里用 @名字 找它，也是会话的别名");
     const prompt = el("textarea", { class: "textarea", rows: "6", maxlength: "4000", placeholder: "这个成员在项目里负责什么" });
     prompt.value = m.prompt || "";
+    const sources = await devices();
+    const current = deviceOf(m.device_id) || { gid: m.device_id, online: false, name: m.device };
+    const picker = runtimePicker(sources.length ? sources : [current], { fixed: m, device: m.device_id, kind: m.kind, model: m.model });
     name.addEventListener("input", () => { const problem = M.memberNameProblem(name.value, taken); hint.textContent = problem || "群聊里用 @名字 找它，也是会话的别名"; hint.classList.toggle("error-text", !!problem); name.setAttribute("aria-invalid", String(!!problem)); });
     modal({
       title: `编辑成员 @${m.name}`, size: "lg",
-      body: el("div", { class: "stack lg" }, el("div", { class: "field" }, el("label", {}, "名称"), name, hint),
+      body: el("div", { class: "stack lg" }, picker.node,
+        el("p", { class: "hint" }, "现有成员保留运行设备、CLI/API 提供方和目录。更换执行位置须明确新建成员；已选 CLI 模型可在下一轮更改。"),
+        el("div", { class: "field" }, el("label", {}, "名称"), name, hint),
         el("div", { class: "field" }, el("label", {}, "成员提示词", el("span", { class: "optional" }, "可选")), prompt,
           el("span", { class: "hint" }, "写进这个会话的系统提示词；改动在它下一轮生效"))),
       actions: [{ label: "取消" }, { label: "保存", variant: "primary", onClick: async () => {
@@ -1098,9 +1104,16 @@ function mountProjects({ api, projects, local, want: firstWant }) {
         const body = {};
         if (name.value.trim().replace(/^@/, "") !== m.name) body.name = name.value.trim();
         if (prompt.value !== (m.prompt || "")) body.prompt = prompt.value;
+        const selected = picker.value();
+        if (selected?.changedModel) body.model = selected.model;
+        if (selected?.changedPreset) body.preset = selected.preset;
         if (!Object.keys(body).length) return true;
         const answer = await projects.memberUpdate(S.pid, m.id, body);
         if (answer?.error) { fail(answer); return false; }
+        if (["model", "preset"].some(key => key in body && answer.member?.[key] !== body[key])) {
+          toast("当前网关还不能保存成员模型或预设，请升级网关", { type: "warn" });
+          refreshDetail(); return false;
+        }
         toast("已保存", { timeout: 1600 });
         refreshDetail();
         return true;
@@ -1217,9 +1230,133 @@ function mountProjects({ api, projects, local, want: firstWant }) {
     if (!member) { refreshDetail(); return; }
     const reason = member.access_reason;
     if (reason === "device_offline") toast(`已添加 @${member.name}：设备离线，上线后加入`, { type: "info" });
+    else if (reason === "prompt_library_unsupported") toast(`已保存 @${member.name}，运行设备更新后才能使用所选网关预设`, { type: "warn" });
     else if (reason === "too_many_runs") toast(`已添加 @${member.name}：设备上的对话已满，稍后在成员卡片上点「重试」`, { type: "warn", timeout: 6000 });
     else toast(`已添加 @${member.name}`, { timeout: 2000 });
     refreshDetail();
+  }
+
+  // Same scope and catalogue rules as 对话: search does not treat static hints as model availability.
+  function runtimePicker(list, { fixed, device, kind, model, onDevice = () => {} } = {}) {
+    let seq = 0, searching = 0, ready = [];
+    const field = (label, control) => el("label", { class: "field" }, el("span", { class: "field-label" }, label), control);
+    const on = gid => list.some(d => d.gid === gid && d.online);
+    const usable = row => row.installed && (!row.login || row.login === "ok");
+    const apiReady = row => usable(row) && isApiKind(row.kind) &&
+      (row.source === "gateway_model" || row.kind.startsWith("api:gw."));
+    const view = el("select", { class: "select", "aria-label": "查找方式", disabled: !!fixed },
+      el("option", { value: "model" }, "按模型"), el("option", { value: "device", selected: !!fixed }, "按设备找"));
+    const type = el("select", { class: "select", "aria-label": "成员类型", disabled: !!fixed },
+      el("option", { value: "cli" }, "CLI Agent"), el("option", { value: "api", selected: isApiKind(kind) }, "API 模型"));
+    const host = el("select", { class: "select", "aria-label": "运行设备", disabled: !!fixed }, list.map(d =>
+      el("option", { value: d.gid, selected: d.gid === device, disabled: !d.online && d.gid !== device }, d.name + (d.online ? "" : " · 离线"))));
+    if (fixed && !list.some(d => d.gid === device)) host.append(el("option", { value: device, selected: true }, fixed.device + " · 不可用"));
+    const engines = el("select", { class: "select", "aria-label": "CLI 或 API 模型", disabled: !!fixed });
+    const variants = el("select", { class: "select", "aria-label": "CLI 账号模型" });
+    const variantRow = field("CLI 账号模型", variants);
+    const presets = el("select", { class: "select", "aria-label": "成员提示词预设" });
+    const presetRow = field("网关提示词预设", presets);
+    presetRow.hidden = true;
+    api.promptLibrary?.("gateway", "read").then(view => {
+      if (!view?.revision || !Array.isArray(view.presets)) return;
+      const current = fixed?.preset || "default";
+      mount(presets, view.presets.map(p => el("option", { value: p.id, selected: p.id === current }, p.name || p.id)));
+      if (!view.presets.some(p => p.id === current)) {
+        presets.append(el("option", { value: current, selected: true, disabled: true }, "旧预设不可用，请选择其他预设"));
+      }
+      presetRow.hidden = false;
+    }).catch(() => {});
+    const query = el("input", { class: "input", type: "search", "aria-label": "模型名称", placeholder: "输入模型名称" });
+    const results = el("div", { class: "stack", role: "status" });
+    const find = el("button", { class: "btn btn-sm", type: "button" }, "查找支持的设备");
+    const search = el("div", { class: "stack" }, el("div", { class: "row wrap" }, query, find), results);
+    const note = el("p", { class: "hint", role: "status" });
+    const node = el("div", { class: "stack" },
+      fixed ? null : el("div", { class: "proj-form-grid" }, field("查找方式", view), field("成员类型", type)),
+      search, el("div", { class: "proj-form-grid" }, field("运行设备", host), field("CLI / API 模型", engines)), variantRow, presetRow, note);
+    async function models(old = "") {
+      const k = engines.value, h = host.value, token = ++seq;
+      variantRow.hidden = type.value === "api";
+      variants.disabled = true;
+      mount(variants, el("option", { value: old }, old || "读取中…"));
+      if (type.value === "api" || !k || !on(h)) return;
+      let catalog = null;
+      try { catalog = verifiedCliModels(await callOp(api, "agent_models", { kind: k }, callDevice(h))); } catch { /* preserve existing model */ }
+      if (token !== seq) return;
+      const choices = (catalog || []).slice(0, 150);
+      mount(variants, el("option", { value: "" }, "CLI 默认模型"), choices.map(c =>
+        el("option", { value: c.id }, c.label || c.id)));
+      if (old && !choices.some(c => c.id === old)) variants.append(el("option", { value: old }, old + " · 保留原设置（暂未核验）"));
+      variants.value = old;
+      variants.disabled = !choices.length;
+      note.textContent = !catalog ? "暂未核验该 CLI 账号的模型目录。可用 CLI 默认值，或保留已有设置。"
+        : "项目只使用所选设备上这个 CLI 账号的模型。";
+    }
+    async function refresh(wanted = "", wantedModel = "") {
+      const h = host.value, mode = type.value, token = ++seq;
+      mount(engines, el("option", { value: "" }, "读取中…"));
+      variants.disabled = true;
+      ready = [];
+      const info = on(h) ? await agentInfo(h) : {};
+      if (token !== seq) return;
+      onDevice(h, info);
+      ready = (info.agents || []).filter(row => mode === "api" ? apiReady(row) : usable(row) && !isApiKind(row.kind));
+      mount(engines, el("option", { value: "" }, ready.length ? "请选择" : "此设备没有已就绪的选项"), ready.map(row =>
+        el("option", { value: row.kind }, mode === "api" ? (row.label || row.model || row.kind) + " · 网关提供" : kindLabel(row.kind, row))));
+      if (fixed && wanted && !ready.some(r => r.kind === wanted)) engines.append(el("option", { value: wanted }, kindLabel(wanted) + " · 保留现有配置"));
+      engines.value = wanted && [...engines.options].some(o => o.value === wanted) ? wanted : ready[0]?.kind || "";
+      if (mode === "api") note.textContent = "API 由中心化网关提供；运行设备负责成员会话，和目录所在设备是两个选择。";
+      await models(wantedModel);
+    }
+    find.onclick = async () => {
+      const name = query.value.trim().toLowerCase();
+      if (!name) { query.focus(); return; }
+      const ticket = ++searching, mode = type.value, eligible = list.filter(d => d.online);
+      const wanted = eligible.slice(0, 8), matches = [];
+      const contains = (id, label) => (id + " " + (label || "")).toLowerCase().includes(name);
+      find.disabled = true;
+      mount(results, "查询在线设备的模型目录…");
+      for (let i = 0; i < wanted.length && ticket === searching && node.isConnected; i += 3) {
+        await Promise.all(wanted.slice(i, i + 3).map(async d => {
+          const info = await agentInfo(d.gid);
+          const rows = (info.agents || []).filter(r => mode === "api" ? apiReady(r) : usable(r) && !isApiKind(r.kind));
+          for (const row of rows.slice(0, mode === "api" ? 80 : 3)) {
+            if (ticket !== searching || !node.isConnected) return;
+            if (mode === "api") {
+              if (contains(row.model || row.kind, row.label)) matches.push({ d, row, model: "" });
+              continue;
+            }
+            const values = await callOp(api, "agent_models", { kind: row.kind }, callDevice(d.gid)).catch(() => null);
+            for (const m of (verifiedCliModels(values) || []).filter(m => contains(m.id, m.label)).slice(0, 8))
+              matches.push({ d, row, model: m.id, label: m.label });
+          }
+        }));
+      }
+      if (ticket !== searching || !node.isConnected) return;
+      find.disabled = false;
+      mount(results, matches.length ? matches.slice(0, 24).map(x =>
+        el("button", { type: "button", class: "btn btn-sm", onclick: () => {
+          host.value = x.d.gid; refresh(x.row.kind, x.model);
+        } }, [x.label || x.model || x.row.label || x.row.model, kindLabel(x.row.kind, x.row), x.d.name].filter(Boolean).join(" · ")))
+        : el("p", { class: "hint" }, "已核验的在线设备没有找到该模型。只查询部分在线设备和已登录 CLI，可改用按设备找。"));
+    };
+    function show() { search.hidden = !!fixed || view.value !== "model"; }
+    function clearSearch() { searching += 1; find.disabled = false; mount(results); }
+    view.onchange = () => { clearSearch(); show(); };
+    type.onchange = () => { clearSearch(); refresh(); };
+    host.onchange = () => { clearSearch(); onDevice(host.value); refresh(); };
+    engines.onchange = () => models();
+    show();
+    refresh(kind, model || "");
+    return { node, value() {
+      const selected = ready.some(r => r.kind === engines.value) && on(host.value);
+      if (!fixed && (!selected || !engines.value)) return null;
+      const v = variants.value;
+      return { device: host.value, kind: engines.value, model: type.value === "api" ? null : v,
+        changedModel: !!fixed && type.value === "cli" && !variants.disabled && v !== (model || ""),
+        preset: presetRow.hidden ? "" : presets.value,
+        changedPreset: !!fixed && !presetRow.hidden && presets.value !== (fixed.preset || "default") };
+    } };
   }
 
   async function openDialog({ dirId = null } = {}) {
@@ -1229,14 +1366,13 @@ function mountProjects({ api, projects, local, want: firstWant }) {
     const dirs = S.detail.dirs || [];
     const preset = dirs.find((x) => x.id === dirId);
     let device = (preset && deviceOf(preset.device_id)?.online ? preset.device_id : null) || list.find((d) => d.online).gid;
-    const agentBox = el("select", { class: "select", "aria-label": "Agent" });
-    const dirBox = el("select", { class: "select", "aria-label": "工作目录" });
+    const dirBox = el("select", { class: "select", "aria-label": "工作目录所在设备 / 目录" });
     const custom = el("input", { class: "input mono", placeholder: "/path/to/work", hidden: true, "aria-label": "其他目录" });
     const name = el("input", { class: "input", maxlength: "32", placeholder: "例如 后端" });
     const nameHint = el("span", { class: "hint" }, "项目里用 @名字 找它");
     const prompt = el("textarea", { class: "textarea", rows: "4", maxlength: "4000", placeholder: "这个成员在项目里负责什么（可选）" });
-    const model = el("input", { class: "input", placeholder: "默认模型", maxlength: "100" });
     const policyNote = el("p", { class: "small muted", hidden: true });
+    let pickedDir;
     const fillDirs = () => {
       const own = dirs.filter((x) => x.device_id === device);
       const other = dirs.filter((x) => x.device_id !== device);
@@ -1244,45 +1380,37 @@ function mountProjects({ api, projects, local, want: firstWant }) {
         own.length ? el("optgroup", { label: "这台设备上的项目目录" }, own.map((x) => el("option", { value: x.id, selected: x.id === (preset?.id || own[0].id) }, `${x.path}${x.description ? ` — ${oneLine(x.description, 30)}` : ""}`))) : null,
         other.length ? el("optgroup", { label: "其他设备上的项目目录（经网关操作）" }, other.map((x) => el("option", { value: x.id, selected: x.id === preset?.id && preset.device_id !== device }, `${x.device}:${x.path}`))) : null,
         el("option", { value: "", selected: !own.length && !(preset && preset.device_id !== device) }, "其他目录…"));
+      if (pickedDir !== undefined && [...dirBox.options].some(o => o.value === pickedDir)) dirBox.value = pickedDir;
       custom.hidden = dirBox.value !== "";
     };
-    dirBox.addEventListener("change", () => { custom.hidden = dirBox.value !== ""; });
-    const fillAgents = async () => {
-      mount(agentBox, el("option", {}, "读取中…"));
-      const info = await agentInfo(device);
-      policyNote.hidden = info.policy?.full !== false;
-      policyNote.textContent = info.policy?.full === false ? `「${deviceLabel(device)}」不允许远程完全信任，项目轮次在这台设备上需要审批（不会替你改这个设置）。` : "";
-      const usable = info.agents.filter((a) => a.installed);
-      if (!usable.length) { mount(agentBox, el("option", { value: "" }, info.error ? `读不到：${info.error}` : "这台设备上没有可用的 CLI")); return; }
-      mount(agentBox, usable.map((a) => el("option", { value: a.kind, disabled: a.login && a.login !== "ok" },
-        `${kindLabel(a.kind, a)}${a.login && a.login !== "ok" ? " · 未登录" : ""}`)));
-      const firstOk = usable.find((a) => !a.login || a.login === "ok");
-      if (firstOk) agentBox.value = firstOk.kind;
-    };
+    dirBox.addEventListener("change", () => { pickedDir = dirBox.value; custom.hidden = dirBox.value !== ""; });
+    const picker = runtimePicker(list, { device, onDevice: (id, info) => {
+      if (device !== id) {
+        if (!dirBox.value) custom.value = ""; // a freeform path belongs to its originally selected device
+        device = id; fillDirs();
+      }
+      policyNote.hidden = info?.policy?.full !== false;
+      policyNote.textContent = info?.policy?.full === false ? `「${deviceLabel(device)}」不允许远程完全信任，项目轮次在这台设备上需要审批。` : "";
+    } });
     name.addEventListener("input", () => { const problem = M.memberNameProblem(name.value, taken); nameHint.textContent = problem || "项目里用 @名字 找它"; nameHint.classList.toggle("error-text", !!problem); });
-    const select = deviceSelect(list, { value: device, onChange: (v) => { device = v; fillDirs(); fillAgents(); } });
-    fillDirs(); fillAgents();
+    fillDirs();
     modal({
       title: "添加成员：新建会话", size: "lg",
-      body: el("div", { class: "stack lg" },
-        el("div", { class: "proj-form-grid" },
-          el("div", { class: "field" }, el("label", {}, "运行设备"), select),
-          el("div", { class: "field" }, el("label", {}, "Agent"), agentBox)),
-        policyNote,
-        el("div", { class: "field" }, el("label", {}, "工作目录"), dirBox, custom),
-        el("div", { class: "proj-form-grid" },
-          el("div", { class: "field" }, el("label", {}, "成员名称"), name, nameHint),
-          el("div", { class: "field" }, el("label", {}, "模型", el("span", { class: "optional" }, "可选")), model)),
+      body: el("div", { class: "stack lg" }, picker.node, policyNote,
+        el("div", { class: "field" }, el("label", {}, "工作目录所在设备 / 目录"), dirBox, custom),
+        el("div", { class: "field" }, el("label", {}, "成员名称"), name, nameHint),
         el("div", { class: "field" }, el("label", {}, "成员提示词", el("span", { class: "optional" }, "可选")), prompt),
         el("p", { class: "proj-confirm-note small" }, icon("info", { size: 14 }), "新会话先读一遍项目说明，回复「已就绪」后加入；它按项目设置运行。")),
       actions: [{ label: "取消" }, { label: "新建并加入", variant: "primary", onClick: async () => {
         const problem = M.memberNameProblem(name.value, taken);
         if (problem) { toast(problem, { type: "warn" }); name.focus(); return false; }
-        if (!agentBox.value) { toast("先选一个 Agent", { type: "warn" }); return false; }
-        const body = { device_id: device, kind: agentBox.value, name: name.value.trim().replace(/^@/, ""), prompt: prompt.value };
+        const selected = picker.value();
+        if (!selected) { toast("请选择此网关下已就绪的 CLI 或 API 模型", { type: "warn" }); return false; }
+        const body = { device_id: selected.device, kind: selected.kind, name: name.value.trim().replace(/^@/, ""), prompt: prompt.value };
         if (dirBox.value) body.dir_id = dirBox.value;
         else if (custom.value.trim()) body.workdir = custom.value.trim();
-        if (model.value.trim()) body.model = model.value.trim();
+        if (selected.model) body.model = selected.model;
+        if (selected.preset && selected.preset !== "default") body.preset = selected.preset;
         const answer = await projects.memberAdd(S.pid, body);
         if (answer?.error) { fail(answer, "没有建成"); return false; }
         afterMemberAdded(answer.member);

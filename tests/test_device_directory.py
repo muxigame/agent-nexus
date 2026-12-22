@@ -50,8 +50,8 @@ def test_device_directory_and_quick_links(directory):
     expect(page.locator(".device-name .pill")).to_have_text("在线")
     expect(page.locator(".device-meta")).not_to_contain_text("mac 1")
     expect(page.locator(".device-name h2")).to_have_attribute("title", "客厅的 Mac mini · 设备 ID：mac 1")
-    expect(page.locator(".device-enter")).to_have_attribute("href", "#/desktop/mac%201")
-    expect(page.get_by_role("link", name="终端", exact=True)).to_have_attribute("href", "#/terminal/mac%201")
+    expect(page.locator(".device-enter")).to_have_attribute("href", "#/desktop/mac%201?viewer=1&gateway=test-session")
+    expect(page.get_by_role("link", name="终端", exact=True)).to_have_attribute("href", "#/terminal/mac%201?viewer=1&gateway=test-session")
     expect(page.get_by_role("button", name="文件传输")).to_be_enabled()
     page.get_by_role("button", name="更多操作").click()
     expect(page.get_by_role("menuitem", name="吊销")).to_be_enabled()
@@ -101,8 +101,8 @@ def test_device_actions_target_selected_device(directory):
         socket.on_message(lambda command: commands.append(command))
         socket.send('{"type":"ready"}')
 
-    page.route_web_socket("**/remote/devices/mac%201/terminal/ws?*", terminal)
-    page.route("**/api/remote/devices/mac%201/terminal", lambda route: route.fulfill(json={
+    page.context.route_web_socket("**/remote/devices/mac%201/terminal/ws?*", terminal)
+    page.context.route("**/api/remote/devices/mac%201/terminal", lambda route: route.fulfill(json={
         "platform": "darwin", "clis": [{"id": "codex", "name": "Codex", "signed_in": True, "command": "codex"}]
     }))
 
@@ -145,12 +145,14 @@ def test_device_actions_target_selected_device(directory):
     expect(dialog).not_to_be_visible()
     assert writes == [("PUT", {"relay": {"mode": "on", "allow": None, "max_streams": None, "max_members": None}})]
 
-    actions.get_by_role("link", name="终端", exact=True).click()
-    expect(page).to_have_url(ORIGIN + "/#/terminal/mac%201")
-    page.goto(ORIGIN + "/#/devices?device=mac%201")
+    with page.expect_popup() as launch:
+        actions.get_by_role("link", name="终端", exact=True).click()
+    expect(launch.value).to_have_url(ORIGIN + "/#/terminal/mac%201?viewer=1&gateway=test-session")
+    expect(page).to_have_url(ORIGIN + "/#/devices?device=mac%201")
     more.press("Space")
-    page.get_by_role("menuitem", name="启动 Codex").press("Enter")
-    expect(page).to_have_url(ORIGIN + "/#/terminal/mac%201?run=codex")
+    with page.expect_popup() as cli:
+        page.get_by_role("menuitem", name="启动 Codex").press("Enter")
+    expect(cli.value).to_have_url(ORIGIN + "/#/terminal/mac%201?viewer=1&gateway=test-session&run=codex")
     for _ in range(80):
         if b"codex\r" in commands:
             break
@@ -165,6 +167,15 @@ def test_device_actions_target_selected_device(directory):
     expect(more).to_be_disabled()
     expect(page.get_by_role("menu")).to_have_count(0)
     assert len(writes) == 1
+
+
+def test_device_detail_paints_with_connection_metrics_hung(directory):
+    page, _ = directory
+    held = []
+    page.route("**/api/remote/connections", lambda route: held.append(route))
+    page.goto(ORIGIN + "/#/devices?device=mac%201", wait_until="domcontentloaded")
+    expect(page.locator(".device-name h2")).to_have_text("客厅的 Mac mini", timeout=2500)
+    assert held
 
 
 def test_device_disconnected_and_mobile(directory):
@@ -201,7 +212,8 @@ def test_device_disconnected_and_mobile(directory):
     page.route("**/api/devices", lambda route: route.fulfill(status=409, json={"error": "offline"}))
     page.reload()
     expect(page.locator("main")).to_contain_text("还没有连接网关")
-    expect(page.locator("main a")).to_have_attribute("href", "#/cloud")
+    expect(page.get_by_role("link", name="连接网关", exact=True)).to_have_attribute("href", "#/cloud")
+    expect(page.get_by_role("link", name="打开去中心化网络", exact=True)).to_have_attribute("href", "#/peer-network")
 
 
 def test_device_previews_are_explicit_ephemeral_and_bound(directory):

@@ -12,6 +12,7 @@
 // remote screen first puts this machine's clipboard (text, an image, files uploaded into the host's
 // clip_dir) on the host's, then sends the paste chord; a copy on the host lands in this clipboard, or as a
 // 下载 chip for files.
+import { desktopTransfers } from "/local/desktop-transfers.js";
 import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
 import { InlineCommitGaps } from "/local/desktop-commit-gaps.js";
@@ -76,10 +77,12 @@ export function loadNoVNC() {
 }
 
 /** The desktop socket; ``screen``: the host's monitor to show (web.py forwards ?screen= to the host). */
-export function desktopSocketURL(deviceId, loc = location, screen = null) {
+export function desktopSocketURL(deviceId, loc = location, screen = null, passive = false) {
   const scheme = loc.protocol === "https:" ? "wss" : "ws";
-  const query = Number.isInteger(screen) && screen >= 0 ? `?screen=${screen}` : "";
-  return `${scheme}://${loc.host}/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/ws${query}`;
+  const params = new URLSearchParams();
+  if (Number.isInteger(screen) && screen >= 0) params.set("screen", String(screen));
+  const query = params.size ? `?${params}` : "";
+  return `${scheme}://${loc.host}/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/${passive ? "passive/" : ""}ws${query}`;
 }
 
 /** "2.4 Mbps" / "860 kbps" */
@@ -110,21 +113,29 @@ const inGtk = () => window.__ANX_DESKTOP__?.shell === "gtk";
 
 /** The page draws at once and connects as soon as the tunnel is prepared: the device list (a
  *  gateway round trip) is checked meanwhile instead of first. */
-export async function desktopPage(ctx, { params, query }) {
+export async function desktopPage(ctx, { params, query, passive = false }) {
   const deviceId = params.device;
   const { page, shell: appShell } = ctx;
   const solo = query?.get?.("solo") === "1";
+  const prepareURL = `/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/${passive ? "passive/" : ""}prepare`;
   const askedScreen = /^\d{1,2}$/.test(query?.get?.("screen") || "") ? Number(query.get("screen")) : null;
-  appShell.setTitle("远程桌面", [{ label: "设备", href: "#/devices" }]);
+  const peer = deviceId.startsWith("peer.");
+  const deviceCatalog = peer ? `/api/peer-network/device/${encodeURIComponent(deviceId)}` : "/api/devices";
+  const back = peer ? "#/peer-network" : "#/devices";
+  appShell.setTitle("远程桌面", [{ label: peer ? "独立组网" : "设备", href: back }]);
   page.classList.add("wide", "page-desktop");
   // a monitor in a window of its own: only the remote screen, none of the console around it
   if (solo) document.documentElement.dataset.deskSolo = "1";
 
   const findDevice = (list) => (list?.devices || []).find((d) => d.device_id === deviceId) || null;
-  let device = findDevice(cachedJSON("/api/devices"));
+  let device = findDevice(cachedJSON(deviceCatalog));
   const filesBase = `/api/remote/devices/${encodeURIComponent(deviceId)}/files`;
   // the tunnel (and the socket's ticket) is prepared while the page loads, not after it
-  let preparing = fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/prepare`, { method: "POST", quiet: true, keepCache: true })
+  const requests = new AbortController();
+  ctx.onLeave(() => requests.abort());
+  let preparing = peer ? null : fetchJSON(prepareURL,
+    { method: "POST", quiet: true, keepCache: true, signal: requests.signal,
+      headers: ctx.gatewayId ? { "X-ANX-Gateway": ctx.gatewayId } : {} })
     .catch((error) => ({ failed: error }));
   const h264Check = canDecodeH264();
   const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, clip: true, ...loadPrefs(deviceId) };
@@ -135,7 +146,8 @@ export async function desktopPage(ctx, { params, query }) {
   const sentQuality = () => (prefs.quality === DEFAULT_QUALITY && !device?.desktop_auto ? 6 : prefs.quality);
   let failed = false;
   let leaving = false;
-  fetchJSON("/api/devices", { quiet: true }).then((list) => {
+  fetchJSON(deviceCatalog, { quiet: true, signal: requests.signal }).then((list) => {
+    if (leaving || requests.signal.aborted) return;
     device = findDevice(list) || device;
     drawName();
     drawMark();
@@ -151,7 +163,7 @@ export async function desktopPage(ctx, { params, query }) {
     failed = true;
     stop();
     mount(page, el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, "远程桌面"))),
-      errorState(error, () => { page.classList.remove("page-desktop"); desktopPage(ctx, { params, query }); }));
+      errorState(error, () => { page.classList.remove("page-desktop"); desktopPage(ctx, { params, query, passive }); }));
     page.classList.remove("page-desktop");
   }
 
@@ -159,6 +171,7 @@ export async function desktopPage(ctx, { params, query }) {
   let jpegOnly = false;  // H.264 gave up on this page: JPEG from now on
   let connected = false;
   let rfb = null;
+  const transfers = desktopTransfers((session) => !passive && !leaving && connected && session === rfb);
   let attempts = 0;
   /** each connect() takes a number; one that a newer call overtook stops at its next step */
   let connecting = 0;
@@ -187,6 +200,7 @@ export async function desktopPage(ctx, { params, query }) {
     const name = device?.display_name || deviceId;
     nameNode.textContent = name;
     nameNode.title = `${name}（${deviceId}）`;
+    if (ctx.detached && !solo) document.title = `${name} · 远程桌面`;
     if (solo) document.title = `${name} · 屏幕 ${(screenIndex ?? 0) + 1}`;
   };
   drawName();
@@ -317,11 +331,11 @@ export async function desktopPage(ctx, { params, query }) {
   const reconnectButton = el("button", { class: "desktop-btn", type: "button", onclick: () => { closePanel(); attempts = 0; connect(); } },
     icon("refresh-cw", { size: 14 }), "重新连接");
   const exitButton = el("button", { class: "desktop-btn danger", type: "button", "data-action": "exit",
-    title: solo ? "断开并关闭这个窗口" : "断开远程桌面并返回设备列表",
+    title: (solo || ctx.detached) ? "断开并关闭这个窗口" : "断开远程桌面并返回设备列表",
     onclick: () => {
       stop();
       if (document.fullscreenElement) document.exitFullscreen();
-      if (solo) {
+      if (solo || ctx.detached) {
         window.close();
         // a window the page did not open stays (a browser tab opened by hand): say so, offer to come back
         setTimeout(() => {
@@ -333,7 +347,7 @@ export async function desktopPage(ctx, { params, query }) {
         }, 500);
         return;
       }
-      location.hash = "#/devices";
+      location.hash = back;
     } }, icon("log-out", { size: 14 }), solo ? "关闭" : "退出");
 
   const group = (title, ...rows) => el("section", { class: "desk-cc-group" }, el("h3", {}, title), ...rows);
@@ -467,9 +481,12 @@ export async function desktopPage(ctx, { params, query }) {
   /** One monitor alone in a new window (Tauri: console_window.rs opens it; the Ubuntu launcher: the browser). */
   function openSolo(index) {
     const screenInfo = ext.screens.find((s) => s.index === index);
-    const opened = window.open(soloURL(location.href, deviceId, index), `anx-desktop-${deviceId}-${index}`,
+    if (passive) return false; // Never open an ordinary (input-capable) monitor window.
+    const bound = ctx.gatewayId ? "&gateway=" + encodeURIComponent(ctx.gatewayId) : "";
+    const name = "anx-screen-" + encodeURIComponent(JSON.stringify([ctx.gatewayId || "", deviceId, index]));
+    const opened = window.open(soloURL(location.href, deviceId, index) + bound, name,
       soloFeatures(screenInfo, { width: window.screen?.availWidth, height: window.screen?.availHeight }));
-    if (!opened && !window.__ANX_DESKTOP__) toast("浏览器拦截了新窗口：请允许这个页面打开弹出窗口", { type: "warn" });
+    if (!opened && !window.__ANX_DESKTOP__ && !window.__ANX_NATIVE_POPUPS__) toast("浏览器拦截了新窗口：请允许这个页面打开弹出窗口", { type: "warn" });
     // the monitor this window showed went to its own window: this one moves on to another
     const others = ext.screens.filter((s) => s.index !== index);
     if (index === ext.current && others.length) selectScreen((others.find((s) => s.primary) || others[0]).index);
@@ -533,6 +550,7 @@ export async function desktopPage(ctx, { params, query }) {
   }
   function routeText() {
     if (!link) return "";
+    if (peer) return "去中心化网络 · 端到端加密，不经过网关";
     return link.relayed ? `中转 · ${link.route}（端到端加密）` : `直连 · ${link.route}（不经过网关）`;
   }
   function drawStatus() {
@@ -639,8 +657,19 @@ export async function desktopPage(ctx, { params, query }) {
     session.anxEvents.inlineVideo = () => { if (session === rfb) laneVideo?.video.reset(); };
   }
 
+  function resetClipboardWork() {
+    transfers.reset();
+    localWrite = null;
+    lastHostText = null;
+    clearTimeout(pasteTimer);
+    pasteTimer = null;
+    heldKey = heldModifier = null;
+    hideChip();
+  }
+
   function stop() {
     leaving = true;
+    resetClipboardWork();
     closeLaneVideo();
     clearTimeout(retryTimer);
     clearInterval(statsTimer);
@@ -651,6 +680,7 @@ export async function desktopPage(ctx, { params, query }) {
 
   function scheduleRetry(reason) {
     if (leaving || failed) return;
+    if (passive) { cannotConnect(reason || "Passive desktop disconnected"); return; }
     if (attempts >= RECONNECT_DELAYS.length) {
       setStatus("offline", "连接中断");
       showOverlay("连接中断", { busy: false, hint: reason || "多次重连没有成功：对方可能已离线或网络不通",
@@ -715,12 +745,12 @@ export async function desktopPage(ctx, { params, query }) {
         if (!panel.hidden) drawScreenItems();
         drawStatus();
       } else if (action.do === "clip-done") pending.settle(action.id, action.ok, action.error);
-      else if (action.do === "host-clip" && prefs.clip !== false) hostCopied(action.clip);
+      else if (action.do === "host-clip" && !passive && prefs.clip !== false) hostCopied(session, action.clip);
     }
   }
 
   // -- paste: this clipboard to the host's, then the paste chord (Ctrl+V; Cmd+V on a Mac host)
-  const clipOn = () => Boolean(rfb && connected && prefs.clip !== false
+  const clipOn = () => Boolean(!passive && rfb && connected && prefs.clip !== false
     && (ext.has("clip-text") || ext.has("clip-image") || ext.has("clip-files")));
   /** the text the host copied last: pasting it back needs no clip message */
   let lastHostText = null;
@@ -758,12 +788,15 @@ export async function desktopPage(ctx, { params, query }) {
     const files = [...(data?.files || [])];
     const what = classifyPaste({ text: data?.getData("text/plain") || "", files }, (f) => ext.has(f));
     if (!what || (what.kind === "text" && what.text === lastHostText)) { sendChord(); return; }
-    pasteToHost(what).catch((error) => toast(`粘贴失败：${error.message || error}`, { type: "bad" }));
+    const owner = rfb;
+    pasteToHost(what).catch((error) => {
+      if (transfers.active(owner) && error.name !== "AbortError") toast(`粘贴失败：${error.message || error}`, { type: "bad" });
+    });
   }
-  async function uploadToClipDir(file, clipDir) {
+  async function uploadToClipDir(file, clipDir, signal) {
     const name = file.name || "粘贴的文件";
     const query = new URLSearchParams({ dir: clipDir, name, size: String(file.size) });
-    const response = await fetch(`${filesBase}/upload?${query}`, { method: "POST", body: file,
+    const response = await fetch(`${filesBase}/upload?${query}`, { method: "POST", body: file, signal,
       headers: { "X-ANX": "1", "Content-Type": "application/octet-stream" } });
     let answer = {};
     try { answer = await response.json(); } catch { /* not JSON */ }
@@ -780,11 +813,11 @@ export async function desktopPage(ctx, { params, query }) {
       message = { t: "clip", id, kind: "image", mime: what.file.type, data: bytesToBase64(bytes) };
     } else {
       showChip(`正在上传 ${what.files.length} 个文件…`);
-      const paths = [];
+      const clipDir = ext.hello.clipDir;
       try {
-        for (const file of what.files) paths.push(await uploadToClipDir(file, ext.hello.clipDir));
-      } finally { hideChip(); }
-      message = { t: "clip", id, kind: "files", paths };
+        const paths = await transfers.upload(session, what.files, (file, signal) => uploadToClipDir(file, clipDir, signal));
+        message = { t: "clip", id, kind: "files", paths };
+      } finally { if (transfers.active(session)) hideChip(); }
     }
     if (session !== rfb) return;
     // the host clipboard changes now (its echo is not reported back): only a text it took counts as known
@@ -800,9 +833,11 @@ export async function desktopPage(ctx, { params, query }) {
     }
     toast(`粘贴失败：${result.error}`, { type: "bad" });
   }
-  screen.addEventListener("keydown", keyDown, true);
-  screen.addEventListener("keyup", keyUp, true);
-  screen.addEventListener("paste", onPaste);
+  if (!passive) {
+    screen.addEventListener("keydown", keyDown, true);
+    screen.addEventListener("keyup", keyUp, true);
+    screen.addEventListener("paste", onPaste);
+  }
 
   // -- copy on the host: to this clipboard (when the page has focus, else on the next focus), files as a chip
   let chipTimer = null;
@@ -817,18 +852,23 @@ export async function desktopPage(ctx, { params, query }) {
   function hideChip() { clearTimeout(chipTimer); clipChip.hidden = true; }
   let localWrite = null;
   function writeLocal(run, what) {
-    const attempt = () => run().then(() => { localWrite = null; }, () => {
-      localWrite = null;
-      // refused (no focus, no permission): a click is a user gesture, which the clipboard takes
-      showChip(`远程复制了${what}`, { label: "复制到本机", timeout: 30000,
-        action: () => run().then(() => { hideChip(); toast(`已复制${what}`); }, (e) => toast(`无法写入剪贴板：${e.message || e}`, { type: "bad" })) });
-    });
+    const owner = rfb;
+    const attempt = () => {
+      if (!transfers.active(owner)) return;
+      return run().then(() => { if (localWrite === attempt) localWrite = null; }, () => {
+        if (localWrite === attempt) localWrite = null;
+        if (!transfers.active(owner)) return;
+        // refused (no focus, no permission): a click is a user gesture, which the clipboard takes
+        showChip(`远程复制了${what}`, { label: "复制到本机", timeout: 30000,
+          action: () => { if (transfers.active(owner)) run().then(() => { hideChip(); toast(`已复制${what}`); }, (e) => toast(`无法写入剪贴板：${e.message || e}`, { type: "bad" })); } });
+      });
+    };
     if (document.hasFocus()) attempt();
     else localWrite = attempt;
   }
   const focused = () => { if (localWrite) localWrite(); };
-  window.addEventListener("focus", focused);
-  function hostCopied(clip) {
+  if (!passive) window.addEventListener("focus", focused);
+  function hostCopied(owner, clip) {
     if (clip.kind === "text") {
       lastHostText = clip.text;
       writeLocal(() => navigator.clipboard.writeText(clip.text), "文字");
@@ -844,24 +884,26 @@ export async function desktopPage(ctx, { params, query }) {
       showChip(`远程复制的图片太大（${Math.round(clip.bytes / 1048576)} MB），没有同步`, { timeout: 10000 });
     } else if (clip.kind === "files") {
       lastHostText = null;
-      showChip(filesChipText(clip.files).replace(/ · 下载$/, ""), { label: "下载", timeout: 60000, action: () => downloadFiles(clip.files) });
+      showChip(filesChipText(clip.files).replace(/ · 下载$/, ""), { label: "下载", timeout: 60000, action: () => downloadFiles(owner, clip.files) });
     }
   }
   /** Each file through the download route (streamed, any size); a folder cannot go this way. */
-  function downloadFiles(files) {
+  function downloadFiles(owner, files) {
+    if (!transfers.active(owner)) return;
     hideChip();
     const plain = files.filter((f) => !f.dir);
     if (plain.length < files.length) toast("文件夹请在「文件」里下载", { type: "info" });
-    plain.forEach((file, i) => setTimeout(() => {
+    transfers.download(owner, plain, (file) => {
       const a = el("a", { href: `${filesBase}/download?path=${encodeURIComponent(file.path)}`, download: file.name, hidden: true });
       document.body.append(a);
       a.click();
       a.remove();
-    }, i * 400));  // one at a time: a browser takes a burst of downloads for a popup
+    });  // one at a time; stop() cancels pending downloads
   }
 
   async function connect() {
     const turn = ++connecting;
+    resetClipboardWork();
     clearTimeout(retryTimer);
     clearInterval(statsTimer);
     if (rfb) { const old = rfb; rfb = null; try { old.disconnect(); } catch { /* already closed */ } }
@@ -873,14 +915,20 @@ export async function desktopPage(ctx, { params, query }) {
     decodeLine = "";
     mount(screen);
     setStatus("connecting", attempts ? "重连中…" : "连接中…");
-    showOverlay(attempts ? `正在重连（第 ${attempts} 次）…` : "正在建立直连…", { hint: attempts ? "" : "首次连接要打洞，可能需要几秒" });
+    showOverlay(attempts ? `正在重连（第 ${attempts} 次）…` : peer ? "正在连接独立设备…" : "正在建立直连…",
+      { hint: attempts || peer ? "" : "首次连接要打洞，可能需要几秒" });
     let RFB;
     try {
-      const prepared = preparing ? await preparing
-        : await fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/prepare`, { method: "POST", quiet: true, keepCache: true });
+      // Independent streams authenticate at open; a duplicate probe doesn't
+      // warm a socket or reserve a ticket on that route.
+      const prepared = peer ? { route: "去中心化网络", relayed: null } : preparing ? await preparing
+        : await fetchJSON(prepareURL,
+          { method: "POST", quiet: true, keepCache: true, signal: requests.signal,
+          headers: ctx.gatewayId ? { "X-ANX-Gateway": ctx.gatewayId } : {} });
       preparing = null;  // a reconnect prepares again
       if (prepared.failed) throw prepared.failed;
-      link = { relayed: Boolean(prepared.relayed), route: prepared.route || "" };
+      if (passive && prepared.passive_desktop !== true) throw new Error("Passive desktop unavailable");
+      link = { relayed: peer ? null : Boolean(prepared.relayed), route: prepared.route || "" };
       drawStatus();
       [RFB, h264] = await Promise.all([loadNoVNC(), h264Check.then((ok) => ok && !jpegOnly)]);
     } catch (error) {
@@ -891,8 +939,11 @@ export async function desktopPage(ctx, { params, query }) {
     }
     if (leaving || turn !== connecting) return;
     showOverlay("正在打开画面…");
-    const session = new RFB(screen, desktopSocketURL(deviceId, location, screenIndex), { wsProtocols: ["binary"] });
+    const viewerURL = new URL(desktopSocketURL(deviceId, location, screenIndex, passive));
+    if (ctx.gatewayId) viewerURL.searchParams.set("gateway_id", ctx.gatewayId);
+    const session = new RFB(screen, viewerURL.href, { wsProtocols: ["binary"], anxPassive: passive });
     rfb = session;
+    if (!passive) transfers.begin(session);
     ext = new ExtState(screenIndex);
     pendingScreen = null;
     chromaMode = null;
@@ -1001,6 +1052,7 @@ export async function desktopPage(ctx, { params, query }) {
       clearInterval(statsTimer);
       closeLaneVideo();
       connected = false;
+      resetClipboardWork();
       pending.fail("连接已断开");
       // 4404 + a reason (desktop-protocol.js closeOutcome): a host's refusal ("code:<x> <text>") says why
       // and waits for 重试 -- reconnecting by itself would only be refused again (a macOS permission is

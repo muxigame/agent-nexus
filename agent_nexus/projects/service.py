@@ -31,6 +31,8 @@ import unicodedata
 from typing import Any, Protocol
 
 from ..federation import RoutingError
+from ..agents.api import config as api_config
+from ..agents.registry import model_ok
 from . import sanitize
 from .store import (
     MAX_DIRS,
@@ -77,6 +79,7 @@ ALL_NAMES = ("all", "所有人")
 OWNER_NAMES = ("owner", "主人")
 SLUG = re.compile(r"[a-z0-9-]{1,48}")
 KIND = re.compile(r"[a-z0-9][a-z0-9:_.-]{0,63}")
+PRESET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 STATES = ("active", "paused", "archived")
 PERMISSIONS = ("ask", "edits")
 DOC_OPS = ("replace", "replace_section", "append_section", "delete_section")
@@ -260,12 +263,13 @@ def _clock_text(at: float, now: float) -> str:
 
 
 class ProjectService:
-    def __init__(self, store: Any, mailbox: Any = None, router: Router | None = None):
+    def __init__(self, store: Any, mailbox: Any = None, router: Router | None = None, *, prompt_book=None):
         """``store``: the gateway's :class:`~agent_nexus.store.GatewayStore` (or a ready :class:`ProjectStore`)."""
         self.db = store if isinstance(store, ProjectStore) else ProjectStore(store)
         self.store = self.db.store
         self.mailbox = mailbox
         self.router: Router = router or NullRouter()
+        self.prompt_book = prompt_book
         self._drafts: dict[str, dict] = {}
         self._events: dict[str, asyncio.Event] = {}
         self._ticks: dict[str, int] = {}
@@ -356,13 +360,42 @@ class ProjectService:
         settings = self._settings(project)
         others = [{"name": item["name"], "kind": item["kind"], "device": self.device_name(item["device_id"])}
                   for item in self.db.members(project_id, states=("active",)) if item["id"] != member_id]
-        return {"id": project["id"], "name": project["name"], "rev": project["rev"], "prompt": project["prompt"],
+        runtime = self._runtime_view(member)
+        return {**({"runtime": runtime} if runtime else {}), "id": project["id"], "name": project["name"], "rev": project["rev"], "prompt": project["prompt"],
                 "member_id": member["id"], "member_name": member["name"], "member_prompt": member["prompt"],
                 "full": bool(settings["full_access"]), "fallback": settings["fallback_permission"],
                 "dirs": [{"device": self.device_name(item["device_id"]), "device_id": item["device_id"],
                           "path": item["path"], "description": sanitize.one_line(item["description"], 300)}
                          for item in self.db.dirs(project_id)],
                 "members": others}
+
+    @staticmethod
+    def _runtime_view(member: dict) -> dict:
+        config = member.get("context") or {}
+        return {key: config[key] for key in ("model", "preset") if isinstance(config.get(key), str)}
+
+    def _runtime_fields(self, args: dict, kind: str) -> dict:
+        values = {}
+        if "model" in args:
+            model = args.get("model")
+            if not isinstance(model, str) or (model and (api_config.is_api_kind(kind) or not model_ok(model))):
+                raise ProjectError("bad_model", "请选择实际运行 CLI 支持的模型；API 模型由其提供条目决定")
+            if not api_config.is_api_kind(kind):
+                values["model"] = model
+        if "preset" in args:
+            preset = args.get("preset")
+            if not isinstance(preset, str) or not PRESET_ID.fullmatch(preset):
+                raise ProjectError("bad_preset", "提示词预设 ID 不合法")
+            if self.prompt_book is not None:
+                from ..agents.prompt_library import LibraryError
+                try:
+                    book = self.prompt_book.read(initialize=True)
+                except LibraryError as exc:
+                    raise ProjectError(exc.code, str(exc), 409) from None
+                if not any(row["id"] == preset for row in book["presets"]):
+                    raise ProjectError("prompt_preset_missing", "网关的提示词库中没有这一预设", 409)
+            values["preset"] = preset
+        return values
 
     # -- views -----------------------------------------------------------------------------------------------------------
     def _member_view(self, member: dict) -> dict:
@@ -375,6 +408,7 @@ class ProjectService:
                 "device_id": member["device_id"], "device": self.device_name(member["device_id"]),
                 "kind": member["kind"], "session_id": member["session_id"], "rid": member["rid"],
                 "workdir": member["workdir"], "dir_id": member["dir_id"], "access": member["access"],
+                **self._runtime_view(member),
                 "access_reason": member["access_reason"], "state": member["state"],
                 "online": self._online(member["device_id"]), "status": status, "added_at": member["added_at"]}
 
@@ -498,7 +532,7 @@ class ProjectService:
             try:
                 added = await self._op_member_add({**{key: secretary[key] for key in secretary
                                                      if key in ("device_id", "kind", "workdir", "context", "dir_id",
-                                                                "model")},
+                                                                "model", "preset")},
                                                   "project_id": project["id"], "name": SECRETARY_NAME,
                                                   "prompt": SECRETARY_PROMPT}, secretary=True)
                 result = {**self._detail(project), "secretary": added["member"]}
@@ -627,6 +661,8 @@ class ProjectService:
     def _check_device(self, device_id: Any) -> str:
         if not isinstance(device_id, str) or not device_id:
             raise ProjectError("bad_request", "device_id is required")
+        if device_id.startswith("peer."):
+            raise ProjectError("unsupported_network", "独立网络尚无项目调度；请选择该网关已登记的设备", 409)
         if hasattr(self.store, "device") and self.store.device(device_id) is None:
             raise ProjectError("unknown_device", f"unknown device {device_id!r}", 404)
         return device_id
@@ -716,7 +752,8 @@ class ProjectService:
             raise ProjectError("too_many_members", f"每个项目最多 {MAX_MEMBERS} 个成员", 409)
         device_id = self._check_device(args.get("device_id"))
         kind = args.get("kind")
-        if not isinstance(kind, str) or not KIND.fullmatch(kind):
+        if not isinstance(kind, str) or (api_config.parse_kind(kind) is None and
+                                         (api_config.is_api_kind(kind) or not KIND.fullmatch(kind))):
             raise ProjectError("bad_request", "kind is required (claude, codex, dsh, gemini, api:<provider> …)")
         name = self._check_member_name(project["id"], args.get("name"))
         prompt = (_text(args, "prompt", MAX_MEMBER_PROMPT, strip=False) or "").strip()
@@ -728,6 +765,12 @@ class ProjectService:
                 raise _not_found("directory")
         workdir = _text(args, "workdir", MAX_PATH)
         context = args.get("context") if isinstance(args.get("context"), dict) else None
+        if context is not None:
+            placed = self._check_device(context.get("device_id") or context.get("device"))
+            path = self._check_path(context.get("path") or context.get("workdir"))
+            context = {"device_id": placed, "path": path}
+        if workdir is not None:
+            workdir = self._check_path(workdir)
         if session_id is None and workdir is None and context is None:
             if dir_item is not None and dir_item["device_id"] == device_id:
                 workdir = dir_item["path"]
@@ -737,7 +780,7 @@ class ProjectService:
             else:
                 own = [item for item in self.db.dirs(project["id"]) if item["device_id"] == device_id]
                 workdir = own[0]["path"] if own else None
-        model = _text(args, "model", 128)
+        runtime = self._runtime_fields(args, kind)
         if session_id is not None:
             refused = self._in_project_error(device_id, kind, session_id)
             if refused is not None:
@@ -745,7 +788,7 @@ class ProjectService:
         try:
             member = self.db.insert_member(project["id"], name=name, prompt=prompt, device_id=device_id, kind=kind,
                                            session_id=session_id, workdir=workdir,
-                                           context={"context": context, "model": model} if context or model else None,
+                                           context={**({"context": context} if context else {}), **runtime} or None,
                                            dir_id=dir_item["id"] if dir_item else None)
         except sqlite3.IntegrityError:
             raise self._in_project_error(device_id, kind, session_id or "") or ProjectError(
@@ -754,11 +797,11 @@ class ProjectService:
             settings = self._settings(project)
             settings["memory"]["member_id"] = member["id"]
             self.db.update_project(project["id"], settings=settings)
-        member = await self._connect_member(member, model=model)
+        member = await self._connect_member(member)
         self.changed(project["id"])
         return {"member": self._member_view(member)}
 
-    async def _connect_member(self, member: dict, *, model: str | None = None, fresh: bool = True) -> dict:
+    async def _connect_member(self, member: dict, *, fresh: bool = True) -> dict:
         """Have the gateway itself call the member's device (§5.1 join / §5.2 open), write the answer back, and
         refresh the other members. A refusal that means the member cannot exist removes a ``fresh`` row again
         (a retried member keeps its row, marked ``pending`` with the reason)."""
@@ -770,7 +813,7 @@ class ProjectService:
             else:
                 stored = member.get("context") or {}
                 params = {"kind": member["kind"], "workdir": member["workdir"], "context": stored.get("context"),
-                          "model": model or stored.get("model"), "name": member["name"]}
+                          **self._runtime_view(member), "name": member["name"]}
                 result = await self.router.open(member, snapshot, params)
         except Exception as exc:
             log.warning("projects: connecting member %s failed: %s", member["id"], exc)
@@ -836,6 +879,12 @@ class ProjectService:
             prompt = (_text(args, "prompt", MAX_MEMBER_PROMPT, strip=False) or "").strip()
             if prompt != member["prompt"]:
                 fields["prompt"] = prompt
+        if any(key in args and args[key] != member.get(key) for key in ("device_id", "kind", "workdir", "dir_id")):
+            raise ProjectError("member_binding_locked", "现有成员不能迁移设备、CLI 或目录。要更换，请明确新建成员会话。", 409)
+        runtime = self._runtime_fields(args, member["kind"])
+        stored = member.get("context") or {}
+        if any(stored.get(key) != value for key, value in runtime.items()):
+            fields["context"] = {**stored, **runtime}
         if fields:
             old_name = member["name"]
             member = self.db.update_member(member["id"], **fields)

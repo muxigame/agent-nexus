@@ -573,7 +573,7 @@ def list_screens(platform: str | None = None) -> list[dict]:
     return describe_monitors(monitors, _monitor_scale if platform == "win32" else None)
 
 
-def open_screen(platform: str | None = None, index: int | None = None):
+def open_screen(platform: str | None = None, index: int | None = None, *, passive: bool = False):
     """The capture backend for this platform (see :class:`Screen` for the interface).
 
     macOS: ``vnc_mac.MacScreen`` when that module is shipped (the permission check, points vs
@@ -597,15 +597,16 @@ def open_screen(platform: str | None = None, index: int | None = None):
         module = _backend(name)
         if module is not None and hasattr(module, cls) and (wanted or getattr(module, "DEFAULT", False)):
             try:
+                options = {"wake": False} if passive and cls == "DxgiScreen" else {}
                 if index is None:
-                    return getattr(module, cls)()
+                    return getattr(module, cls)(**options)
                 if name == "vnc_mac":
                     return getattr(module, cls)(index=index)
                 screens = list_screens(platform)
                 if 0 <= index < len(screens):
                     chosen = screens[index]
-                    return getattr(module, cls)(rect=(chosen["left"], chosen["top"], chosen["width"], chosen["height"]))
-                return getattr(module, cls)()
+                    return getattr(module, cls)(rect=(chosen["left"], chosen["top"], chosen["width"], chosen["height"]), **options)
+                return getattr(module, cls)(**options)
             except _NoMonitor:
                 raise  # DXGI already tried GDI: wait for the output instead of opening it twice
             except Exception as exc:  # no duplication here (RDP, a secure desktop), no permission...
@@ -1266,8 +1267,9 @@ def host_os(platform: str | None = None) -> str:
 
 class Session:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, name: str,
-                 screen: int | None = None, lane: dict | None = None):
+                 screen: int | None = None, lane: dict | None = None, *, passive: bool = False):
         self.reader, self.writer, self.name = reader, writer, name
+        self.passive = bool(passive)
         #: the UDP media lane (lane.py, ``lane/1``): what the remote hub allows for this stream (the request's
         #: ``_lane``: the ticket's digest, the mode, the reflectors; None: no lane), the host end once the
         #: viewer core asked (``lane-hello``), and whether the video goes over it now
@@ -1418,7 +1420,8 @@ class Session:
         if isinstance(hooks, list):
             hooks.append(self._resumed)
         self.screen = await loop.run_in_executor(self.capture, self._open_screen)
-        self.input = make_input(self.screen)
+        if not self.passive:
+            self.input = make_input(self.screen)
         self.fb = encoded_size(self.screen.width, self.screen.height, self._profile())
         # the size laid out: a backend that changes its own width/height (DXGI <-> GDI, a mode change) or
         # a re-opened capture of another size is laid out again by the next _pace()
@@ -1437,7 +1440,9 @@ class Session:
             sender = asyncio.create_task(self._updates())
             sender.add_done_callback(self._sender_done)
             reader = asyncio.create_task(self._messages())
-            helpers = [asyncio.create_task(self._inject()), asyncio.create_task(self._watch())]
+            helpers = [asyncio.create_task(self._watch())]
+            if not self.passive:
+                helpers.append(asyncio.create_task(self._inject()))
             try:
                 # Either side ending ends the session: a stopped sender must not leave the
                 # viewer on a frozen picture of a session that still looks connected.
@@ -1499,6 +1504,8 @@ class Session:
         delays = iter((0.1, 0.2, 0.4, 0.6, 0.8) if self.screen is None and sys.platform == "win32" else ())
         while True:
             try:
+                if getattr(self, "passive", False):
+                    return open_screen(index=self.screen_index, passive=True)
                 return open_screen() if self.screen_index is None else open_screen(index=self.screen_index)
             except _NoMonitor:
                 delay = next(delays, None)
@@ -1601,7 +1608,8 @@ class Session:
                 self.keepalive = ANX_KEEPALIVE in values
                 if not self.ext and (ANX_EXT in values or ANX_EXT_ALT in values):
                     self.ext = True
-                    self._clipboard()
+                    if not self.passive:
+                        self._clipboard()
                     self._spawn(self._ext_start())
                 if CONTINUOUS_UPDATES in values and "continuous" not in self.announced:
                     self.announced.add("continuous")
@@ -1635,7 +1643,7 @@ class Session:
                 if length > 1 << 20:
                     raise ValueError("clipboard too large")
                 text = await r.readexactly(length)
-                if not self.ext:  # a plain RFB viewer: Latin-1 text for the host clipboard (with the
+                if not self.ext and not self.passive:  # a plain RFB viewer: Latin-1 text for the host clipboard (with the
                     # extension the viewer's clip messages carry the clipboard, and this is ignored)
                     self._spawn(self._clipboard().set_text(text.decode("latin-1")))
             elif kind == EXT_TYPE:
@@ -1666,6 +1674,8 @@ class Session:
         return task
 
     def _clipboard(self):
+        if self.passive:
+            raise RuntimeError("clipboard unavailable in a passive desktop")
         if self.clip is None:
             from .desktop_clipboard import ClipBridge
             self.clip = ClipBridge()
@@ -1695,7 +1705,7 @@ class Session:
             index = message.get("index")
             if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < 64:
                 self._request_screen(index)
-        elif kind == "clip":
+        elif kind == "clip" and not self.passive:
             self._spawn(self._clip_apply(message))
         elif kind == "fb":
             # the viewer's report: acted on before the next frame (_pace -> _control), not here
@@ -1837,19 +1847,20 @@ class Session:
 
     async def _ext_start(self) -> None:
         """Right after the viewer offered ANX_EXT: hello, the screens, then the watches."""
-        clip = self._clipboard()
-        try:
-            await clip.start()
-        except Exception as exc:
-            log.warning("remote desktop: no clipboard (%s)", exc)
-        hello = {"t": "hello", "v": EXT_VERSION, "features": ["screens", *clip.features], "host_os": host_os(),
+        clip = None if self.passive else self._clipboard()
+        if clip is not None:
+            try:
+                await clip.start()
+            except Exception as exc:
+                log.warning("remote desktop: no clipboard (%s)", exc)
+        hello = {"t": "hello", "v": EXT_VERSION, "features": ["screens", *(clip.features if clip is not None else ())], "host_os": host_os(),
                  "video": list(VIDEO_FEATURES) + (["lane"] if self.lane_config is not None else [])}
-        if clip.dir_ok:
+        if clip is not None and clip.dir_ok:
             hello["clip_dir"] = str(clip.clip_dir.path)
         await self._ext_send(hello)
         await self._send_screens()
         self._spawn(self._screens_watch())
-        if clip.backend is not None:
+        if clip is not None and clip.backend is not None:
             self._spawn(self._clip_watch())
 
     def _current_screen(self, screens: list[dict]) -> int:
@@ -3158,6 +3169,11 @@ class DesktopService:
 
     async def serve(self, request: dict, reader, writer) -> None:
         from . import remote_hub as rh
+        passive = request.get("passive_desktop") is True
+        if "passive_desktop" in request and (not passive or sys.platform != "win32"):
+            writer.write(rh.frame(rh.ERROR, {"error":"passive desktop unavailable", "code":"unsupported_passive_desktop"}))
+            await writer.drain()
+            return
         ok, why, code = available()
         if ok and session_disconnected():
             ok, why, code = False, "the Windows desktop session is disconnected (Remote Desktop closed)", \
@@ -3175,11 +3191,14 @@ class DesktopService:
             writer.write(rh.frame(rh.ERROR, {"error": f"这台设备不能共享桌面：{why}", "code": code}))
             await writer.drain()
             return
-        writer.write(rh.frame(rh.READY, {"service": "desktop"}))
+        ready={"service":"desktop", "passive_desktop":True} if passive else {"service":"desktop"}
+        writer.write(rh.frame(rh.READY, ready))
         await writer.drain()
         screen = screen_index(request)
         lane = request.get("_lane") if isinstance(request, dict) else None
         kwargs = {"lane": lane} if isinstance(lane, dict) else {}
+        if passive:
+            kwargs["passive"] = True
         await (Session(reader, writer, self.name, **kwargs) if screen is None else
                Session(reader, writer, self.name, screen=screen, **kwargs)).run()
 

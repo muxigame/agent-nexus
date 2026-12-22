@@ -94,7 +94,7 @@ async def terminal_info(root: Path, device_id: str, *, refresh: bool = False) ->
     return response.json()
 
 
-async def agents_call(root: Path, device_id: str, op: str, params: dict) -> dict:
+async def agents_call(root: Path, device_id: str, op: str, params: dict, *, chat=False) -> dict:
     """One ``agent_*`` op on another device through the gateway (docs/agent-chat.md §9), with this device's
     credential. The handler's own ``{"error", "code"}`` answers come back as they are."""
     import httpx
@@ -104,7 +104,10 @@ async def agents_call(root: Path, device_id: str, op: str, params: dict) -> dict
     origin, agent_id, token = credentials(root)
     url = f"{origin}/api/devices/{quote(device_id, safe='')}/agents/{quote(op, safe='')}"
     try:
-        response = await gateway_http().post(url, json=params, headers={**headers(agent_id, token), "X-ANX": "1"},
+        auth = {**headers(agent_id, token), "X-ANX": "1"}
+        if chat:
+            auth["X-ANX-Chat"] = "1"
+        response = await gateway_http().post(url, json=params, headers=auth,
                                              timeout=call_timeout(op, params) + 10)
     except httpx.TimeoutException:
         raise RemoteError(504, "设备没有及时回应，请稍后再试", "timeout") from None
@@ -303,7 +306,10 @@ class DesktopSession:
 
     def __init__(self, path, ticket: str, *, screen: int | None = None, fresh_ticket=None, redial=None,
                  on_route=None, lane_mode: str = "off", lane_reflectors=(), lane_options: dict | None = None,
-                 telemetry=None, measure: bool = False):
+                 telemetry=None, measure: bool = False, passive: bool = False):
+        self.passive = passive
+        if passive and (fresh_ticket is not None or redial is not None or lane_mode != "off" or measure):
+            raise ValueError("passive desktop cannot migrate or negotiate an independent lane")
         self.telemetry = telemetry
         self.measure = bool(measure and telemetry is not None)
         self.path = path
@@ -337,9 +343,16 @@ class DesktopSession:
 
         self.moving = asyncio.Lock()
         extra = {"screen": self.screen} if self.screen is not None else {}
-        if getattr(self.path, "resume", False):
+        from .features import PASSIVE_SERVICE
+        if self.passive:
+            if not getattr(self.path, "resume", False):
+                await local.close(code=4404, reason="code:unsupported_passive_desktop")
+                return
+            extra["passive_desktop"] = True
+        elif getattr(self.path, "resume", False):
             extra["resume"] = 1
-        reader, writer = await self.path.open("desktop", self.ticket, **extra)
+        reader, writer = await self.path.open(PASSIVE_SERVICE if self.passive else "desktop", self.ticket, **extra)
+        local_closed = False
         try:
             kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
             if kind == rh.READY and extra.get("resume"):
@@ -351,9 +364,21 @@ class DesktopSession:
                     kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
             if kind != rh.READY:
                 body = json.loads(payload) if kind == rh.ERROR else {}
+                local_closed = True
                 await local.close(code=4404, reason=desktop_close_reason(body.get("error", "remote desktop refused"),
                                                                         body.get("code")))
                 return
+
+            if self.passive:
+                try:
+                    body = json.loads(payload)
+                except (ValueError, UnicodeError):
+                    body = None
+                if (not isinstance(body, dict) or body.get("service") != "desktop"
+                        or body.get("passive_desktop") is not True or "resume" in body):
+                    local_closed = True
+                    await local.close(code=4404, reason="code:unsupported_passive_desktop")
+                    return
 
             stream = self.stream
             splice = self._lane_splice(local, lambda: stream.writer if stream is not None else writer) \
@@ -407,8 +432,9 @@ class DesktopSession:
                 self.lane.close()
             with contextlib.suppress(Exception):
                 writer.close()
-            with contextlib.suppress(Exception, WebSocketDisconnect):
-                await local.close()
+            if not local_closed:
+                with contextlib.suppress(Exception, WebSocketDisconnect):
+                    await local.close()
 
     def _lane_splice(self, local, current_writer):
         """The RFB splice for the UDP lane, and the lane once the host's hello offers it."""

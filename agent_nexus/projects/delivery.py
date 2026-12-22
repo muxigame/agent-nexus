@@ -203,15 +203,22 @@ class ProjectRouter:
         project = self.db.project(member["project_id"])
         if project is None:
             return {"code": "gone", "error": "项目已删除"}
+        if params.get("preset"):
+            from ..features import PROMPT_LIBRARY
+            if PROMPT_LIBRARY not in getattr(peer, "features", ()):
+                return {"code": "prompt_library_unsupported", "error": "该成员设备未升级到网关提示词库版本"}
         names = self.service._names(project["id"])
         recent = self._recent(project, member, exclude=())
         prompt = briefing.intro_prompt(project_name=project["name"], member_name=member["name"],
                                        info=self._brief_info(project, member, snapshot), names=names, recent=recent,
                                        now=self.clock(), device_name=self.service.device_name)
+        directory = params.get("context") or {}
+        context = {"mode": "gateway", "device": directory.get("device_id") or directory.get("device"),
+                   "workdir": directory.get("path") or directory.get("workdir")} if directory else None
         call = _drop_none({
             "kind": member["kind"], "workdir": params.get("workdir") or None,
-            "context": params.get("context") if isinstance(params.get("context"), dict) else None,
-            "model": params.get("model") or None, "name": address_name(member["name"], member["id"]),
+            "context": context, "model": params.get("model"), "preset": params.get("preset"),
+            "name": address_name(member["name"], member["id"]),
             "prompt": prompt, "project": snapshot, "origin": "project",
             "origin_meta": {"intro": True, "project_id": project["id"], "member_id": member["id"]}})
         result = await self._call(peer, "agent_run_open", call, OPEN_TIMEOUT_S)
@@ -665,6 +672,10 @@ class ProjectRouter:
             return {"error": "只有成员的运行设备能取它的消息", "code": "forbidden"}
         if member["state"] != "active":
             return {"error": "这个会话已经不在项目里", "code": "gone"}
+        if (member.get("context") or {}).get("preset"):
+            from ..features import PROMPT_LIBRARY
+            if PROMPT_LIBRARY not in getattr(self.hub.peers.get(device_id), "features", ()):
+                return {"error": "该成员设备未升级到网关提示词库版本", "code": "prompt_library_unsupported"}
         if project["state"] == "archived":
             return {"prompt": None}
         pending = self.db.member_deliveries(member["id"], ("queued", "notified", "leased"))

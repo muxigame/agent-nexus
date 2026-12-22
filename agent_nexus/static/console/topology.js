@@ -1,6 +1,7 @@
 // The gateway console's 拓扑 page: the whole network as the devices report it (links/1) --
 // the gateway in the middle, relays around it, every device grouped by region, and the links
 // the devices actually use between each other (直连 / 中转 / 网关), on rings or on a map.
+import { viewerLink } from "/ui/viewer-window.js";
 import { el, mount, icon, fetchJSON, toast, errorState, skeletonRows } from "/ui/ui.js";
 import { topology, topologySignature, loadWorld } from "/ui/topology.js";
 
@@ -70,7 +71,7 @@ export async function topologyPage(ctx) {
       el("section", { class: "card" }, el("div", { class: "card-body" },
         topology(picture, {
           can: (device) => ({ terminal: device.online && device.terminal, why: !device.online ? "设备不在线" : "设备不支持远程终端" }),
-          terminal: (device) => { location.hash = `#/terminal/${encodeURIComponent(device.device_id)}`; },
+          terminal: (device) => viewerLink("terminal", device.device_id).open(),
           locate,
         }, { layout: view }))));
   }

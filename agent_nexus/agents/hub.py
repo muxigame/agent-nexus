@@ -52,7 +52,7 @@ FEATURE = "agents/1"
 #: The reverse RPCs of ``agents/1`` (§13), the only ops the consoles and the gateway forward.
 OPS: tuple[str, ...] = (
     "agent_info", "agent_install", "agent_install_job",
-    "agent_sessions", "agent_session_read", "agent_session_meta",
+    "agent_sessions", "agent_sidebar", "agent_session_read", "agent_session_meta",
     "agent_run_open", "agent_run_send", "agent_run_read", "agent_run_answer", "agent_run_stop", "agent_run_close",
     "agent_run_list",
     "agent_dirs", "agent_prompts", "agent_prompt_save", "agent_prompt_preview",
@@ -687,14 +687,21 @@ class AgentHub:
         try:
             fresh = not getattr(run.opts, "resume_id", None)  # a resumed session keeps the CLI's own title
             context = run.context or {}
+            fork = getattr(run.adapter, "forked_from", None)
+            author = context.get("author")
+            if author and fork and fork != session_id and self.meta.get(run.kind, fork).get("author") != author:
+                author = None
             self.meta.set(run.kind, session_id, managed=True, rid=run.rid, address=run.address or None,
                           **self._chosen_meta(run),
-                          context=self._meta_context(run.context), model=getattr(run.opts, "model", "") or None,
+                          context=self._meta_context(run.context), peer_owner=context.get("peer_owner"),
+                          peer_model_binding=context.get("peer_model_binding"), author=author,
+                          model=getattr(run.opts, "model", "") or None,
                           effort=getattr(run.opts, "effort", "") or None,
                           chat=self._run_key(run) or None,
                           scratch_on=context.get("context_device_id") if context.get("target_scratch") else None,
                           handle={"handle": context.get("handle"), "device": context.get("handle_device"),
-                                  "name": context.get("handle_device_name")} if context.get("handle") else None,
+                                  "name": context.get("handle_device_name")}
+                          if context.get("handle") and not context.get("peer_owner") else None,
                           **({"first_prompt": getattr(run, "last_shown", "") or run.last_prompt} if fresh and run.last_prompt else {}))
             forked = getattr(run.adapter, "forked_from", None)
             if forked and forked != session_id:
@@ -778,7 +785,8 @@ class AgentHub:
 
     async def _release(self, handle: str) -> None:
         """Tell the gateway the run's handle is done (its address is free again); best effort."""
-        await self._gateway_call("agent_release", {"workspace_id": handle})
+        if not handle.startswith("peer-"):
+            await self._gateway_call("agent_release", {"workspace_id": handle})
 
     def _release_soon(self, handle: str) -> None:
         try:
@@ -1037,7 +1045,16 @@ class AgentHub:
                     out.append({f: str(item[f])[:4096] for f in fields if isinstance(item.get(f), str)})
             return out[:limit]
 
-        return {"id": pid, "name": name[:64], "rev": rev, "prompt": text("prompt", 8000), "member_id": mid,
+        runtime = {}
+        selected = value.get("runtime")
+        if isinstance(selected, dict):
+            model, preset = selected.get("model"), selected.get("preset")
+            if model == "" or registry.model_ok(model):
+                runtime["model"] = model
+            if isinstance(preset, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", preset):
+                runtime["preset"] = preset
+        return {**({"runtime": runtime} if runtime else {}), "id": pid, "name": name[:64], "rev": rev,
+                "prompt": text("prompt", 8000), "member_id": mid,
                 "member_name": member_name[:32], "member_prompt": text("member_prompt", 4000),
                 "full": value.get("full") is True and self._allow_full(),
                 "fallback": value.get("fallback") if value.get("fallback") in PROJECT_FALLBACKS else "ask",
@@ -1188,8 +1205,11 @@ class AgentHub:
         values = {**saved.get("variables", {}),
                   **prompts_mod.project_variables(snapshot, str(context.get("handle") or ""))}
         try:
-            text = self.prompts.render(saved.get("preset"), values, draft=saved.get("draft"),
-                                       force=(prompts_mod.PROJECT_FRAGMENT,) if snapshot else ())["text"]
+            forced = (prompts_mod.PROJECT_FRAGMENT,) if snapshot else ()
+            if saved.get("shared"):
+                text = prompts_mod.render_doc(saved["draft"], saved.get("preset"), values, force=forced)["text"]
+            else:
+                text = self.prompts.render(saved.get("preset"), values, draft=saved.get("draft"), force=forced)["text"]
         except Exception as exc:  # noqa: BLE001 - a bad fragment never breaks the run
             log.warning("agents: rendering the system prompt again failed: %s", exc)
             return False
@@ -1430,12 +1450,31 @@ class AgentHub:
         if run.closed or run.busy:
             self._ack_later(turn, "failed", error="busy")
             return
+        selected = (snapshot or {}).get("runtime", {}).get("preset")
+        saved = run.context.get("render")
+        if selected and isinstance(saved, dict) and (not saved.get("shared") or saved.get("preset") != selected):
+            from . import prompt_library as library
+            try:
+                view = await self._gateway_call("prompt_library_get", {})
+                if not isinstance(view, dict) or not view.get("revision"):
+                    raise library.LibraryError("项目提示词库不可用", "prompt_library_unavailable")
+                doc = library.resolve(view, library.ref(view, selected), selected)
+            except library.LibraryError as exc:
+                self._ack_later(turn, "failed", error=exc.code)
+                return
+            if run.closed or run.busy:
+                self._ack_later(turn, "failed", error="busy")
+                return
+            saved.update(draft=doc, preset=selected, shared=True, off=False)
+            self._rerender(run)
         permission, auto = self._turn_permission(run.d, taken, snapshot, turn)
         meta = self._origin_meta(snapshot, item, taken)
         run.context["project_turn"] = turn
+        fields = {key: val for key, val in (snapshot or {}).get("runtime", {}).items()
+                  if key == "model" and not api_config.is_api_kind(run.kind)}
         try:
             try:
-                await self.runs.send({"rid": run.rid, "prompt": taken["prompt"], "permission": permission},
+                await self.runs.send({"rid": run.rid, "prompt": taken["prompt"], "permission": permission, **fields},
                                      origin="project", origin_meta=meta, auto_approve=auto)
             except RunError as exc:
                 if exc.code != "permission_switch_unsupported":
@@ -1450,7 +1489,7 @@ class AgentHub:
                 # owner (§5.5); the member card says so
                 turn["access"] = run.permission if run.permission in ("full", *PROJECT_FALLBACKS) else "pending"
                 turn["reason"] = "restart_needed"
-                await self.runs.send({"rid": run.rid, "prompt": taken["prompt"]}, origin="project",
+                await self.runs.send({"rid": run.rid, "prompt": taken["prompt"], **fields}, origin="project",
                                      origin_meta=meta, auto_approve=False)
         except RunError as exc:
             if run.context.get("project_turn") is turn:
@@ -1493,6 +1532,8 @@ class AgentHub:
                                            "full": taken.get("permission") == "full"})
             permission, auto = self._turn_permission(d, taken, snapshot, turn)
             params = await self._reopen_params(kind, session_id, entry, permission)
+            params.update({key: value for key, value in snapshot.get("runtime", {}).items()
+                           if key != "model" or not api_config.is_api_kind(kind)})
             params["prompt"] = taken["prompt"]
             result = await self._open_one(params, internal={
                 "project": snapshot, "origin": "project", "auto_approve": auto, "project_turn": turn,
@@ -1655,10 +1696,11 @@ class AgentHub:
         return observe
 
     # -- CLIs ------------------------------------------------------------------------------------------------
-    async def agent_info(self, params: dict) -> dict:
-        await self.api.pull(force=bool(params.get("fresh")))
+    async def agent_info(self, params: dict, *, peer_only: bool = False) -> dict:
+        if not peer_only:
+            await self.api.pull(force=bool(params.get("fresh")))
         defs = self.cli_definitions()
-        api_defs = self.api.defs()
+        api_defs = {} if peer_only else self.api.defs()
         account = self._account()
         env = self._env(account)
         kind = params.get("kind")
@@ -1735,7 +1777,7 @@ class AgentHub:
         return job
 
     # -- sessions --------------------------------------------------------------------------------------------
-    async def agent_sessions(self, params: dict) -> dict:
+    async def agent_sessions(self, params: dict, *, only_keys=None) -> dict:
         defs = self.definitions()
         account = self._account()
         env = self._env(account)
@@ -1751,10 +1793,10 @@ class AgentHub:
         found = [] if kind and (kind == "api" or api_config.is_api_kind(kind)) else await asyncio.to_thread(
             sessions.discover, cli_defs, home, kind=kind, limit=limit, env=env, meta=self.meta,
             include_hidden=bool(params.get("include_hidden")), include_blank=bool(params.get("include_blank")),
-            query=query, known_dirs=known)
+            query=query, known_dirs=known, only_keys=only_keys)
         found += await asyncio.to_thread(
             self.api.sessions, kind, meta=self.meta, include_hidden=bool(params.get("include_hidden")),
-            include_blank=bool(params.get("include_blank")), query=query, limit=limit)
+            include_blank=bool(params.get("include_blank")), query=query, limit=limit, only_keys=only_keys)
         if not kind:
             found.sort(key=lambda s: (not s["pinned"], -(s["updated_at"] or 0)))
         running = {(run.kind, run.session_id): run for run in self.runs.runs.values() if run.session_id}
@@ -1782,6 +1824,41 @@ class AgentHub:
         groups = [{k: v for k, v in group.items() if k != "sessions"} for group in sessions.grouped(items, defs)]
         return {"sessions": items, "groups": groups, "home": str(home)}
 
+    async def agent_sidebar(self, params, *, actor=None, peer_owner=None, can_read_external=False, allowed_kind=None) -> dict:
+        from . import sidebar
+
+        scope = params.get("source", "mine")
+        if not isinstance(scope, str) or scope not in sidebar.SOURCES or not (actor or peer_owner):
+            return sidebar.page([], {}, params, actor=actor, peer_owner=peer_owner)
+        if scope != "mine" and not can_read_external:
+            return sidebar.page([], {}, params, actor=actor, peer_owner=peer_owner)
+        entries = await asyncio.to_thread(self.meta.all)
+        facts = {}
+        for key, data in entries.items():
+            if isinstance(data, dict):
+                # SessionMeta's key is "kind:id"; API kinds themselves contain a colon.
+                k, _, sid = key.rpartition(":")
+                if k and sid:
+                    facts[(k, sid)] = data
+        own = None
+        if scope == "mine":
+            own = {key for key, value in entries.items() if isinstance(value, dict) and not value.get("hidden")
+                   and (value.get("peer_owner") == peer_owner if peer_owner else
+                        not value.get("peer_owner") and value.get("author") == actor)}
+            if not own:
+                return sidebar.page([], {}, params, actor=actor, peer_owner=peer_owner)
+        listed = await self.agent_sessions({"limit": sidebar.MAX_INDEX if scope == "mine" else 640}, only_keys=own)
+        # Resolve fact keys from actual rows too, including ids containing a colon.
+        rows = listed.get("sessions", [])
+        if allowed_kind is not None:
+            rows = [row for row in rows if allowed_kind(row["kind"])]
+        for row in rows:
+            exact = entries.get(self.meta.key(row["kind"], row["id"]))
+            if exact:
+                facts[(row["kind"], row["id"])] = exact
+        return sidebar.page(rows, facts, params, actor=actor, peer_owner=peer_owner,
+                            can_read_external=can_read_external)
+
     async def agent_session_read(self, params: dict) -> dict:
         kind, session_id = params.get("kind"), params.get("id") or params.get("session_id")
         if not isinstance(kind, str) or not kind or not isinstance(session_id, str) or not session_id:
@@ -1793,17 +1870,36 @@ class AgentHub:
             max_events = max(10, min(int(params.get("max_events") or 2000), 5000))
         except (TypeError, ValueError):
             max_events = 2000
+        entry = self.meta.get(kind, session_id)
+        restore = params.get("restore_workspace") is True and not entry.get("peer_owner")
+        detail = None
         try:
             if api_config.is_api_kind(kind):
                 events = await asyncio.to_thread(self.api.store.read_events, session_id, max_events=max_events)
+                if restore:
+                    detail = await asyncio.to_thread(self.api.store.find, session_id)
+            elif restore:
+                detail = await asyncio.to_thread(sessions.find, defs, self._home(account, env), kind, session_id, env=env)
+                if detail is None:
+                    raise LookupError(session_id)
+                events = await asyncio.to_thread(sessions.read_session, detail, max_events=max_events)
             else:
                 events = await asyncio.to_thread(sessions.read, defs, self._home(account, env), kind, session_id,
                                                  max_events=max_events, env=env)
         except LookupError:
             return _error("找不到这个会话，它可能已经被删除", "not_found")
-        entry = self.meta.get(kind, session_id)
         sessions.map_handle_devices(events, entry.get("handles"))  # remote file_change: handle -> device (§4)
         result: dict[str, Any] = {"kind": kind, "session_id": session_id, "events": events}
+        if restore and detail is not None:
+            # Authorized exact history read only. Summaries never carry directories.
+            self.meta.apply([detail])  # includes a legitimately relocated folder
+            context = entry.get("context")
+            cwd = detail.get("cwd")
+            scratch = bool(tmpdirs.key_of(cwd, tmpdirs.chats_base(self._home(account, env))))
+            result["resume_binding"] = {"context": {"mode": "gateway", **context}
+                if isinstance(context, dict) and context.get("device") and context.get("workdir") else None,
+                "cwd": cwd, "scratch": scratch, "cwd_missing": bool(cwd and not scratch and
+                    not await asyncio.to_thread(os.path.isdir, cwd))}
         if entry.get("address"):
             result["address"] = entry["address"]
         if entry.get("model"):
@@ -1884,7 +1980,7 @@ class AgentHub:
                 return bound if isinstance(bound, dict) and "error" in bound else None
         return bound
 
-    async def agent_run_open(self, params: dict) -> dict:
+    async def agent_run_open(self, params: dict, *, author=None, shared_prompt=None) -> dict:
         """Open a run; opens of the same session are serialised (§5), so the second sees the first's run.
         ``command: {id, args}``: the prompt sent is that command's expansion and the chat shows ``/name args`` (§20)."""
         params = {k: v for k, v in params.items() if k not in ("shown", *PRIVATE_FIELDS)} \
@@ -1894,13 +1990,15 @@ class AgentHub:
         origin_meta = params.pop("origin_meta", None)
         if project is not None:
             return await self._open_member(params, project, origin_meta)
+        trusted = {k: v for k, v in {"author": author, "shared_prompt": shared_prompt}.items() if v is not None}
         if params.get("command") is None:
-            return await self._open_one(params)
+            return await self._open_one(params, trusted) if trusted else await self._open_one(params)
         done = await self._expand_command(str(params.get("kind") or ""), params.pop("command"),
                                           params.get("workdir"), params.get("context"))
         if "error" in done:
             return done
-        result = await self._open_one({**params, "prompt": done["text"], "shown": done["shown"]})
+        expanded = {**params, "prompt": done["text"], "shown": done["shown"]}
+        result = await self._open_one(expanded, trusted) if trusted else await self._open_one(expanded)
         if isinstance(result, dict) and "error" not in result:
             result["expanded"] = done["text"]
         return result
@@ -1922,6 +2020,8 @@ class AgentHub:
         permission, _auto, access, reason = self._project_permission(
             d, "full" if _wants_full(project) else snapshot["fallback"], snapshot["fallback"])
         params["permission"] = permission
+        params.update({key: value for key, value in snapshot.get("runtime", {}).items()
+                       if key != "model" or not api_config.is_api_kind(kind)})
         given = origin_meta if isinstance(origin_meta, dict) else {}
         meta = self._origin_meta(snapshot, {"project_id": snapshot["id"], "member_id": snapshot["member_id"]},
                                  intro=given.get("intro") is True or None)
@@ -1952,8 +2052,34 @@ class AgentHub:
 
     async def _open(self, params: dict, internal: dict | None = None) -> dict:
         given = internal or {}
+        peer_api = given.get("peer_api")
+        shared_prompt = given.get("shared_prompt")
+        reference = params.get("prompt_ref")
+        project = given.get("project")
+        if reference is not None or (isinstance(project, dict) and self.gateway):
+            from . import prompt_library as library
+            try:
+                if shared_prompt:
+                    raise library.LibraryError("提示词作用域不正确", "prompt_scope")
+                if reference is not None:
+                    library.check_reference(reference, "gateway", gateway=True)
+                view = await self._gateway_call("prompt_library_get", {})
+                if reference is not None:
+                    if reference.get("authority") != (view or {}).get("authority"):
+                        raise library.LibraryError("所选提示词库和当前网关不匹配", "prompt_scope")
+                    selected = reference.get("preset")
+                    doc = library.resolve(view, reference, selected)
+                    shared_prompt = {"doc": doc, "preset": selected}
+                elif isinstance(view, dict) and view.get("revision"):
+                    selected = project.get("runtime", {}).get("preset") or "default"
+                    doc = library.resolve(view, library.ref(view, selected), selected)
+                    shared_prompt = {"doc": doc, "preset": selected}
+                elif isinstance(view, dict) and view.get("error") or project.get("runtime", {}).get("preset"):
+                    raise library.LibraryError("网关当前不能提供项目预设，不会用本机提示词库替代", "prompt_library_unavailable")
+            except library.LibraryError as exc:
+                return _error(str(exc), exc.code)
         kind = str(params.get("kind") or "")
-        if kind.startswith("api:gw."):
+        if kind.startswith("api:gw.") and peer_api is None:
             await self.api.pull()
         defs = self.definitions()
         d = defs.get(kind)
@@ -1984,7 +2110,12 @@ class AgentHub:
         # A session that already runs here (another tab, the cloud and the local console at once): never a
         # second CLI process on one transcript -- hand that run over, with this message when it can take one.
         live = self._live_run(kind, resume_id) if resume_id else None
+        if resume_id and api_config.is_api_kind(kind) and not peer_api and (
+                self.meta.get(kind, resume_id).get("peer_owner") or (live and (live.context or {}).get("peer_owner"))):
+            return _error("独立模型会话只能由原组网设备继续", "peer_model_scope")
         if live is not None:
+            if given.get("peer_bound") or peer_api:
+                return _error("这个独立组网会话已在运行，请继续现有运行", "busy")
             if given.get("project"):  # a project turn never rides on a console's open: it is told again
                 return _error("这个会话已经在运行", "busy", rid=live.rid)
             return await self._attach(live, params)
@@ -2070,7 +2201,9 @@ class AgentHub:
         api_spec: dict | None = None
         if d.adapter == "api":  # an API model (§16.4): no binary; its provider, model and key instead
             try:
-                api_spec = self.api.run_spec(kind, run_env)
+                api_spec = self.api.run_spec(kind, run_env, local_only=True) if peer_api else self.api.run_spec(kind, run_env)
+                if peer_api and (api_spec["provider"] != peer_api["provider"] or api_spec["model"] != peer_api["model"]):
+                    raise PermissionError("提供设备的模型设置已变化，请重新确认")
             except LookupError as exc:
                 await discard()
                 return _error(str(exc), "unknown_kind")
@@ -2102,7 +2235,8 @@ class AgentHub:
         name = params.get("name") if isinstance(params.get("name"), str) and params.get("name").strip() else None
         if name is None and previous and "@" in previous:
             name = previous.rsplit("@", 1)[0]
-        bound = await self._bind(kind, workdir, mode, context, name)
+        peer_bound = given.get("peer_bound")
+        bound = peer_bound if peer_bound is not None or peer_api else await self._bind(kind, workdir, mode, context, name)
         events: list[dict] = []
         if gate_note:  # the owner's full trust, lowered by the device's gate: said in the chat, never silently
             events.append({"type": "error", "level": "warn", "text": GATE_NOTE})
@@ -2122,10 +2256,13 @@ class AgentHub:
         # gateway mode: the target device's own scratch folder for this session (its run-as HOME), reused by every
         # later run and resume (the same key); an old gateway or device has none: skipped silently
         target_scratch = await self._target_scratch(str(context.get("device") or ""), key) \
-            if mode == "gateway" and handle else ""
+            if mode == "gateway" and handle and peer_bound is None else ""
 
         device = self._device()
-        nx = await asyncio.to_thread(self._connector, kind, account, run_env, api_spec is not None, workdir, d)
+        nx = ({"state": "local", "local_state": "ready", "ready": True, "use": "agent-nexus-peer",
+               "url": peer_bound["peer_mcp_url"], "attach": "flags", "tool_prefix": "mcp__agent-nexus-peer__"}
+              if peer_bound is not None else None if peer_api else
+              await asyncio.to_thread(self._connector, kind, account, run_env, api_spec is not None, workdir, d))
         session_name = address.split("@", 1)[0] if address else (params.get("title") or f"{kind}-{rid[:6]}")
         variables = {
             "kind": kind, "mode": mode, "device": device.get("name") or "", "device_id": device.get("id") or "",
@@ -2143,13 +2280,19 @@ class AgentHub:
         connector = connector_name(nx)
         variables.update(mcp=connector or "", mcp_prefix=(nx or {}).get("tool_prefix") or "" if connector else "",
                          mcp_state=(nx or {}).get("state") or "")
-        variables["mcp_hint"] = mcp_hint(nx, variables) if handle else shadow_hint(nx)
+        if peer_bound is not None:
+            variables["mcp_hint"] = ("本次会话只通过 agent-nexus-peer 本机 MCP 操作发起端已选目录。"
+                                     "文件操作请用该连接器的 file_list、file_read、file_write（如已授权），"
+                                     f"工作路径：{variables['target_workdir']}。不要用本地 shell 改发起端文件。")
+            variables["gateway"] = ""
+        else:
+            variables["mcp_hint"] = mcp_hint(nx, variables) if handle else shadow_hint(nx)
         permission = str(params.get("permission") or "ask")
         # `anx devices / exec / wait / kill / cp` for the CLI's own shell: a private anx first on PATH and the
         # client's address (agents/anx_shim.py, docs/agent-chat.md §5)
         cli_env: dict = {}
         cli_path: list[str] = []
-        console_url = self._console_url() if api_spec is None else None
+        console_url = self._console_url() if api_spec is None and peer_bound is None else None
         if console_url:
             shim = await asyncio.to_thread(anx_shim.write, internal, self.root,
                                          owner=tmpdirs.account_owner(account))
@@ -2159,8 +2302,8 @@ class AgentHub:
         variables["devices_cli"] = devices_cli_hint(
             kind=kind, adapter=d.adapter, permission=permission, runnable=bool(cli_path),
             local_state=self._local_mcp_state())
-        draft = params.get("draft") if isinstance(params.get("draft"), dict) else None
-        if draft is None and isinstance(params.get("fragments"), list):
+        draft = params.get("draft") if not shared_prompt and isinstance(params.get("draft"), dict) else None
+        if draft is None and not shared_prompt and isinstance(params.get("fragments"), list):
             draft = {"fragments": params["fragments"], "presets": self.prompts.load()["presets"]}
         preset = params.get("preset") if isinstance(params.get("preset"), str) else None
         # a project's session (docs/projects.md §5.3): the snapshot the hub was handed, else the one its metadata keeps
@@ -2171,17 +2314,35 @@ class AgentHub:
         variables.update(prompts_mod.project_variables(snapshot, handle))
         rendered = None
         try:
-            rendered = self.prompts.render(preset, variables, draft=draft,
-                                           force=(prompts_mod.PROJECT_FRAGMENT,) if snapshot else ())
-            system_prompt = rendered["text"]
-        except Exception as exc:  # noqa: BLE001 - a bad fragment never blocks the chat
+            if shared_prompt:
+                draft, preset = shared_prompt["doc"], shared_prompt["preset"]
+                if shared_prompt.get("peer"):
+                    variables["mode"] = "direct"  # never inject gateway-workspace instructions into a peer-only run
+                rendered = prompts_mod.render_doc(draft, preset, variables,
+                                                   force=(prompts_mod.PROJECT_FRAGMENT,) if snapshot else ())
+                system_prompt = rendered["text"]
+            elif peer_api or peer_bound:
+                # Legacy runs without a selected library get only shipped peer-safe defaults, never private templates.
+                rendered = prompts_mod.render_doc(prompts_mod.normalize({}), None, {**variables, "mode": "direct"})
+                system_prompt = rendered["text"]
+            else:
+                rendered = self.prompts.render(preset, variables, draft=draft,
+                                               force=(prompts_mod.PROJECT_FRAGMENT,) if snapshot else ())
+                system_prompt = rendered["text"]
+        except Exception as exc:  # noqa: BLE001 - legacy local prompt errors keep their old behavior
+            if shared_prompt:
+                await discard()
+                if handle:
+                    await self._release(handle)
+                return _error("未能渲染已指定的共享预设，未开始会话", "prompt_render_failed")
             log.warning("agents: rendering the system prompt failed: %s", exc)
             system_prompt = ""
             events.append({"type": "error", "level": "warn", "text": f"系统提示词没能生成（{exc}），这次不带提示词"})
-        if params.get("system_prompt") is False:
+        if params.get("system_prompt") is False and not shared_prompt:
             system_prompt = ""
         # what _rerender renders again from when the project changes (§5.3); the clock as it was at the start
-        render_inputs = {"preset": preset, "draft": draft, "off": params.get("system_prompt") is False or rendered is None,
+        render_inputs = {"preset": preset, "draft": draft, "shared": bool(shared_prompt),
+                         "off": params.get("system_prompt") is False and not shared_prompt or rendered is None,
                          "variables": {**saved_vars, **{k: (rendered or {}).get("variables", {}).get(k, "")
                                                         for k in ("date", "time", "os")}}}
 
@@ -2189,7 +2350,11 @@ class AgentHub:
                                                 "model", "effort", "shown", "permission_wanted",
                                                 "permission_remote") if key in params}
         console["workdir"] = workdir
-        if api_spec is not None and handle:
+        if api_spec is not None and peer_api:
+            api_spec.update(restricted=True, peer_permit=peer_api["permit"])
+            if handle and nx is not None:
+                api_spec.update(handle=handle, mode=mode, mcp_url=nx["url"])
+        elif api_spec is not None and handle:
             # ask_user / mail_send of an API model (§16.4): through the gateway, as this run's mailbox address
             api_spec.update(handle=handle, gateway=self._gateway_call, mode=mode)
             if nx is not None and nx.get("ready"):
@@ -2271,6 +2436,9 @@ class AgentHub:
         if run is None and handle:  # closed already (it failed at once): its on_close had no handle to release
             self._release_soon(handle)
         if run is not None:
+            author = given.get("author")
+            if author and resume_id and self.meta.get(kind, resume_id).get("author") != author:
+                author = None  # opening somebody else's or an unknown session is not authorship
             run.context = {"mode": mode, "handle": handle, "preset": preset or "default",
                            # the handle's device (gateway id and name): remote file_change events name the handle
                            "handle_device": str((bound or {}).get("agent_id") or (bound or {}).get("device_id") or "")
@@ -2283,6 +2451,9 @@ class AgentHub:
                            # session and listed with the run, so reopening it restores the same context
                            "context_device_id": str(context.get("device") or "") if mode == "gateway" else "",
                            "context_workdir_raw": str(context.get("workdir") or "") if mode == "gateway" else "",
+                           "peer_owner": (peer_api or peer_bound or {}).get("device_id"),
+                           "peer_model_binding": (peer_api or {}).get("binding"),
+                           "author": author,
                            "connector": {"state": (nx or {}).get("state"), "use": connector_name(nx) or None,
                                          "attach": (nx or {}).get("attach")},
                            # the session folder (§8): the cwd when ``scratch``; the target device's own (gateway)
@@ -2330,10 +2501,12 @@ class AgentHub:
         if session_id and run is not None:
             try:
                 self.meta.set(kind, session_id, context=self._meta_context(run.context), chat=key,
+                              peer_owner=run.context.get("peer_owner"), peer_model_binding=run.context.get("peer_model_binding"),
+                              author=run.context.get("author"),
                               scratch_on=str(context.get("device") or "") if target_scratch else None)
             except (OSError, ValueError):
                 pass
-        result.update(mode=mode, handle=handle or None, gateway=bool(handle),
+        result.update(mode=mode, handle=handle or None, gateway=bool(handle) and not peer_api,
                       system_prompt_chars=len(system_prompt), chat_dir=str(chat_dir),
                       scratch=workdir == str(chat_dir), target_scratch=target_scratch or None)
         if not handle:
@@ -2998,15 +3171,31 @@ class AgentHub:
         return listed
 
     # -- the handler table -----------------------------------------------------------------------------------
-    def handlers(self) -> dict[str, Callable[[dict], Awaitable[dict]]]:
+    def handlers(self, *, peer_only: bool = False) -> dict[str, Callable[[dict], Awaitable[dict]]]:
         """The ``agents/1`` reverse RPCs (§13): exactly :data:`OPS`. None of them raises."""
+        def scoped(kind, sid=None, rid=None):
+            run = self.runs.runs.get(rid) if isinstance(rid, str) else None
+            if run and api_config.is_api_kind(run.kind) and (run.context or {}).get("peer_owner"):
+                return True
+            return bool(api_config.is_api_kind(kind) and isinstance(sid, str)
+                        and self.meta.get(kind, sid).get("peer_owner"))
+
         def guard(name: str, fn: Callable[[dict], Any]):
             async def handler(params: Any = None) -> dict:
                 params = params if isinstance(params, dict) else {}
                 try:
+                    if not peer_only and name.startswith(("agent_session", "agent_run")) and scoped(
+                            params.get("kind"), params.get("session_id") or params.get("id"), params.get("rid")):
+                        return _error("独立模型会话只能由原组网设备操作", "peer_model_scope")
                     result = fn(params)
                     if asyncio.iscoroutine(result):
                         result = await result
+                    field = {"agent_sessions": "sessions", "agent_run_list": "runs"}.get(name)
+                    if not peer_only and field and isinstance(result, dict):
+                        items = result.get(field, [])
+                        result[field] = [r for r in items if not scoped(r.get("kind"), r.get("id"), r.get("rid"))]
+                        if len(result[field]) != len(items):
+                            result.pop("groups", None)
                 except RunError as exc:
                     return _error(str(exc), exc.code)
                 except Exception as exc:
@@ -3026,6 +3215,7 @@ class AgentHub:
             "agent_info": self.agent_info, "agent_install": self.agent_install,
             "agent_install_job": self.agent_install_job,
             "agent_sessions": self.agent_sessions, "agent_session_read": self.agent_session_read,
+            "agent_sidebar": self.agent_sidebar,
             "agent_session_meta": self.agent_session_meta,
             **self._run_handlers(),
             "agent_run_open": self.agent_run_open,
@@ -3093,7 +3283,7 @@ def _disabled_reason(result: Any, forced: bool) -> Any:
 
 
 def remote_handlers(handlers: dict, *, allow_full: bool | Callable[[], bool],
-                    files: FileView | None = None) -> dict:
+                    files: FileView | None = None, session_identity=None, session_hub=None) -> dict:
     """The handlers other devices and the cloud console reach (feature ``agents/1``): the same table, except
     that ``permission: full`` is refused unless the device allows it (``agents.allow_full_remote``), and
     ``agent_info`` says so (``policy.full``) so the console can grey the mode out instead of failing later; so is
@@ -3126,7 +3316,8 @@ def remote_handlers(handlers: dict, *, allow_full: bool | Callable[[], bool],
     base_open, base_info, base_send = handlers["agent_run_open"], handlers["agent_info"], handlers["agent_run_send"]
 
     async def run_open(params: Any = None) -> dict:
-        params = params if isinstance(params, dict) else {}
+        params = dict(params) if isinstance(params, dict) else {}
+        mark = params.pop("_session_identity", None)
         if "project" in params:
             forced = _forced_full(params, "project", allowed)
             params = _scrub(params, allowed, "project")
@@ -3137,6 +3328,10 @@ def remote_handlers(handlers: dict, *, allow_full: bool | Callable[[], bool],
             return _error(FULL_REFUSED, "permission_disabled")
         # the owner's choice made here is a remote one: reusing its full later (a mail reopen, leaving a project, a
         # resume without a mode) needs this gate again then (docs/agent-chat.md §5)
+        if session_hub and session_identity and isinstance(mark, dict) and mark.get("role") == "device" and mark.get("start") is True:
+            author = session_identity(mark)
+            if author:
+                return await session_hub.agent_run_open({**params, "permission_remote": True}, author=author)
         return await base_open({**params, "permission_remote": True})
 
     async def run_send(params: Any = None) -> dict:
@@ -3159,7 +3354,15 @@ def remote_handlers(handlers: dict, *, allow_full: bool | Callable[[], bool],
             return _disabled_reason(await base(_scrub(params, allowed, *snapshots)), forced)
         return handler
 
-    out.update(agent_run_open=run_open, agent_run_send=run_send, agent_info=info)
+    async def session_sidebar(params=None):
+        params = dict(params) if isinstance(params, dict) else {}
+        mark = params.pop("_session_identity", None)
+        actor = session_identity(mark) if session_identity else None
+        if not actor or session_hub is None:
+            return {"sessions": [], "available": False, "next": None}
+        return await session_hub.agent_sidebar(params, actor=actor, can_read_external=mark.get("role") == "owner")
+
+    out.update(agent_run_open=run_open, agent_run_send=run_send, agent_info=info, agent_sidebar=session_sidebar)
     for name, key in (("agent_project_join", "project"), ("agent_project_notice", "snapshot"),
                       ("agent_project_leave", "")):
         if name in handlers:

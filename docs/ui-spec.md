@@ -513,3 +513,12 @@
 | 项目（`#/projects`，两个控制台共用 `project-page.js`） | `projects.html`（假数据在 `project-fake-api.js`）、`?state=empty\|chat\|docs\|settings\|ask-member\|paused\|no-gateway`、`?menu=mention` | — |
 
 未出样稿的页面（云端插件、设置，本机概览、设置）由已有组件组合，布局按本文对应小节。
+
+### 远程窗口
+
+本机控制台的设备详情、拓扑、连接页和独立网络的设备面板都在单独窗口打开终端或远程桌面。网关网页的设备和拓扑入口也在独立窗口打开其已有的远程终端。主窗口停在原处；终端、桌面和其他设备各有自己的连接。重复点击同一设备的同一入口复用窗口。关闭窗口（或会话内的「退出/关闭」）只结束这一条会话。退出后再次打开建立新会话。显式登录命令的旧深链接仍保留其原语义。
+
+- Windows、macOS 的 Tauri 外壳使用有原生标题栏的独立 WebView，无主窗口的管理桥接。主窗口在主屏且有副屏时优先使用副屏；主窗口在副屏，或从桌面窗口拆出指定监视器时，沿用来源屏。单屏时并用当前屏幕。
+- 普通浏览器按站点弹窗设置打开；被拦截保留当前页面并提示允许弹窗。Ubuntu 的 GTK 启动器沿用系统默认浏览器打开远程窗口，独立标签还是窗口由浏览器决定。
+- 窗口名称包含服务及设备身份；中心模式还区分打开时的网关连接，独立模式使用原有含网络标识的设备引用。弹窗使用原终端/桌面鉴权和传输；窗口关闭由自己的页面及 WebSocket 清理。没有新的对外监听、远程控制权限或需要公开的链接。
+- Windows 原生回归：构建 `desktop/src-tauri/examples/console_lifecycle.rs`（项目原有构建方式），将 `ANX_NATIVE_VIEWER_FIXTURE` 指向生成的 EXE，运行 `python -m pytest -q tests/test_detached_viewers_native.py`。测试使用未切换到前台的专用 Windows 桌面、空 WebView 配置、临时本机端口、两台合成设备的终端字节和 RFB 画面；不读取用户屏幕。

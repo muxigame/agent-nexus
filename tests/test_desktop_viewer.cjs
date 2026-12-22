@@ -392,7 +392,7 @@ test("a Mac's missing permissions (desktop_mac_permissions) read as tags and the
   const devices = fs.readFileSync(path.join(STATIC, "local/devices.js"), "utf8");
   assert.match(devices, /fetchJSON\("\/api\/desktop\/permissions", \{ method: "POST", body: \{ action \} \}\)/);
   assert.match(devices, /macGrant\(me\)/, "the grant button is on the 本机 card only");
-  assert.match(devices, /fetchJSON\("\/api\/desktop\/permissions", \{ quiet: true \}\)/, "a grant shows without waiting for the catalog");
+  assert.match(devices, /fetchJSON\("\/api\/desktop\/permissions", \{ quiet: true, signal \}\)/, "the independently loaded permission can follow newer local state");
   assert.match(devices, /gaps\.map\(\(gap\) => el\("button"/, "one 打开设置 per missing pane");
 });
 
@@ -572,4 +572,33 @@ test("only a real draw for the current session uncovers the viewer; JPEG keeps t
     jpeg.anxEvents.firstPicture?.();
     assert.deepEqual(shown, [next, lane, jpeg]);
   } finally { globalThis.window = w; }
+});
+
+test("passive viewer gates keyboard, pointer and both clipboard paths, not media control", async () => {
+  const { withH264 } = await load("local/desktop-rfb.js");
+  global.window = {};
+  const events = [];
+  class Base {
+    constructor() {
+      this._rfbConnectionState = "connected";
+      this._sock = { sQpushBytes: () => events.push("extension"), flush() {} };
+    }
+    sendKey() { events.push("key"); }
+    sendCtrlAltDel() { events.push("cad"); }
+    clipboardPasteFrom() { events.push("cuttext"); }
+    _sendMouse() { events.push("pointer"); }
+  }
+  const Viewer = withH264(Base, null);
+  const passive = new Viewer(null, "", { anxPassive:true });
+  assert.equal(passive.viewOnly,true);
+  passive.sendKey(); passive.sendCtrlAltDel(); passive.clipboardPasteFrom(); passive._sendMouse();
+  passive._handleMouseMove(1, 1);
+  assert.equal(passive.anxSendExt({t:"clip"}),false);
+  assert.deepEqual(events, []);
+  assert.equal(passive.anxSendExt({t:"kf"}),true);
+  assert.deepEqual(events, ["extension"]);
+  const ordinary = new Viewer(null, "");
+  ordinary.sendKey(); ordinary.sendCtrlAltDel(); ordinary.clipboardPasteFrom(); ordinary._sendMouse();
+  assert.equal(ordinary.anxSendExt({t:"clip"}),true);
+  assert.deepEqual(events, ["extension","key","cad","cuttext","pointer","extension"]);
 });

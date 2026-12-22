@@ -9,8 +9,9 @@
 /** The deepest indent; deeper forks keep it (their aria-level still says the real depth). */
 export const MAX_INDENT = 3;
 
-export const sessionKey = (s) => `${s.kind}:${s.id}`;
-const parentKey = (s) => (s.forked_from ? `${s.kind}:${s.forked_from}` : "");
+export const sessionKey = (s) => s.sidebarHost === undefined ? `${s.kind}:${s.id}`
+  : JSON.stringify([s.sidebarHost, s.kind, s.id]);
+const parentKey = (s) => (s.forked_from ? sessionKey({ ...s, id: s.forked_from }) : "");
 const seconds = (value) => {
   if (typeof value === "number") return value > 1e12 ? value / 1000 : value;
   const parsed = Date.parse(value || "");

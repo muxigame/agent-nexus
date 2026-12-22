@@ -31,6 +31,11 @@ window.addEventListener("anx:unauthorized", () => {
 });
 
 async function logout() {
+  if (typeof BroadcastChannel === "function") {
+    const channel = new BroadcastChannel("anx-owner-session");
+    channel.postMessage("logout");
+    channel.close();
+  }
   try { await fetchJSON("/auth/logout", { method: "POST", quiet: true }); } catch { /* signed out anyway */ }
   location.href = "/auth/login";
 }

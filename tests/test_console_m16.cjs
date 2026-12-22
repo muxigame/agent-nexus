@@ -71,7 +71,7 @@ test("the console routes every nav entry and uses only local modules", () => {
   assert.match(html, /name="viewport" content="width=device-width/);
   assert.ok(!/https?:\/\//.test(html.replace(/http:\/\/www\.w3\.org\/2000\/svg/g, "")));
   const join = fs.readFileSync(path.join(STATIC, "local/cloud.js"), "utf8");
-  for (const text of ["加入你的 Agent Nexus", "/api/cloud/join", "/api/cloud/leave", "此设备已被吊销", "暂时仅本机使用"]) assert.ok(join.includes(text), text);
+  for (const text of ["连接中心化网关", "创建/加入去中心化网络", "/api/cloud/join", "/api/cloud/leave", "此设备已被吊销", "暂时仅本机使用"]) assert.ok(join.includes(text), text);
 });
 
 test("every os_family the gateway reports has a mark, and the device page offers delete", async () => {
@@ -181,8 +181,9 @@ test("the terminal and desktop pages draw before the network answers", () => {
   assert.match(page, /cachedJSON\(api\.devices\)/);
   assert.match(page, /query\?\.get\?\.\("run"\) === "codex"/);
   const desktop = fs.readFileSync(path.join(STATIC, "local/desktop.js"), "utf8");
-  assert.match(desktop, /desktop\/prepare`, \{ method: "POST", quiet: true, keepCache: true \}/);
-  assert.ok(desktop.indexOf('cachedJSON("/api/devices")') < desktop.indexOf("desktop/prepare"));
+  assert.match(desktop, /desktop\/prepare`,\s*\{ method: "POST", quiet: true, keepCache: true, signal: requests.signal \}/);
+  assert.ok(desktop.indexOf("cachedJSON(deviceCatalog)") < desktop.indexOf("desktop/prepare"));
+  assert.match(desktop, /let preparing = peer \? null : fetchJSON/);
   const ui = fs.readFileSync(path.join(STATIC, "ui/ui.js"), "utf8");
   assert.match(ui, /if \(!options\.keepCache && swr\.store\.size\)/);
 });

@@ -188,14 +188,25 @@ class P2PGateway:
         from .remote_hub import FEATURE as HUB
         if HUB not in getattr(peer, "features", ()):
             raise RoutingError("unsupported: 对方客户端版本不支持直连（需要 0.5.0 以上）")
+        from .features import PASSIVE_DESKTOP, PASSIVE_SERVICE
+        passive = service == PASSIVE_SERVICE
+        version = getattr(peer, "anx_version", None)
+        if passive and (not version or args.get("target_version") != version
+                        or PASSIVE_DESKTOP not in peer.features or self.hub.peer(caller.agent_id) is not caller
+                        or args.get("target_generation") != peer.passive_generation):
+            raise RoutingError("passive desktop unavailable")
         result = await peer.call("remote_ticket", {"service": service, "from": caller.agent_id})
+        if passive and (self.hub.peer(target_id) is not peer or self.hub.peer(caller.agent_id) is not caller
+                        or not isinstance(result, dict) or result.get("service") != PASSIVE_SERVICE):
+            raise RoutingError("passive desktop generation changed")
         if not isinstance(result, dict) or "ticket" not in result:
             raise RoutingError(str((result or {}).get("error") or "the device gave no ticket"))
         # the target's stream features (resume/1: end-to-end on direct streams, resumable sessions), so the
         # caller need not look them up; an older caller ignores the key
         features = sorted(f for f in getattr(peer, "features", ()) if f in TICKET_FEATURES)
         return {"ticket": result["ticket"], "server_id": target_id, "expires_in": result.get("expires_in"),
-                "features": features}
+                "features": features,
+                **({"passive_desktop_version": version, "passive_generation": peer.passive_generation} if passive else {})}
 
     # -- relay-udp/1: an allocation on a cloud relay's UDP forwarder for the lane (udp_relay.py)
     def scope_ips(self, peer) -> list[str]:

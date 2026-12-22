@@ -1,4 +1,5 @@
 // Console pages: overview, devices (with invites), settings (docs/ui-spec.md §3.1, §3.2, §3.6).
+import { viewerLink } from "/ui/viewer-window.js";
 import {
   el, mount, icon, iconHTML, fetchJSON, toast, modal, confirmDialog, copy, tokenField, emptyState, errorState,
   skeletonRows, pill, relTime, appearanceControls, bytes,
@@ -189,11 +190,11 @@ export async function devicesPage(ctx, route) {
       mount(devicesHolder, errorState(error, reload));
       return;
     }
-    renderDevices(devices.devices || []);
+    renderDevices(devices.devices || [], devices.active_exec_shares === true);
     renderInvites(invites.invites || []);
   }
 
-  function renderDevices(devices) {
+  function renderDevices(devices, activeExec) {
     if (!devices.length) {
       mount(devicesHolder, el("section", { class: "card" }, el("div", { class: "card-body" }, emptyState({
         icon: "monitor", title: "还没有设备", text: "在电脑上安装 Agent Nexus，然后用邀请码加入这个网关。",
@@ -215,14 +216,16 @@ export async function devicesPage(ctx, route) {
         el("td", { "data-label": "入网方式" }, el("span", { class: "tag" }, ENROLLED[device.enrolled_via] || device.enrolled_via || "—")),
         el("td", { "data-label": "最后在线", class: "muted" }, device.online ? "现在" : device.last_connected_at ? relTime(device.last_seen_at) : "从未连接"),
         el("td", { class: "actions" }, el("div", { class: "btn-group" },
-          device.online && device.terminal ? el("a", { class: "btn btn-sm", href: `#/terminal/${encodeURIComponent(device.device_id)}`, title: "打开远程终端" },
+          device.online && device.terminal ? el("a", { class: "btn btn-sm", ...viewerLink("terminal", device.device_id).attrs, title: "在独立窗口打开远程终端" },
             icon("terminal", { size: 14 }), "终端") : null,
           el("button", { class: "btn btn-sm", type: "button", onclick: () => renameDialog(device, reload) }, icon("pencil", { size: 14 }), "备注名"),
           el("button", { class: "btn btn-ghost btn-sm btn-icon", type: "button", "aria-label": "更多操作", html: iconHTML("ellipsis", { size: 16 }),
             onclick: (event) => openMenu(event.currentTarget, [
+              ...(activeExec ? [{ label: "活跃会话", icon: "terminal",
+                onClick: () => { location.href = "/devices/" + encodeURIComponent(device.device_id) + "/active-exec"; } }] : []),
               { label: "复制设备 ID", icon: "copy", onClick: () => copy(device.device_id) },
               ...(device.online && device.terminal ? [{ label: "启动 Codex", icon: "zap",
-                onClick: () => { location.hash = `#/terminal/${encodeURIComponent(device.device_id)}?run=codex`; } }] : []),
+                onClick: () => viewerLink("terminal", device.device_id, "", { run: "codex" }).open() }] : []),
               ...(relayEditable(device) ? [{ label: "中转设置", icon: "network", onClick: () => relayDialog(device, devices, {
                 save: (relay) => fetchJSON(`/api/devices/${encodeURIComponent(device.device_id)}`, { method: "PUT", body: { relay } }),
                 onSaved: reload }) }] : []),

@@ -987,6 +987,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     from .cli import default_root
     from .supervisor import Supervisor
+    from .supervisor_root import RootOwnerUnavailable, exclusive_root
     root = (args.root or default_root()).resolve()
     try:
         if not paths.config_path(root).is_file():
@@ -1006,20 +1007,21 @@ def main(argv=None) -> int:
         # race to adopt/start the same services.
         from .cli import Api
         cfg = load_manager_config(root)
-        sup = None
-        if not Api(cfg).alive():
-            sup = Supervisor(root)
-            if not args.no_autostart:
-                for line in sup.autostart():
-                    print(line, flush=True)
-            sup.run_background()
-        try:
+        if Api(cfg).alive():
             asyncio.run(run_agent(root, cloud))
-        finally:
-            if sup:
+            return 0
+        with exclusive_root(root):
+            sup = Supervisor(root)
+            try:
+                if not args.no_autostart:
+                    for line in sup.autostart():
+                        print(line, flush=True)
+                sup.run_background()
+                asyncio.run(run_agent(root, cloud))
+            finally:
                 sup.shutdown()
         return 0
-    except (ConfigError, RoutingError, ValueError, OSError) as exc:
+    except (ConfigError, RoutingError, ValueError, OSError, RootOwnerUnavailable) as exc:
         print(f"anx-agent: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

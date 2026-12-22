@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 from functools import lru_cache
 import time
+import sys
 
 import psutil
 
@@ -75,12 +76,34 @@ def _birth(pid: int) -> float:
     raise AncestryUnavailable("process epoch inaccessible or no longer live")
 
 
+@lru_cache(maxsize=1)
+def _precise_call():
+    dll=ctypes.WinDLL("kernel32",use_last_error=True)
+    read=dll.GetSystemTimePreciseAsFileTime
+    read.argtypes=(ctypes.POINTER(wintypes.FILETIME),)
+    read.restype=None
+    return read
+
+
+def _wall_time():
+    if sys.platform != "win32":
+        return time.time()
+    stamp=wintypes.FILETIME()
+    _precise_call()(ctypes.byref(stamp))
+    ticks=(stamp.dwHighDateTime << 32) | stamp.dwLowDateTime
+    return (ticks-116444736000000000)/10_000_000
+
+
 class ListenerAncestry:
     """One lazy snapshot per listener observation tick, never used to kill/start."""
 
-    def __init__(self, clock=time.time, monotonic=time.monotonic, table=_table, birth=_birth):
-        self._clock, self._monotonic = clock, monotonic
-        self._wall, self._mono = clock(), monotonic()  # must precede listener enumeration
+    def __init__(self, clock=None, monotonic=time.perf_counter, table=_table, birth=_birth):
+        self._clock, self._monotonic = clock or _wall_time, monotonic
+        self._sample_error = None
+        try:
+            self._wall, self._mono = self._sample()  # precedes listener enumeration
+        except (AncestryUnavailable, AttributeError, OSError) as exc:
+            self._sample_error = exc
         self._read, self._born = table, birth
         self._rows = self._error = None
 
@@ -92,6 +115,8 @@ class ListenerAncestry:
         return born
 
     def owns(self, root, recorded_birth, owner):
+        if self._sample_error is not None:
+            raise AncestryUnavailable("initial wall clock sample unavailable") from self._sample_error
         if not root or not owner or recorded_birth is None:
             raise AncestryUnavailable("process epoch not recorded")
         if self._epoch(root) != recorded_birth:
@@ -128,8 +153,17 @@ class ListenerAncestry:
             raise AncestryUnavailable("ancestry process identity changed")
         return self._check_clock(True)
 
+    def _sample(self):
+        before=self._monotonic()
+        wall=self._clock()
+        after=self._monotonic()
+        if not 0 <= after-before <= .005:
+            raise AncestryUnavailable("wall clock sample interrupted")
+        return wall, (before+after)/2
+
     def _check_clock(self, result):
-        age = self._monotonic() - self._mono
-        if age > 5 or abs((self._clock() - self._wall) - age) > .01:
+        wall,mono=self._sample()
+        age=mono-self._mono
+        if not 0 <= age <= 5 or abs((wall-self._wall) - age) > .01:
             raise AncestryUnavailable("wall clock changed during listener snapshot")
         return result

@@ -30,7 +30,6 @@ import {
   watchInstall, progressBar, jobActive, loginCommand, shortPath, toSeconds, mountTmpManager,
 } from "./agent-admin.js";
 import { mountPromptEditor } from "./prompts.js";
-import { kindSvg } from "./kind-icons.js";
 import { isNetworkPath, parseBlocks, stableCut } from "./markdown.js";
 import { mergeCatalog, mountSlashMenu, previewCommand, routeCommand } from "./slash-menu.js";
 import { sessionSections, sessionKey, forkMenuItems } from "./session-tree.js";
@@ -142,9 +141,16 @@ const folderBase = (path) => String(path || "").replace(/[\\/]+$/, "").split(/[\
  * its own AgentHub answers (agent_dirs: its recent folders, workspaces, browsing), `files` whether files/1 lists it.
  */
 export function contextTargets(devices, runner) {
+  if (typeof runner === "string" && runner.startsWith("peer.")) {
+    const peer = devices?.find?.(d => d.id === runner);
+    const self = devices?.find?.(d => d.self);
+    if (!peer?.self_id || !self) return [];
+    return [{ id: peer.self_id, call: null, self: true, name: "本机（独立组网）",
+      online: true, agents: true, files: false, workdirs: self.workdirs || [] }];
+  }
   const out = [];
   for (const d of Array.isArray(devices) ? devices : []) {
-    if (!d || (d.self && runner === null) || (d.id != null && d.id === runner)) continue;
+    if (!d || d.peerNetwork || (d.self && runner === null) || (d.id != null && d.id === runner)) continue;
     const id = d.id || d.gid;
     if (!id || (d.gid && d.gid === runner)) continue;
     const agents = d.online !== false;
@@ -175,11 +181,12 @@ export function targetFolders(target, { used = [], dirs = null, limit = 4 } = {}
 }
 
 /** The 目录 chip: {value, title}; in gateway mode "<folder> · <device>" with the whole story in the title. */
-export function folderChip({ workdir, context, runnerName, targetName }) {
+export function folderChip({ workdir, context, runnerName, targetName, independent = false }) {
   if (context?.mode === "gateway" && context.workdir) {
     const device = targetName || context.device;
     return { value: folderBase(context.workdir), device, gateway: true,
-      title: `目录：${device} 上的 ${context.workdir}（经网关；CLI 在 ${runnerName} 上运行）` };
+      title: independent ? `目录：${device} 上的 ${context.workdir}（独立组网；运行设备 ${runnerName}）`
+        : `目录：${device} 上的 ${context.workdir}（经网关；CLI 在 ${runnerName} 上运行）` };
   }
   // no folder: the CLI works in the session's own folder on the run device (~/.agent-nexus/chats/<key>, §8)
   if (!workdir) return { value: "选择目录", device: "", gateway: false, title: "目录：未选择（在本会话自己的文件夹里工作）" };
@@ -208,6 +215,10 @@ function kindMark(kind, opts = {}) { return baseMark(kind, opts); }
 
 /** What the console may send as `model` (registry.MODEL_RE on the device). */
 export const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+=\[\]-]{0,99}$/;
+export function verifiedCliModels(catalog) {
+  if (!catalog || catalog.stale || !["cli", "saved"].includes(catalog.source)) return null;
+  return (catalog.models || []).filter(m => !m.hidden && MODEL_RE.test(m.id || ""));
+}
 /** Whether the Agent's model can be chosen here: an older device tells nothing (no chip), API kinds are their model. */
 export function modelChoosable(info, kind) {
   if (!kind || isApiKind(kind)) return false;
@@ -598,10 +609,11 @@ export function mountChat(container, api, opts = {}) {
     devices: [], device: null, agents: [], dirs: null, presets: [], runs: [],
     kind: null, workdir: "", permission: "ask", preset: "default", context: { mode: "direct", device: "", workdir: "" },
     sessions: [], sessionsState: "loading", sessionsError: "", filterKind: "all", query: "",
+    sidebarSource: "mine", sidebarDevice: "",
     session: null, rid: null, cursor: 0, runState: "idle", sessionId: null, address: null,
     deviceError: "", loading: true, gen: 0, alive: true, usage: null,
     // the model per CLI kind (aliases are the same everywhere, so not per device); modelLists: per "device:kind"; runModel: what the open run uses
-    modelByKind: {}, modelLists: {}, runModel: null,
+    modelByRunner: {}, modelLists: {}, runModel: null,
     // runPermission: the open run's own permission mode (the chip may show another one: sent with the next message);
     // sessionPermission: the open session's own remembered choice (§5: the device's metadata, full trust included --
     // a reload, another window, a closed and reopened run all continue with it); chosenPermission: a change the owner
@@ -620,7 +632,14 @@ export function mountChat(container, api, opts = {}) {
     // is the project's (the chip is locked, a send carries none) and the context line names the project
     project: null,
   };
-  { const stored = store.read().modelByKind; if (stored && typeof stored === "object") S.modelByKind = { ...stored }; }
+  {
+    const saved = store.read();
+    if (saved.modelByRunner && typeof saved.modelByRunner === "object") S.modelByRunner = { ...saved.modelByRunner };
+    else if (saved.modelByKind && typeof saved.modelByKind === "object") {
+      // Keep an older saved CLI preference only on the device it was last used on.
+      S.modelByRunner = Object.fromEntries(Object.entries(saved.modelByKind).map(([kind, model]) => [`${saved.device ?? ""}:${kind}`, model]));
+    }
+  }
   { const stored = store.read().effortBy; if (stored && typeof stored === "object") S.effortBy = { ...stored }; }
   // 显示图片 / 富文本显示 (⋯ menu, §11): this viewer's own, both on by default
   let view = viewPrefs(store.read());
@@ -630,16 +649,17 @@ export function mountChat(container, api, opts = {}) {
 
   // --- skeleton
   const sideList = el("div", { class: "chat-sessions", role: "list", "aria-label": "会话" });
-  const kindTabs = el("div", { class: "chat-kinds", role: "tablist", "aria-label": "按 CLI 筛选会话" });
+  const sidebarFilters = el("button", { class: "btn btn-ghost btn-icon btn-sm chat-side-filter", type: "button",
+    "aria-label": "筛选会话", title: "筛选会话", "aria-haspopup": "dialog", onclick: e => openSidebarFilters(e.currentTarget) },
+    xicon("list-filter", { size: 15 }));
   const search = el("input", { class: "input chat-search", type: "search", placeholder: "搜索会话或目录", "aria-label": "搜索会话",
     oninput: () => { S.query = search.value.trim().toLowerCase(); renderSessions(); } });
   const side = el("aside", { class: "chat-side", "aria-label": "会话列表" },
     el("div", { class: "chat-side-head" },
       el("h2", {}, "会话"),
-      el("button", { class: "btn btn-sm chat-new", type: "button", onclick: () => newChat() }, xicon("square-pen", { size: 14 }), "新对话"),
+      el("button", { class: "btn btn-sm chat-new", type: "button", onclick: () => newChat() }, xicon("square-pen", { size: 14 }), "新对话"), sidebarFilters,
       el("button", { class: "btn btn-ghost btn-icon btn-sm chat-side-collapse", type: "button", "aria-label": "收起会话列表", title: "收起会话列表", onclick: () => setCollapsed(true) }, icon("panel-left", { size: 16 })),
       el("button", { class: "btn btn-ghost btn-icon btn-sm chat-side-close", type: "button", "aria-label": "收起会话列表", onclick: () => toggleSide(false) }, icon("x", { size: 16 }))),
-    kindTabs,
     el("div", { class: "input-icon chat-search-wrap" }, icon("search", { size: 15 }), search),
     sideList);
   const scrim = el("div", { class: "chat-scrim", onclick: () => toggleSide(false) });
@@ -714,6 +734,7 @@ export function mountChat(container, api, opts = {}) {
   mountSideResize({ root, side, store, make: el });
 
   const call = (op, params = {}) => callOp(api, op, params, S.device);
+  const ownRuns = new Set();
   const deviceApi = () => { const device = S.device; return { ...api, call: (op, params) => api.call(op, params, device) }; };
   const agentInfo = (kind = S.kind) => S.agents.find((item) => item.kind === kind) || null;
   // The permission modes the CLI has (agent_info.permissions) and the device allows (policy.full).
@@ -782,11 +803,13 @@ export function mountChat(container, api, opts = {}) {
   }
   const targetName = (id) => targetOf(id)?.name || S.devices.find((d) => d.id === id || (d.gid && d.gid === id))?.name || knownName(id) || id || "未选择设备";
   const gatewayCtx = () => S.context.mode === "gateway" && !!S.context.device && !!S.context.workdir;
+  const independent = () => String(S.device || "").startsWith("peer.");
+  const peerModel = () => independent() && isApiKind(S.kind);
   const usedTargets = () => { const value = store.read().targets; return Array.isArray(value) ? value : []; };
   /** Why the gateway context cannot run now ("" = it can): the gateway out of reach, the device offline. */
   function contextProblem() {
     if (!gatewayCtx()) return "";
-    if (S.devicesNote && !targets().length) return "连不上网关，暂时用不了其他设备上的目录";
+    if (S.devicesNote && !targets().length) return independent() ? "发起端目录未在当前独立网络授权" : "连不上网关，暂时用不了其他设备上的目录";
     const t = targetOf(S.context.device);
     if (!t) return `${targetName(S.context.device)} 已不在设备列表里`;
     if (!t.online) return `${t.name} ${t.hint || "离线"}`;
@@ -1137,6 +1160,7 @@ export function mountChat(container, api, opts = {}) {
     if (gatewayCtx() && targetOf(S.context.device)) S.context.name = targetOf(S.context.device).name;
     S.devicesNote = (typeof api.devicesNote === "function" && api.devicesNote()) || "";
     devicesAt = Date.now();
+    if (api.sidebar) refreshSidebar();
     pollDevices();
     return devices;
   }
@@ -1146,7 +1170,7 @@ export function mountChat(container, api, opts = {}) {
   let devicesAt = 0, devicesTimer = null, devicesBusy = false;
   function pollDevices() {
     clearTimeout(devicesTimer);
-    devicesTimer = S.devicesNote ? setTimeout(() => { if (alive()) refreshDevices(); }, 5000) : null;
+    devicesTimer = S.devicesNote || independent() ? setTimeout(() => { if (alive()) refreshDevices(); }, independent() ? 10000 : 5000) : null;
   }
   async function refreshDevices() {
     if (devicesBusy || !alive()) return;
@@ -1155,9 +1179,10 @@ export function mountChat(container, api, opts = {}) {
     try { devices = (await api.devices()) || []; } catch { devices = null; } finally { devicesBusy = false; }
     if (!alive()) return;
     if (!devices) { pollDevices(); return; }
-    const before = S.devices.map((d) => `${d.id}:${d.online}:${d.hint || ""}`).join() + S.devicesNote;
+    const before = S.devices.map((d) => `${d.id}:${d.online}:${d.hint || ""}:${JSON.stringify(d.models || [])}`).join() + S.devicesNote;
     applyDevices(devices);
-    if (before !== S.devices.map((d) => `${d.id}:${d.online}:${d.hint || ""}`).join() + S.devicesNote) {
+    if (before !== S.devices.map((d) => `${d.id}:${d.online}:${d.hint || ""}:${JSON.stringify(d.models || [])}`).join() + S.devicesNote) {
+      if (independent() && S.deviceError && usableDevice(S.device)) { await selectDevice(S.device, { restore: true }); return; }
       if (S.device === undefined && S.devices.some((d) => d.online !== false)) { init(); return; }
       renderBar(); renderComposer(); renderWelcome();
     }
@@ -1178,25 +1203,24 @@ export function mountChat(container, api, opts = {}) {
       renderAll();
       return;
     }
-    // URL params win over the stored state (§16.2); a device that is offline or no longer supported falls
-    // back to the default once, with a toast.
+    // An explicit link is pinned to its device even offline. Only an old unpinned preference may fall back.
     const wanted = want.device !== undefined ? want.device : store.read().device;
-    let pick = wanted !== undefined && usableDevice(wanted) ? wanted : defaultDevice();
+    const pinnedPeer = want.device !== undefined || (typeof wanted === "string" && wanted.startsWith("peer."));
+    let pick = wanted !== undefined && (pinnedPeer || usableDevice(wanted)) ? wanted : defaultDevice();
     if (pick === undefined) pick = devices[0].id;
     if (wanted !== undefined && wanted !== pick) fallBackToast(wanted, pick, { fromLink: want.device !== undefined });
     const asked = !!(want.session || want.fresh);
-    await selectDevice(pick, { initial: true, restore: !asked });
-    if (alive()) await applyWant({ ...want, device: undefined });
+    await selectDevice(pick, { initial: true, restore: !asked, strict: want.device !== undefined });
+    if (alive()) await applyWant(want);
   }
 
   /** Act on URL params ({device, kind, session: {kind, id}, fresh}) once the chat has a device. */
   async function applyWant(want = {}) {
     if (!want || !alive()) return;
     const asked = !!(want.session || want.fresh);
-    if (want.device !== undefined && want.device !== S.device) {
-      if (usableDevice(want.device)) await selectDevice(want.device, { restore: !asked });
-      else if (S.devices.length) { fellBack = false; fallBackToast(want.device, S.device, { fromLink: true }); }
-      if (!alive()) return;
+    if (want.device !== undefined) {
+      if (want.device !== S.device) await selectDevice(want.device, { restore: !asked, strict: true });
+      if (!alive() || S.device !== want.device || !usableDevice(want.device) || S.deviceError) return;
     }
     if (want.fresh && (S.session || S.rid)) newChat();
     if (want.session?.id) {
@@ -1218,7 +1242,7 @@ export function mountChat(container, api, opts = {}) {
   /** Per-device choices ({kind, workdir, permission, preset, context, session, rid}) from the console's store. */
   function prefsFor(id) { return devicePrefs(store.read(), id); }
 
-  async function selectDevice(id, { initial = false, restore = true } = {}) {
+  async function selectDevice(id, { initial = false, restore = true, strict = false } = {}) {
     S.gen += 1;
     const gen = S.gen;
     // read this device's choices before the store's top-level fields are re-attributed to it: those belong to
@@ -1238,11 +1262,19 @@ export function mountChat(container, api, opts = {}) {
     S.permission = S.ownPermission = PERMISSION_LABEL[prefs.permission] && prefs.permission !== "full" ? prefs.permission : "ask";
     S.permMemory = prefs.perms && typeof prefs.perms === "object" ? prefs.perms : {};
     S.preset = prefs.preset || "default";
+    S.peerPreset = prefs.peerPreset || "";
     adoptContext(prefs.context);
     clearStream();
     renderAll();
+    if ((independent() || strict) && !usableDevice(id)) {
+      S.deviceError = "所选设备离线、未加入此网络或权限已撤销；不会改用其他设备";
+      S.loading = false;
+      renderAll();
+      return;
+    }
     const results = await Promise.allSettled([
-      call("agent_info", {}), call("agent_sessions", {}), call("agent_dirs", {}), call("agent_run_list", {}), call("agent_prompts", {}),
+      call("agent_info", {}), api.sidebar ? api.sidebar(S.device, { source: "mine" }) : call("agent_sessions", {}),
+      call("agent_dirs", {}), api.sidebar ? Promise.resolve({}) : call("agent_run_list", {}), call("agent_prompts", {}),
     ]);
     if (gen !== S.gen || !alive()) return;
     const [info, sessions, dirs, runs, prompts] = results;
@@ -1260,9 +1292,10 @@ export function mountChat(container, api, opts = {}) {
     if (sessions.status === "fulfilled") { S.sessions = listOf(sessions.value, "sessions"); S.sessionsState = "ready"; }
     else { S.sessionsState = "error"; S.sessionsError = sessions.reason?.message || "读取会话失败"; }
     S.dirs = dirs.status === "fulfilled" ? dirs.value : null;
-    S.runs = runs.status === "fulfilled" ? listOf(runs.value, "runs") : [];
+    S.runs = api.sidebar ? S.sessions.filter(s => s.rid).map(s => ({ ...s, session_id: s.id, state: s.run_state }))
+      : runs.status === "fulfilled" ? listOf(runs.value, "runs") : [];
     S.presets = prompts.status === "fulfilled" ? listOf(prompts.value, "presets") : [];
-    if (!S.kind || !agentInfo(S.kind)) S.kind = (S.agents.find((a) => agentStatus(a).state === "ready") || S.agents[0] || {}).kind || null;
+    if (!S.kind || (!agentInfo(S.kind) && !peerModel())) S.kind = (S.agents.find((a) => agentStatus(a).state === "ready") || S.agents[0] || {}).kind || null;
     if (!S.workdir || isHome(S.workdir)) S.workdir = defaultDir();
     fitPermission({ quiet: true });
     S.loading = false;
@@ -1313,7 +1346,8 @@ export function mountChat(container, api, opts = {}) {
     // the window's default for a new chat is never "full" (a new chat's full trust is confirmed each time); a
     // session's own choice, full trust included, is remembered with the session (§5: `perms`, and the device's metadata)
     if (session && S.sessionPermission && !S.project) S.permMemory = rememberPermission(S.permMemory, `${session.kind}:${session.id}`, S.sessionPermission);
-    const prefs = { kind: S.kind, workdir: S.workdir, permission: S.ownPermission === "full" ? "ask" : S.ownPermission, preset: S.preset, context: S.context, session, rid: S.rid || null };
+    const prefs = { kind: S.kind, workdir: S.workdir, permission: S.ownPermission === "full" ? "ask" : S.ownPermission,
+      preset: S.preset, peerPreset: S.peerPreset || "", context: S.context, session, rid: S.rid || null };
     const st = store.read();
     const byDevice = { ...(st.byDevice && typeof st.byDevice === "object" ? st.byDevice : {}), [S.device ?? "local"]: { ...prefs, perms: S.permMemory } };
     store.write({ device: S.device, ...prefs, byDevice });
@@ -1322,7 +1356,7 @@ export function mountChat(container, api, opts = {}) {
   async function refreshSessions() {
     const gen = S.gen;
     try {
-      const value = await call("agent_sessions", {});
+      const value = api.sidebar ? await api.sidebar(S.device, { source: "mine" }) : await call("agent_sessions", {});
       if (gen !== S.gen) return;
       S.sessions = listOf(value, "sessions");
       S.sessionsState = "ready";
@@ -1332,6 +1366,7 @@ export function mountChat(container, api, opts = {}) {
       S.sessionsError = error.message;
     }
     renderSessions();
+    if (api.sidebar) refreshSidebar();
   }
 
   async function refreshAgents({ fresh = true } = {}) {
@@ -1350,68 +1385,170 @@ export function mountChat(container, api, opts = {}) {
 
   function renderAll() { renderKinds(); renderSessions(); renderBar(); renderWelcome(); renderComposer(); }
 
-  function renderKinds() {
-    const counts = {};
-    for (const s of S.sessions) if (!s.hidden) { const k = tabKind(s.kind); counts[k] = (counts[k] || 0) + 1; }
-    const kinds = KIND_ORDER.filter((k) => counts[k] || S.agents.some((a) => a.kind === k && a.installed));
-    for (const k of Object.keys(counts)) if (!kinds.includes(k) && k !== "api") kinds.push(k);
-    if (counts.api) kinds.push("api");
-    if (S.filterKind !== "all" && !kinds.includes(S.filterKind)) S.filterKind = "all";
-    const glyph = (key) => {
-      if (key === "all") return null;
-      const tpl = document.createElement("template");
-      tpl.innerHTML = kindSvg(key === "api" ? "api:" : key, { size: 12 });
-      return tpl.content.firstElementChild;
-    };
-    // a narrow list (ui.css: @container chat-side) shows a CLI tab as its mark and count; the name stays its label
-    // a CLI whose sessions have open asks (§3 待回答) gets a dot, and says how many in its name
-    const asking = {};
-    for (const s of S.sessions) if (!s.hidden) { const n = asksOf(s.address); if (n) asking[tabKind(s.kind)] = (asking[tabKind(s.kind)] || 0) + n; }
-    const tab = (key, label, count) => el("button", {
-      class: "chat-kind", type: "button", role: "tab", "aria-selected": String(S.filterKind === key), dataset: { kind: key },
-      title: key === "all" ? null : `${label}（${count}）${asking[key] ? ` · ${asking[key]} 个提问待回答` : ""}`,
-      "aria-label": key === "all" ? null : `${label} ${count}${asking[key] ? `，有 ${asking[key]} 个提问等你回答` : ""}`,
-      onclick: () => { S.filterKind = key; renderKinds(); renderSessions(); },
-    }, glyph(key), el("span", { class: "chat-kind-label" }, label), key === "all" ? null : el("span", { class: "count" }, String(count)),
-    key !== "all" && asking[key] ? el("span", { class: "chat-kind-ask", "aria-hidden": "true" }) : null);
-    mount(kindTabs, tab("all", "全部", 0), kinds.map((k) => tab(k, k === "api" ? "API" : kindShort(k, agentInfo(k)), counts[k] || 0)));
+
+  const SOURCES = [["mine", "我发起的"], ["cli", "原 CLI 会话"], ["desktop", "Desktop 会话"],
+    ["other", "其他人（已授权）"], ["unknown", "来源未确认"]];
+  const sidebarPages = new Map();
+  let sidebarRequest = null;
+  let sidebarScope = "mine";
+  let sidebarLoading = false;
+  let sidebarFailures = 0;
+  let sidebarBusy = false;
+  let sidebarFetchedAt = 0;
+
+  const deviceChoice = d => JSON.stringify(d.id ?? null);
+  const sidebarKey = d => JSON.stringify([d.peerNetwork || d.gatewayScope || (d.self ? "local" : location.origin), d.id]);
+  const sidebarDevices = () => S.devices.filter(d => S.sidebarDevice === "" || deviceChoice(d) === S.sidebarDevice);
+
+  function sidebarItems() {
+    if (!api.sidebar) return S.sessions;
+    return sidebarDevices().flatMap(d => (sidebarPages.get(sidebarKey(d))?.rows || []).map(s => ({ ...s,
+      sidebarHost: sidebarKey(d), sidebarDevice: d.id, sidebarName: d.name, sidebarOnline: d.online !== false })));
   }
 
-  // the sidebar's CLI tabs: every API model's sessions share one "API" tab (§16.4)
+  async function refreshSidebar({ reset = false, more = false, force = false } = {}) {
+    if (!api.sidebar || !alive()) return;
+    if (reset || force) {
+      sidebarRequest?.abort();
+      if (reset) sidebarPages.clear();
+      sidebarScope = S.sidebarSource;
+      sidebarBusy = false;
+      sidebarFetchedAt = 0;
+    }
+    if (sidebarBusy || (!more && !reset && !force && Date.now() - sidebarFetchedAt < 4500)) return;
+    if (sidebarScope !== S.sidebarSource) return refreshSidebar({ reset: true });
+    const devices = sidebarDevices();
+    const safeKeys = new Set(S.devices.map(sidebarKey));
+    for (const key of sidebarPages.keys()) if (!safeKeys.has(key)) sidebarPages.delete(key);
+    const wanted = devices.filter(d => d.online !== false && (more ? sidebarPages.get(sidebarKey(d))?.next != null
+      : force || !sidebarPages.get(sidebarKey(d))?.extended));
+    // Bounded and cancellable; never request other origins just to count them.
+    const selected = wanted.slice(0, 32);
+    if (!selected.length) { renderSessions(); return; }
+    const request = new AbortController();
+    sidebarRequest = request;
+    sidebarBusy = true;
+    sidebarLoading = !sidebarPages.size;
+    sidebarFailures = Math.max(0, wanted.length - selected.length);
+    const source = S.sidebarSource;
+    renderSessions();
+    try {
+      for (let start = 0; start < selected.length && !request.signal.aborted; start += 4) {
+        await Promise.all(selected.slice(start, start + 4).map(async d => {
+          const key = sidebarKey(d);
+          const prior = sidebarPages.get(key);
+          const result = await api.sidebar(d.id, { source, cursor: more ? prior?.next || 0 : 0 }, request.signal);
+          if (request.signal.aborted || request !== sidebarRequest || source !== S.sidebarSource) return;
+          if (result?.error || result?.available === false) {
+            sidebarFailures += 1;
+            // Never retain a sensitive snapshot after authorization cannot be verified.
+            // Known devices explicitly marked offline retain previously seen metadata in this window only.
+            if (!more || /locked|403|401|forbidden|scope|unknown_op/.test(result?.code || ""))
+              sidebarPages.delete(key);
+            return;
+          }
+          const scopedRows = listOf(result, "sessions").filter(s => typeof s?.kind === "string" && typeof s?.id === "string"
+            && s.ownership === source).slice(0, 40);
+          const rows = new Map((more ? prior?.rows || [] : []).map(s => [sessionKey(s), s]));
+          for (const item of scopedRows) rows.set(sessionKey(item), item);
+          sidebarPages.set(key, { rows: [...rows.values()].slice(0, 2048),
+            next: Number.isInteger(result?.next) ? result.next : null, extended: more });
+        }));
+        if (!request.signal.aborted) renderSessions();
+      }
+    } finally {
+      if (request === sidebarRequest) {
+        sidebarLoading = false; sidebarBusy = false; sidebarFetchedAt = Date.now(); renderSessions();
+      }
+    }
+  }
+
+  function renderKinds() {
+    const narrow = S.sidebarSource !== "mine" || S.sidebarDevice !== "" || S.filterKind !== "all";
+    sidebarFilters.setAttribute("aria-pressed", String(narrow));
+    sidebarFilters.title = narrow ? "会话筛选已开启" : "筛选会话";
+  }
+
+  function openSidebarFilters(anchor) {
+    const field = (name, select) => el("label", { class: "field" }, el("span", { class: "field-label" }, name), select);
+    const source = el("select", { class: "select", "aria-label": "会话来源" },
+      ...SOURCES.map(([key, label]) => el("option", { value: key, selected: S.sidebarSource === key }, label)));
+    const device = el("select", { class: "select", "aria-label": "会话设备" },
+      el("option", { value: "" }, "所有已授权设备"), ...S.devices.map(d =>
+        el("option", { value: deviceChoice(d), selected: deviceChoice(d) === S.sidebarDevice },
+          [d.name, d.network_name, d.online === false ? "离线" : ""].filter(Boolean).join(" · "))));
+    const kinds = new Set([...KIND_ORDER, "api", ...sidebarItems().map(s => tabKind(s.kind))]);
+    const engine = el("select", { class: "select", "aria-label": "会话 CLI 或模型" },
+      el("option", { value: "all" }, "全部 CLI / API"), ...[...kinds].map(kind =>
+        el("option", { value: kind, selected: kind === S.filterKind }, kind === "api" ? "API 模型" : kindShort(kind))));
+    const reset = el("button", { class: "btn btn-sm", type: "button", onclick: () => {
+      source.value = "mine"; device.value = ""; engine.value = "all"; commit();
+    } }, "恢复默认");
+    function commit() {
+      const changed = source.value !== S.sidebarSource;
+      const moved = device.value !== S.sidebarDevice;
+      S.sidebarSource = source.value;
+      S.sidebarDevice = device.value;
+      S.filterKind = engine.value;
+      if ((changed || moved) && api.sidebar) refreshSidebar({ reset: changed, force: moved });
+      else renderSessions();
+    }
+    source.onchange = device.onchange = engine.onchange = commit;
+    const reload = el("button", { class: "btn btn-sm", type: "button", onclick: async () => {
+      await refreshDevices();
+      await refreshSidebar({ force: true });
+    } }, "刷新设备与会话");
+    popover(anchor, el("div", { class: "chat-config stack" }, field("来源", source), field("设备", device), field("CLI / API", engine),
+      el("p", { class: "hint" }, "默认只列出能确认由你从此设备或已认证入口发起的会话。其他来源要单独选择。"), el("div", { class: "row wrap" }, reset, reload)),
+      { label: "筛选会话", cls: "chat-sidebar-filter-pop" });
+  }
+
+  // One filter for CLI kinds; all API models share the API option.
   function tabKind(kind) { return isApiKind(kind) ? "api" : kind; }
   const kindFilter = (kind) => S.filterKind === "all" || tabKind(kind) === S.filterKind;
 
   function sessionTitle(s) { return s.alias || s.title || "（无标题）"; }
-  function runFor(s) { return S.runs.find((r) => r.session_id && r.session_id === s.id && r.state !== "closed"); }
+  function runFor(s) { return (s.sidebarDevice === undefined || s.sidebarDevice === S.device)
+    ? S.runs.find(r => r.kind === s.kind && r.session_id && r.session_id === s.id && r.state !== "closed") : undefined; }
 
   function renderSessions() {
     renderKinds();
-    if (S.sessionsState === "loading") {
+    if (api.sidebar ? sidebarLoading : S.sessionsState === "loading") {
       mount(sideList, Array.from({ length: 5 }, (_, i) => el("div", { class: "chat-sess skeleton-row" },
         el("span", { class: `skeleton ${i % 2 ? "w-60" : "w-80"}` }), el("span", { class: "skeleton w-40", style: { height: "10px" } }))));
       return;
     }
-    if (S.sessionsState === "error") {
+    if (!api.sidebar && S.sessionsState === "error") {
       mount(sideList, el("div", { class: "chat-side-empty" }, el("p", {}, S.sessionsError || "读取会话失败"),
         el("button", { class: "btn btn-sm", type: "button", onclick: () => (S.device === undefined ? init() : refreshSessions()) }, icon("refresh-cw", { size: 14 }), "重试")));
       return;
     }
     const q = S.query;
-    const visible = S.sessions.filter((s) => !s.hidden && kindFilter(s.kind)
-      && (!q || [s.alias, s.title, s.cwd, s.context?.workdir, s.context ? targetName(s.context.device) : ""].some((v) => String(v || "").toLowerCase().includes(q))));
+    const inventory = sidebarItems();
+    const visible = inventory.filter(s => !s.hidden && kindFilter(s.kind)
+      && (!q || [s.alias, s.title, s.cwd, s.context?.workdir, s.sidebarName,
+        s.context ? targetName(s.context.device) : ""].some(v => String(v || "").toLowerCase().includes(q))));
     // a run whose session is not on disk yet (new, or a CLI that writes its file late) still gets a row
-    const known = new Set(S.sessions.map((x) => `${x.kind}:${x.id}`));
+    const known = new Set(inventory.filter(s => s.sidebarDevice === undefined || s.sidebarDevice === S.device).map(x => `${x.kind}:${x.id}`));
     const pendingRuns = S.runs.filter((r) => r.state !== "closed" && (!r.session_id || !known.has(`${r.kind}:${r.session_id}`))
-      && kindFilter(r.kind));
+      && kindFilter(r.kind) && (!api.sidebar || (S.sidebarSource === "mine" &&
+        (S.sidebarDevice === "" || JSON.stringify(S.device) === S.sidebarDevice) && ownRuns.has(JSON.stringify([S.device, r.rid])))));
     // forks nest under the session they came from (session-tree.js, §3); a search opens every fork
     const { pinned, recent, archived } = sessionSections(visible, {
-      all: new Map(S.sessions.map((x) => [sessionKey(x), x])), collapsed: forkCollapsed(), expandAll: !!q,
-      openKey: S.session ? sessionKey(S.session) : "", title: sessionTitle,
+      all: new Map(inventory.map(x => [sessionKey(x), x])), collapsed: forkCollapsed(), expandAll: !!q,
+      openKey: S.session ? sessionKey(inventory.find(x => x.kind === S.session.kind && x.id === S.session.id &&
+        (x.sidebarDevice === undefined || x.sidebarDevice === S.device)) || S.session) : "", title: sessionTitle,
     });
+    const info = api.sidebar && sidebarFailures ? el("p", { class: "hint chat-side-status", role: "status" },
+      "部分设备离线、未授权或尚不支持会话摘要。") : null;
+    const more = api.sidebar && sidebarDevices().some(d => d.online !== false && sidebarPages.get(sidebarKey(d))?.next != null)
+      ? el("button", { class: "btn btn-ghost btn-sm chat-more-sessions", type: "button", disabled: sidebarBusy,
+        onclick: () => refreshSidebar({ more: true }) }, "加载更多会话") : null;
     if (!visible.length && !pendingRuns.length) {
       mount(sideList, el("div", { class: "chat-side-empty" },
-        el("p", {}, q ? "没有匹配的会话" : S.filterKind === "all" ? "这台设备上还没有会话" : `还没有 ${S.filterKind === "api" ? "API" : kindShort(S.filterKind)} 会话`),
-        q ? null : el("p", { class: "faint xs" }, "发出第一条消息后，会话会出现在这里；在终端里用 CLI 聊过的也会被发现。")));
+        el("p", {}, q ? "没有匹配的会话" : S.sidebarSource === "mine" ? "还没有能确认由你发起的会话" : "没有此来源的已授权会话"),
+        !q && S.sidebarSource === "mine" ? el("p", { class: "faint xs" }, "旧会话不推断为你发起。可通过筛选查看其他已授权来源。") : null),
+      info, more);
       return;
     }
     const showKind = S.filterKind === "all";
@@ -1425,7 +1562,23 @@ export function mountChat(container, api, opts = {}) {
         treeRows(archived, showKind));
       groups.push(details);
     }
-    mount(sideList, groups);
+    mount(sideList, groups, info, more);
+  }
+
+  async function openSidebarSession(s) {
+    if (s.sidebarOnline === false) {
+      toast("原设备离线，不能在其他设备打开这条会话", { type: "warn" });
+      return;
+    }
+    if (s.sidebarDevice !== undefined && s.sidebarDevice !== S.device) {
+      if (!usableDevice(s.sidebarDevice)) {
+        toast("原设备离线，不能在其他设备打开这条会话", { type: "warn" });
+        return;
+      }
+      await selectDevice(s.sidebarDevice, { restore: false, strict: true });
+      if (S.device !== s.sidebarDevice || S.deviceError) return;
+    }
+    return openSession(s);
   }
 
   // The fork tree's rows (§3): a parent with forks is followed by its 「N 个分叉」 toggle line, then its forks.
@@ -1498,12 +1651,14 @@ export function mountChat(container, api, opts = {}) {
   }
 
   function sessionItem(s, showKind, row = null) {
-    const active = S.session && S.session.id === s.id && S.session.kind === s.kind;
+    const ownedHere = s.sidebarDevice === undefined || s.sidebarDevice === S.device;
+    const active = ownedHere && S.session && S.session.id === s.id && S.session.kind === s.kind;
     const depth = row?.depth || 0;
     const hint = row?.hint || null;
     const running = runFor(s);
-    const more = el("button", { class: "btn btn-ghost btn-icon btn-sm chat-sess-more", type: "button", "aria-label": `${sessionTitle(s)} 的操作`, "aria-haspopup": "menu",
-      onclick: (event) => { event.stopPropagation(); sessionMenu(s, more, row); } }, icon("ellipsis", { size: 16 }));
+    const canManage = ownedHere && (s.ownership === undefined || s.ownership === "mine");
+    const more = canManage ? el("button", { class: "btn btn-ghost btn-icon btn-sm chat-sess-more", type: "button", "aria-label": `${sessionTitle(s)} 的操作`, "aria-haspopup": "menu",
+      onclick: (event) => { event.stopPropagation(); sessionMenu(s, more, row); } }, icon("ellipsis", { size: 16 })) : null;
     const title = el("span", { class: "chat-sess-title" },
       running && ["starting", "running"].includes(running.rid === S.rid ? S.runState : running.state) ? el("span", { class: "chat-live", title: "进行中" }) : null,
       s.pinned ? xicon("pin", { size: 12, cls: "chat-pin" }) : null,
@@ -1511,16 +1666,18 @@ export function mountChat(container, api, opts = {}) {
       askBadge(s.address || running?.address),
       el("span", { class: "chat-sess-time" }, relTime(s.updated_at)));
     const node = el("div", { class: `chat-sess ${active ? "active" : ""} ${s.archived ? "archived" : ""} ${depth ? "child" : ""}`, role: "listitem",
-      "aria-level": row ? String(row.level) : null, style: depth ? `--depth:${depth}` : null, dataset: { id: s.id, kind: s.kind } },
-      el("button", { class: "chat-sess-main", type: "button", "aria-current": active ? "true" : null, title: rowTitle(sessionTitle(s), s.context, s.cwd, s.where), onclick: () => openSession(s) },
+      "aria-level": row ? String(row.level) : null, style: depth ? `--depth:${depth}` : null, dataset: { id: s.id, kind: s.kind, host: s.sidebarHost || "" } },
+      el("button", { class: "chat-sess-main", type: "button", "aria-current": active ? "true" : null, "aria-disabled": s.sidebarOnline === false ? "true" : null,
+        title: rowTitle(sessionTitle(s), s.context, s.cwd, s.where || s.sidebarName), onclick: () => openSidebarSession(s) },
         showKind ? kindMark(s.kind, { label: kindLabel(s.kind, agentInfo(s.kind)) }) : null,
         el("span", { class: "chat-sess-body" }, title,
+          s.sidebarName ? el("span", { class: "chat-sess-sub truncate" }, s.sidebarName, s.sidebarOnline === false ? " · 离线" : "") : null,
           s.subagents > 0 || s.project?.id ? el("span", { class: "chat-sess-sub" },
             s.subagents > 0 ? el("span", { class: "chat-sess-subagents", title: `${s.subagents} 个子代理会话` }, `子代理 ${s.subagents}`) : null,
             projectTag(s.project)) : null,
           hint ? el("span", { class: `chat-sess-fork ${hint.missing ? "missing" : ""}`, title: hint.text }, icon("git-branch", { size: 11 }), el("span", { class: "truncate" }, hint.text)) : null)),
       more);
-    node.addEventListener("contextmenu", (event) => {
+    if (canManage) node.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       // the keyboard's menu key reports (0, 0): anchor to the row's ⋯ button instead
       sessionMenu(s, event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : more, row);
@@ -1530,11 +1687,11 @@ export function mountChat(container, api, opts = {}) {
 
   function sessionMenu(s, anchor, row = null) {
     // a fork (§3): 移出到顶层 / 放回原会话 are stored in the device's session metadata, so every device sees them
-    const all = new Map(S.sessions.map((x) => [sessionKey(x), x]));
+    const all = new Map(sidebarItems().map(x => [sessionKey(x), x]));
     const forkItems = forkMenuItems(s, { nested: !!row?.node?.parent, all }).map((item) => ({
       label: item.label, icon: item.action === "parent" ? "git-branch" : item.action === "detach" ? "corner-left-up" : "reply",
       disabled: item.disabled, title: item.title,
-      onClick: () => (item.action === "parent" ? openParent(all.get(`${s.kind}:${s.forked_from}`))
+      onClick: () => (item.action === "parent" ? openParent(all.get(sessionKey({ ...s, id: s.forked_from })))
         : setMeta(s, { detached: item.action === "detach" }, item.action === "detach" ? "已移到顶层" : "已放回原会话")),
     }));
     menu(anchor, [
@@ -1570,7 +1727,8 @@ export function mountChat(container, api, opts = {}) {
   }
 
   function renameInline(s) {
-    const row = sideList.querySelector(`.chat-sess[data-id="${CSS.escape(s.id)}"][data-kind="${CSS.escape(s.kind)}"]`);
+    const row = [...sideList.querySelectorAll(`.chat-sess[data-id="${CSS.escape(s.id)}"][data-kind="${CSS.escape(s.kind)}"]`)]
+      .find(item => item.dataset.host === (s.sidebarHost || ""));
     if (!row) return;
     const field = el("input", { class: "input chat-rename", value: sessionTitle(s), "aria-label": "会话名称", maxlength: "120" });
     let finished = false;
@@ -1626,48 +1784,357 @@ export function mountChat(container, api, opts = {}) {
   function renderBar() {
     const info = agentInfo();
     const status = info ? installStatus(info) : agentStatus(null);
-    const remote = S.devices.find((d) => d.id === S.device)?.self === false;
-    const device = chip({ name: `运行设备：${deviceName()}`, value: deviceName(), cls: `chat-chip-device ${deviceName().length <= 6 ? "fit" : ""}`,
-      iconNode: icon(remote ? "monitor" : "laptop", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => deviceMenu(event.currentTarget) });
     const agentName = S.kind ? kindShort(S.kind, info) : S.loading ? "检测中…" : "选择 Agent";
-    const agent = chip({ name: `Agent：${S.kind ? `${kindLabel(S.kind, info)} · ${status.label}` : agentName}`, cls: `chat-chip-agent ${agentName.length <= 8 ? "fit" : ""}`,
-      iconNode: S.kind ? agentChipMark(status) : icon("bot", { size: 14, cls: "chat-chip-icon" }),
-      value: [el("span", { class: "truncate" }, agentName), S.kind && status.tone !== "ok" ? el("span", { class: "chat-chip-status" }, status.label) : null],
-      onClick: (event) => agentMenu(event.currentTarget) });
     // a session whose folder is gone and no new one picked: the chip names the missing folder, not a leftover one
     const goneDir = S.session?.cwd_missing && !S.rid && !S.relocateTo ? S.session.cwd || "" : "";
     const folder = goneDir ? { value: `${folderBase(shortPath(goneDir)) || goneDir}（已不存在）`, device: "", gateway: false, title: `目录：${goneDir}（已不存在，点这里选新目录）` }
-      : folderChip({ workdir: S.workdir, context: gatewayCtx() ? S.context : null, runnerName: deviceName(), targetName: targetName(S.context.device) });
-    const dir = chip({ name: folder.title, cls: `chat-chip-dir ${folder.gateway ? "via" : goneDir ? "warn" : S.workdir ? "" : "no-dir"} ${folder.gateway && contextProblem() ? "warn" : ""}`,
-      value: folder.gateway ? [el("span", { class: "truncate chat-chip-folder" }, folder.value), el("span", { class: "truncate chat-chip-on" }, `· ${folder.device}`)] : folder.value,
-      iconNode: xicon(folder.gateway ? "network" : "folder", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => dirMenu(event.currentTarget) });
+      : folderChip({ workdir: S.workdir, context: gatewayCtx() ? S.context : null, runnerName: deviceName(), targetName: targetName(S.context.device), independent: independent() });
     const locked = S.project?.id ? projectPermission(info) : null;
     const perm = locked ? chip({ name: `权限：${locked.label}，由项目设置`, value: locked.label, cls: `chat-chip-perm locked ${locked.full ? "danger" : ""}`,
       iconNode: icon(locked.full ? "triangle-alert" : "lock", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => projectPermissionMenu(event.currentTarget) })
       : chip({ name: `权限：${S.permissionCapped ? gateNote() : permLabel()}`, value: permChipValue(), cls: `chat-chip-perm ${S.permission === "full" ? "danger" : ""} ${S.permissionCapped ? "warn" : ""}`,
         iconNode: icon(S.permission === "full" ? "triangle-alert" : "shield-check", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => permissionMenu(event.currentTarget) });
     // no model chosen: only the cpu icon (its title says 默认模型), so on a phone the folder and permission stay visible
-    const modelChip = modelChoosable(info, S.kind) ? chip({ name: `模型：${modelLabel(currentModel(), S.modelLists[modelKey(S.kind)])}`,
-      value: currentModel() ? modelLabel(currentModel(), S.modelLists[modelKey(S.kind)]) : null, cls: `chat-chip-model ${currentModel() ? "" : "dim icon-only"}`,
-      iconNode: xicon("cpu", { size: 14, cls: "chat-chip-icon" }), onClick: (event) => modelMenu(event.currentTarget) }) : null;
+    const canChooseCliModel = modelChoosable(info, S.kind);
     // 思考强度: only when the chosen model / the CLI has levels to choose from (otherwise the CLI cannot take one)
-    const choices = modelChip ? effortChoices(S.modelLists[modelKey(S.kind)], currentModel()) : { efforts: [] };
+    const choices = canChooseCliModel ? effortChoices(S.modelLists[modelKey(S.kind)], currentModel()) : { efforts: [] };
     const effort = currentEffort(choices);
     const effortName = effort ? `${effortLabel(effort)}（${effort}）` : choices.def ? `默认（${effortLabel(choices.def)}）` : "默认";
     const effortChip = choices.efforts.length ? chip({ name: `思考强度：${effortName}`, value: effort ? effortLabel(effort) : null,
       cls: `chat-chip-effort ${effort ? "" : "dim icon-only"}`, iconNode: xicon("brain", { size: 14, cls: "chat-chip-icon" }),
       onClick: (event) => effortMenu(event.currentTarget) }) : null;
-    if (modelChip && !S.modelLists[modelKey(S.kind)] && !modelsAsked.has(modelKey(S.kind))) {
+    if (canChooseCliModel && !S.modelLists[modelKey(S.kind)] && !modelsAsked.has(modelKey(S.kind))) {
       modelsAsked.add(modelKey(S.kind));   // the levels come with the model list: ask for it once, quietly
       loadModels(S.kind).then(() => renderBar()).catch(() => {});
     }
-    mount(chips, device, agent, dir, perm);
-    mount(chipsEnd, modelChip, effortChip);
-    chipsEnd.hidden = !modelChip && !effortChip;
+    const tools = chip({ name: `对话配置：${agentName} · ${deviceName()} · ${folder.value}`,
+      value: [S.kind ? agentChipMark(status) : null, el("span", { class: "truncate" }, agentName),
+        S.kind && status.tone !== "ok" ? el("span", { class: "chat-chip-status" }, status.label) : null],
+      cls: "chat-chip-setup", iconNode: xicon("sliders-horizontal", { size: 15, cls: "chat-chip-icon" }),
+      onClick: (event) => configurationPanel(event.currentTarget, folder) });
+    mount(chips, tools, perm);
+    mount(chipsEnd, effortChip);
+    chipsEnd.hidden = !effortChip;
     requestAnimationFrame(() => chipsEdge());
     renderTitle();
     renderCtxLine();
   }
+  function apiModelOptions() {
+    const options = new Map();
+    for (const device of S.devices) {
+      const rows = [...(device.models || []), ...(device.id === S.device && !device.peerNetwork ? S.agents : [])];
+      for (const row of rows) {
+        if (!isApiKind(row.kind) || typeof row.model !== "string" || !row.model) continue;
+        const key = JSON.stringify([device.id ?? null, row.kind]);
+        const online = device.online !== false;
+        options.set(key, { key, device, row, online, enabled: online && row.allowed !== false &&
+          (row.ready === true || row.login === "ok") });
+      }
+    }
+    return [...options.values()];
+  }
+
+  const seenPromptVersions = new Map();
+  function sharedPromptScope() {
+    const routing = api.promptScope?.(S.device) || "local";
+    if (S.device !== null || routing !== "local") return routing;
+    const opt = store.read().localPromptScopes?.[promptChoiceKey("local")];
+    return /^[a-f0-9]{64}$/.test(opt || "") ? opt : "local";
+  }
+  function promptChoiceKey(scope, authority = "") {
+    return JSON.stringify([scope, authority, S.kind || "", isApiKind(S.kind) ? "" : currentModel()]);
+  }
+  async function promptForOpen() {
+    const scope = sharedPromptScope();
+    if (scope === "local" || !api.promptLibrary) return { preset: S.preset };
+    const key = promptChoiceKey(scope);
+    const view = await api.promptLibrary(scope, "read");
+    if (!view?.revision || !view?.digest) {
+      // Old peers/gateways can still run ordinary chats, but never silently
+      // replace an explicitly selected shared preset with a private one.
+      if (!seenPromptVersions.has(key) && (view?.code === "prompt_library_unsupported" || !view?.error))
+        return { preset: "default" };
+      throw new Error(view?.error || "提示词库暂不可用，没有换用其他预设");
+    }
+    const known = seenPromptVersions.get(key);
+    if (known && (known.digest !== view.digest || known.authority !== view.authority || known.revision !== view.revision))
+      throw new Error("提示词库版本已变更，请重新打开对话配置确认预设");
+    const preset = store.read().promptChoices?.[promptChoiceKey(scope, view.authority)] || "default";
+    if (!(view.presets || []).some(p => p.id === preset)) throw new Error("保存的提示词预设已不存在，请手动重选");
+    return { prompt_ref: { scope, preset, revision: view.revision, digest: view.digest,
+                          ...(view.authority ? { authority: view.authority } : {}) } };
+  }
+
+  function configurationPanel(anchor, folder) {
+    const rows = apiModelOptions();
+    const runner = S.devices.find(d => d.id === S.device);
+    const field = (label, control) => el("label", { class: "field" }, el("span", { class: "field-label" }, label), control);
+    const active = rows.find(e => e.device.id === S.device && e.row.kind === S.kind);
+    const realm = e => e.device.peerNetwork || (e.row.source === "gateway_model" ? "gateway" : "device");
+    const scopes = new Map(rows.map(e => [realm(e), e.device.network_name ||
+      (realm(e) === "gateway" ? "中心化网关" : realm(e) === "device" ? "在设备上配置" : realm(e).slice(0, 10))]));
+    const scope = el("select", { class: "select", "aria-label": "模型网络范围" });
+    const by = el("select", { class: "select", "aria-label": "查找方式" },
+      el("option", { value: "model" }, "按模型"), el("option", { value: "device" }, "按设备找"));
+    by.value = store.read().lookupView === "device" ? "device" : "model";
+    const firstDevice = el("select", { class: "select", "aria-label": "先选设备" });
+    const deviceField = field("先选设备", firstDevice);
+    const visibleModels = () => rows.filter(e => realm(e) === scope.value && (by.value !== "device" ||
+      JSON.stringify(e.device.id ?? null) === firstDevice.value));
+    for (const [key, label] of scopes) scope.append(el("option", { value: key,
+      selected: key === (active ? realm(active) : runner?.peerNetwork || "device") }, label));
+    const choose = el("select", { class: "select", "aria-label": "API 模型" });
+    function renderDeviceFilter() {
+      const list = new Map(rows.filter(e => realm(e) === scope.value).map(e => [JSON.stringify(e.device.id ?? null), e.device]));
+      const wanted = active ? JSON.stringify(active.device.id ?? null) : "";
+      const saved = firstDevice.value;
+      const selected = list.has(saved) ? saved : list.has(wanted) ? wanted : "";
+      mount(firstDevice, el("option", { value: "" }, "先选择一台提供设备"),
+        ...[...list].map(([id, d]) => el("option", { value: id, selected: id === selected },
+          [d.name, d.online === false ? "离线" : ""].filter(Boolean).join(" · "))));
+    }
+    function renderModelList() {
+      const modelRows = [...new Map(visibleModels().map(e => [e.row.model, e.row])).values()];
+      mount(choose, el("option", { value: "" }, "选择 API 模型"),
+        ...modelRows.map(r => el("option", { value: r.model, selected: active?.row.model === r.model && realm(active) === scope.value }, r.label || r.model)));
+    }
+    renderDeviceFilter();
+    renderModelList();
+    const host = el("select", { class: "select", "aria-label": "模型运行设备" });
+    const modelHint = el("p", { class: "hint", role: "status" });
+    const apply = el("button", { class: "btn btn-primary btn-sm", type: "button" }, "使用此模型");
+    const preset = el("select", { class: "select", "aria-label": "提示词预设" });
+    const body = el("div", { class: "chat-config stack" });
+    const jump = (label, glyph, run, disabled = false) =>
+      el("button", { class: "btn btn-sm", type: "button", disabled, onclick: () => { pop.close(); run(); } }, icon(glyph, { size: 15 }), label);
+    const row = (label, value, action) => el("div", { class: "row between wrap" }, el("div", { class: "stack chat-config-value" },
+      el("strong", {}, label), el("span", { class: "small muted", title: value }, value)), action);
+    const isBusyChat = () => Boolean(S.rid || S.session);
+    const modelState = r => !r.online ? "离线" : r.row.allowed === false ? "目标未授权" : !r.enabled ? "未就绪" : "";
+    function renderHosts() {
+      const options = visibleModels().filter(e => e.row.model === choose.value);
+      const available = options.filter(e => e.enabled);
+      // Keep the exact existing device when unavailable; on a new selection a
+      // sole actually configured device is the default, never an arbitrary replica.
+      const preferred = store.read().apiProviderChoice?.[JSON.stringify([scope.value, choose.value])];
+      const first = available.slice().sort((a, b) => (a.row.published_at || Infinity) - (b.row.published_at || Infinity)
+        || Number(!!b.device.self) - Number(!!a.device.self) || a.key.localeCompare(b.key))[0];
+      const pick = options.some(e => e.key === active?.key) ? active.key :
+        available.some(e => e.key === preferred) ? preferred : first?.key || "";
+      mount(host, el("option", { value: "" }, "选择实际提供该模型的设备"),
+        ...options.map(e => el("option", { value: e.key, selected: e.key === pick, disabled: !e.enabled },
+          [e.row.source === "gateway_model" ? "中心化网关" : e.device.name, e.device.network_name,
+            e.row.provider_label, modelState(e)].filter(Boolean).join(" · "))));
+      host.disabled = !options.length;
+      apply.disabled = !available.some(e => e.key === host.value);
+      modelHint.textContent = options.length && !available.length ? "该模型没有已授权且在线的运行设备。不会自动换提供者。" :
+        "模型请求由所选设备（或网关模型的网关）发起，密钥不跟随组网同步。";
+    }
+    scope.onchange = () => { renderDeviceFilter(); renderModelList(); renderHosts(); };
+    firstDevice.onchange = () => { renderModelList(); renderHosts(); };
+    choose.onchange = renderHosts;
+    host.onchange = () => { apply.disabled = !rows.some(e => e.key === host.value && e.enabled); };
+    apply.onclick = async () => {
+      const next = rows.find(e => e.key === host.value && e.enabled);
+      if (!next) return;
+      const moved = S.device !== next.device.id;
+      const changed = S.kind !== next.row.kind;
+      if (isBusyChat() && (moved || changed) &&
+          !await confirmDialog({ title: "新开对话？", message: "原会话与目录留在原设备。换模型或运行设备会新开对话，不搬历史记录。",
+            confirmLabel: "新开对话" })) return;
+      pop.close();
+      if (moved) await selectDevice(next.device.id, { restore: false });
+      if (!alive() || S.device !== next.device.id) return;
+      if (!agentInfo(next.row.kind)) {
+        // Retain the explicit requested selection in blocked state, never
+        // silently use an unrelated default agent after a race with revocation.
+        S.kind = next.row.kind;
+        S.deviceError = "所选模型已不可用";
+        persist(); renderAll();
+        return;
+      }
+      if (changed && isBusyChat()) newChat();
+      S.kind = next.row.kind;
+      const prefs = Object.entries(store.read().apiProviderChoice || {}).slice(-63);
+      store.write({ apiProviderChoice: { ...Object.fromEntries(prefs), [JSON.stringify([realm(next), next.row.model])]: next.key } });
+      if ((moved || changed) && independent()) { S.workdir = ""; S.context = directContext(); S.peerPreset = ""; }
+      fitPermission(); persist(); renderAll(); input.focus({ preventScroll: true });
+    };
+    const promptScope = sharedPromptScope();
+    const privatePrompts = promptScope === "local";
+    const promptHint = el("p", { class: "hint", role: "status" }, privatePrompts ? "本机私有模板，不会同步。"
+      : "正在读取这个范围的共享预设…");
+    const promptKey = promptChoiceKey(promptScope);
+    const localScopes = el("select", { class: "select", "aria-label": "本机提示词库范围" });
+    const localScopeField = field("本机提示词库范围", localScopes);
+    localScopeField.hidden = true;
+    let preferenceKey = promptKey;
+    function renderPresets(items, selected) {
+      const missing = !items.some(p => p.id === selected);
+      mount(preset, missing ? el("option", { value: selected, disabled: true, selected: true }, "已保存的预设不可用，请重新选择") : null,
+        ...items.map(p => el("option", { value: p.id, selected: selected === p.id }, p.name || p.id)));
+    }
+    if (privatePrompts) renderPresets(S.presets.length ? S.presets : [{ id: "default", name: "默认" }], S.preset);
+    else preset.disabled = true;
+    preset.onchange = () => {
+      if (privatePrompts) { S.preset = preset.value; persist(); return; }
+      const entries = Object.entries(store.read().promptChoices || {}).slice(-127);
+      store.write({ promptChoices: { ...Object.fromEntries(entries), [preferenceKey]: preset.value } });
+    };
+    function cliByModel() {
+      const query = el("input", { class: "input", type: "search", maxlength: 100, placeholder: "输入模型名或 ID", "aria-label": "查找 CLI 模型" });
+      const results = el("div", { class: "stack", role: "status" });
+      const cliScope = el("select", { class: "select", "aria-label": "CLI 搜索范围" });
+      const cliDevices = S.devices.filter(d => d.cli !== false);
+      const realms = new Map(cliDevices.map(d => [d.peerNetwork || "device", d.network_name || "本机及网关设备"]));
+      for (const [key, label] of realms) cliScope.append(el("option", { value: key,
+        selected: key === (runner?.peerNetwork || "device") }, label));
+      const go = el("button", { type: "submit", class: "btn btn-sm" }, "查找支持这个模型的设备");
+      let searchToken = 0;
+      let busy = false;
+      cliScope.onchange = () => { searchToken += 1; busy = false; go.disabled = false; mount(results); };
+      const form = el("form", { class: "stack", onsubmit: async event => {
+        event.preventDefault();
+        if (busy || !pop.panel.isConnected) return;
+        const wanted = query.value.trim().toLowerCase();
+        if (!wanted) { query.focus(); return; }
+        const scopeId = cliScope.value;
+        const eligible = cliDevices.filter(d => d.online !== false && (d.peerNetwork || "device") === scopeId);
+        const batch = eligible.slice(0, 8);
+        if (!batch.length) { mount(results, "该范围没有在线并可查询的 CLI 设备。"); return; }
+        const token = ++searchToken;
+        const matches = [];
+        let uncertain = 0;
+        busy = true;
+        go.disabled = true;
+        mount(results, "正在读取在线设备所用 CLI 账号的模型目录…");
+        for (let start = 0; start < batch.length && token === searchToken && pop.panel.isConnected; start += 3) {
+          await Promise.all(batch.slice(start, start + 3).map(async device => {
+            try {
+              const info = await callOp(api, "agent_info", { catalogue: true }, device.id);
+              const eligibleCLIs = normalizeAgents(info).filter(a => !isApiKind(a.kind) && agentStatus(a).state === "ready" && modelChoosable(a, a.kind));
+              if (!eligibleCLIs.length) uncertain += 1;
+              for (const a of eligibleCLIs.slice(0, 3)) {
+                if (token !== searchToken || !pop.panel.isConnected) return;
+                const catalog = await callOp(api, "agent_models", { kind: a.kind }, device.id);
+                const verified = verifiedCliModels(catalog);
+                if (!verified) { uncertain += 1; continue; }
+                for (const m of verified.filter(m => `${m.id} ${m.label || ""}`.toLowerCase().includes(wanted)).slice(0, 12)) {
+                  matches.push({ device, agent: a, catalog, model: m });
+                }
+              }
+              if (eligibleCLIs.length > 3) uncertain += eligibleCLIs.length - 3;
+            } catch { uncertain += 1; }
+          }));
+        }
+        if (token !== searchToken || !pop.panel.isConnected) return;
+        busy = false;
+        go.disabled = false;
+        matches.sort((a, b) => Number(b.device.id === S.device) - Number(a.device.id === S.device) ||
+          String(a.device.name).localeCompare(String(b.device.name), "zh-CN"));
+        mount(results, ...(matches.length ? matches.slice(0, 24).map(match => el("button", {
+          type: "button", class: "menu-item", onclick: async () => {
+            const { device, agent, model, catalog } = match;
+            if (isBusyChat() && (device.id !== S.device || agent.kind !== S.kind) &&
+                !await confirmDialog({ title: "在所选设备新开对话？", message: "现有会话和工作目录不会迁移。", confirmLabel: "新开对话" })) return;
+            pop.close();
+            const moved = device.id !== S.device;
+            if (moved) await selectDevice(device.id, { restore: false });
+            if (!alive() || device.id !== S.device) return;
+            if (!agentInfo(agent.kind) || S.deviceError) {
+              toast("所选的 CLI 或设备不可用，没有改到其他设备", { type: "warn" });
+              return;
+            }
+            if (isBusyChat() && S.kind !== agent.kind) newChat();
+            S.kind = agent.kind;
+            S.modelLists[modelKey(agent.kind)] = { ...catalog, at: Date.now() };
+            setModel(agent.kind, model.id);
+            fitPermission(); persist(); renderAll();
+          } }, icon("cpu", { size: 15 }), `${modelIdLabel(match.model)} · ${kindShort(match.agent.kind, match.agent)} · ${match.device.name}`)) :
+          [el("p", { class: "hint" }, "已核验的目录没有找到这个模型。")]),
+          uncertain || eligible.length > batch.length ? el("p", { class: "hint" },
+            "部分目录仅有静态提示、未核验或超出查询上限；未将它们列为可用。可以改用按设备找。") : null);
+        pop.reposition();
+      } }, field("CLI 搜索范围", cliScope), el("div", { class: "row wrap" }, query, go), results);
+      return form;
+    }
+    const modelIdLabel = m => m.label || m.id;
+    const cliSearch = cliByModel();
+    const cliByDevice = el("div", { class: "stack" },
+      row("CLI 运行设备", deviceName(), jump("切换设备", "monitor", () => deviceMenu(anchor))),
+      row("CLI Agent", isApiKind(S.kind) ? "未选 CLI" : kindShort(S.kind, agentInfo()), jump("选择 CLI", "bot", () => agentMenu(anchor, { cliOnly: true }))),
+      modelChoosable(agentInfo(), S.kind) ? row("CLI 账号模型", currentModel() || "默认模型", jump("更改模型", "cpu", () => modelMenu(anchor))) : null);
+    const cliFields = el("div", { class: "stack" }, cliSearch, cliByDevice);
+    const apiFields = el("div", { class: "chat-config-models stack" }, rows.length
+      ? [field("模型网络范围", scope), deviceField, field("API 模型", choose), field("模型运行设备", host), modelHint, apply]
+      : el("p", { class: "hint" }, "没有可选 API 模型。请在实际提供设备配置模型，并在去中心化网络中按需共享及授权。"),
+      el("a", { href: "#/agent?tab=api&device=", class: "small" }, "本机模型与 API 设置"));
+    const mode = el("select", { class: "select", "aria-label": "对话类型" },
+      el("option", { value: "cli" }, "CLI Agent"), el("option", { value: "api", selected: isApiKind(S.kind) }, "API 模型"));
+    const switchMode = () => {
+      cliFields.hidden = mode.value !== "cli";
+      apiFields.hidden = mode.value !== "api";
+      cliSearch.hidden = by.value !== "model";
+      cliByDevice.hidden = by.value !== "device";
+      deviceField.hidden = by.value !== "device";
+    };
+    mode.onchange = switchMode;
+    by.onchange = () => { store.write({ lookupView: by.value }); switchMode(); scope.onchange(); pop.reposition(); };
+    switchMode();
+    mount(body, el("div", { class: "chat-config-tabs" }, field("对话类型", mode), field("查找方式", by)), cliFields, apiFields,
+      row("工作目录", folder.title, el("div", { class: "row wrap" },
+        peerModel() ? jump("选发起端本机目录", "folder-open", () => {
+          const target = targets().find(d => d.self);
+          if (target) browseTarget(target);
+        }, isBusyChat() || !runner?.online) : jump("选择目录", "folder-open", () => dirMenu(anchor)),
+        peerModel() && gatewayCtx() ? jump("不使用目录", "x", () => useDirect(""), isBusyChat()) : null)),
+      localScopeField, field("提示词预设（下次打开会话生效）", preset), promptHint,
+      el("p", { class: "hint" }, "工作目录、提示词预设和临时目录各自独立。"),
+      el("div", { class: "row wrap" }, jump("打开提示词库", "sliders-horizontal", () => {
+        if (api.promptLibrary) location.hash = `#/agent?tab=prompts&scope=${encodeURIComponent(promptScope)}`;
+        else editPrompts();
+      }),
+        !independent() ? jump("临时目录", "folder", tmpDrawer) : null));
+    const pop = popover(anchor, body, { label: "对话配置", cls: "chat-setup-pop" });
+    renderHosts();
+    if (S.device === null && api.promptScope?.(S.device) === "local" && api.promptScopes) {
+      api.promptScopes().then(scopes => {
+        if (!pop.panel.isConnected || !scopes?.networks?.length) return;
+        mount(localScopes, el("option", { value: "local", selected: promptScope === "local" }, "本机私有"),
+          scopes.networks.map(n => el("option", { value: n.id, selected: n.id === promptScope },
+            (n.name || n.id.slice(0, 10)) + " · 独立网络")));
+        localScopeField.hidden = false;
+        localScopes.onchange = () => {
+          const entries = Object.entries(store.read().localPromptScopes || {}).slice(-127);
+          store.write({ localPromptScopes: { ...Object.fromEntries(entries),
+            [promptChoiceKey("local")]: localScopes.value } });
+          pop.close();
+          configurationPanel(anchor, folder);
+        };
+        pop.reposition();
+      }).catch(() => {});
+    }
+    if (!privatePrompts && api.promptLibrary) api.promptLibrary(promptScope, "read").then(view => {
+      if (!pop.panel.isConnected || promptKey !== promptChoiceKey(sharedPromptScope())) return;
+      if (!view?.revision || !view?.digest) {
+        promptHint.textContent = view?.error || "共享提示词库不可用；不会把私有模板复制到其他设备。";
+        return;
+      }
+      if (!seenPromptVersions.has(promptKey) && seenPromptVersions.size >= 128)
+        seenPromptVersions.delete(seenPromptVersions.keys().next().value);
+      seenPromptVersions.set(promptKey, { revision: view.revision, digest: view.digest, authority: view.authority });
+      preferenceKey = promptChoiceKey(promptScope, view.authority);
+      preset.disabled = false;
+      renderPresets(view.presets || [], store.read().promptChoices?.[preferenceKey] || "default");
+      promptHint.textContent = (promptScope === "gateway" ? "中心化网关" : "当前独立网络") +
+        " · 第 " + view.revision + " 版" + (view.stale ? " · 离线缓存" : "") +
+        " · 运行端只取模板版本并自行渲染。";
+      pop.reposition();
+    }).catch(() => {});
+    pop.reposition();
+    if (Date.now() - devicesAt > 5000) refreshDevices();
+  }
+
   // the Agent chip's icon: the CLI's mark, with a status dot when it is not ready
   function agentChipMark(status) {
     const mark = kindMark(S.kind, { size: "xs" });
@@ -1678,7 +2145,7 @@ export function mountChat(container, api, opts = {}) {
 
   // --- the model (§16.7)
   const modelsAsked = new Set();   // "device:kind" lists asked for by the chip row (once)
-  function currentModel() { return (S.kind && S.modelByKind[S.kind]) || ""; }
+  function currentModel() { return (S.kind && S.modelByRunner[modelKey(S.kind)]) || ""; }
   // 思考强度 per device and kind; a level the chosen model does not take counts as 默认 (nothing is sent)
   function currentEffort(choices) {
     const value = (S.sessionEffort !== null && S.sessionEffort !== undefined ? S.sessionEffort : S.kind && S.effortBy[modelKey(S.kind)]) || "";
@@ -1710,8 +2177,8 @@ export function mountChat(container, api, opts = {}) {
   // model lists are per device and kind: Codex' model/list is account-specific, the CLI default is the device's config
   function modelKey(kind) { return `${S.device ?? ""}:${kind}`; }
   function setModel(kind, id) {
-    S.modelByKind = { ...S.modelByKind, [kind]: id || "" };
-    store.write({ modelByKind: S.modelByKind });
+    S.modelByRunner = { ...S.modelByRunner, [modelKey(kind)]: id || "" };
+    store.write({ modelByRunner: S.modelByRunner });
     renderBar();
     if (S.rid && kind === S.kind && (id || "") !== (S.runModel || "")) toast(`下一轮起使用 ${id || "默认模型"}`, { type: "info", timeout: 2200 });
   }
@@ -1800,16 +2267,18 @@ export function mountChat(container, api, opts = {}) {
     // gateway mode: one line saying where the CLI runs and whose folder it works on (and what is in the way)
     const problem = contextProblem();
     const mcpNote = nexusMcpNote(agentInfo());
-    const dirChip = () => chips.querySelector(".chat-chip-dir");
+    const cfgChip = () => chips.querySelector(".chat-chip-setup");
     const gateway = gatewayCtx() ? el("div", { class: `chat-ctx ${problem ? "warn" : ""}` }, icon(problem ? "triangle-alert" : "network", { size: 14 }),
-      el("span", { class: "grow chat-ctx-text", title: `CLI 在 ${deviceName()} 上运行，经网关操作 ${targetName(c.device)} 上的 ${c.workdir}` },
+      el("span", { class: "grow chat-ctx-text", title: `${deviceName()} · ${independent() ? "独立组网" : "经网关"} · ${targetName(c.device)} 上的 ${c.workdir}` },
         // phones: the run device part is dropped and the target's name is cut short, so the folder always shows
-        el("span", { class: "chat-ctx-run" }, "CLI 在 ", el("strong", {}, deviceName()), " 上运行，"), "经网关操作 ",
+        el("span", { class: "chat-ctx-run" }, peerModel() ? "模型请求由 " : "CLI 在 ", el("strong", {}, deviceName()), " 发起，"),
+        independent() ? "独立组网目录：" : "经网关操作 ",
         el("strong", { class: "chat-ctx-target" }, targetName(c.device)), " 的 ", el("code", {}, shortPath(c.workdir)),
         problem ? `（${problem}）` : ""),
       mcpNote ? el("span", { class: "chat-ctx-warn", title: mcpNote.title }, icon("triangle-alert", { size: 13 }), mcpNote.text) : null,
-      el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => { const anchor = dirChip(); if (anchor) dirMenu(anchor); } }, "更改"),
-      el("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", "aria-label": `改回 ${deviceName()} 上的目录`, title: `改回 ${deviceName()} 上的目录`,
+      el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => cfgChip()?.click() }, "更改"),
+      el("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", disabled: peerModel() && Boolean(S.rid || S.session), "aria-label": independent() ? "清除所选工作目录" : `改回 ${deviceName()} 上的目录`,
+        title: independent() ? "清除所选工作目录" : `改回 ${deviceName()} 上的目录`,
         onclick: () => { S.context = directContext(); persist(); renderBar(); renderComposer(); renderWelcome(); } }, icon("x", { size: 14 }))) : null;
     const p = S.project;
     const project = p?.id ? el("div", { class: "chat-ctx chat-ctx-proj" }, xicon("folders", { size: 14 }),
@@ -1900,12 +2369,12 @@ export function mountChat(container, api, opts = {}) {
   }
 
   // --- Agent picker: each CLI with status and its action (安装 / 安装中 / 在终端登录)
-  function agentMenu(anchor) {
+  function agentMenu(anchor, { cliOnly = false } = {}) {
     const list = el("div", { class: "chat-agents", role: "listbox", "aria-label": "选择 Agent" });
     const fill = () => {
       const agents = S.agents.length ? S.agents : KIND_ORDER.map((kind) => ({ kind, installed: false }));
       const cli = agents.filter((a) => !isApiKind(a.kind));
-      const models = agents.filter((a) => isApiKind(a.kind));
+      const models = cliOnly ? [] : agents.filter((a) => isApiKind(a.kind));
       mount(list, el("div", { class: "chat-menu-heading" }, `${deviceName()} 上的 CLI`),
         cli.map((info) => agentRow(info, () => pop.close())),
         models.length ? [el("div", { class: "menu-sep" }), el("div", { class: "chat-menu-heading" }, "API 模型"),
@@ -1928,14 +2397,14 @@ export function mountChat(container, api, opts = {}) {
     } else if (status.state === "installing") {
       const barNode = progressBar(status.progress);
       action = el("span", { class: "chat-agent-progress" }, barNode, el("span", { class: "xs faint" }, `${status.progress}%`));
-    } else if (status.state === "login" && isApiKind(info.kind)) {
+    } else if (status.state === "login" && isApiKind(info.kind) && !info.peer_model) {
       action = el("button", { class: "btn btn-sm", type: "button", onclick: (event) => { event.stopPropagation(); close(); apiSettings(); } }, icon("key-round", { size: 13 }), "设置密钥");
-    } else if (status.state === "login") {
+    } else if (status.state === "login" && !info.peer_model) {
       action = el("button", { class: "btn btn-sm", type: "button", onclick: (event) => { event.stopPropagation(); close(); login(info.kind); } }, icon("terminal", { size: 13 }), "在终端登录");
     }
     return el("div", { class: `chat-agent-row ${selected ? "selected" : ""}` },
-      el("button", { class: "chat-agent-choose", type: "button", role: "option", "aria-selected": String(selected),
-        onclick: () => { S.kind = info.kind; fitPermission(); persist(); close(); renderBar(); renderWelcome(); renderComposer(); input.focus(); } },
+      el("button", { class: "chat-agent-choose", type: "button", role: "option", "aria-selected": String(selected), disabled: !!info.peer_model && (info.allowed !== true || info.ready !== true),
+        onclick: () => { if (independent() && isApiKind(info.kind) && S.kind !== info.kind && (S.rid || S.session)) newChat(); S.kind = info.kind; fitPermission(); persist(); close(); renderBar(); renderWelcome(); renderComposer(); input.focus(); } },
         kindMark(info.kind, { size: "md" }),
         el("span", { class: "chat-agent-text" },
           el("span", { class: "strong" }, kindLabel(info.kind, info)),
@@ -1949,6 +2418,8 @@ export function mountChat(container, api, opts = {}) {
     const entry = installs.get(info.kind);
     if (entry && jobActive(entry.job)) return { state: "installing", label: `安装中 ${entry.job.progress}%`, tone: "info", progress: entry.job.progress };
     const status = agentStatus(info);
+    if (info.peer_model) return info.allowed !== true ? { ...status, state: "login", tone: "warn", label: "目标未授权" } :
+      info.ready !== true ? { ...status, state: "login", tone: "warn", label: "提供设备未就绪" } : status;
     if (isApiKind(info.kind)) {
       // an API model has nothing to install or sign in to: only its provider's key
       if (status.state === "login" || status.state === "missing") return { ...status, state: "login", label: "未设置密钥", tone: "warn" };
@@ -2220,14 +2691,7 @@ export function mountChat(container, api, opts = {}) {
 
   // --- ⋯ menu: presets, temp dirs (the work context is the 目录 chip's: a folder on another device = gateway mode)
   function moreMenu(anchor) {
-    const presets = S.presets.length ? S.presets : [{ id: "default", name: "默认" }];
     menu(anchor, [
-      { heading: "提示词预设" },
-      ...presets.map((p) => ({ label: p.name || p.id, checked: S.preset === p.id, onClick: () => { S.preset = p.id; persist(); toast(`下次对话使用“${p.name || p.id}”预设`, { timeout: 1800 }); } })),
-      { label: "编辑提示词片段…", icon: "sliders-horizontal", onClick: () => editPrompts() },
-      "sep",
-      { label: "临时目录…", icon: "folder-open", onClick: () => tmpDrawer() },
-      "sep",
       { label: "新对话", icon: "square-pen", onClick: () => newChat() },
       "sep",
       { heading: "显示" },
@@ -2294,7 +2758,7 @@ export function mountChat(container, api, opts = {}) {
         el("h2", {}, "开始一个新对话"),
         el("p", {}, S.kind
           ? ["在 ", el("strong", {}, deviceName()), " 上用 ", el("strong", {}, kindLabel(S.kind, info)),
-            gatewayCtx() ? ["，经网关在 ", el("strong", {}, targetName(S.context.device)), " 的 ", el("code", {}, shortPath(S.context.workdir)), " 里工作。"]
+            gatewayCtx() ? [String(S.device || "").startsWith("peer.") ? "，经独立组网在 " : "，经网关在 ", el("strong", {}, targetName(S.context.device)), " 的 ", el("code", {}, shortPath(S.context.workdir)), " 里工作。"]
               : S.workdir ? ["，在 ", el("code", {}, shortPath(S.workdir)), " 里工作。"] : "。没选目录时在本会话自己的文件夹里工作。"]
           : "先选一个 Agent。")),
       agents.length ? el("div", { class: "chat-welcome-agents", role: "radiogroup", "aria-label": "Agent" }, agents.map((a) => {
@@ -2330,7 +2794,18 @@ export function mountChat(container, api, opts = {}) {
     });
   }
 
+  let readingSession = -1;
   function blockedReason() {
+    if (readingSession === S.gen) return { text: "正在读取会话和原工作目录…", action: null };
+    if (S.session?.resumeBindingUnavailable) return { text: "无法确认此会话的原工作目录，不会在其他目录续接",
+      action: { label: "新开对话", icon: "square-pen", onClick: newChat } };
+    if (peerModel()) {
+      const d = S.devices.find(d => d.id === S.device);
+      if (!d || d.online === false) return { text: "所选模型设备离线或权限已撤销；不会自动换设备", action: null };
+      const model = (d.models || []).find(m => m.kind === S.kind);
+      if (!S.loading && (!model || !model.allowed || !model.ready)) return { text: model?.allowed
+        ? "所选设备的模型尚未就绪，请在该设备检查配置" : "所选设备尚未授予此模型的调用权限", action: null };
+    }
     if (S.deviceError) return { text: S.device === undefined ? "没有可用的设备" : `${deviceName()} 暂时不可用`, action: null };
     if (S.loading) return { text: "正在连接设备…", action: null };
     if (!S.kind) return { text: "这台设备上还没有可用的 Agent", action: null };
@@ -3761,6 +4236,8 @@ export function mountChat(container, api, opts = {}) {
   async function openSession(s, { restoring = false } = {}) {
     S.gen += 1;
     const gen = S.gen;
+    readingSession = gen;
+    const needBinding = Boolean(api.sidebar && (s.ownership || (typeof S.device === "string" && S.device.startsWith("peer."))));
     stopConversation();
     if (S.rid || S.session?.id !== s.id) clearAtts();
     Object.assign(S, { session: s, rid: null, cursor: 0, runState: "idle", sessionId: s.id, address: s.address || null, kind: s.kind || S.kind, lastModel: "", runModel: null, runEffort: null, runPermission: null, sessionEffort: null, relocateTo: null, project: s.project || null, convKey: `s:${s.id}`,
@@ -3773,6 +4250,7 @@ export function mountChat(container, api, opts = {}) {
     // the run device's folder is the session's own in either mode (a gateway session's cwd is where its CLI ran):
     // going back to direct mode then resumes it where Claude keeps it, never in the previous chat's folder
     // (a session that ran in its own folder resumes there: no folder, never that folder as a "project")
+    if (needBinding && !s.cwd) S.workdir = "";
     if (s.cwd && !s.cwd_missing) S.workdir = s.scratch || isHome(s.cwd) ? "" : s.cwd;
     fitPermission({ quiet: true });
     persist();
@@ -3783,7 +4261,19 @@ export function mountChat(container, api, opts = {}) {
     mount(stream, el("div", { class: "chat-history-loading" }, el("span", { class: "spinner" }), "读取会话记录…"));
     let events = [], result = {};
     try {
-      result = await call("agent_session_read", { kind: s.kind, id: s.id });
+      result = await call("agent_session_read", { kind: s.kind, id: s.id, ...(api.sidebar ? { restore_workspace: true } : {}) });
+      if (gen !== S.gen) return;
+      readingSession = -1;
+      if (result.resume_binding && typeof result.resume_binding === "object") {
+        const binding = result.resume_binding;
+        s = S.session = { ...s, ...binding, resumeBindingUnavailable: false };
+        S.workdir = "";
+        adoptContext(binding.context);
+        if (binding.cwd && !binding.cwd_missing) S.workdir = binding.scratch || isHome(binding.cwd) ? "" : binding.cwd;
+        persist(); renderBar();
+      } else if (needBinding) {
+        s = S.session = { ...s, resumeBindingUnavailable: true };
+      }
       events = listOf(result, "events");
       if (result.address) S.address = result.address;
       S.lastModel = result.model || "";   // the model the console last asked for in this session (§16.7)
@@ -3796,6 +4286,8 @@ export function mountChat(container, api, opts = {}) {
       if (gen === S.gen) { fitPermission({ quiet: false }); renderBar(); }
     } catch (error) {
       if (gen !== S.gen) return;
+      readingSession = -1;
+      if (needBinding) S.session = { ...s, resumeBindingUnavailable: true };
       if (restoring && error.code === "not_found") {
         // the remembered session is gone (deleted): forget it and start fresh, without an error
         Object.assign(S, { session: null, sessionId: null, address: null });
@@ -3949,10 +4441,17 @@ export function mountChat(container, api, opts = {}) {
     // the command's route was awaited: a turn may have started meanwhile (another window): it waits in the queue
     if (["starting", "running"].includes(S.runState)) { if (queued) requeue(queued, ""); else enqueueInput(input.value.trim(), liveAtts()); return; }
     const blocked = blockedReason();
-    if (blocked && !S.rid) { toast(blocked.text, { type: "warn" }); if (queued) requeue(queued); return; }
+    if (blocked && (!S.rid || peerModel())) { toast(blocked.text, { type: "warn" }); if (queued) requeue(queued); return; }
     if (items.some((item) => item.state === "up")) { toast("附件还在上传，传完再发", { type: "info", timeout: 2200 }); return; }
     if (items.some((item) => item.state === "err")) { toast("有附件没传上去：先移除它，或者重新添加", { type: "warn" }); return; }
     if (!(await modelCheckBeforeSend())) { if (queued) requeue(queued); return; }
+    let promptSetup = {};
+    if (!S.rid) {
+      const gen = S.gen;
+      try { promptSetup = await promptForOpen(); }
+      catch (error) { if (queued) requeue(queued); toast(error.message, { type: "warn" }); return; }
+      if (gen !== S.gen || !alive()) { if (queued) requeue(queued); return; }
+    }
     const files = items.map((item) => ({ path: item.path, name: item.stored || item.name, size: item.size, mime: item.mime }));
     const staged = items.some((item) => item.where?.stage) ? att.stage : null;
     const relocate = !S.rid && S.session?.cwd_missing && S.relocateTo ? S.relocateTo : null;
@@ -4011,7 +4510,8 @@ export function mountChat(container, api, opts = {}) {
           // the chip is the session's own choice (§5), full trust included; a mode the device's gate lowers goes as
           // `permission_wanted`; `permission_explicit`: changed here, so it may also switch a run that already exists
           // (another window's) -- a window that merely opened the session never lowers that run
-          kind: S.kind, workdir: relocate || (gatewayCtx() ? S.session?.cwd || "" : S.workdir), prompt: text, permission: S.project ? "ask" : S.permission, preset: S.preset,
+          kind: S.kind, from_chat: true, workdir: peerModel() ? "" : relocate || (gatewayCtx() ? S.session?.cwd || "" : S.workdir), prompt: text,
+          permission: S.project ? "ask" : S.permission, ...promptSetup,
           permission_wanted: !S.project && S.permissionCapped ? S.permissionCapped : undefined,
           // false (not left out): the device then prefers the session's stored choice over this chip, which may be
           // stale (another device chose since); an older console sends neither and keeps its chip
@@ -4034,6 +4534,7 @@ export function mountChat(container, api, opts = {}) {
           return;
         }
         S.rid = result.rid;
+        if (S.rid && !result.attached) ownRuns.add(JSON.stringify([S.device, S.rid]));
         S.cursor = 0;
         S.runModel = result.model || model || "";
         S.runEffort = result.effort !== undefined ? result.effort || "" : effort;

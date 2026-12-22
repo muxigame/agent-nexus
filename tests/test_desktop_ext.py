@@ -671,7 +671,7 @@ def test_the_screen_watch_follows_the_captured_monitor_by_its_origin(monkeypatch
 
 
 def test_ext_hello_offers_the_video_features_and_takes_feedback_and_chroma(monkeypatch, tmp_path):
-    """hello.video (feedback, yuv444) -- the features list stays as it was for older viewers; a viewer's
+    """hello.video keeps the legacy feature prefix and adds opt-in observation features; a viewer's
     {"t":"fb"} lands in the session's Feedback, {"t":"chroma"} asks for a new encoder at that chroma."""
     from agent_nexus import desktop_clipboard as dc
     real_clip_dir = dc.ClipDir
@@ -693,7 +693,7 @@ def test_ext_hello_offers_the_video_features_and_takes_feedback_and_chroma(monke
         writer.write(struct.pack(">BxH", 2, len(encodings)) + struct.pack(f">{len(encodings)}i", *encodings))
         seen = await _server_messages(reader, lambda k, p: k == 251 and p["t"] == "screens")
         hello = seen[0][1]
-        assert hello["video"] == ["feedback", "yuv444", "kf", "stats"]
+        assert hello["video"] == ["feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1"]
         assert hello["features"] == ["screens", "clip-text", "clip-image", "clip-files"]
         writer.write(_ext({"t": "fb", "rx": 250000, "q": 4, "rq": 1, "dec": 7.5, "drop": 0, "skip": 2, "fps": 58}))
         writer.write(_ext({"t": "fb", "rx": "lots"}))  # not a report: ignored

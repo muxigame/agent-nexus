@@ -57,8 +57,9 @@ def _stamp(at: float | None) -> str:
 
 
 class Lifecycle:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, strict_owner: bool = False):
         self.root = root
+        self.strict_owner = strict_owner
         self.path = state_path(root)
         self.mirror = root / LEGACY_STATE if started_by_legacy_shell() else None
         self.started = time.time()
@@ -72,6 +73,9 @@ class Lifecycle:
     # -- setup ---------------------------------------------------------------
 
     def install(self) -> None:
+        if self.strict_owner:
+            # Refuse a live legacy/unleased owner before installing hooks or rewriting state.
+            self._report_previous()
         target = log_path(self.root)
         target.parent.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(target, maxBytes=2 * 1024 * 1024, backupCount=5, encoding="utf-8")
@@ -91,7 +95,8 @@ class Lifecycle:
             previous_hook(args)
 
         threading.excepthook = thread_hook
-        self._report_previous()
+        if not self.strict_owner:
+            self._report_previous()
         self._write("running")
         parent = None
         try:
@@ -110,6 +115,9 @@ class Lifecycle:
         except (OSError, ValueError):
             return
         if previous.get("pid") != os.getpid() and _alive(previous):
+            if self.strict_owner:
+                from .supervisor_root import RootOwnerUnavailable
+                raise RootOwnerUnavailable("the earlier Manager may still own this root; wait for it to exit")
             # This manager could take the console port, so that one serves nothing any more: it
             # did not finish exiting (a tray loop that never ended) and would only leave a second
             # tray icon behind.

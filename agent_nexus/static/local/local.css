@@ -98,6 +98,7 @@
 .desk-clip-act { border: 0; background: transparent; color: var(--accent-text, #8ab4ff); font: inherit; font-weight: 600; cursor: pointer; padding: 0 6px; }
 .desk-clip-x { display: inline-flex; border: 0; background: transparent; color: var(--desk-dim); cursor: pointer; padding: 4px; border-radius: 50%; }
 .desk-clip-x:hover { background: #2a2e36; color: var(--desk-text); }
+:root[data-viewer="desktop"] .desktop-shell { height: 100dvh; min-height: 0; }
 /* a monitor in a window of its own (#/desktop/<id>?screen=n&solo=1): only the remote screen */
 :root[data-desk-solo] .sidebar, :root[data-desk-solo] .topbar, :root[data-desk-solo] .tabbar, :root[data-desk-solo] .winbar { display: none !important; }
 :root[data-desk-solo] body { padding-top: 0; }
@@ -194,9 +195,13 @@
 }
 .device-meta { overflow-wrap: anywhere; }
 .device-link { margin-left: auto; }
-.device-local { background: var(--surface); border-radius: var(--radius-lg); border: 1px solid var(--border); padding: 20px; }
-.device-local > .row { flex-wrap: wrap; }
-.device-local .btn { height: auto; min-height: var(--control-h); white-space: normal; }
+.device-actions-local { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.device-activity-session { border-top: 1px solid var(--border); padding-block: 8px; }
+.device-activity-command pre {
+  margin: 0; padding: 8px 12px; border-radius: var(--radius-md);
+  background: var(--surface); border: 1px solid var(--border);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
 @media (max-width: 768px) {
   .device-directory { height: calc(100dvh - var(--topbar-h) - var(--winbar-h) - var(--tabbar-h) - 110px); }
   .device-detail { padding-right: 0; }

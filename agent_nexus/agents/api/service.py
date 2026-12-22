@@ -151,11 +151,12 @@ class ApiAgents:
             return "ok", "不需要密钥"
         return "missing", "还没有设置密钥"
 
-    def info(self, kinds: set[str] | None = None) -> list[dict]:
+    def info(self, kinds: set[str] | None = None, *, local_only: bool = False) -> list[dict]:
         """``agent_info`` entries of the API agents."""
         env = self._env()
         out = []
-        for provider in [*self.managed, *self.config.providers()]:
+        providers = self.config.local() if local_only else [*self.managed, *self.config.providers()]
+        for provider in providers:
             if not provider.get("enabled", True):
                 continue
             login, detail = self.login(provider, env)
@@ -177,10 +178,10 @@ class ApiAgents:
                 })
         return out
 
-    def run_spec(self, kind: str, env: dict) -> dict:
+    def run_spec(self, kind: str, env: dict, *, local_only: bool = False) -> dict:
         """``opts.extra["api"]`` of a run (raises ``LookupError`` with a message for people)."""
         parsed = cfg_mod.parse_kind(kind)
-        if parsed and cfg_mod.MANAGED_ID.fullmatch(parsed[0]):
+        if not local_only and parsed and cfg_mod.MANAGED_ID.fullmatch(parsed[0]):
             for provider in self.managed:
                 if provider["id"] != parsed[0]:
                     continue
@@ -193,7 +194,7 @@ class ApiAgents:
                         "managed_turn": functools.partial(managed.turn, self.root, provider, model),
                         "deny": [str(self.root / ".anx"), str(self.root / ".mcp-manager")]}
             raise LookupError("网关模型不存在或已停用，请刷新模型列表")
-        found = self.config.model(kind)
+        found = self.config.model(kind, local_only=True) if local_only else self.config.model(kind)
         if found is None:
             raise LookupError(f"API 模型 {kind[4:]} 没有启用，或者服务商已被删除")
         provider, model = found

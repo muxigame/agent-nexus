@@ -26,8 +26,10 @@ export function armFirstPicture(session, active, reveal) {
 /** noVNC with H.264 offered whenever this client can decode it, our steady decoder, and counters. */
 export function withH264(RFB, Parser) {
   return class extends RFB {
-    constructor(...args) {
-      super(...args);
+    constructor(target, url, options) {
+      super(target, url, options);
+      this.anxPassive = options?.anxPassive === true;
+      if (this.anxPassive) this.viewOnly = true;
       this.anxStats = { updates: 0 };
       if (typeof this._sock?.rQlen === "function")
         this._sock._anxFenceProbe = new ViewerFenceProbe(this._sock.rQlen());
@@ -59,6 +61,11 @@ export function withH264(RFB, Parser) {
         this.anxNewestOnly(this._display);
       }
     }
+
+    sendKey(...args) { if (!this.anxPassive) super.sendKey(...args); }
+    sendCtrlAltDel(...args) { if (!this.anxPassive) super.sendCtrlAltDel(...args); }
+    clipboardPasteFrom(...args) { if (!this.anxPassive) super.clipboardPasteFrom(...args); }
+    _sendMouse(...args) { if (!this.anxPassive) super._sendMouse(...args); }
 
     /** Draw only the newest ready picture: before each scan of noVNC's render queue the older ready
      *  pictures of the same rectangle go (desktop-h264.js pruneRenderQueue). Mirrors
@@ -207,6 +214,7 @@ export function withH264(RFB, Parser) {
     /** noVNC's _handleMouseMove with anxMouseDelay in place of its fixed 17 ms (60 Hz), so pointer moves
      *  keep up with 90-144 fps. Mirrors vendor/novnc/core/rfb.js -- check it on a noVNC update. */
     _handleMouseMove(x, y) {
+      if (this.anxPassive) return;
       this._mousePos = { x, y };
       if (this._mouseMoveTimer != null) return;
       const delay = this.anxMouseDelay;
@@ -234,6 +242,7 @@ export function withH264(RFB, Parser) {
 
     /** One extension message to the host: false when it cannot go (not connected, no ANX_EXT offered, too large). */
     anxSendExt(message) {
+      if (this.anxPassive && message?.t === "clip") return false;
       if (!this.anxExt || this._rfbConnectionState !== "connected") return false;
       let bytes;
       try { bytes = encodeExt(message); } catch { return false; }
