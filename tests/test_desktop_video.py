@@ -664,20 +664,21 @@ def test_the_refusal_carries_its_code_and_fits_the_close_reason(monkeypatch):
     assert remote.desktop_close_reason("no", "bad code;é") == "code:badcode no"
 
 
-def test_the_local_cores_own_desktop_failures_close_with_a_code_within_123_bytes(tmp_path, monkeypatch):
+def test_the_local_cores_own_desktop_failures_close_with_a_code_within_123_bytes(tmp_path):
     """web.py remote_desktop_socket: the tunnel / gateway failing closes with 4404 too, so the reason carries
     the error's code (the viewer reconnects on those, desktop-protocol.js closeOutcome) and is cut by UTF-8
     bytes -- a Chinese message cut by characters went past 123 bytes and failed the close (1006, no reason)."""
     from starlette.testclient import TestClient
     from starlette.websockets import WebSocketDisconnect
 
-    from agent_nexus import agent as agent_mod, remote
+    from agent_nexus import features, remote
     from agent_nexus.supervisor import Supervisor
     from agent_nexus.web import build_app
 
     sup = Supervisor(tmp_path)
     host = f"127.0.0.1:{sup.cfg.port}"
-    client = TestClient(build_app(sup), base_url=f"http://{host}")
+    app = build_app(sup)
+    client = TestClient(app, base_url=f"http://{host}")
 
     def close():
         with pytest.raises(WebSocketDisconnect) as info:
@@ -688,10 +689,13 @@ def test_the_local_cores_own_desktop_failures_close_with_a_code_within_123_bytes
     code, reason = close()  # no gateway: a RoutingError
     assert code == 4404 and reason.startswith("code:routing ")
 
-    async def failing(self, op, args=None, *, timeout=30.0):
+    async def failing(message):
+        assert message["method"] == "hub_call"
+        assert message["params"] == {"op": "remote_ticket", "args": {"device_id": "pc-x", "service": "desktop"}}
         raise remote.RemoteError(502, "无法直连：" + "对方的网络不允许打洞" * 20, "p2p_failed")
 
-    monkeypatch.setattr(agent_mod.HubLink, "call", failing)
+    # Attach the real control-link object to a synthetic transport; no socket opens.
+    app.app.state.hub.attach(failing, {"features": [features.HUB_CALL]})
     code, reason = close()
     assert code == 4404 and reason.startswith("code:p2p_failed 无法直连：") and len(reason.encode()) <= 123
 

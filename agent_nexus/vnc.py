@@ -3167,10 +3167,14 @@ class DesktopService:
             if mac is not None:
                 mac.state_root = root  # where "asked once in this version" is remembered
 
+    @staticmethod
+    def _supports_passive() -> bool:
+        return sys.platform == "win32"
+
     async def serve(self, request: dict, reader, writer) -> None:
         from . import remote_hub as rh
         passive = request.get("passive_desktop") is True
-        if "passive_desktop" in request and (not passive or sys.platform != "win32"):
+        if "passive_desktop" in request and (not passive or not self._supports_passive()):
             writer.write(rh.frame(rh.ERROR, {"error":"passive desktop unavailable", "code":"unsupported_passive_desktop"}))
             await writer.drain()
             return

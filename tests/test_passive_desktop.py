@@ -13,6 +13,9 @@ from test_desktop_video import FakeScreen,_handshake
 @pytest.mark.parametrize("passive,offer_ext",[(False,True),(False,False),(True,True),(True,False)])
 async def test_real_loopback_rfb_with_only_synthetic_capture(monkeypatch,passive,offer_ext):
     counts=Counter()
+    # POSIX runs this synthetic Windows-session wire contract too. Scope the
+    # portability override to admission; native helpers still see real OS.
+    monkeypatch.setattr(vnc.DesktopService, "_supports_passive", staticmethod(lambda: True))
     class Clip:
         backend=object()
         dir_ok=False
@@ -125,6 +128,35 @@ async def test_no_passive_service_before_request_refusal():
         assert host.called==0
     finally:
         await hub.close()
+
+
+@pytest.mark.asyncio
+async def test_passive_unavailable_platform_refuses_before_any_capture(monkeypatch):
+    import sys
+    from agent_nexus.remote_hub import ERROR
+
+    service = vnc.DesktopService("Synthetic")
+    assert service._supports_passive() is (sys.platform == "win32")
+    if sys.platform == "win32":
+        # Exercise the production refusal path on Windows without replacing
+        # the platform of any capture/input/power code.
+        monkeypatch.setattr(vnc.DesktopService, "_supports_passive", staticmethod(lambda: False))
+    for method in ("available", "open_screen", "make_input"):
+        monkeypatch.setattr(vnc, method, lambda *args, **kwargs: pytest.fail("no device probe or capture"))
+
+    wire = asyncio.StreamReader()
+
+    class Writer:
+        def write(self, data):
+            wire.feed_data(data)
+
+        async def drain(self):
+            pass
+
+    await service.serve({"passive_desktop": True}, asyncio.StreamReader(), Writer())
+    kind, payload = await asyncio.wait_for(read_frame(wire), 1)
+    assert kind == ERROR
+    assert json.loads(payload)["code"] == "unsupported_passive_desktop"
 
 
 def test_windows_capture_does_not_issue_wake_for_passive(monkeypatch):

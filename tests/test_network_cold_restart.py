@@ -218,6 +218,11 @@ async def _center(work, port):
                       "udp_ports": [0, 0, 0], "tcp_ports": [0, 0]}}
     app = build_cloud_app(config, work)
     s = socket.socket()
+    # Uvicorn receives a pre-bound socket here. On POSIX configure the
+    # usual restart semantics before the first bind: an old connection can
+    # be in TIME_WAIT after the first gateway process is fully reaped.
+    if os.name == "posix":
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("127.0.0.1", port))
     s.listen()
     server = uvicorn.Server(uvicorn.Config(app, lifespan="on", log_level="error", access_log=False,

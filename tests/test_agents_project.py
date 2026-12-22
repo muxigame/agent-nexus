@@ -162,7 +162,10 @@ async def test_remote_handlers_force_full_off_and_strip_private_fields(gate):
     base = {name: recorder(name) for name in ("agent_info", "agent_run_send", "agent_run_open", *hub_mod.PROJECT_OPS)}
     gate.value = False
     remote = hub_mod.remote_handlers(base, allow_full=gate)
-    assert set(remote) == set(base)
+    assert set(remote) == set(base) | {"agent_sidebar"}
+    # A caller-supplied identity is not authority in this adapter.
+    assert await remote["agent_sidebar"]({"_session_identity": {"role": "owner"}}) == {
+        "sessions": [], "available": False, "next": None}
 
     join = copy.deepcopy(WIRE["agent_project_join"]["examples"][0]["params"])
     assert join["project"]["full"] is True
@@ -194,7 +197,7 @@ async def test_remote_handlers_force_full_off_and_strip_private_fields(gate):
     assert seen["agent_project_join"]["project"]["full"] is True
     assert (await remote["agent_run_open"]({"kind": "codex", "permission": "full"})) == {"ok": True}
     # a plain bool still works (older callers)
-    assert set(hub_mod.remote_handlers(base, allow_full=False)) == set(base)
+    assert set(hub_mod.remote_handlers(base, allow_full=False)) == set(base) | {"agent_sidebar"}
 
 
 # ---------------------------------------------------------------------------------------------- join / leave

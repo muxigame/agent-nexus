@@ -116,7 +116,7 @@ async def test_handlers_are_exactly_the_spec_ops_and_never_raise(hub):
     handlers = hub.handlers()
     assert tuple(handlers) == OPS
     assert set(OPS) == {
-        "agent_info", "agent_install", "agent_install_job", "agent_sessions", "agent_session_read",
+        "agent_info", "agent_install", "agent_install_job", "agent_sessions", "agent_sidebar", "agent_session_read",
         "agent_session_meta", "agent_run_open", "agent_run_send", "agent_run_read", "agent_run_answer",
         "agent_run_stop", "agent_run_close", "agent_run_list", "agent_dirs", "agent_prompts", "agent_prompt_save",
         "agent_prompt_preview", "agent_tmp_list", "agent_tmp_clean", "agent_models",

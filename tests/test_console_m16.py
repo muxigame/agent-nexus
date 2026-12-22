@@ -61,7 +61,11 @@ def test_password_login_sets_the_console_session_cookie(tmp_path, monkeypatch):
         assert cookie.startswith("__Host-anx_inbox=") and "httponly" in lowered and "secure" in lowered
         assert "samesite=strict" in lowered and "path=/" in lowered and "max-age=2592000" in lowered
         console = client.get("/")
-        assert console.status_code == 200 and "/console/app.js" in console.text and "/ui/tokens.css" in console.text
+        assert console.status_code == 200 and "/ui/tokens.css" in console.text
+        assert '<script type="module" src="/console/entry.js">' in console.text
+        entry = client.get("/console/entry.js")
+        assert entry.status_code == 200 and 'import("/console/app.js")' in entry.text
+        assert client.get("/console/app.js").status_code == 200
         summary = client.get("/api/console/summary").json()
         assert summary["gateway"]["mcp_url"] == f"{ORIGIN}/mcp" and summary["gateway"]["auth_mode"] == "oauth"
         assert summary["devices"] == {"online": 0, "total": 0, "items": []}

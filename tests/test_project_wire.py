@@ -106,7 +106,9 @@ def test_constants_match_the_design():
 def test_snapshot_has_exactly_the_section_4_2_keys():
     snap = SCHEMA["$defs"]["snapshot"]
     assert set(snap["required"]) == SNAPSHOT_KEYS
-    assert set(snap["properties"]) == SNAPSHOT_KEYS
+    assert set(snap["properties"]) == SNAPSHOT_KEYS | {"runtime"}
+    assert valid("/$defs/snapshot", snapshot(runtime={"model": "model-v1", "preset": "default"}))
+    assert not valid("/$defs/snapshot", snapshot(runtime={"model": "model-v1", "auto_approve": True}))
     assert snap["additionalProperties"] is False
 
 
@@ -171,10 +173,15 @@ def test_ids_match_their_generators():
     assert valid("/$defs/lease_id", "pl_" + secrets.token_hex(10))
     assert SCHEMA["$defs"]["rid"]["pattern"] == "^" + tmpdirs._RID.pattern + "$"
     kind = SCHEMA["$defs"]["kind"]["pattern"]
-    assert registry._KIND.pattern in kind and config.KIND_PREFIX + config.PROVIDER_ID.pattern in kind
-    for good in ("claude", "codex", "dsh", "gemini", "api:openrouter"):
+    assert registry._KIND.pattern in kind
+    local_provider = "p" + "_" * 31
+    managed_provider = "gw." + "f" * 32
+    model = "org/model-v1"
+    generated = [config.kind_of(provider, model) for provider in (local_provider, managed_provider)]
+    assert [config.parse_kind(item) for item in generated] == [(local_provider, model), (managed_provider, model)]
+    for good in ("claude", "codex", "dsh", "gemini", "api:openrouter", *generated):
         assert valid("/$defs/kind", good), good
-    for bad in ("Claude", "api:", "api:Bad", "x" * 40):
+    for bad in ("Claude", "api:", "api:Bad", "api:openrouter/a b", "x" * 40):
         assert not valid("/$defs/kind", bad), bad
 
 
