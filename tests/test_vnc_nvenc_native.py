@@ -1,6 +1,7 @@
 """Product native adapter/control contract, with mocked OS and codec."""
 import ctypes as C
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from contextlib import contextmanager
 
@@ -150,6 +151,19 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertEqual((state, data, changed, reset), ("frame", b"unit", True, True))
         self.assertEqual(events, ["borrow", "expire", "release-dxgi", "finish"])
         self.assertFalse(screen.held)
+        screen.stop_gpu_h264()
+
+    def test_native_started_timestamp_uses_session_clock_domain(self):
+        events = []
+        screen = self.make_screen(events)
+        abi = NativeABI()
+        encoder = NativeEncoder(INFO, 30, 6000000, bind=abi.bind)
+        session_clock = SimpleNamespace(monotonic=lambda: 123.456)
+        with patch("agent_nexus.vnc.time", session_clock), \
+                patch("agent_nexus.vnc_nvenc_native.NativeEncoder", return_value=encoder):
+            state, _, started, _, _ = screen.gpu_h264_step(SIZE, 30, 6000000, True, False, 0)
+        self.assertEqual((state, started), ("frame", 123.456))
+        self.assertEqual(abi.pic[1], 123456000)
         screen.stop_gpu_h264()
 
     def test_rejected_before_queue_keeps_same_frame_held_for_cpu(self):

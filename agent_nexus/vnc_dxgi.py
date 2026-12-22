@@ -1107,10 +1107,13 @@ class DxgiScreen:
         native D3D calls use this executor. If we cannot send the chosen GPU
         image, the caller keeps the existing CPU path and forces decoder IDR.
         """
+        from .vnc import time as session_clock
         from .vnc_gpu_bridge import GpuRejected
         from .vnc_nvenc_native import NativeEncoder
 
-        started = time.monotonic()
+        # Session subtracts this timestamp from its capture/pacing clock.
+        # Windows pre-3.13 uses QPC there and GetTickCount64 in standard monotonic().
+        started = session_clock.monotonic()
         encoder = getattr(self, "_native_encoder", None)
         if getattr(self, "_native_fault", False) or self.dup is None or self.fresh:
             return "legacy", b"", started, False, bool(encoder)
@@ -1120,7 +1123,7 @@ class DxgiScreen:
             self._acquire(max(0, int(wait * 1000)))
         if self.dup is not original or self.fresh:
             return "legacy", b"", started, False, bool(encoder)
-        started = time.monotonic()
+        started = session_clock.monotonic()
         changed = self.held
         if not changed and encoder is None:
             return "legacy", b"", started, False, False

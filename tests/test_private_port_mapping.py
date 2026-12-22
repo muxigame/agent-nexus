@@ -1,10 +1,12 @@
 """Synthetic loopback mapping frames and authenticated private gateway arbitration."""
 import asyncio
+import json
 from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
 from starlette.testclient import TestClient
+from agent_nexus import features as wire_features
 from agent_nexus import port_mapping as ports
 from agent_nexus.cloud import build_cloud_app
 from agent_nexus.remote_hub import BEGIN, READY, ERROR, frame
@@ -65,22 +67,44 @@ async def test_pending_grant_scope_one_lease_and_exact_cleanup(monkeypatch):
 
 @pytest.mark.parametrize("enabled",[False,True])
 def test_gateway_negotiates_exact_mapping_with_live_registered_peers(tmp_path,monkeypatch,enabled):
+    from agent_nexus import p2p_firewall, session_helper, terminal, vnc
+    from agent_nexus.supervisor import Supervisor
+    from agent_nexus.web import build_app
+
+    # Construct the installed Manager's actual handler registration/feature offer;
+    # no lifespan startup, external sidecar, OS input or real port mapping.
+    manager_root = tmp_path / "manager"
+    manager_root.mkdir()
+    (manager_root / "agent-nexus.json").write_text(json.dumps({
+        "builtins": False, "scan": [], "cloud": {"enabled": False},
+        "desktop": False,
+    }), encoding="utf-8")
+    monkeypatch.setattr(p2p_firewall, "launch_path", lambda *a: manager_root / "unused-sidecar")
+    monkeypatch.setattr(terminal, "available", lambda: True)
+    monkeypatch.setattr(vnc, "available", lambda: (False, "fixture", "fixture"))
+    monkeypatch.setattr(session_helper, "supported", lambda: False)
+    manager_hub = build_app(Supervisor(manager_root)).app.state.hub
+    assert "private_port_intent" in manager_hub.handlers
+    assert ports.AUTO_FEATURE in manager_hub.extra_features
+    assert ports.AUTO_FEATURE not in wire_features.agent_anx()["features"]
     cfg=network_config(tmp_path,monkeypatch)
     cfg["gateway"]={"private_port_mapping":enabled}
+    cfg["agent_groups"]={"fixture-shared-":"TOKEN_A"}
     app=build_cloud_app(cfg,tmp_path)
     source,target,old="fixture-port-source","fixture-port-target","fixture-port-old"
-    tokens={}
+    shared="fixture-shared-member"
+    tokens={shared:"a"*40}
     for device in (source,target,old):
         key=app.state.enrollment.create_invite(agent_id=device)
         tokens[device]=app.state.enrollment.enroll({"invite":key["code"],"hostname":device})["token"]
     with TestClient(app,base_url=ORIGIN) as client,ExitStack() as stack:
         sockets={}
-        for device,features in ((source,[ports.FEATURE,ports.AUTO_FEATURE]),
-                                (target,[ports.FEATURE,ports.AUTO_FEATURE]),(old,[ports.FEATURE])):
+        for device,extra_features in ((source,manager_hub.extra_features),
+                                (target,manager_hub.extra_features),(old,[ports.FEATURE]),(shared,manager_hub.extra_features)):
             conn=stack.enter_context(client.websocket_connect("/ingress/"+device,headers={
                 "Authorization":"Bearer "+tokens[device]}))
             conn.send_json({"protocol":1,"agent_id":device,"catalog":CATALOG,
-                            "anx":{"features":features,"version":"0.8.62"}})
+                            "anx":wire_features.agent_anx(extra_features)})
             assert conn.receive_json()["method"]=="ready"
             sockets[device]=conn
         s,t=sockets[source],sockets[target]
@@ -100,6 +124,7 @@ def test_gateway_negotiates_exact_mapping_with_live_registered_peers(tmp_path,mo
         listing={d["device_id"]:d for d in answer(s,"list")["result"]["devices"]}
         assert bool(listing[target].get("port_mapping_auto")) is enabled
         assert not listing[old].get("port_mapping_auto")
+        assert not listing[shared].get("port_mapping_auto")
         request={"action":"open","target":target,"port":8121,"intent":"a"*32}
         hub("spoof","port_map_intent",{**request,"caller":"third-party"})
         assert "error" in answer(s,"spoof")
@@ -120,6 +145,16 @@ def test_gateway_negotiates_exact_mapping_with_live_registered_peers(tmp_path,mo
         t.send_json({"id":req["id"],"result":{"ok":True}})
         hub("blocked","port_map_intent",{**request,"intent":"b"*32})
         assert "error" in answer(s,"blocked")
+        hub("locked-list","device_admin",{"op":"list"})
+        listed=answer(s,"locked-list")
+        assert "error" in listed or not any(
+            d.get("port_mapping_auto") for d in listed["result"]["devices"])
+        hub("unlocked","lock_report",{"locked":False})
+        assert answer(s,"unlocked")["result"]["locked"] is False
+        assert app.state.enrollment.store.revoke_device(target) == 1
+        hub("revoked-list","device_admin",{"op":"list","include_offline":True})
+        assert not any(d.get("port_mapping_auto") for d in answer(s,"revoked-list")["result"]["devices"]
+                       if d["device_id"] == target)
 
 
 @pytest.mark.asyncio

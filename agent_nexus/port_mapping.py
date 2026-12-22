@@ -16,10 +16,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from .features import PORTS_AUTO_GRANT as AUTO_FEATURE
 from .remote_hub import BEGIN, DATA, ERROR, EXIT, READY, frame, read_frame
 
 FEATURE = "ports/1"
-AUTO_FEATURE = "ports-auto-grant/1"
 AUTO_WINDOW_S = 45
 HOST = "127.0.0.1"
 TTL = 15 * 60

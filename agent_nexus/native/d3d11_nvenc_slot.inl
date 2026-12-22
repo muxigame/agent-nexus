@@ -13,7 +13,7 @@ static_assert(NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION == 2,
 namespace anx_media_nvenc_probe {
 using Microsoft::WRL::ComPtr;
 
-enum class phase { empty, reusable, copying, mapped, submitted, signaled, borrowed, unlock_done };
+enum class phase { empty, reusable, copying, ready_to_map, mapped, submitted, signaled, borrowed, unlock_done };
 enum class result { ok, again, bad_state, incompatible, device_error, encoder_error };
 
 struct slot {
@@ -124,16 +124,30 @@ result enqueue_copy(ID3D11Texture2D *source, slot &s) {
     return result::ok;
 }
 
+// A retained picture belongs to the last completed private slot, not a borrowed DXGI texture.
+// Release completed its encoder use and no GPU write targets this slot between uses.
+// Do not enqueue an event query for work that does not exist.
+result reuse_completed(slot &s) {
+    if (s.state != phase::reusable || !s.target || !s.registered || s.mapped)
+        return result::bad_state;
+    s.state = phase::ready_to_map;
+    return result::ok;
+}
+
 result submit_after_copy(const NV_ENCODE_API_FUNCTION_LIST &api, void *encoder, slot &s,
                          uint64_t pts, bool force_idr) {
     if (!encoder || !api.nvEncMapInputResource || !api.nvEncEncodePicture ||
-        (s.state != phase::copying && s.state != phase::mapped)) return result::bad_state;
+        (s.state != phase::copying && s.state != phase::ready_to_map && s.state != phase::mapped))
+        return result::bad_state;
     if (s.state == phase::copying) {
         BOOL ready = FALSE;
         const HRESULT hr = s.context->GetData(s.copied.Get(), &ready, sizeof(ready),
                                               D3D11_ASYNC_GETDATA_DONOTFLUSH);
         if (FAILED(hr)) return result::device_error;
         if (hr == S_FALSE || !ready) return result::again;
+        s.state = phase::ready_to_map;
+    }
+    if (s.state == phase::ready_to_map) {
         NV_ENC_MAP_INPUT_RESOURCE map{};
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         map.registeredResource = s.registered;

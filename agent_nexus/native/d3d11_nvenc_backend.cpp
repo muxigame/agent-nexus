@@ -189,9 +189,7 @@ int32_t anx_media_try_submit_v1(anx_media_session *s,const anx_media_frame_v1 *f
 int32_t anx_media_repeat_v1(anx_media_session *s,uint64_t id,uint64_t pts,uint32_t idr) {
     if(!owner(s) || s->broken || !s->last || id<=s->id || pts<=s->pts || idr>1) return ANX_MEDIA_INVALID;
     if(s->inflight) return ANX_MEDIA_AGAIN;
-    if(s->last->frame.state!=phase::reusable) return ANX_MEDIA_INVALID;
-    s->last->frame.context->End(s->last->frame.copied.Get());
-    s->last->frame.state=phase::copying;
+    if(reuse_completed(s->last->frame)!=result::ok) return ANX_MEDIA_INVALID;
     return bind_input(*s,*s->last,id,pts,idr!=0);
 }
 int32_t anx_media_poll_v1(anx_media_session *s,anx_media_au_v1 *out) {
