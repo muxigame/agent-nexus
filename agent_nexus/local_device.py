@@ -5,16 +5,37 @@ Shared by the gateway link (``LocalGateway.configured_targets``, which reaches e
 """
 from __future__ import annotations
 
+import json
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 
 from .federation import MCP_ALIASES
 
 #: The device plugin's names (renamed from ``workspace``).
 DEVICE_NAMES = ("device", MCP_ALIASES["device"])
 CACHE_TTL_S = 5.0
+
+
+class DeviceEndpoint(NamedTuple):
+    url: str
+    token: str | None
+    bundled: bool = False
+
+
+def local_endpoint(endpoint) -> bool:
+    if not isinstance(endpoint, DeviceEndpoint) or not endpoint.bundled:
+        return False
+    try:
+        parsed = urlsplit(endpoint.url)
+        return (parsed.scheme in {"http", "https"} and parsed.username is None and parsed.password is None
+                and bool(parsed.port) and ip_address(parsed.hostname).is_loopback)
+    except (ValueError, TypeError):
+        return False
 
 
 class Unsupported(Exception):
@@ -42,7 +63,25 @@ def plugin_endpoint(spec: Any, root: Path) -> tuple[str, str, str | None] | None
     return base + service.config.path, base, token
 
 
-def device_plugin(root: Path) -> tuple[str, str | None] | None:
+def bundled_device(spec) -> bool:
+    from . import paths
+    from .registry import MANIFEST_NAME
+    expected = paths.builtins_dir().resolve() / "device"
+    if (spec.dir.resolve() != expected or spec.kind != "process" or spec.source == "config"
+            or not spec.runnable):
+        return False
+    try:
+        manifest = json.loads((expected / MANIFEST_NAME).read_text(encoding="utf-8"))
+        command = manifest.get("command")
+        if isinstance(command, dict):
+            command = command.get(sys.platform) or command.get("default")
+        return bool(manifest.get("name") == "device" and command == spec.command
+                    and str(manifest.get("cwd", ".")) == spec.cwd)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def device_plugin(root: Path) -> DeviceEndpoint | None:
     """``(endpoint, token)`` of this computer's device plugin, None when there is none to call."""
     from .registry import discover, load_manager_config
     specs = discover(load_manager_config(Path(root)))
@@ -55,7 +94,7 @@ def device_plugin(root: Path) -> tuple[str, str | None] | None:
         except Unsupported:
             continue
         if found is not None:
-            return found[0], found[2]
+            return DeviceEndpoint(found[0], found[2], bundled_device(spec))
     return None
 
 
@@ -66,10 +105,10 @@ class DevicePluginCache:
         self.root = Path(root)
         self.lookup = lookup
         self._at = float("-inf")
-        self._value: tuple[str, str | None] | None = None
+        self._value: DeviceEndpoint | None = None
         self._lock = threading.Lock()
 
-    def get(self) -> tuple[str, str | None] | None:
+    def get(self) -> DeviceEndpoint | None:
         with self._lock:
             if time.monotonic() - self._at < CACHE_TTL_S:
                 return self._value

@@ -1,5 +1,6 @@
 """Accepted plain MCP clients, two real isolated device ingress links."""
 import asyncio
+import json
 from contextlib import ExitStack
 from copy import deepcopy
 from threading import Event,Thread
@@ -19,6 +20,8 @@ DEVICES=("fixture-connection-one","fixture-connection-two")
 @pytest.mark.parametrize("stateless",[False,True])
 def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkeypatch,stateless):
     cfg=oauth_config(tmp_path,monkeypatch,stateless=stateless,gateway={"active_mcp_connections":True})
+    monkeypatch.setenv("ANX_FIXTURE_SHARED", "x"*40)
+    cfg["agent_groups"] = {"fixture-shared-": "ANX_FIXTURE_SHARED"}
     app=build_cloud_app(cfg,tmp_path)
     provider=InboxWeb(app.state.gateway,app.state.mcp,cfg).provider
     actor="same-oauth"
@@ -129,6 +132,88 @@ def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkey
                 t.join(timeout=3)
             assert not t.is_alive()
 
+            # A real local Manager GET uses HubLink.call/resolve over the enrolled
+            # WebSocket; no browser OAuth cookie, Gateway credentials, or live device.
+            from agent_nexus.supervisor import Supervisor
+            from agent_nexus.web import build_app
+            local_root = tmp_path / "local"
+            local_root.mkdir()
+            (local_root / "agent-nexus.json").write_text(json.dumps({
+                "builtins": False, "scan": [], "cloud": {"enabled": False},
+            }), encoding="utf-8")
+            sup = Supervisor(local_root)
+            local = build_app(sup)
+            hub = local.app.state.hub
+            reader = "fixture-local-reader"
+            invite = app.state.enrollment.create_invite(agent_id=reader)
+            enrollment = app.state.enrollment.enroll({"invite":invite["code"],"hostname":reader})
+            with client.websocket_connect("/ingress/"+reader,headers={"Authorization":"Bearer "+enrollment["token"]}) as link:
+                link.send_json({"protocol":1,"agent_id":reader,"catalog":CATALOG})
+                ready = link.receive_json()
+                assert ready["method"] == "ready"
+
+                def exchange(message):
+                    link.send_json(message)
+                    while True:
+                        reply = link.receive_json()
+                        if reply.get("id") == message["id"]:
+                            return reply
+
+                async def send(message):
+                    hub.resolve(await asyncio.to_thread(exchange, message))
+
+                hub.attach(send, ready["params"]["anx"], url="wss://nexus.example")
+                async def loopback(scope, receive, send):
+                    await local({**scope,"client":("127.0.0.1",9001)},receive,send)
+                desktop = TestClient(loopback,base_url=sup.cfg.base_url)
+                headers = {"X-ANX":"1"}
+                assert desktop.get("/api/active-exec").status_code == 403
+                assert desktop.get("/api/active-exec",headers={**headers,"Origin":"https://foreign.invalid"}).status_code == 403
+                assert desktop.get("/api/devices").json()["active_exec_local"] is True
+                view = desktop.get("/api/active-exec",headers=headers)
+                assert view.status_code == 200 and view.headers["Cache-Control"] == "no-store"
+                assert len(view.json()["sessions"]) == 3
+                assert "last-private-path" not in view.text
+                scoped = desktop.get("/api/active-exec/"+DEVICES[1],headers=headers).json()["sessions"]
+                assert scoped and all(event["target_device_id"] == DEVICES[1]
+                                      for row in scoped for event in row["history"])
+                assert desktop.get("/api/active-exec/fixture-bogus",headers=headers).status_code == 404
+                link.send_json({"id":"lock-reader","method":"hub_call","params":{"op":"lock_report","args":{"locked":True}}})
+                while link.receive_json().get("id") != "lock-reader":
+                    pass
+                assert desktop.get("/api/active-exec",headers=headers).status_code == 403
+                assert "active_exec_local" not in desktop.get("/api/devices").json()
+                link.send_json({"id":"unlock-reader","method":"hub_call","params":{"op":"lock_report","args":{"locked":False}}})
+                while link.receive_json().get("id") != "unlock-reader":
+                    pass
+                assert app.state.enrollment.store.revoke_device(reader) == 1
+                assert desktop.get("/api/active-exec",headers=headers).status_code == 403
+                hub.detach()
+                assert desktop.get("/api/active-exec",headers=headers).status_code == 503
+
+                async def old_gateway(message):
+                    hub.resolve({"id":message["id"],"error":"unknown hub_call operation"})
+                hub.attach(old_gateway, ready["params"]["anx"], url="wss://nexus.example")
+                before_upgrade = desktop.get("/api/active-exec", headers=headers)
+                assert before_upgrade.status_code == 503
+                assert before_upgrade.json()["code"] == "active_exec_unavailable"
+
+                async def changed_link(message):
+                    hub.resolve({"id":message["id"],"result":{"status":200,"data":view.json()}})
+                    hub.attach(old_gateway, ready["params"]["anx"], url="wss://nexus.example")
+                hub.attach(changed_link, ready["params"]["anx"], url="wss://nexus.example")
+                assert desktop.get("/api/active-exec", headers=headers).status_code == 503
+                hub.detach()
+            shared = "fixture-shared-reader"
+            with client.websocket_connect("/ingress/"+shared,headers={"Authorization":"Bearer "+"x"*40}) as link:
+                link.send_json({"protocol":1,"agent_id":shared,"catalog":CATALOG})
+                assert link.receive_json()["method"] == "ready"
+                link.send_json({"id":"shared-read","method":"hub_call","params":{
+                    "op":"active_mcp_connections","args":{}}})
+                while (reply := link.receive_json()).get("id") != "shared-read":
+                    pass
+                assert reply["result"] == {"status":403,"code":"active_exec_denied"}
+            assert client.get("/api/owner/active-exec").status_code == 401
             assert client.get("/api/owner/active-exec",headers=auth).status_code==401
             assert login(client).status_code==303
             assert client.get("/api/devices").json()["active_exec_sessions"]

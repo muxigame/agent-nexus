@@ -145,6 +145,7 @@ class HubLink:
         #: plugin_repo_job and ``plugin_repo/1`` (design §6.12). A bare ``anx-agent`` has none.
         self.handlers: dict[str, Any] = {}
         self.extra_features: tuple[str, ...] = ()
+        self.update_notice = None  # manager-only, read-only updater state
         #: Coroutine functions run after every (re)connect, e.g. the manager's lock report.
         self.on_attach: list[Any] = []
         #: Set while attached; lets callers wait out a reconnect (keepalive timeouts
@@ -227,8 +228,9 @@ def _platform_name() -> str:
 
 class _SessionOwner:
     """One capacity reservation, from initial connect through final cleanup."""
-    def __init__(self):
+    def __init__(self, *, local_runtime=False):
         self.entered = False
+        self.local_runtime = local_runtime
 
 
 def connection_settings(cloud: dict, root: Path | None = None) -> tuple[str, str, str]:
@@ -479,7 +481,9 @@ class LocalGateway:
             if found is None:
                 continue
             endpoint, base, token = found
-            targets[name] = lambda endpoint=endpoint, token=token: StreamableHttpTransport(endpoint, auth=token)
+            target = lambda endpoint=endpoint, token=token: StreamableHttpTransport(endpoint, auth=token)
+            target._anx_update_local = urlsplit(endpoint).hostname in ("127.0.0.1", "::1")
+            targets[name] = target
             self.media_endpoints[name] = base
             self.descriptions[name] = spec.description
 
@@ -525,7 +529,9 @@ class LocalGateway:
                 options = {"command": command[0], "args": command[1:],
                            "cwd": str((self.root / entry.get("cwd", ".")).resolve()),
                            "env": {**paths.clean_env(), **entry.get("env", {})}}
-                targets[name] = lambda options=options: StdioTransport(**options)
+                target = lambda options=options: StdioTransport(**options)
+                target._anx_update_local = True  # transport starts its child on this Manager
+                targets[name] = target
         return targets
 
     async def client(self, name: str, scope: str) -> Client:
@@ -543,9 +549,10 @@ class LocalGateway:
             if task is None:
                 if len(self.owners) >= int(self.cloud.get("max_sessions", 256)):
                     raise RoutingError("local MCP session limit reached")
-                owner = _SessionOwner()
+                target = self.targets[name]
+                owner = _SessionOwner(local_runtime=getattr(target, "_anx_update_local", False) is True)
                 self.owners.add(owner)
-                task = asyncio.create_task(self._open_client(key, self.targets[name], self.target_signatures.get(name), owner))
+                task = asyncio.create_task(self._open_client(key, target, self.target_signatures.get(name), owner))
                 self.pending[key] = task
                 self.opening.add(task)
 
@@ -620,7 +627,8 @@ class LocalGateway:
         targets = self.configured_targets()
         # Factories are rebuilt on every scan; fingerprint their options rather
         # than their identities. Hashes stay local and never enter the catalog.
-        signatures = {name: hashlib.sha256(repr(getattr(target, "__defaults__", target)).encode()).hexdigest()
+        signatures = {name: hashlib.sha256(repr((getattr(target, "__defaults__", target),
+                                                getattr(target, "_anx_update_local", False))).encode()).hexdigest()
                       for name, target in targets.items()}
         async with self.lock:
             if self.closed:
@@ -751,8 +759,11 @@ class LocalGateway:
                     # upstream policy continues to govern allowed paths.
                     if not arguments.get("workdir"):
                         arguments["workdir"] = workspace["path"]
-            result = await client.call_tool_mcp(tool, arguments)
-            return result.model_dump(mode="json", by_alias=True, exclude_none=True)
+            owner = self.client_owners.get(id(client))
+            activity = getattr(self, "update_mcp_activity", None) if owner and owner.local_runtime else None
+            with activity.call(tool) if activity is not None else contextlib.nullcontext():
+                result = await client.call_tool_mcp(tool, arguments)
+                return result.model_dump(mode="json", by_alias=True, exclude_none=True)
         except RoutingError:
             raise
         except Exception:
@@ -825,6 +836,7 @@ async def run_agent(root: Path, cloud: dict, *, status: dict | None = None, tran
     gateway = LocalGateway(root, cloud, transports=transports, toaster=toaster)
     hub = hub or HubLink()
     gateway.handlers = hub.handlers
+    gateway.update_mcp_activity = getattr(hub, "update_mcp_activity", None)
     from .link.wake import WakeRunner
 
     async def report(args: dict):
@@ -847,6 +859,17 @@ async def run_agent(root: Path, cloud: dict, *, status: dict | None = None, tran
         if waker is not None:
             await waker.close()
         await gateway.close()
+
+
+def _rpc_result(hub: HubLink, message: dict, result: Any) -> dict:
+    response = {"id": message["id"], "result": result}
+    # Only the manager-owned snapshot can write this envelope field; a
+    # plugin's CallToolResult stays nested and cannot influence it.
+    if message["method"] == "tool_call" and hub.update_notice is not None and anx_features.UPDATE_NOTICE in hub.features:
+        response["anx_update_pending"] = None
+        with contextlib.suppress(Exception):
+            response["anx_update_pending"] = hub.update_notice()
+    return response
 
 
 async def _run_connections(agent_id: str, url: str, token: str, cloud: dict, gateway, status: dict,
@@ -897,7 +920,7 @@ async def _run_connections(agent_id: str, url: str, token: str, cloud: dict, gat
                     try:
                         try:
                             result = await gateway.dispatch(message["method"], message.get("params", {}))
-                            response = {"id": message["id"], "result": result}
+                            response = _rpc_result(hub, message, result)
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:

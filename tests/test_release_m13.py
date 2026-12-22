@@ -105,8 +105,8 @@ def test_release_builds_both_macos_architectures_and_one_feed_for_all():
     jobs = yaml.safe_load(text)["jobs"]
     macos = jobs["macos"]
     assert macos["needs"] == "version-gate"
-    assert {(entry["rid"], entry["arch"]) for entry in macos["strategy"]["matrix"]["include"]} == {
-        ("osx-arm64", "aarch64"), ("osx-x64", "x64")}
+    assert {(entry["runner"], entry["rid"], entry["arch"]) for entry in macos["strategy"]["matrix"]["include"]} == {
+        ("macos-26", "osx-arm64", "aarch64"), ("macos-15-intel", "osx-x64", "x64")}
     assert "TAURI_SIGNING_PRIVATE_KEY" in json.dumps(macos)
     feed = json.dumps(jobs["feed"])
     assert set(jobs["feed"]["needs"]) == {"windows", "macos"}

@@ -83,7 +83,7 @@ test("owner projection copies the displayed text and discards a response racing 
   }
   // Load the unmodified production bytes as ESM, independent of Node's .js
   // package-type defaults; this module has no relative imports.
-  const source = fs.readFileSync(path.join(__dirname, "../agent_nexus/static/console/owner-exec.js"));
+  const source = fs.readFileSync(path.join(__dirname, "../agent_nexus/static/ui/owner-exec.js"));
   const {mountOwnerExecution} = await import("data:text/javascript;base64," + source.toString("base64"));
   const dispose = mountOwnerExecution(target);
   try {

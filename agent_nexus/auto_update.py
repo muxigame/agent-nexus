@@ -69,6 +69,9 @@ def set_mode(root: Path, value: str) -> str:
     temporary = target.with_suffix(".json.update.tmp")
     temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temporary.replace(target)
+    state = _deferrals.get(Path(root))
+    if state is not None:
+        state.notice_enabled = value == "auto"
     return value
 
 
@@ -142,6 +145,8 @@ AGENT_RECENT_S = 5 * 60
 TERMINAL_VIEWER_S = 90
 #: a file chunk served (relayed or direct) within this long: a transfer is under way
 TRANSFER_RECENT_S = 60
+#: user calls still count as recent after the local MCP result is delivered
+MCP_RECENT_S = 60
 #: when the current wait started (wall clock), across restarts of the manager
 DEFERRAL_FILE = Path(".anx") / "update-deferral.json"
 
@@ -150,10 +155,12 @@ BUSY_DESKTOP = "远程桌面已连接"
 BUSY_TERMINAL = "远程终端已连接"
 BUSY_FILES = "文件传输进行中"
 BUSY_COPY = "文件复制进行中"
+BUSY_MCP = "本机 MCP 调用进行中"
 
 
 def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, share=None,
-                 transfers: Callable[[], int] | None = None, now: float | None = None) -> list[str]:
+                 transfers: Callable[[], int] | None = None, mcp_local=None, mcp_gateway=None,
+                 now: float | None = None, strict: bool = False) -> list[str]:
     """What keeps this device busy right now, as short labels for the console; [] when idle.
 
     * ``agents`` (agents.hub.AgentHub): a run with a turn in progress (``busy``: the CLI working or
@@ -169,7 +176,11 @@ def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, share
     * ``transfers``: how many downloads / uploads this console has running to another device
       (``/api/remote/devices/{id}/files/download|upload``, either route).
 
-    Each source is read defensively: one that fails counts as idle."""
+    * ``mcp_local`` and ``mcp_gateway``: accepted calls actually sent to this
+      device's plugins (not proxy traffic to another device), and recent local
+      completions. They expose only ``active_calls`` and ``last_active_at``.
+
+    An unreadable source counts as idle for the existing scheduler; notice callers use strict mode."""
     now = time.monotonic() if now is None else now
     reasons: list[str] = []
 
@@ -181,13 +192,19 @@ def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, share
         runs = getattr(getattr(agents, "runs", None), "runs", None) or {}
         for run in list(runs.values()):
             approvals = len(getattr(run, "approvals", None) or {})
-            with contextlib.suppress(Exception):
-                approvals += len(run.adapter.pending_approvals())
+            adapter_pending = getattr(getattr(run, "adapter", None), "pending_approvals", None)
+            try:
+                if adapter_pending is not None:
+                    approvals += len(adapter_pending())
+            except Exception:
+                if strict:
+                    raise
             if getattr(run, "busy", False) or approvals or now - float(getattr(run, "active", 0) or 0) < AGENT_RECENT_S:
                 add(BUSY_AGENT)
                 break
     except Exception:
-        pass
+        if strict:
+            raise
     try:
         active = dict(getattr(remote, "active", None) or {})
         if active.get("desktop"):
@@ -197,7 +214,8 @@ def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, share
         if active.get("files"):
             add(BUSY_FILES)
     except Exception:
-        pass
+        if strict:
+            raise
     try:
         for session in list((getattr(terminals, "sessions", None) or {}).values()):
             if getattr(session, "exited", False):
@@ -206,12 +224,14 @@ def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, share
                 add(BUSY_TERMINAL)
                 break
     except Exception:
-        pass
+        if strict:
+            raise
     try:
         if copies is not None and copies.running():
             add(BUSY_COPY)
     except Exception:
-        pass
+        if strict:
+            raise
     try:
         if share is not None:
             recent = now - float(getattr(share, "read_at", 0) or 0) < TRANSFER_RECENT_S
@@ -220,12 +240,24 @@ def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, share
             if recent:
                 add(BUSY_FILES)
     except Exception:
-        pass
+        if strict:
+            raise
     try:
         if transfers is not None and transfers():
             add(BUSY_FILES)
     except Exception:
-        pass
+        if strict:
+            raise
+    for activity in (mcp_local, mcp_gateway):
+        try:
+            active = getattr(activity, "active_calls", 0)
+            recent = getattr(activity, "last_active_at", None)
+            if (type(active) is int and active > 0
+                    or type(recent) in (int, float) and 0 <= now - recent < MCP_RECENT_S):
+                add(BUSY_MCP)
+        except Exception:
+            if strict:
+                raise
     return reasons
 
 
@@ -312,6 +344,7 @@ class Deferral:
         #: the owner is installing by hand (:func:`by_hand`) / the round is installing
         self.manual = 0
         self.applying = False
+        self.notice_enabled = True
 
     @property
     def pending(self) -> bool:
@@ -368,6 +401,18 @@ def deferral_status(root: Path) -> dict:
     ``deadline`` / ``install_at`` as epoch seconds, ``installing``)."""
     current = _deferrals.get(Path(root))
     return current.view() if current is not None else {"deferred": False, "busy": [], "installing": False}
+
+
+def pending_mcp_notice(root: Path, *, activity: Callable[[], list[str]], mcp_label: str) -> str | None:
+    """Read the live wait state, never an installer action or a retained status cache."""
+    current = _deferrals.get(Path(root))
+    if (not current or not current.notice_enabled or not current.pending or current.manual
+            or current.applying or not current.version):
+        return None
+    try:
+        return current.version if activity() == [mcp_label] else None
+    except Exception:
+        return None  # unknown activity is not permission to announce
 
 
 def forget(root: Path) -> None:

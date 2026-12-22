@@ -375,6 +375,125 @@ def test_busy_reasons_reads_every_source():
     assert reasons(transfers=lambda: 0, now=now) == []
 
 
+def test_mcp_update_defers_during_real_local_call_and_recent_completion(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from agent_nexus.agent import LocalGateway, _SessionOwner
+    from agent_nexus.local_mcp_busy import LocalMcpBusy
+
+    async def scenario():
+        now = 10_000.0
+        activity = LocalMcpBusy(lambda: now)
+        gateway = LocalGateway(tmp_path, {"workspaces": {}}, transports={})
+        gateway.update_mcp_activity = activity
+        started = asyncio.Event()
+
+        class Client:
+            proc = None
+
+            async def list_tools(self):
+                return [SimpleNamespace(name=name, input_schema={}) for name in ("exec_command", "exec_tail")]
+
+            async def call_tool_mcp(self, tool, arguments):
+                if tool == "exec_command":
+                    self.proc = await asyncio.create_subprocess_exec(
+                        sys.executable, "-B", "-c", "import sys; sys.stdin.buffer.read(1)",
+                        stdin=asyncio.subprocess.PIPE)
+                    started.set()
+                    assert await self.proc.wait() == 0
+                return SimpleNamespace(model_dump=lambda **kwargs: {"isError": False})
+
+        client = Client()
+
+        async def client_for(_name, _scope):
+            return client
+
+        monkeypatch.setattr(gateway, "resolve_mcp", lambda name: name)
+        monkeypatch.setattr(gateway, "client", client_for)
+
+        async def dispatch(tool):
+            return await gateway.dispatch("tool_call", {"mcp": "device", "tool": tool, "arguments": {}})
+
+        def sample(**kwargs):
+            return auto_update.busy_reasons(mcp_gateway=activity, now=now, **kwargs)
+
+        # A remote forwarding transport may also await a lengthy real call, but
+        # it must not hold this machine's update or mark a recent completion.
+        gateway.client_owners[id(client)] = _SessionOwner(local_runtime=False)
+        remote_call = asyncio.create_task(dispatch("exec_command"))
+        try:
+            await asyncio.wait_for(started.wait(), 8)
+            assert client.proc.returncode is None
+            assert sample() == []
+            client.proc.stdin.write(b"x")
+            await client.proc.stdin.drain()
+            client.proc.stdin.close()
+            assert await asyncio.wait_for(remote_call, 8) == {"isError": False}
+            assert sample() == [] and activity.last_active_at is None
+        finally:
+            if client.proc and client.proc.returncode is None:
+                client.proc.kill()
+                await client.proc.wait()
+            await asyncio.gather(remote_call, return_exceptions=True)
+        started.clear()
+        gateway.client_owners[id(client)] = _SessionOwner(local_runtime=True)
+        # Keep other activity reasons intact; passive reads do not defer updates.
+        await dispatch("exec_tail")
+        assert sample() == []
+        call = asyncio.create_task(dispatch("exec_command"))
+        try:
+            await asyncio.wait_for(started.wait(), 8)
+            assert client.proc.returncode is None
+            assert sample() == [auto_update.BUSY_MCP]
+            remote = SimpleNamespace(active={"desktop": 1})
+            assert sample(remote=remote) == [auto_update.BUSY_DESKTOP, auto_update.BUSY_MCP]
+            now += auto_update.MCP_RECENT_S * 3
+            assert sample() == [auto_update.BUSY_MCP]  # never expires while the call is active
+            assert auto_update.decide(now, busy=bool(sample()), waited=90_000, idle_since=None) == "wait"
+            client.proc.stdin.write(b"x")
+            await client.proc.stdin.drain()
+            client.proc.stdin.close()
+            assert await asyncio.wait_for(call, 8) == {"isError": False}
+            assert activity.active_calls == 0
+            assert sample() == [auto_update.BUSY_MCP]
+            now += auto_update.MCP_RECENT_S
+            assert sample() == []
+            assert auto_update.decide(now, busy=bool(sample()), waited=90_000, idle_since=now) == "apply"
+            source = SimpleNamespace(active_calls=1, last_active_at=None)
+            assert sample(mcp_local=source) == [auto_update.BUSY_MCP]
+            assert sample() == []  # no remote activity, regardless of gateway UI state
+        finally:
+            if client.proc and client.proc.returncode is None:
+                client.proc.kill()
+                await client.proc.wait()
+            await asyncio.gather(call, return_exceptions=True)
+            await gateway.close()
+
+    asyncio.run(scenario())
+
+
+def test_update_locality_is_bound_by_the_manager_transport(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agent_nexus import agent, local_device
+
+    managed = {
+        name: SimpleNamespace(description="", endpoint=endpoint)
+        for name, endpoint in [("owned", "http://127.0.0.1:4321/mcp"),
+                               ("foreign", "http://192.0.2.8:4321/mcp"),
+                               ("replaced", "http://127.0.0.1:4322/mcp")]
+    }
+    monkeypatch.setattr(agent, "load_manager_config", lambda root: None)
+    monkeypatch.setattr(agent, "discover", lambda config: managed)
+    monkeypatch.setattr(local_device, "plugin_endpoint", lambda spec, root: (spec.endpoint, spec.endpoint, None))
+    cloud = {"mcps": {
+        "remote": {"url": "https://example.invalid/mcp"},
+        "replaced": {"url": "https://example.invalid/override"},
+        "child": {"command": ["not-executed-in-this-test"]},
+    }}
+    targets = agent.LocalGateway(tmp_path, cloud).configured_targets()
+    assert {name for name, target in targets.items() if getattr(target, "_anx_update_local", False)} == {"owned", "child"}
+
+
 def test_a_broken_source_counts_as_idle():
     class Broken:
         @property

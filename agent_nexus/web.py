@@ -183,21 +183,23 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         cloud_status["state"] = "connecting"
         link["task"] = asyncio.create_task(connector())
 
+    from . import auto_update
+    from .local_mcp_busy import LocalMcpBusy
+    hub.update_mcp_activity = LocalMcpBusy()
+
+    def update_busy(*, strict: bool = False) -> list[str]:
+        return auto_update.busy_reasons(agents=agents_state.get("hub"), remote=p2p_state.get("hub"),
+                                        terminals=terminals, copies=copy_jobs, share=file_share,
+                                        transfers=lambda: file_moves["n"], mcp_local=local_mcp,
+                                        mcp_gateway=hub.update_mcp_activity, strict=strict)
+
     @asynccontextmanager
     async def lifespan(_app):
         if not supervisor_preview:
             await peer_runtime.boot()
             link["task"] = asyncio.create_task(connector())
         tasks = []
-        # desktop.update.mode = auto (the default): check and install by itself, but not while this
-        # device is in use -- installing restarts the manager (auto_update.busy_reasons, design §9.4)
-        from . import auto_update
-
-        def update_busy() -> list[str]:
-            return auto_update.busy_reasons(agents=agents_state.get("hub"), remote=p2p_state.get("hub"),
-                                            terminals=terminals, copies=copy_jobs, share=file_share,
-                                            transfers=lambda: file_moves["n"])
-
+        # Installing can restart this device; wait while one of its local activity sources is busy.
         if not supervisor_preview:
             tasks.append(asyncio.create_task(auto_update.loop(sup.cfg.root, busy=update_busy)))
         tasks.append(asyncio.create_task(port_maps.watch()))
@@ -575,8 +577,82 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         except asyncio.TimeoutError:
             return JSONResponse({"error": "the gateway did not answer"}, status_code=504)
 
-    async def list_devices(_request: Request) -> JSONResponse:
+    async def local_active_exec(request: Request, *, self_only=False) -> JSONResponse:
+        from ipaddress import ip_address
+        from .federation import RoutingError
+
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        def error(status, code):
+            return JSONResponse({"error": code, "code": code}, status_code=status, headers=headers)
+        try:
+            loopback = request.client is not None and ip_address(request.client.host).is_loopback
+        except ValueError:
+            loopback = False
+        origin = request.headers.get("origin")
+        expected_origin = str(request.base_url).rstrip("/")
+        if (not loopback or request.headers.get("x-anx") != "1"
+                or request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}
+                or (origin and origin != expected_origin)):
+            return error(403, "active_exec_denied")
+        try:
+            lock.require_unlocked()
+        except LockError:
+            return error(403, "active_exec_denied")
+        if self_only:
+            from .local_mcp import is_loopback
+            if (not is_loopback(sup.cfg.host) or request.headers.get("host") not in local_mcp.hosts
+                    or cloud_status.get("state") == "revoked"):
+                return error(403, "active_exec_denied")
+            if local_mcp.settings["peers"] == "accounts" and not await run_in_threadpool(local_mcp.peer_allowed, request.scope):
+                return error(403, "active_exec_denied")
+            if lock.locked:
+                return error(403, "active_exec_denied")
+            if not local_mcp.settings["enabled"]:
+                return error(503, "active_exec_unavailable")
+            ident, name = self_device()
+            return JSONResponse(local_mcp.activity.payload(ident, name), headers=headers)
         binding = hub.connection_id
+        if not binding or not hub.available:
+            return error(503, "active_exec_unavailable")
+        try:
+            reply = await hub.call("active_mcp_connections", dict(request.path_params), timeout=5)
+        except (RoutingError, asyncio.TimeoutError):
+            return error(503, "active_exec_unavailable")
+        try:
+            lock.require_unlocked()
+        except LockError:
+            return error(403, "active_exec_denied")
+        if not hub.available or binding != hub.connection_id:
+            return error(503, "active_exec_unavailable")
+        if not isinstance(reply, dict):
+            return error(503, "active_exec_unavailable")
+        status = reply.get("status")
+        if status == 200 and isinstance(reply.get("data"), dict):
+            return JSONResponse(reply["data"], headers=headers)
+        if status == 403:
+            return error(403, "active_exec_denied")
+        if status == 404:
+            return error(404, "device_not_found")
+        return error(503, "active_exec_unavailable")
+
+    def self_device():
+        ident = joining.cloud_config(sup.cfg.root).get("agent_id")
+        return (ident if isinstance(ident, str) and ident else "local-self"), joining.local_hostname()
+
+    async def self_active_exec(request: Request) -> JSONResponse:
+        return await local_active_exec(request, self_only=True)
+
+    async def list_devices(_request: Request) -> JSONResponse:
+        from .local_mcp import is_loopback
+        binding = hub.connection_id
+        self_enabled = (local_mcp.settings["enabled"] and is_loopback(sup.cfg.host)
+                        and not lock.locked and cloud_status.get("state") != "revoked")
+        if not binding or not hub.available:
+            ident, name = self_device()
+            return JSONResponse({"devices":[{"device_id":ident,"display_name":name,"hostname":name,
+                                             "self":True,"online":True}],
+                                 "active_exec_self":self_enabled,"gateway_id":None,"remote":False,
+                                 "lock":lock.state()}, headers={"Cache-Control":"no-store"})
         response = await device_admin({"op": "list", "include_offline": True})
         if response.status_code != 200:
             return response
@@ -585,6 +661,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         for device in body.get("devices", []):
             device["self"] = device.get("device_id") == me or device.get("agent_id") == me
         body["lock"] = lock.state()
+        body["active_exec_self"] = self_enabled and not body["lock"].get("locked")
         from .features import REMOTE
         body["remote"] = REMOTE in hub.features
         # Never attach a new connection's binding to a preceding gateway's list.
@@ -596,6 +673,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         else:
             body.pop("active_exec_shares", None)
             body.pop("owner_exec_origin", None)
+        if not binding or binding != hub.connection_id or body["lock"].get("locked"):
+            body.pop("active_exec_local", None)
         return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
     async def network_topology(_request: Request) -> JSONResponse:
@@ -3270,6 +3349,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/cloud/leave", cloud_leave, methods=["POST"]),
         Route("/cloud", local_page),
         Route("/api/devices", list_devices),
+        Route("/api/active-exec", local_active_exec),
+        Route("/api/active-exec-self", self_active_exec),
+        Route("/api/active-exec/{device}", local_active_exec),
         Route("/api/topology", network_topology),
         Route("/api/devices/{device_id}/alias", put_device_alias, methods=["PUT"]),
         Route("/api/devices/{device_id}/location", put_device_location, methods=["PUT"]),
@@ -3396,6 +3478,11 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     if supervisor_preview:
         routes = [route for route in routes if not (route.path.startswith(("/api/peer-", "/mcp/peer-run"))
                                                      or route.path == PEER_MCP)]
+    if not supervisor_preview:
+        from .features import UPDATE_NOTICE
+        hub.extra_features = (*hub.extra_features, UPDATE_NOTICE)
+        hub.update_notice = lambda: auto_update.pending_mcp_notice(sup.cfg.root,
+            activity=lambda: update_busy(strict=True), mcp_label=auto_update.BUSY_MCP)
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.sup = sup
     app.state.hub = hub

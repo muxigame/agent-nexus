@@ -142,6 +142,10 @@ class LocalMcp:
         self.cloud_status = cloud_status
         self.hub = hub
         self.lock = lock
+        from .local_activity import SelfActivity
+        self.activity = SelfActivity()
+        from .local_mcp_busy import LocalMcpBusy
+        self._busy = LocalMcpBusy()
         from . import remote
         self._credentials_fn = credentials or remote.credentials
         self._http = http or remote.gateway_http
@@ -156,6 +160,14 @@ class LocalMcp:
         self._rejected_until = 0.0
         #: observers: () -> None, called when the state may have changed (the CLI link reconciles)
         self.listeners: list[Callable[[], Any]] = []
+
+    @property
+    def active_calls(self):
+        return self._busy.active_calls
+
+    @property
+    def last_active_at(self):
+        return self._busy.last_active_at
 
     # -- configuration ---------------------------------------------------------------------------------------
     @property
@@ -381,7 +393,18 @@ class LocalMcp:
         state = self.self_state() if local else self.state()
         outcome = state
         if state == "ready":
-            outcome = await self._forward(scope, headers, body, send, messages, batch, receive, local=local)
+            from .local_device import local_endpoint
+            target = self._device_plugin() if local else None
+            direct = local_endpoint(target)
+            confirmed = [False]
+            with contextlib.ExitStack() as stack:
+                if direct:
+                    for message in messages:
+                        params = message.get("params")
+                        if message.get("method") == "tools/call" and isinstance(params, dict):
+                            stack.enter_context(self._busy.call(params.get("name"), confirmed=lambda: confirmed[0]))
+                outcome = await self._forward(scope, headers, body, send, messages, batch, receive,
+                                              local=local, target=target, direct=direct, confirmed=confirmed)
         else:
             await self.degraded(send, state, messages, batch, method=scope["method"])
         self._audit(scope, messages, outcome, started, local=local)
@@ -492,17 +515,16 @@ class LocalMcp:
         return None
 
     async def _forward(self, scope: dict, headers: dict[str, str], body: bytes, send: Any,
-                       messages: list[dict], batch: bool, receive: Any = None, *, local: bool = False) -> str:
+                       messages: list[dict], batch: bool, receive: Any = None, *, local: bool = False, target=None, direct: bool = False, confirmed=None) -> str:
         """Pass the request on: to ``<gateway>/mcp/device`` with this device's credential, or (``local``) to this
         computer's device plugin with its bearer token."""
         import httpx
         forward = {key: headers[key] for key in FORWARD_HEADERS if key in headers}
         if local:
-            target = self._device_plugin()
             if target is None:
                 await self.degraded(send, "no_device", messages, batch, method=scope["method"])
                 return "no_device"
-            url, plugin_token = target
+            url, plugin_token = target[:2]
             if plugin_token:
                 forward["authorization"] = f"Bearer {plugin_token}"
             unreachable = "no_device"
@@ -530,7 +552,7 @@ class LocalMcp:
         timeout = httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0)
         try:
             request = client.build_request(scope["method"], url, content=body, headers=forward, timeout=timeout)
-            upstream = await client.send(request, stream=True)
+            upstream = await client.send(request, stream=True, follow_redirects=False)
         except (httpx.HTTPError, OSError) as exc:
             log.info("local mcp: %s unreachable (%s)", "device plugin" if local else "gateway", type(exc).__name__)
             await self.degraded(send, unreachable, messages, batch, method=scope["method"])
@@ -547,14 +569,30 @@ class LocalMcp:
                 await send({"type": "http.response.start", "status": upstream.status_code, "headers": head})
                 await send({"type": "http.response.body", "body": data})
                 return f"http_{upstream.status_code}"
+            if direct and confirmed is not None and upstream.status_code == 200:
+                confirmed[0] = True
             # never content-encoding / content-length: the body is passed on decoded, in chunks
             head = [(k.encode(), upstream.headers[k].encode()) for k in RETURN_HEADERS if k in upstream.headers]
             await send({"type": "http.response.start", "status": upstream.status_code, "headers": head})
             state = {"outcome": "ok"}
+            from .local_activity import MAX_BODY as AUDIT_BODY, receipt_map
+            pending = {}
+            if direct and scope["method"] == "POST" and upstream.status_code == 200 and self.active_calls <= 32:
+                with contextlib.suppress(Exception):
+                    pending = self.activity.begin(messages)
+            captured = bytearray()
+            truncated = False
 
             async def pump() -> None:
+                nonlocal truncated
                 chunks = upstream.aiter_bytes() if not upstream.is_stream_consumed else _once(upstream.content)
                 async for chunk in chunks:
+                    if pending and not truncated:
+                        if len(captured) + len(chunk) <= AUDIT_BODY:
+                            captured.extend(chunk)
+                        else:
+                            truncated = True
+                            captured.clear()
                     if b'"isError":true' in chunk or b'"error":{' in chunk:
                         state["outcome"] = "error"
                     await send({"type": "http.response.body", "body": chunk, "more_body": True})
@@ -582,6 +620,11 @@ class LocalMcp:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await task
             if streaming.done() and not streaming.cancelled() and streaming.exception() is None:
+                if pending:
+                    with contextlib.suppress(Exception):
+                        content_type = upstream.headers.get("content-type", "").split(";", 1)[0].lower()
+                        outcomes = {} if truncated else await asyncio.to_thread(receipt_map, bytes(captured), content_type)
+                        self.activity.finish(pending, outcomes)
                 return state["outcome"]
             if streaming.cancelled():
                 return "client_gone"

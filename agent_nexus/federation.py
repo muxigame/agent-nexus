@@ -9,6 +9,9 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
+from .features import UPDATE_NOTICE
+
+UPDATE_VERSION = re.compile(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:-(?:rc|beta|alpha)\.[0-9]{1,6})?")
 ID_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 MEDIA_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,128}")
 RESERVED_TOOLS = {"set_workspace", "workspace_list", "device_list", "use_device",
@@ -59,6 +62,14 @@ def valid_media_token(value: Any) -> str:
     return value
 
 
+class DeviceToolReply(dict):
+    """RPC result with a separate, correlated envelope value (not a tool field)."""
+
+    def __init__(self, value: dict, update: str) -> None:
+        super().__init__(value)
+        self.pending_update = update
+
+
 @dataclass
 class Peer:
     agent_id: str
@@ -74,6 +85,7 @@ class Peer:
     anx_version: str | None = None
     #: The client's 锁定 (``hub_call lock_report``): it may be operated on, not operate on others.
     locked: bool = False
+    lock_reported: bool = field(default=False, init=False, repr=False)
     #: ``hub_call links_report`` (``links/1``): how it reaches the other devices, when it said so
     #: (monotonic), and its round trip to this gateway.
     links: list = field(default_factory=list)
@@ -85,6 +97,7 @@ class Peer:
     #: ``links_report``'s ``lanes`` (lane-metrics/1): its desktop sessions as a viewer, per host (lane_rollout.py)
     lanes: list = field(default_factory=list)
     passive_generation: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
+    update_notices: set[str] = field(default_factory=set, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     _socket_close_task: asyncio.Task | None = field(default=None, init=False, repr=False)
 
@@ -200,7 +213,12 @@ class Peer:
         if "error" in message:
             future.set_exception(RoutingError(str(message["error"])))
         elif "result" in message:
-            future.set_result(message["result"])
+            body = message["result"]
+            value = message.get("anx_update_pending")
+            if (UPDATE_NOTICE in self.features and isinstance(body, dict) and isinstance(value, str)
+                    and UPDATE_VERSION.fullmatch(value)):
+                body = DeviceToolReply(body, value)
+            future.set_result(body)
 
     def disconnect(self) -> None:
         self._closed = True

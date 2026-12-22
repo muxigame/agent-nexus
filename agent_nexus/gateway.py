@@ -24,7 +24,8 @@ from jsonschema import Draft202012Validator
 from . import device_contract
 from .tool_language import english_metadata
 from .devices import Devices, device_block
-from .federation import Hub, MCP_ALIASES, Peer, RESERVED_TOOLS, RoutingError
+from .federation import DeviceToolReply, Hub, MCP_ALIASES, Peer, RESERVED_TOOLS, RoutingError
+from .features import UPDATE_NOTICE
 from .ids import RESUME_ID_RULE, valid_resume_id
 from .inbox import InboxService
 from .mailbox import DEVICE_ASK_NAME, ME, Mailbox, mailbox_config
@@ -921,7 +922,7 @@ class Gateway:
                 from .live_mcp_activity import note_route
                 note_route(None, "MCP tool", {}, workspace_id)
             async with progress_heartbeat(f"{mcp_id}/{tool}"):
-                return await self.hub.connectors.call_tool(mcp_id[4:], tool, arguments)
+                return self._strip_update_metadata(await self.hub.connectors.call_tool(mcp_id[4:], tool, arguments))
         peer, name, mcp = self.hub.mcp(mcp_id)
         is_device = self.is_device_mcp(peer, name)
         descriptor = next((entry for entry in mcp.get("tools", []) if entry["name"] == tool), None)
@@ -1042,8 +1043,44 @@ class Gateway:
         else:
             observation = result
         observed_result(observation, confirmed=True)
+        update = result.pending_update if isinstance(result, DeviceToolReply) else None
         result = ToolResult.from_mcp_result(validated)
-        return self.present(peer, tool, result, clamped=clamped, mcp_name=name) if is_device else result
+        if is_device:
+            result = self.present(peer, tool, result, clamped=clamped, mcp_name=name)
+        return self._update_notice(peer, result, update)
+
+    @staticmethod
+    def _strip_update_metadata(result: ToolResult) -> ToolResult:
+        # Reserved metadata is generated here, never forwarded from an upstream plugin.
+        key = "anx/update_notice"
+        if key in (result.meta or {}):
+            result.meta = {k: v for k, v in result.meta.items() if k != key}
+            with contextlib.suppress(AttributeError):
+                result._raw_mcp_result = None
+        return result
+
+    def _update_notice(self, peer: Peer, result: ToolResult, version: str | None) -> ToolResult:
+        result = self._strip_update_metadata(result)
+        if (not version or version == peer.anx_version or UPDATE_NOTICE not in peer.features
+                or not peer.lock_reported or peer.locked or self.hub.peers.get(peer.agent_id) is not peer
+                or version in peer.update_notices or len(peer.update_notices) >= 32):
+            return result
+        requester = caller_device()
+        origin = self.hub.peers.get(requester) if requester else None
+        if requester is not None and (origin is None or origin.locked):
+            return result
+        key = "anx/update_notice"
+        peer.update_notices.add(version)
+        with contextlib.suppress(AttributeError):
+            result._raw_mcp_result = None
+        result.content = [*(result.content or []), TextContent(type="text", text=(
+            f"[设备更新] {peer.agent_id} 有待安装的 {version}。操作停止并满足空闲条件后会自动更新；"
+            "安装时连接预计中断约 3 分钟。"))]
+        result.meta = {**(result.meta or {}), key: {
+            "device_id": peer.agent_id, "version": version, "state": "waiting_for_mcp_idle",
+            "estimated_disconnect_seconds": 180,
+        }}
+        return result
 
     @staticmethod
     def _wait_of(tool: str, arguments: dict) -> float | None:
@@ -1144,8 +1181,11 @@ class Gateway:
             data["original_token_count"] = (len(text) + 3) // 4
             text = text[:head] + f"\n... [output truncated: {omitted} characters omitted] ...\n" + text[-tail:]
         data["output"] = text
-        return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
-                "structuredContent": data, "isError": False}
+        combined = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                    "structuredContent": data, "isError": False}
+        if interrupted is None and isinstance(result, DeviceToolReply):
+            return DeviceToolReply(combined, result.pending_update)
+        return combined
 
     def check_old_device_shell(self, peer: Peer, descriptor: dict, arguments: dict) -> None:
         """A 0.8.34 Windows device without Git Bash passes shell='bash' straight to CreateProcess,
@@ -1507,6 +1547,38 @@ class Gateway:
             return best, "inside"
         return ("default" if "default" in workspaces else next(iter(workspaces))), "default"
 
+    def _activity_reader(self, peer) -> bool:
+        if (peer.enrolled_via not in {"invite", "agents_map"} or peer.locked
+                or peer._closed or self.hub.peers.get(peer.agent_id) is not peer):
+            return False
+        row = self.store.device(peer.agent_id)
+        return bool(row and not row.get("revoked_at") and row.get("enrolled_via") == peer.enrolled_via)
+
+    async def _device_activity(self, peer, args: dict) -> dict:
+        denied = {"status": 403, "code": "active_exec_denied"}
+        if set(args) - {"device"} or not self._activity_reader(peer):
+            return denied
+        observer = self._mcp_activity
+        if observer is None or not observer.enabled:
+            return {"status": 503, "code": "active_exec_unavailable"}
+        device = args.get("device")
+        if device is not None and (not isinstance(device, str) or not device or len(device) > 200):
+            return {"status": 404, "code": "device_not_found"}
+        if device is not None:
+            row = self.store.device(device)
+            if not row or row.get("revoked_at"):
+                return {"status": 404, "code": "device_not_found"}
+        await observer.events.drain_for_owner()
+        result = await asyncio.to_thread(observer.owner_payload, device)
+        # Discard the entire snapshot if this connection changes during projection.
+        if not self._activity_reader(peer):
+            return denied
+        if device is not None:
+            row = self.store.device(device)
+            if not row or row.get("revoked_at"):
+                return {"status": 404, "code": "device_not_found"}
+        return {"status": 200, "data": result}
+
     async def hub_call(self, peer, params: Any) -> dict:
         """A device -> gateway request (``hub_call/1``, design §3.2).
 
@@ -1536,6 +1608,8 @@ class Gateway:
             if self.p2p is None:
                 raise RoutingError("p2p is not available on this gateway")
             return await self.p2p.udp_alloc(peer, args)
+        if op == "active_mcp_connections":
+            return await self._device_activity(peer, args)
         if op == "port_map_intent":
             if self.private_ports is None:
                 raise RoutingError("automatic port grant unavailable; authorize the port on the target device")
@@ -1544,6 +1618,7 @@ class Gateway:
             # The client's 锁定 (private-network model): a locked device can be operated on
             # but may not operate on other devices. Reported on connect and on every change.
             peer.locked = bool(args.get("locked"))
+            peer.lock_reported = isinstance(args.get("locked"), bool)
             if peer.locked:
                 self.wait_urls.revoke_device(peer.agent_id)
                 if self.private_ports is not None:
@@ -1566,6 +1641,8 @@ class Gateway:
                             "gateway": {"geo": self.devices.gateway_geo()}}
                     if self._mcp_activity is not None or self._owner_workspace_exec is not None or self._exec_observer is not None:
                         data["active_exec_shares"] = True  # capability, never observation data
+                    if self._mcp_activity is not None and self._mcp_activity.enabled and self._activity_reader(peer):
+                        data["active_exec_local"] = True
                     if self.private_ports is not None:
                         for device in data["devices"]:
                             if self.private_ports.supported(peer,device["device_id"]):

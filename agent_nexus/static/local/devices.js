@@ -4,29 +4,11 @@ import { viewerLink } from "/ui/viewer-window.js";
 import { el, mount, icon, iconHTML, fetchJSON, toast, modal, confirmDialog, emptyState, errorState, pill, relTime } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
 import { openFiles } from "/local/files.js";
-import { createDeviceActivity } from "/local/device-activity.js";
+import { createDeviceActivity, deviceExecutionRoute } from "/local/device-activity.js";
 import { portMappingDialog, trustedPortTargets } from "/local/port-mapping.js";
 import { topology, topologySignature, localEdges, loadWorld, linkText } from "/ui/topology.js";
 import { relayDialog, relayEditable, relayTag } from "/ui/relay.js";
 import { macPermissionGaps, macPermissionText } from "/local/desktop-protocol.js";
-
-// Read access remains entirely on the Gateway's first-party owner console.
-function ownerExecutionLink(origin, gatewayId, device) {
-  if (!gatewayId || typeof origin !== "string" || device.revoked) return null;
-  const id = device.device_id;
-  if (typeof id !== "string" || !id.length || id.length > 200 || [".", ".."].includes(id)
-      || /[\\/\x00-\x1f\x7f]/u.test(id)) return null;
-  try {
-    const url = new URL(origin);
-    if (url.username || url.password || url.search || url.hash) return null;
-    if (url.protocol !== "https:" && !(url.protocol === "http:" &&
-        ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))) return null;
-    url.pathname = url.pathname.replace(/\/+$/, "") + "/devices/" + encodeURIComponent(id) + "/active-exec";
-    return url.href;
-  } catch {
-    return null;
-  }
-}
 
 const warmedAt = new Map();
 /** The pointer is on a 终端 / 远程桌面 button: the client fetches the ticket and starts the
@@ -105,13 +87,14 @@ function menu(anchor, items) {
   return close;
 }
 
-export async function devicesPage(ctx, { query, activitySource } = {}) {
+export async function devicesPage(ctx, { query } = {}) {
   const { page } = ctx;
   const tools = el("div", { class: "device-views" });
   const head = el("div", { class: "row between wrap device-heading" }, el("h1", {}, "设备"), tools);
   const holder = el("div", { class: "stack lg device-body" });
   const alerts = el("div", { class: "stack" });
-  mount(page, head, alerts, holder);
+  const globalExecution = el("div", { class: "device-exec-global" });
+  mount(page, head, alerts, holder, globalExecution);
 
   let selected = query?.get("device") || null;
   let view = selected ? "list" : savedView();
@@ -123,7 +106,8 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
   let closeMenu;
   let preview;
   let currentKey;
-  const activity = createDeviceActivity(activitySource);
+  let globalExecutionKey;
+  const activity = createDeviceActivity();
   const narrow = matchMedia("(max-width: 680px)");
   const search = el("input", { class: "input", type: "search", placeholder: "搜索设备", "aria-label": "搜索设备", oninput: filterRows });
   const list = el("div", { class: "device-rows" });
@@ -151,7 +135,14 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
       const permissions = freshMacPermissions(devices.devices, signal);
       const [conns, network] = await Promise.all([connections, topology]);
       if (signal.aborted) return;
-      if (conns.gateway?.online === false) throw Object.assign(new Error(), { status: 409 });
+      if (conns.gateway?.online === false && devices.gateway_id) {
+        const self = devices.devices?.find(device => device.self);
+        if (devices.active_exec_self === true && self) {
+          render({ ...devices, devices: [self], gateway_id: null, active_exec_local: false, conns, network: null });
+          return;
+        }
+        throw Object.assign(new Error(), { status: 409 });
+      }
       render({ ...devices, conns, network });
       if (await permissions && !signal.aborted) render({ ...devices, conns, network });
     } catch (error) {
@@ -181,10 +172,13 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
   }
 
   function setScope(next) {
+    if (scope === next) return;
+    forgetDetail();
     scope = next;
     drawn = "";
     try { localStorage.setItem("anx.devices.scope", next); } catch { /* private mode */ }
     mount(tools, switcher());
+    if (last) render(last);
     load();
   }
 
@@ -229,6 +223,7 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
       renderList(devices);
       return;
     }
+    renderGlobalExecution(locked);
     const global = scope === "global" && network && !network.error;
     const picture = global
       ? { devices: network.devices || devices, edges: network.edges || [], scope: "global",
@@ -409,11 +404,11 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
     }
     for (const row of list.querySelectorAll(".device-row")) row.setAttribute("aria-current", String(row.dataset.device === selected));
 
-    const { lock, remote = true, conns, gateway_id, owner_exec_origin } = last;
+    const { lock, remote = true, conns, gateway_id, active_exec_local, active_exec_self } = last;
     const locked = !!lock?.locked;
     const d = target;
     // Do not retain a screen across enrollments, reconnects, capability changes or lock transitions.
-    const key = JSON.stringify([gateway_id, owner_exec_origin, conns.gateway?.origin, conns.me, selected, locked, remote,
+    const key = JSON.stringify([gateway_id, active_exec_local === true, active_exec_self === true, conns.gateway?.online, conns.gateway?.origin, conns.me, selected, locked, remote,
       d.self, d.online, d.revoked, d.last_connected_at, d.desktop, d.desktop_mac_permissions, d.files,
       d.terminal, d.port_mapping, d.port_mapping_auto, d.display_name, d.locked, d.relay_capable, d.relay_on, d.relay_tier, d.relay_mode, d.relay_allow,
       d.relay_local, d.relay_managed, d.relay_max_streams, d.relay_max_members, d.enrolled_via]);
@@ -422,7 +417,8 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
       currentKey = key;
       mount(detail, deviceDetail(d, abilities(d, locked, remote), locked));
       if (!locked && (!narrow.matches || directory.classList.contains("picked"))) {
-        activity.attach(detail.querySelector(".device-activity[data-inline]"), d.device_id);
+        const inline = detail.querySelector(".device-activity-inline");
+        activity.attach(inline, d.device_id, deviceName, inline?.dataset.selfOnly === "true");
       }
       detail.scrollTop = 0;
     }
@@ -433,6 +429,37 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
       d.self ? meshSummary(conns) : null);
   }
 
+  function executionCard(reason, global = false, localSelf = false) {
+    return el("section", { class: "card device-activity", "aria-label": global ? "全网活跃连接" : "活跃连接" },
+      el("div", { class: "card-body stack" }, el("div", { class: "row between wrap" },
+        el("h3", {}, global ? "全网活跃连接" : "活跃连接"),
+        localSelf ? el("span", { class: "tag" }, "仅本机") : null),
+        reason ? el("p", { class: "muted small", role: "status" }, reason)
+          : el("div", { class: "owner-exec-list device-activity-inline",
+            dataset: localSelf ? { selfOnly: "true" } : {} })));
+  }
+
+  function deviceName(id) {
+    return last?.devices?.find(peer => peer.device_id === id)?.display_name || id;
+  }
+
+  function renderGlobalExecution(locked) {
+    const joined = scope === "global" && !!last.gateway_id;
+    const localSelf = scope !== "global" && !last.gateway_id
+      && last.active_exec_self === true && last.devices?.find(device => device.self);
+    const reason = locked ? "解锁本机后可查看。"
+      : joined && last.active_exec_local !== true ? "当前网关未提供活跃连接，暂时无法显示。" : "";
+    const key = JSON.stringify([joined, localSelf?.device_id, reason, last.conns?.gateway?.online, last.conns?.me]);
+    if (globalExecutionKey === key) return;
+    globalExecutionKey = key;
+    activity.detach();
+    mount(globalExecution, joined || localSelf ? executionCard(reason, joined, !!localSelf) : null);
+    if ((joined || localSelf) && !reason) {
+      activity.attach(globalExecution.querySelector(".device-activity-inline"),
+        localSelf ? localSelf.device_id : null, deviceName, !!localSelf);
+    }
+  }
+
   function forgetDetail() {
     activity.detach();
     preview?.reset();
@@ -440,6 +467,8 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
     closeMenu?.();
     closeMenu = null;
     currentKey = null;
+    globalExecutionKey = null;
+    mount(globalExecution);
     mount(detail);
   }
 
@@ -479,19 +508,14 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
     // This is gateway-side administration, so an offline relay can still be configured.
     const relayBlocked = locked ? "本机已锁定"
       : device.revoked ? "设备已吊销" : !relayEditable(device) ? "对方不支持中转" : "";
-    const ownerHref = !locked && ownerExecutionLink(last.owner_exec_origin, gatewayId, device);
-    const activeExecution = el("section", { class: "card device-activity", "aria-label": "活跃连接",
-      "data-inline": me && !ownerHref && !device.revoked ? "" : null },
-      el("div", { class: "card-body stack" },
-        el("h3", {}, "活跃连接"),
-        ownerHref
-          ? el("div", { class: "row wrap" },
-            el("a", { class: "btn btn-sm", href: ownerHref, target: "_blank", rel: "noopener noreferrer" },
-              icon("terminal", { size: 16 }), "查看执行"),
-            el("span", { class: "muted small" }, "在网关控制台打开，仅所有者登录后可查看。"))
-          : el("p", { class: "muted small", role: "status" }, locked ? "解锁本机后可查看。"
-            : device.revoked ? "设备已吊销，无法查看。"
-              : "当前网关未提供执行记录入口，暂时无法显示活跃连接。")));
+    const localSelf = !!me && last.active_exec_self === true && (!gatewayId || last.active_exec_local !== true);
+    const reason = locked ? "解锁本机后可查看。"
+      : device.revoked ? "设备已吊销，无法查看。"
+      : device.locked ? "设备已锁定，暂时无法查看执行记录。"
+      : !device.online && !localSelf ? "设备已离线，暂时无法查看执行记录。"
+      : ((!localSelf && (last.active_exec_local !== true || !gatewayId)) || !deviceExecutionRoute(device.device_id))
+        ? "当前网关未提供活跃连接，暂时无法显示。" : "";
+    const activeExecution = gatewayId || localSelf ? executionCard(reason, false, localSelf) : null;
     const host = me ? el("div", { class: "device-screen" },
       el("section", { class: "card", "aria-label": "本机概况" },
         el("div", { class: "card-body stack" },
@@ -668,14 +692,22 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
   }, options);
   window.addEventListener("anx:unauthorized", () => {
     hidePreview();
-    activity.detach();
+    activity.detach("此设备当前无法查看执行记录。");
+    currentKey = null;
+    globalExecutionKey = null;
   }, options);
-  window.addEventListener("offline", hidePreview, options);
+  window.addEventListener("offline", () => {
+    hidePreview();
+    activity.detach("已断开连接，暂时无法查看执行记录。");
+    currentKey = null;
+    globalExecutionKey = null;
+  }, options);
+  window.addEventListener("online", load, options);
   window.addEventListener("pagehide", hidePreview, options);
   window.addEventListener("mcpmvisibilitychange", visibility, options);
   document.addEventListener("visibilitychange", visibility, options);
   narrow.addEventListener("change", () => {
-    if (narrow.matches && !directory.classList.contains("picked")) {
+    if (view === "list" && narrow.matches && !directory.classList.contains("picked")) {
       activity.detach();
       hidePreview();
     }
