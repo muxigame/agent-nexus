@@ -69,7 +69,7 @@ export function workbenchPage(ctx, projects, cloudState) {
     el("div", { class: "stack lg" }, chat.node, card("最近项目", "#/projects", recent)),
     card("待处理消息", "#/inbox", pending)));
   ctx.every(30000, () => chat.refresh());
-  const join = () => el("a", { href: "#/cloud" }, "连接网关");
+  const join = () => el("a", { href: "#/network" }, "连接网关");
   poll(ctx, recent, 30000, async () => {
     if (cloudState()?.state !== "connected") return hint(join(), "后可在不同设备上继续同一个项目。");
     const result = await projects.list();
@@ -142,19 +142,15 @@ export function connectionsPage(ctx) {
       el("div", { class: "actions" },
         el("a", { class: "btn", href: "#/devices" }, icon("monitor", { size: 16 }), "全部设备"),
         el("a", { class: "btn btn-primary", href: "#/connectors?open=add-connector" }, icon("plus", { size: 16 }), "添加连接器"))),
-    el("nav", { class: "grid cols-2", "aria-label": "连接模式" },
-      card("中心化网关", null, el("div", { class: "card-body stack" },
-        el("p", { class: "muted small" }, "用网关统一管理设备、项目、收件箱和 API 连接。"),
-        el("a", { class: "btn", href: "#/cloud" }, icon("cloud"), "连接中心化网关"))),
-      card("去中心化网络", null, el("div", { class: "card-body stack" },
-        el("p", { class: "muted small" }, "设备直接配对和授予权限，不依赖中心化网关。两种方式可同时配置。"),
-        el("a", { class: "btn", href: "#/peer-network" }, icon("network"), "创建/加入去中心化网络")))),
+    card("组网", null, el("div", { class: "card-body stack" },
+      el("p", { class: "muted small" }, "创建自己的设备网络，或用网关或设备网络邀请码加入。"),
+      el("a", { class: "btn", href: "#/network" }, icon("network"), "打开组网"))),
     el("div", { class: "grid side" }, remote, local));
 
   poll(ctx, remote, 10000, async (signal) => {
     const cloud = await fetchJSON("/api/cloud", { quiet: true, signal });
     if (cloud.state !== "connected") return card("在线设备", "#/devices",
-      hint(el("a", { href: "#/cloud" }, "连接网关"), "后可在这里打开其他设备的桌面和终端。"));
+      hint(el("a", { href: "#/network" }, "连接网关"), "后可在这里打开其他设备的桌面和终端。"));
     const data = await fetchJSON("/api/devices", { quiet: true, signal });
     return remoteCards(cloud, data);
   });

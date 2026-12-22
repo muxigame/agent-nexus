@@ -30,8 +30,10 @@ export function mountPromptEditor(container, api, init = {}) {
     variables: VARIABLES.map(([name, desc]) => ({ name, desc, value: "" })),
   };
   let alive = true;
+  const readOnly = init.readOnly === true;
+  let selectedSource = null;
   const call = (op, params) => callOp(api, op, params);
-  const root = el("div", { class: "pe" });
+  const root = el("div", { class: readOnly ? "pe pe-read-only" : "pe" });
   mount(container, root);
 
   async function load() {
@@ -77,7 +79,8 @@ export function mountPromptEditor(container, api, init = {}) {
   const list = el("div", { class: "pe-list", role: "list", "aria-label": "提示词片段" });
   const kindSelect = el("select", { class: "select chat-sm pe-ctx-kind", "aria-label": "预览用的 CLI", onchange: () => { S.kind = kindSelect.value; preview(); } });
   const modeSeg = el("div", { class: "segmented pe-ctx-mode", role: "group", "aria-label": "预览用的工作方式" });
-  const previewBody = el("div", { class: "pe-preview-body", tabindex: "0", "aria-label": "最终提示词预览" });
+  const previewBody = el("div", { class: "pe-preview-body", tabindex: "0",
+    "aria-label": readOnly ? "只读模板原文" : "最终提示词预览" });
   const previewStats = el("div", { class: "pe-stats" });
   const unknownNote = el("div", { class: "pe-unknown", hidden: true });
 
@@ -85,17 +88,18 @@ export function mountPromptEditor(container, api, init = {}) {
     mount(root,
       el("div", { class: "pe-toolbar" },
         el("label", { class: "pe-toolbar-label" }, "预设"), presetSelect,
-        el("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: newPreset }, icon("plus", { size: 14 }), "新建预设"),
+        readOnly ? el("span", { class: "tag" }, "只读") :
+          el("button", { class: "btn btn-sm btn-ghost", type: "button", onclick: newPreset }, icon("plus", { size: 14 }), "新建预设"),
         el("span", { class: "spacer" }), saveNote),
       el("div", { class: "pe-grid" },
         el("section", { class: "pe-left card", "aria-label": "片段" },
           el("div", { class: "pe-left-head" }, tabs,
-            el("button", { class: "btn btn-sm", type: "button", onclick: newFragment }, icon("plus", { size: 14 }), "新建片段")),
+            readOnly ? null : el("button", { class: "btn btn-sm", type: "button", onclick: newFragment }, icon("plus", { size: 14 }), "新建片段")),
           list),
         el("section", { class: "pe-right card", "aria-label": "预览" },
           el("div", { class: "pe-right-head" },
-            el("div", { class: "pe-right-title" }, el("h3", {}, "最终提示词"), previewStats),
-            el("div", { class: "pe-ctx" }, kindSelect, modeSeg,
+            el("div", { class: "pe-right-title" }, el("h3", {}, readOnly ? "模板原文" : "最终提示词"), readOnly ? null : previewStats),
+            readOnly ? null : el("div", { class: "pe-ctx" }, kindSelect, modeSeg,
               el("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", "aria-label": "复制预览", title: "复制预览",
                 onclick: () => S.preview?.text && copy(S.preview.text) }, icon("copy", { size: 15 })))),
           unknownNote,
@@ -161,10 +165,34 @@ export function mountPromptEditor(container, api, init = {}) {
     const all = ordered();
     const shown = all.filter((f) => S.filter === "all" || (S.filter === "on" ? isOn(f) : !isOn(f)));
     if (!shown.length) {
+      if (readOnly) showSource(null);
       mount(list, el("div", { class: "pe-empty" }, S.filter === "off" ? "没有停用的片段" : S.filter === "on" ? "还没有启用任何片段，最终提示词为空" : "还没有片段"));
       return;
     }
+    if (readOnly) {
+      const prior = shown.find((f) => f.id === selectedSource) || shown[0];
+      showSource(prior);
+      mount(list, shown.map((f) => el("div", { role: "listitem" },
+        el("button", { type: "button", class: "pe-item pe-source", "aria-pressed": String(f.id === selectedSource),
+          onclick: ({ currentTarget }) => {
+            showSource(f);
+            for (const item of list.querySelectorAll("[aria-pressed]")) item.setAttribute("aria-pressed", String(item === currentTarget));
+          } },
+          icon("file-text", { size: 16 }),
+          el("span", { class: "pe-item-main" },
+            el("span", { class: "pe-item-title" }, el("span", { class: "truncate" }, f.title || f.id)),
+            el("span", { class: "pe-item-peek" }, isOn(f) ? "已启用" : "已停用"))))));
+      return;
+    }
     mount(list, shown.map((f) => (S.editing === f.id ? editorRow(f) : fragmentRow(f, all))));
+  }
+
+  function showSource(f) {
+    selectedSource = f?.id ?? null;
+    mount(previewBody, f ? el("div", { class: "pe-seg" },
+      el("div", { class: "pe-seg-head" }, f.title || f.id),
+      el("div", { class: "pe-seg-text" }, f.text || "（空）"))
+      : el("div", { class: "pe-preview-empty" }, "没有可查看的片段"));
   }
 
   function fragmentRow(f, all) {
@@ -363,6 +391,7 @@ export function mountPromptEditor(container, api, init = {}) {
     } else saveTimer = setTimeout(saveNow, 500);
   }
   async function saveNow() {
+    if (readOnly) return;
     if (init.explicitPublish && S.saveState === "saving") return;
     const writtenAt = edits;
     clearTimeout(saveTimer);
@@ -386,6 +415,7 @@ export function mountPromptEditor(container, api, init = {}) {
 
   let previewTimer = null, previewSeq = 0;
   function preview() {
+    if (readOnly) return;
     clearTimeout(previewTimer);
     previewTimer = setTimeout(runPreview, 220);
   }

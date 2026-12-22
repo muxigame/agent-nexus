@@ -597,7 +597,7 @@ def open_screen(platform: str | None = None, index: int | None = None, *, passiv
         module = _backend(name)
         if module is not None and hasattr(module, cls) and (wanted or getattr(module, "DEFAULT", False)):
             try:
-                options = {"wake": False} if passive and cls == "DxgiScreen" else {}
+                options = {"wake": False, "manage_power": False} if passive and cls == "DxgiScreen" else {}
                 if index is None:
                     return getattr(module, cls)(**options)
                 if name == "vnc_mac":

@@ -13,7 +13,6 @@ from agent_nexus.peer_trust import peer_id
 from agent_nexus.supervisor import Supervisor
 from agent_nexus.web import build_app
 
-CONFIG = {"enabled": True, "bind": "127.0.0.1", "port": 0, "contacts": [], "relays": {}}
 PREFIX = "/api/peer-network"
 
 
@@ -72,14 +71,21 @@ def test_console_pair_local_mcp_and_legacy_are_separate(tmp_path):
                 assert (await host.get(PREFIX)).json()["transport"]["enabled"] is False
                 initial = (await host.post("/mcp", json=message("tools/list"))).json()
                 assert [x["name"] for x in initial["result"]["tools"]] == ["nexus_status"]
-                await post(host, "settings", **CONFIG)
-                await post(guest, "settings", **CONFIG)
+                invalid = await guest.post(f"{PREFIX}/join", headers={"X-ANX": "1"},
+                                           json={"invite": "anxp2.invalid", "start_transport": True})
+                assert invalid.status_code == 409
+                assert b.listener is None and not b.file.exists()
+                assert (await guest.get(PREFIX)).json()["transport"]["enabled"] is False
+                nid = (await post(host, "create", name="Fixture", start_transport=True))["network"]
+                assert a.listener[0] == "127.0.0.1" and a.config["port"] == 0
                 # Fixture advertises the very same loopback port assigned by the server,
                 # avoiding a fixed port or a race with the machine's running console.
                 a.config["contacts"] = [f"anx+tls://127.0.0.1:{a.listener[1]}"]
-                nid = (await post(host, "create"))["network"]
                 invite = (await post(host, "invite", network=nid))["invite"]
-                assert (await post(guest, "join", invite=invite))["network"] == nid
+                assert await post(guest, "inspect", invite=invite)
+                assert b.listener is None
+                assert (await post(guest, "join", invite=invite, start_transport=True))["network"] == nid
+                assert b.listener[0] == "127.0.0.1" and b.config["port"] == 0
                 aid, bid = peer_id(a.store.identity()), peer_id(b.store.identity())
                 assert invite not in (await host.get(PREFIX)).text
 

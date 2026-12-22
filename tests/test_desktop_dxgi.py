@@ -991,3 +991,31 @@ def test_a_capture_opened_again_and_again_logs_its_reasons_once(caplog):
     user32.last_input = kernel32.tick - 500
     power.tick()
     assert sum("input again" in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_capture_power_is_untouched_for_passive_and_preserved_for_active(active):
+    class Probe(FakePower):
+        def tick(self):
+            self.calls.append("tick")
+
+    power = Probe()
+    screen = DxgiScreen(duplication=lambda: FakeDup([True]), gdi=FakeGdi,
+                        power=power, wake=active, remote=False, manage_power=active)
+    try:
+        screen._power_tick()
+    finally:
+        screen.close()
+    assert power.calls == (["dpi", "awake", "wake", "tick", "release"] if active else ["dpi"])
+
+
+def test_passive_capture_failure_does_not_release_an_unacquired_power_request(monkeypatch):
+    power = FakePower()
+    def fail(*args, **kwargs):
+        raise RuntimeError("synthetic GDI failure")
+
+    monkeypatch.setattr(DxgiScreen, "_to_gdi", fail)
+    with pytest.raises(RuntimeError, match="synthetic GDI failure"):
+        DxgiScreen(duplication=lambda: (_ for _ in ()).throw(lost()), gdi=FakeGdi,
+                   power=power, wake=False, remote=False, manage_power=False)
+    assert power.calls == ["dpi"]

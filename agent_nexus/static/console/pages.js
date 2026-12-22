@@ -11,6 +11,7 @@ import { ubuntuServerJoinCommand } from "/console/install-commands.js";
 import { chatCard } from "/ui/chat-page.js";
 import { cloudAgentApi } from "/ui/agent-wire.js";
 import { relayDialog, relayEditable, relayTag } from "/ui/relay.js";
+import { mountOwnerExecution } from "/console/owner-exec.js";
 
 // ---------------------------------------------------------------- shared bits
 
@@ -180,21 +181,108 @@ export async function devicesPage(ctx, route) {
   const inviteButton = el("button", { class: "btn btn-primary", type: "button", onclick: () => inviteDialog(reload) }, icon("ticket", { size: 16 }), "邀请新设备");
   const devicesHolder = el("div", {}, skeletonRows(3));
   const invitesHolder = el("section");
-  mount(page, head("设备", "运行 Agent Nexus 客户端并加入网关的电脑。每台设备有自己的凭据，可以随时吊销。", [inviteButton]), devicesHolder, invitesHolder);
+  const globalHolder = el("div");
+  const globalButton = el("button", { class: "btn", type: "button", hidden: true, "aria-expanded": "false",
+    onclick: () => toggleGlobalExecution() }, icon("terminal", { size: 16 }), "全部活跃连接");
+  let activePanel, globalExecution, catalogEpoch = 0, disposed = false, openAll = route.query.get("activity") === "all";
+  let deviceNames = new Map();
+  const deviceName = id => deviceNames.get(id) || id;
+  mount(page, head("设备", "运行 Agent Nexus 客户端并加入网关的电脑。每台设备有自己的凭据，可以随时吊销。", [globalButton, inviteButton]),
+    globalHolder, devicesHolder, invitesHolder);
+  ctx.onLeave(() => { disposed = true; closeExecution(); closeGlobalExecution(); });
+
+  function executionStyles() {
+    if (!document.getElementById("owner-exec-css")) document.head.append(el("link", {
+      id: "owner-exec-css", rel: "stylesheet", href: "/console/owner-exec.css",
+    }));
+  }
+
+  function closeGlobalExecution() {
+    if (!globalExecution) return;
+    globalExecution();
+    globalExecution = null;
+    mount(globalHolder);
+    globalButton.setAttribute("aria-expanded", "false");
+    globalButton.removeAttribute("aria-controls");
+  }
+
+  function toggleGlobalExecution() {
+    if (globalExecution) return closeGlobalExecution();
+    if (disposed || globalButton.hidden) return;
+    closeExecution();
+    executionStyles();
+    const list = el("div", { class: "owner-exec-list", dataset: { route: "/api/owner/active-exec", scope: "gateway" } });
+    mount(globalHolder, el("section", { class: "card owner-exec-all", id: "owner-exec-all" },
+      el("div", { class: "owner-exec-panel-head" },
+        el("h2", {}, "全部活跃连接"),
+        el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => {
+          closeGlobalExecution();
+          globalButton.focus();
+        } }, "收起")),
+      list));
+    globalButton.setAttribute("aria-expanded", "true");
+    globalButton.setAttribute("aria-controls", "owner-exec-all");
+    globalExecution = mountOwnerExecution(list, {deviceName});
+  }
+
+  function closeExecution(returnFocus = false) {
+    if (!activePanel) return;
+    const { node, dispose, trigger } = activePanel;
+    activePanel = null;
+    dispose?.();
+    node.remove();
+    trigger?.setAttribute("aria-expanded", "false");
+    trigger?.removeAttribute("aria-controls");
+    if (returnFocus && trigger?.isConnected) trigger.focus();
+  }
+
+  function openExecution(device, trigger) {
+    const alreadyOpen = activePanel?.id === device.device_id;
+    closeExecution();
+    if (disposed || alreadyOpen || device.revoked || !trigger.isConnected) return;
+    closeGlobalExecution();
+    executionStyles();
+    const list = el("div", { class: "owner-exec-list", dataset: {
+      route: "/api/owner/active-exec/" + encodeURIComponent(device.device_id), device: device.device_id,
+    } });
+    const node = el("tr", { class: "owner-exec-device-panel", id: "owner-exec-device-panel" },
+      el("td", { colspan: 7, class: "owner-exec-panel-cell" },
+        el("div", { class: "owner-exec-panel-head" },
+          el("h2", {}, "活跃连接 · " + (device.display_name || device.device_id)),
+          el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => closeExecution(true) }, "收起")),
+        list));
+    trigger.closest("tr").after(node);
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.setAttribute("aria-controls", node.id);
+    activePanel = { id: device.device_id, trigger, node, dispose: mountOwnerExecution(list, {deviceName}) };
+  }
 
   async function reload() {
+    const epoch = ++catalogEpoch;
     let devices, invites;
     try {
       [devices, invites] = await Promise.all([fetchJSON("/api/devices", { quiet: true }), fetchJSON("/api/invites", { quiet: true })]);
     } catch (error) {
+      if (disposed || epoch !== catalogEpoch) return;
+      closeExecution();
+      closeGlobalExecution();
+      globalButton.hidden = true;
       mount(devicesHolder, errorState(error, reload));
       return;
     }
-    renderDevices(devices.devices || [], devices.active_exec_shares === true);
+    if (disposed || epoch !== catalogEpoch) return;
+    const catalog = devices.devices || [];
+    deviceNames = new Map(catalog.filter(d => !d.revoked).map(d => [d.device_id, d.display_name]));
+    const globalEnabled = devices.active_exec_sessions === true;
+    globalButton.hidden = !globalEnabled;
+    if (!globalEnabled) closeGlobalExecution();
+    else if (openAll) { openAll = false; toggleGlobalExecution(); }
+    renderDevices(catalog, globalEnabled || devices.active_exec_shares === true);
     renderInvites(invites.invites || []);
   }
 
   function renderDevices(devices, activeExec) {
+    if (activePanel && (!activeExec || !devices.some(d => d.device_id === activePanel.id && !d.revoked))) closeExecution();
     if (!devices.length) {
       mount(devicesHolder, el("section", { class: "card" }, el("div", { class: "card-body" }, emptyState({
         icon: "monitor", title: "还没有设备", text: "在电脑上安装 Agent Nexus，然后用邀请码加入这个网关。",
@@ -219,10 +307,11 @@ export async function devicesPage(ctx, route) {
           device.online && device.terminal ? el("a", { class: "btn btn-sm", ...viewerLink("terminal", device.device_id).attrs, title: "在独立窗口打开远程终端" },
             icon("terminal", { size: 14 }), "终端") : null,
           el("button", { class: "btn btn-sm", type: "button", onclick: () => renameDialog(device, reload) }, icon("pencil", { size: 14 }), "备注名"),
+          activeExec && !device.revoked ? el("button", { class: "btn btn-sm", type: "button", "aria-expanded": "false",
+            dataset: { ownerExec: device.device_id }, onclick: ({ currentTarget }) => openExecution(device, currentTarget) },
+            icon("terminal", { size: 14 }), "活跃连接") : null,
           el("button", { class: "btn btn-ghost btn-sm btn-icon", type: "button", "aria-label": "更多操作", html: iconHTML("ellipsis", { size: 16 }),
             onclick: (event) => openMenu(event.currentTarget, [
-              ...(activeExec ? [{ label: "活跃会话", icon: "terminal",
-                onClick: () => { location.href = "/devices/" + encodeURIComponent(device.device_id) + "/active-exec"; } }] : []),
               { label: "复制设备 ID", icon: "copy", onClick: () => copy(device.device_id) },
               ...(device.online && device.terminal ? [{ label: "启动 Codex", icon: "zap",
                 onClick: () => viewerLink("terminal", device.device_id, "", { run: "codex" }).open() }] : []),
@@ -233,6 +322,17 @@ export async function devicesPage(ctx, route) {
               { label: device.revoked ? "已吊销" : "吊销", icon: "circle-x", danger: true, onClick: () => revoke(device, reload) },
               ...(device.online ? [] : [{ label: "删除", icon: "trash", danger: true, onClick: () => removeDevice(device, reload) }]),
             ]) })))))))));
+    if (activePanel) {
+      const trigger = [...devicesHolder.querySelectorAll("[data-owner-exec]")]
+        .find(button => button.dataset.ownerExec === activePanel.id);
+      if (!trigger) closeExecution();
+      else {
+        trigger.closest("tr").after(activePanel.node);
+        activePanel.trigger = trigger;
+        trigger.setAttribute("aria-expanded", "true");
+        trigger.setAttribute("aria-controls", activePanel.node.id);
+      }
+    }
   }
 
   function renderInvites(invites) {

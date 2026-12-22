@@ -87,7 +87,7 @@ function chooseMethod(access, reason, onPick) {
       option("api", "cloud", "API · 网关", access
         ? `在 ${access.origin} 添加 MCP 服务（HTTP / SSE），设备离线仍可用。`
         : reason || "正在确认网关…", !access),
-      !access ? el("a", { href: "#/cloud", onclick: () => dialog.close() }, "查看网关连接") : null,
+      !access ? el("a", { href: "#/network", onclick: () => dialog.close() }, "查看网关连接") : null,
       option("mcp", "plug", "MCP · 本机", "连接编辑器或内网中的 MCP 地址（HTTP / SSE）。"),
       option("cli", "terminal", "CLI · 本机", "用本机命令启动 MCP 服务，通过标准输入输出通信。"),
       option("package", "package", "安装插件包", "从网关插件库、文件夹、Git 或压缩包安装到本机。")),
@@ -232,7 +232,7 @@ export function localConnectorsPage(ctx, route) {
     mount(status, button("all", "全部"), button("running", "运行中"), button("attention", "需要处理"));
     const groups = catalogGroups(tabs[tab], search.value);
     mount(scope, access ? `本机与网关 · ${access.origin}` : gatewayError
-      ? ["本机 · 网关 API 不可用：", gatewayError, " ", el("a", { href: "#/cloud" }, "连接云端"), " ",
+      ? ["本机 · 网关 API 不可用：", gatewayError, " ", el("a", { href: "#/network" }, "打开组网"), " ",
         el("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: loadGateway }, "重试")]
       : "正在确认网关…");
     const problem = (source, message, reload) => message && el("div", { class: "banner warn" },

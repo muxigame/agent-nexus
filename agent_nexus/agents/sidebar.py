@@ -67,3 +67,45 @@ def page(rows, facts, request, *, actor=None, peer_owner=None, can_read_external
     remaining = cursor + PAGE_SIZE
     return {"sessions": selected[cursor:remaining], "next": remaining if remaining < min(len(selected), MAX_INDEX) else None,
             "available": True}
+
+
+CATALOGUE_SOURCES = frozenset({"agent-nexus", "external", "all"})
+CATALOGUE_FIELDS = ("id", "kind", "label", "title", "alias", "pinned", "archived",
+                    "detached", "forked_from", "updated_at", "created_at", "subagents",
+                    "running", "run_state", "rid")
+
+
+def catalogue_source(item, facts):
+    # Managed alone is mutable and applied when resuming external sessions.
+    # Authorship and first_prompt are provenance from an actual fresh start.
+    kind = item.get("kind")
+    if ((isinstance(kind, str) and (kind == "api" or kind.startswith("api:")))
+            or isinstance(facts.get("author"), str) and re.fullmatch("[a-f0-9]{64}", facts["author"])
+            or bool(facts.get("first_prompt"))):
+        return "agent-nexus"
+    if item.get("native_origin") in {"cli", "desktop"}:
+        return "external"
+    return None
+
+
+def catalogue_page(rows, facts, request):
+    scope, cursor = request.get("source", "agent-nexus"), request.get("cursor", 0)
+    size = request.get("page_size", PAGE_SIZE)
+    if (not isinstance(scope, str) or scope not in CATALOGUE_SOURCES
+            or type(cursor) is not int or not 0 <= cursor <= MAX_INDEX
+            or type(size) is not int or not 1 <= size <= 160):
+        return {"error": "invalid conversation filter", "code": "bad_sidebar_filter"}
+    items = []
+    for row in rows:
+        fact = facts.get((row["kind"], row["id"]), {})
+        # Group-member activity retains its existing separate consent boundary.
+        if row.get("hidden") or fact.get("hidden") or fact.get("peer_owner"):
+            continue
+        source = catalogue_source(row, fact)
+        if scope != "all" and scope != source:
+            continue
+        items.append({**{field: row[field] for field in CATALOGUE_FIELDS if field in row},
+                      "source": source})
+    end = cursor + size
+    return {"sessions": items[cursor:end], "next": end if end < min(len(items), MAX_INDEX) else None,
+            "available": True}

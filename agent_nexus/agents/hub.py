@@ -1824,10 +1824,20 @@ class AgentHub:
         groups = [{k: v for k, v in group.items() if k != "sessions"} for group in sessions.grouped(items, defs)]
         return {"sessions": items, "groups": groups, "home": str(home)}
 
-    async def agent_sidebar(self, params, *, actor=None, peer_owner=None, can_read_external=False, allowed_kind=None) -> dict:
+    async def agent_sidebar(self, params, *, actor=None, peer_owner=None, can_read_external=False, allowed_kind=None, catalogue=False) -> dict:
         from . import sidebar
 
         scope = params.get("source", "mine")
+        if catalogue and actor and not peer_owner:
+            check = sidebar.catalogue_page([], {}, params)
+            if "error" in check:
+                return check
+            entries = await asyncio.to_thread(self.meta.all)
+            result = await self.agent_sessions({"limit": sidebar.MAX_INDEX})
+            rows = result.get("sessions", [])
+            facts = {(row["kind"], row["id"]): entries.get(self.meta.key(row["kind"], row["id"]), {})
+                     for row in rows}
+            return sidebar.catalogue_page(rows, facts, params)
         if not isinstance(scope, str) or scope not in sidebar.SOURCES or not (actor or peer_owner):
             return sidebar.page([], {}, params, actor=actor, peer_owner=peer_owner)
         if scope != "mine" and not can_read_external:
@@ -3360,7 +3370,9 @@ def remote_handlers(handlers: dict, *, allow_full: bool | Callable[[], bool],
         actor = session_identity(mark) if session_identity else None
         if not actor or session_hub is None:
             return {"sessions": [], "available": False, "next": None}
-        return await session_hub.agent_sidebar(params, actor=actor, can_read_external=mark.get("role") == "owner")
+        catalogue = {"catalogue": True} if mark.get("catalogue") is True else {}
+        return await session_hub.agent_sidebar(params, actor=actor, can_read_external=mark.get("role") == "owner",
+                                               **catalogue)
 
     out.update(agent_run_open=run_open, agent_run_send=run_send, agent_info=info, agent_sidebar=session_sidebar)
     for name, key in (("agent_project_join", "project"), ("agent_project_notice", "snapshot"),

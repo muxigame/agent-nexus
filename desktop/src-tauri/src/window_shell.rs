@@ -92,15 +92,20 @@ pub fn console_pattern(url: &Url) -> Option<String> {
 
 /// Let the console at `url` (and only it) call [`window_shell`] in the console window. The startup page gets only the window command.
 pub fn allow_console(app: &AppHandle, url: &Url) {
-    let Some(pattern) = console_pattern(url) else { return; };
+    let _ = allow_window(app, url, LABEL);
+}
+
+/// Apply the exact-origin ACL to one literal window label.
+pub fn allow_window(app: &AppHandle, url: &Url, label: &str) -> bool {
+    let Some(pattern) = console_pattern(url) else { return false; };
     let state = app.state::<ConsoleAcl>();
     let mut added = state.0.lock().unwrap();
-    if added.contains(&pattern) { return; }
-    let identifier = format!("local-console-{}", pattern.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>());
-    let capability = CapabilityBuilder::new(identifier).remote(pattern.clone()).local(false).window(LABEL).permission(PERMISSION);
+    let identifier = format!("local-{label}-{}", pattern.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>());
+    if added.contains(&identifier) { return true; }
+    let capability = CapabilityBuilder::new(identifier.clone()).remote(pattern).local(false).window(label).permission(PERMISSION);
     match app.add_capability(capability) {
-        Ok(()) => { added.insert(pattern); }
-        Err(error) => eprintln!("无法为控制台授予窗口操作：{error}"),
+        Ok(()) => { added.insert(identifier); true }
+        Err(error) => { eprintln!("Cannot authorize window controls: {error}"); false }
     }
 }
 
@@ -221,14 +226,37 @@ fn open_dir(path: Option<PathBuf>) -> Result<(), String> {
     open_external(&path.to_string_lossy()).map_err(|error| format!("无法打开 {}：{error}", path.display()))
 }
 
-/// The bar's window actions (docs/design.md §9.9). Only the console window, and only a page the ACL let through.
+fn viewer_may_call(label: &str, page: &Url, console: Option<&Url>, action: Action) -> bool {
+    matches!(action, Action::State | Action::Minimize | Action::ToggleMaximize | Action::Close | Action::StartDragging)
+        && console_pattern(page).is_some()
+        && console.is_some_and(|url| crate::console_window::same_origin(page, url))
+        && crate::console_window::desktop_caption_label(page).as_deref() == Some(label)
+}
+
+/// An independent viewer gets an own-window caption, not the console bridge or menus.
+pub fn viewer_caption_script() -> String {
+    format!(r#"(function () {{
+  if (window.top !== window) return;
+  var info = {{ controls: true, call: function (action) {{
+    return window.__TAURI_INTERNALS__.invoke("{COMMAND}", {{ action: String(action), value: null }});
+  }} }};
+  Object.defineProperty(window, "__ANX_VIEWER_CAPTION__", {{ value: Object.freeze(info) }});
+  {FALLBACK_BAR}
+}})();"#)
+}
+
 #[tauri::command]
 pub fn window_shell(app: AppHandle, webview: Webview, action: String, value: Option<f64>) -> Result<Value, String> {
-    if webview.label() != LABEL { return Err("not the console window".into()); }
+    let label = webview.label();
     let page = webview.url().map_err(|error| error.to_string())?;
-    if !may_call(&page, crate::console_window::console_target(&app).as_ref()) { return Err("not the current console".into()); }
+    let console = crate::console_window::console_target(&app);
     let action = Action::parse(&action, value)?;
-    let window = app.get_webview_window(LABEL).ok_or("no console window")?;
+    if label == LABEL {
+        if !may_call(&page, console.as_ref()) { return Err("not the current console".into()); }
+    } else if !viewer_may_call(label, &page, console.as_ref(), action) {
+        return Err("not an authorized viewer action".into());
+    }
+    let window = app.get_webview_window(label).ok_or("window unavailable")?;
     perform(&app, Some(&window), action)?;
     // quit and menu_state are fire-and-forget (menu_state comes only from macOS / GTK, which ignore the answer)
     if matches!(action, Action::Quit | Action::MenuState(_)) { return Ok(Value::Null); }
@@ -273,6 +301,26 @@ mod tests {
     use tauri::utils::acl::RemoteUrlPattern;
 
     fn url(text: &str) -> Url { text.parse().unwrap() }
+
+    #[test]
+    fn viewer_only_actuates_its_own_caption_at_the_current_console() {
+        let main = url("http://127.0.0.1:8399/");
+        let page = url("http://127.0.0.1:8399/#/desktop/pc?screen=1&solo=1");
+        let label = crate::console_window::desktop_caption_label(&page).unwrap();
+        for action in [Action::State, Action::Minimize, Action::ToggleMaximize, Action::Close, Action::StartDragging] {
+            assert!(viewer_may_call(&label, &page, Some(&main), action));
+            assert!(!viewer_may_call("popup-1", &page, Some(&main), action));
+            assert!(!viewer_may_call(&label, &page, None, action));
+            let other = url("http://127.0.0.1:8399/#/desktop/pc?screen=2&solo=1");
+            assert!(!viewer_may_call(&label, &other, Some(&main), action));
+            let wrong_origin = url("http://localhost:8399/");
+            assert!(!viewer_may_call(&label, &page, Some(&wrong_origin), action));
+        }
+        for action in [Action::Quit, Action::OpenDataDir, Action::OpenLogDir, Action::OpenHomepage,
+            Action::ToggleFullscreen, Action::Zoom(1.0), Action::MenuState(0)] {
+            assert!(!viewer_may_call(&label, &page, Some(&main), action));
+        }
+    }
 
     #[test]
     fn only_the_loopback_console_gets_a_pattern_and_it_matches_only_that_origin() {

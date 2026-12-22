@@ -15,6 +15,7 @@ No ``WWW-Authenticate`` is ever sent: the caller is the device's own manager, ne
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from collections.abc import Callable
@@ -60,8 +61,9 @@ class DeviceMcpAuth:
     """ASGI endpoint wrapping the inner ``StreamableHTTPASGIApp`` with the device credential check."""
 
     def __init__(self, inner: Any, *, check: Callable[[str, str], bool], hub: Any, enabled: Callable[[], bool],
-                 scopes: list[str] | tuple[str, ...] = ("tools",)):
+                 scopes: list[str] | tuple[str, ...] = ("tools",), activity_ref: bool = False):
         self.inner = inner
+        self.activity_ref = activity_ref
         self.check = check
         self.hub = hub
         self.enabled = enabled
@@ -136,6 +138,8 @@ class DeviceMcpAuth:
                                 subject="device", expires_at=None)
         user = AuthenticatedUser(token_obj)
         inner_scope = {**scope, "user": user, "auth": AuthCredentials(list(self.scopes))}
+        if self.activity_ref:
+            inner_scope["anx_device_credential_ref"] = hashlib.sha256(token.encode()).hexdigest()
         reset = auth_context_var.set(user)
         try:
             await self.inner(inner_scope, replay, send)

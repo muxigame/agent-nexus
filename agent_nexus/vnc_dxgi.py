@@ -769,11 +769,12 @@ class DxgiScreen:
 
     point_scale = 1.0
 
-    def __init__(self, duplication=None, gdi=None, power=None, wake: bool = True, rect=None, remote=None):
+    def __init__(self, duplication=None, gdi=None, power=None, wake: bool = True, rect=None, remote=None, *, manage_power: bool = True):
         # rect: the monitor the viewer chose (vnc.list_screens; None: the primary) -- duplicated, or GDI on it
         self._duplication = duplication or (Duplication if rect is None else (lambda: Duplication(rect=rect)))
         self._gdi_factory = gdi or _gdi_screen
         self.power = power if power is not None else Power()
+        self.manage_power = manage_power
         self.dup = None           # the duplication in use (None: on GDI)
         self.spare = None         # a device whose duplication went (ACCESS_LOST, refused): duplicated again next
         self.device_at = 0.0      # when the spare's device last worked or was built
@@ -799,11 +800,12 @@ class DxgiScreen:
         self.dirty_box = None
         with contextlib.suppress(Exception):
             self.power.dpi_aware()
-        with contextlib.suppress(Exception):
-            self.power.keep_awake()
-        if wake:
+        if self.manage_power:
             with contextlib.suppress(Exception):
-                self.power.wake()
+                self.power.keep_awake()
+            if wake:
+                with contextlib.suppress(Exception):
+                    self.power.wake()
         try:
             # remote: a test's answer; None asks Windows (an RDP session: GDI without trying to duplicate)
             if remote_session() if remote is None else remote:
@@ -816,7 +818,8 @@ class DxgiScreen:
                 self._to_gdi(exc, permanent=is_permanent(exc))
             except Exception:
                 self._drop()
-                self.power.release()
+                if self.manage_power:
+                    self.power.release()
                 raise
 
     # ---------------------------------------------------------------- state changes
@@ -1038,6 +1041,8 @@ class DxgiScreen:
         return False
 
     def _power_tick(self) -> None:
+        if not self.manage_power:
+            return
         now = time.monotonic()
         if now < self.power_at:
             return
@@ -1216,7 +1221,8 @@ class DxgiScreen:
             with contextlib.suppress(Exception):
                 self.gdi.close()
             self.gdi = None
-        self.power.release()
+        if self.manage_power:
+            self.power.release()
 
 
 def _default_hz() -> int:

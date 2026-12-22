@@ -444,3 +444,35 @@ def test_local_console_device_page_goes_through_hub_call(tmp_path):
         {"op": "device_admin", "args": {"op": "list", "include_offline": True}},
         {"op": "device_admin", "args": {"op": "set_alias", "device_id": AGENT_ID, "alias": "Office"}}]
     assert all(m["method"] == "hub_call" and m["id"].startswith("d-") for m in sent)
+
+
+def test_local_owner_execution_hint_is_bound_to_authenticated_device_catalog(tmp_path):
+    from starlette.testclient import TestClient
+    from agent_nexus.supervisor import Supervisor
+    from agent_nexus.web import build_app
+
+    app = build_app(Supervisor(tmp_path))
+    hub = app.app.state.hub
+    advertised = True
+    replace_connection = False
+
+    async def send(message):
+        if replace_connection:
+            hub.connection_id = "new-gateway-binding"
+        result = {
+            "devices": [],
+            "active_exec_shares": advertised,
+            "owner_exec_origin": "https://not-the-enrolled-origin.invalid",
+        }
+        asyncio.get_running_loop().call_soon(hub.resolve, {"id": message["id"], "result": result})
+
+    hub.attach(send, {"features": ["hub_call/1"]}, url="wss://enrolled.example/anx")
+    client = TestClient(app, base_url="http://127.0.0.1:8399")
+    listed = client.get("/api/devices").json()
+    assert listed["gateway_id"] and listed["owner_exec_origin"] == "https://enrolled.example/anx"
+    advertised = "true"  # Strict boolean; legacy and malformed capability are not accepted.
+    assert "owner_exec_origin" not in client.get("/api/devices").json()
+    advertised = True
+    replace_connection = True
+    listed = client.get("/api/devices").json()
+    assert listed["gateway_id"] is None and "owner_exec_origin" not in listed

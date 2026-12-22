@@ -18,6 +18,7 @@ when it finishes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from typing import Any
@@ -27,8 +28,9 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .agents.hub import FEATURE, OPS, call_timeout
+from .agents.sidebar import CATALOGUE_FIELDS, CATALOGUE_SOURCES
 from .federation import RoutingError
-from .inbox_web import NO_STORE
+from .inbox_web import CLIENT_ID, COOKIE, NO_STORE
 from .terminal_bridge import TerminalBridge
 
 log = logging.getLogger(__name__)
@@ -51,6 +53,34 @@ async def settle(call, timeout: float) -> tuple[bool, Any]:
 
 
 class AgentsBridge(TerminalBridge):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._catalogue_loads = {}
+
+    async def _catalogue_call(self, peer, source, legacy=False):
+        # Owner refreshes share an in-flight read; bounded reverse RPC work
+        # cannot pile up after the browser's patience expires.
+        key = id(peer), source, legacy
+        task = self._catalogue_loads.get(key)
+        if task is None:
+            if len(self._catalogue_loads) >= 64:
+                return False, None
+            identity = {"role":"owner", "device":None, "start":False}
+            if not legacy:
+                identity["catalogue"] = True
+            params = {"source":source, "_session_identity":identity}
+            if not legacy:
+                params["page_size"] = 80
+            task = asyncio.create_task(peer.call("agent_sidebar",params))
+            self._catalogue_loads[key] = task
+            def closed(t):
+                if self._catalogue_loads.get(key) is t:
+                    self._catalogue_loads.pop(key,None)
+                if not t.cancelled():
+                    t.exception()
+            task.add_done_callback(closed)
+        return await settle(task,5 if legacy else 8)
+
     def _peer(self, device_id: str):
         agent_id = self.console.facade.devices.resolve(device_id)
         peer = self.console.hub.peer(agent_id)  # RoutingError when offline
@@ -82,6 +112,134 @@ class AgentsBridge(TerminalBridge):
             return None
         return params if isinstance(params, dict) else None
 
+    async def _conversation_owner(self, request: Request) -> bool:
+        # The console's generic tools scope is deliberately not enough to
+        # authorize cross-device session summaries.
+        provider = self.console.provider
+        cookie = request.cookies.get(COOKIE)
+        if provider is None or not cookie or request.headers.get("authorization"):
+            return False
+        if await self.console.owner(request) != "cookie":
+            return False
+        with contextlib.suppress(Exception):
+            token = await provider.load_access_token(cookie)
+            return bool(token and token.client_id == CLIENT_ID)
+        return False
+
+    def _trusted_device(self, agent_id):
+        row = self.console.store.device(agent_id)
+        if not row or row.get("revoked_at"):
+            return None
+        return row
+
+    @staticmethod
+    def _summary_rows(result, source, limit):
+        out = []
+        rows = result.get("sessions") if isinstance(result,dict) else None
+        if not isinstance(rows,list):
+            return out
+        for row in rows[:limit]:
+            if not isinstance(row,dict):
+                continue
+            sid,kind = row.get("id"),row.get("kind")
+            if not isinstance(sid,str) or not 1 <= len(sid) <= 200 or not isinstance(kind,str) or not 1 <= len(kind) <= 120:
+                continue
+            item = {"id":sid,"kind":kind}
+            for field in CATALOGUE_FIELDS:
+                value = row.get(field)
+                if field in {"created_at","updated_at","subagents"}:
+                    if type(value) in (int,float) and -1e15 < value < 1e15:
+                        item[field] = value
+                elif field in {"pinned","archived","detached","running"}:
+                    if type(value) is bool:
+                        item[field] = value
+                elif isinstance(value,str):
+                    item[field] = value[:480]
+            provenance = row.get("source")
+            provenance = provenance if provenance in ("agent-nexus","external") else None
+            if source == "all" or source == provenance:
+                item["source"] = provenance
+                out.append(item)
+        return out
+
+    async def conversations(self, request: Request) -> Response:
+        if not await self._conversation_owner(request):
+            return self.console.unauthorized()
+        source = request.query_params.get("source","agent-nexus")
+        wanted = request.query_params.get("device") or None
+        if source not in CATALOGUE_SOURCES or wanted is not None and len(wanted)>120:
+            return JSONResponse({"error":"invalid conversation filter"},status_code=400,headers=NO_STORE)
+        stored = [row for row in await asyncio.to_thread(self.console.store.devices) if not row.get("revoked_at")]
+        peers = self.console.hub.peers
+        devices = []
+        for row in stored:
+            ident = row["agent_id"]
+            peer = peers.get(ident)
+            online = bool(peer and not peer._closed)
+            devices.append({"device_id":ident,"display_name":row.get("alias") or row.get("hostname") or ident,
+                            "online":online,"available":bool(online and not peer.locked and FEATURE in peer.features),
+                            "next":None})
+        if wanted and not any(item["device_id"]==wanted for item in devices):
+            return JSONResponse({"error":"device not found"},status_code=404,headers=NO_STORE)
+        selected = [item for item in devices if wanted is None or item["device_id"]==wanted]
+        semaphore = asyncio.Semaphore(8)
+
+        async def collect(item):
+            ident = item["device_id"]
+            if not item["available"]:
+                return [], False
+            async with semaphore:
+                peer = peers.get(ident)
+                if not peer or peer._closed or peer.locked:
+                    item["available"] = False
+                    return [], False
+                done,result = await self._catalogue_call(peer,source)
+            if not done or peers.get(ident) is not peer or peer._closed or peer.locked or not self._trusted_device(ident):
+                item["available"] = False
+                return [], False
+            legacy_more = False
+            summary_limit = 160
+            if isinstance(result,dict) and result.get("code")=="bad_sidebar_filter":
+                # Older devices understand only the five legacy sidebar panes.
+                # Translate their proven provenance, not their viewer labels.
+                scopes = {"agent-nexus":("mine","other"),"external":("cli","desktop"),
+                          "all":("mine","other","cli","desktop","unknown")}[source]
+                accum, cursors = [], {}
+                for legacy in scopes:
+                    async with semaphore:
+                        ready,reply = await self._catalogue_call(peer,legacy,legacy=True)
+                    if (not ready or not isinstance(reply,dict) or reply.get("available") is False
+                            or not isinstance(reply.get("sessions"),list)):
+                        continue
+                    origin = "agent-nexus" if legacy in ("mine","other") else "external" if legacy in ("cli","desktop") else None
+                    accum.extend({**row,"source":origin} for row in reply["sessions"][:40] if isinstance(row,dict))
+                    cursor = reply.get("next")
+                    cursors[legacy] = cursor if type(cursor) is int and 0 < cursor <= 2048 else None
+                if not cursors or peers.get(ident) is not peer or peer._closed or peer.locked or not self._trusted_device(ident):
+                    item["available"] = False
+                    return [], False
+                item["legacy_cursors"] = cursors
+                legacy_more = any(cursor is not None for cursor in cursors.values())
+                # A page from each legacy source can total 200. Dropping any
+                # here would skip those rows when their cursors resume.
+                summary_limit = 40 * len(scopes)
+                result = {"sessions":accum,"available":True}
+            if not isinstance(result,dict) or result.get("available") is not True:
+                item["available"] = False
+                return [], False
+            cursor = result.get("next")
+            item["next"] = cursor if type(cursor) is int and 0 < cursor <= 2048 else None
+            rows = self._summary_rows(result,source,summary_limit)
+            return ([{**row,"device_id":ident,"device_label":item["display_name"]} for row in rows],
+                    item["next"] is not None or legacy_more)
+        gathered = await asyncio.gather(*(collect(item) for item in selected))
+        if not await self._conversation_owner(request):
+            return self.console.unauthorized()
+        sessions = [row for rows,_ in gathered for row in rows]
+        sessions.sort(key=lambda row:(not row.get("pinned"), -(row.get("updated_at") or 0), row["device_id"],row["id"]))
+        return JSONResponse({"sessions":sessions,"devices":devices,
+                             "truncated":any(more for _,more in gathered)},headers=NO_STORE)
+
     async def call(self, request: Request) -> Response:
         _device, refused = await self._caller(request)
         if refused is not None:
@@ -105,9 +263,22 @@ class AgentsBridge(TerminalBridge):
         # Network identity is derived from a verified device credential or the
         # explicit owner console. A request body may not impersonate a viewer.
         params.pop("_session_identity", None)
+        source = params.get("source")
+        catalogue = op == "agent_sidebar" and isinstance(source,str) and source in CATALOGUE_SOURCES
+        if catalogue:
+            if not self._trusted_device(peer.agent_id) or peer.locked:
+                return self.console.unauthorized()
+            if _device is not None:
+                caller = self.console.hub.peers.get(_device)
+                if not self._trusted_device(_device) or not caller or caller._closed or caller.locked:
+                    return self.console.unauthorized()
+            elif not await self._conversation_owner(request):
+                return self.console.unauthorized()
         if op in ("agent_run_open", "agent_sidebar"):
             params["_session_identity"] = {"role": "device" if _device else "owner", "device": _device,
                                            "start": request.headers.get("X-ANX-Chat") == "1"}
+            if catalogue:
+                params["_session_identity"]["catalogue"] = True
         finished, result = await settle(peer.call(op, params), call_timeout(op, params))
         if not finished:
             return JSONResponse({"error": "设备没有及时回应，请稍后再试", "code": "timeout"}, status_code=504,
@@ -121,6 +292,23 @@ class AgentsBridge(TerminalBridge):
         if not isinstance(result, dict):
             return JSONResponse({"error": "设备的回答格式不对", "code": "device_error"}, status_code=502,
                                 headers=NO_STORE)
+        if catalogue:
+            if not self._trusted_device(peer.agent_id) or peer.locked or self.console.hub.peers.get(peer.agent_id) is not peer:
+                return self.console.unauthorized()
+            if _device is not None:
+                caller = self.console.hub.peers.get(_device)
+                if not self._trusted_device(_device) or not caller or caller._closed or caller.locked:
+                    return self.console.unauthorized()
+            elif not await self._conversation_owner(request):
+                return self.console.unauthorized()
+            if result.get("code") == "bad_sidebar_filter":
+                return JSONResponse({"error":"设备仅支持旧版会话筛选","code":"bad_sidebar_filter"},headers=NO_STORE)
+            if result.get("available") is not True:
+                return JSONResponse({"sessions": [], "next": None, "available": False},headers=NO_STORE)
+            next_cursor = result.get("next")
+            return JSONResponse({"sessions": self._summary_rows(result,source,160),
+                                 "next":next_cursor if type(next_cursor) is int and 0<=next_cursor<=2048 else None,
+                                 "available":True},headers=NO_STORE)
         return JSONResponse(result, headers=NO_STORE)
 
     async def handle(self, request: Request) -> Response:
@@ -228,6 +416,7 @@ class AgentsBridge(TerminalBridge):
                 Route("/api/gateway/model-providers", self.models, methods=["GET", "POST"]),
                 Route("/api/gateway/model-providers/turn", self.models, methods=["POST"]),
                 Route("/api/devices/{device_id}/agents/{op}", self.call, methods=["POST"]),
+                Route("/api/agents/conversations", self.conversations, methods=["GET"]),
                 Route("/api/agents/handle", self.handle, methods=["POST"]),
                 Route("/api/agents/api_config_get", self.api_config, methods=["GET", "POST"]),
                 Route("/api/agents/api_config_put", self.api_config, methods=["POST", "PUT"])]

@@ -1,4 +1,6 @@
-// Independent peer networks. This page never changes the existing gateway connection.
+// One network page with independent gateway and peer protocols.
+import { gatewayMembership } from "/local/cloud.js";
+import { decodeInvite, inviteFromText, hubHost } from "/ui/invite.js";
 import { viewerLink } from "/ui/viewer-window.js";
 import { el, mount, icon, fetchJSON, toast, confirmDialog, copy as copyText, modal, emptyState, errorState } from "/ui/ui.js";
 
@@ -15,100 +17,123 @@ const text = ({ value = "", ...attrs }) => el("textarea", { class: "textarea mon
 const field = (label, control, hint) => el("label", { class: "field" }, el("span", { class: "field-label" }, label),
   control, hint ? el("span", { class: "hint" }, hint) : null);
 
-export function peerNetworkPage(ctx) {
+export function networkPage(ctx, route) {
   const content = el("div", { class: "stack lg" });
+  const flow = el("div");
+  const gateway = gatewayMembership(ctx);
   const heading = el("div", { class: "page-head" },
-    el("div", { class: "titles" }, el("h1", {}, "独立组网"),
-      el("p", {}, "创建/加入去中心化网络。设备自己签发邀请，和中心化网关可同时使用。")),
-    el("a", { class: "btn", href: "#/cloud" }, icon("cloud"), "连接中心化网关"));
-  mount(ctx.page, heading, content);
-  let disposed = false, state = null;
+    el("div", { class: "titles" }, el("h1", {}, "组网"),
+      el("p", {}, "创建自己的设备网络，或用邀请码加入现有网络。")));
+  const createButton = el("button", { class: "btn btn-primary", type: "button", onclick: () => open("create") }, icon("plus"), "创建");
+  const joinButton = el("button", { class: "btn", type: "button", onclick: () => open("join") }, icon("link"), "加入");
+  mount(ctx.page, heading, el("div", { class: "row wrap" }, createButton, joinButton), flow, gateway.holder, content);
+  let disposed = false, state = null, draft = route.query.get("invite") || "", mode = draft ? "join" : null;
   ctx.onLeave(() => { disposed = true; });
+  function open(next) {
+    mode = next;
+    createButton.setAttribute("aria-expanded", String(mode === "create"));
+    joinButton.setAttribute("aria-expanded", String(mode === "join"));
+    mount(flow, mode === "create" ? createNetwork() : mode === "join" ? join() : null);
+  }
   async function load() {
     try {
-      state = await fetchJSON(API, { quiet: true });
-      if (!disposed) mount(content, ...render());
+      const latest = await fetchJSON(API, { quiet: true });
+      if (disposed) return;
+      state = { networks: [], ...latest };
+      mount(content, ...render());
+      if (mode === "create") open(mode);
     } catch (err) {
       if (!disposed) mount(content, errorState(err, load));
     }
   }
 
-  function transport() {
-    const data = state.transport;
-    const enabled = input({ type: "checkbox", checked: data.enabled, class: "" });
-    const bind = input({ value: data.bind, placeholder: "127.0.0.1" });
-    const port = input({ type: "number", min: "0", max: "65535", required: true, value: data.port });
-    const contacts = text({ rows: 2, value: data.contacts.join("\n"), placeholder: "anx+tls://可达地址:端口", spellcheck: "false" });
-    const relayRows = el("div", { class: "stack" });
-    const addRelay = (url) => {
-      const endpoint = input({ type: "url", placeholder: "wss://中转地址/peer/relay", value: url || "" });
-      const token = input({ type: "password", placeholder: url ? "留空沿用已保存的中转密钥" : "中转专用密钥", autocomplete: "off" });
-      const row = el("div", { class: "stack", dataset: { relay: "" } },
-        el("div", { class: "row between" }, el("span", { class: "muted small" }, "独立中转"),
-          el("button", { class: "btn btn-sm", type: "button", onclick: () => row.remove() }, "移除中转")),
-        field("中转地址", endpoint), field("中转密钥", token));
-      relayRows.append(row);
-    };
-    for (const url of data.relays) addRelay(url);
-    const save = el("button", { type: "submit", class: "btn btn-primary", disabled: state.locked }, "保存连接配置");
-    const form = el("form", { class: "form", onsubmit: async (event) => {
-      event.preventDefault();
-      if (save.disabled) return;
-      const relays = Object.fromEntries([...relayRows.children].map(row => Array.from(row.querySelectorAll("input"), x => x.value.trim()))
-        .filter(([url]) => url));
-      save.disabled = true;
-      try {
-        await post("settings", { enabled: enabled.checked, bind: bind.value.trim(), port: Number(port.value),
-          contacts: contacts.value.split(/\s+/).filter(Boolean), relays });
-        await load();
-        toast("独立组网配置已保存");
-      } catch { /* error is shown by fetchJSON */ } finally { save.disabled = false; }
-    } }, el("label", { class: "check" }, enabled, "开启独立组网"),
-      el("div", { class: "form-row" }, field("本机监听地址", bind), field("监听端口", port, "0 表示自动，仅用于中转或本机测试。")),
-      field("本机对外直连地址（每行一个）", contacts, "填写其他设备实际可达的地址；不会代您开放防火墙或路由器端口。"),
-      relayRows, el("div", { class: "row wrap" }, el("button", { type: "button", class: "btn", onclick: () => addRelay() }, "添加中转"), save));
-    return el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", {}, "连接配置"),
-      state.listener ? el("span", { class: "pill ok" }, "已开启") : el("span", { class: "pill neutral" }, "未开启")),
-      el("div", { class: "card-body stack" }, state.error ? el("div", { class: "banner warn" }, state.error) : null, form));
-  }
-
   function join() {
-    const code = text({ rows: 3, required: true, placeholder: "anxp2.{…} 或 anxp1.…", autocomplete: "off", spellcheck: "false", "aria-label": "设备邀请码" });
-    const button = el("button", { type: "submit", class: "btn btn-primary" }, "验签并预览");
-    return el("form", { class: "form", onsubmit: async (event) => {
-      event.preventDefault();
-      if (button.disabled) return;
-      button.disabled = true;
-      try {
-        const invite = code.value.trim();
-        const preview = await post("inspect", { invite });
-        if (disposed || code.value.trim() !== invite) return;
-        const canJoin = state.listener && !state.locked;
-        const result = modal({
-          title: preview.network_name || "设备网络",
-          description: preview.name_verified
-            ? "已验证网络名称和设备签名。验签通过不代表您认识或信任邀请者。"
-            : "设备签名已验证；此邀请码没有经网络创建者签名的名称。",
-          body: el("div", { class: "stack" },
-            el("strong", {}, "已签名设备"),
-            (preview.devices || [{ fingerprint: preview.issuer, inviter: true }]).map(d =>
-              el("div", { class: "stack", style: { minWidth: 0 } },
-                el("span", {}, [d.name, d.inviter ? "邀请设备" : "已签名成员"].filter(Boolean).join(" · ")),
-                el("code", { class: "truncate", title: d.fingerprint }, d.fingerprint))),
-            el("strong", {}, "邀请设备联系地址"),
-            ...preview.contacts.map(address => el("code", { class: "truncate", title: address }, address)),
-            el("p", { class: "hint" }, "这些是签发时的信息，不表示设备在线或已经授权。请通过你信任的渠道核对邀请设备指纹。"),
-            !canJoin ? el("p", { class: "hint" }, state.locked ? "解锁本机后才能加入。" : "开启独立组网后才能加入。") : null),
-          actions: [{ label: "关闭" }, ...(canJoin ? [{ label: "信任邀请并加入", variant: "primary", onClick: async () => {
-            if (disposed || code.value.trim() !== invite) return;
-            await post("join", { invite });
-            code.value = "";
-            toast("已加入设备网络，工具权限需要对方单独授予");
-            await load();
-          } }] : [])] });
-        ctx.onLeave(() => result.close());
-      } catch { /* toasted */ } finally { button.disabled = false; }
-    } }, field("来自其他设备的单次邀请码", code, "可先验证预览，不会连接对方设备或消耗邀请码。"), button);
+    const code = text({ id: "invite", rows: 3, value: draft, required: true, placeholder: "粘贴网关或设备网络的邀请码",
+      autocomplete: "off", spellcheck: "false", "aria-label": "邀请码" });
+    const error = el("div", { class: "error-text", role: "alert", hidden: true });
+    const hint = el("p", { class: "hint", role: "status" });
+    const button = el("button", { type: "submit", class: "btn btn-primary" }, "继续");
+    const kind = () => {
+      const value = code.value.trim();
+      const cloud = decodeInvite(value);
+      return cloud ? { type: "gateway", cloud, invite: inviteFromText(value) }
+        : /^anxp[12]\./.test(value) ? { type: "peer", invite: value } : null;
+    };
+    const previewKind = () => {
+      draft = code.value;
+      error.hidden = true;
+      code.removeAttribute("aria-invalid");
+      const target = kind();
+      hint.textContent = target?.type === "gateway" ? `网关：${hubHost(target.cloud.hub)}`
+        : target?.type === "peer" ? "设备网络邀请码，继续后可查看签名和邀请设备。"
+        : "支持网关邀请码、网关邀请链接和设备网络邀请码。";
+    };
+    const fail = (message) => {
+      error.textContent = message;
+      error.hidden = false;
+      code.setAttribute("aria-invalid", "true");
+    };
+    const finish = () => {
+      draft = "";
+      history.replaceState(history.state, "", "#/network");
+      open(null);
+    };
+    code.addEventListener("input", previewKind);
+    previewKind();
+    return el("section", { class: "card" },
+      el("div", { class: "card-head" }, el("h2", {}, "加入网络")),
+      el("div", { class: "card-body" }, el("form", { class: "form", onsubmit: async (event) => {
+        event.preventDefault();
+        if (button.disabled) return;
+        const target = kind();
+        if (!target) { fail("无法识别这个邀请码，请检查是否完整。"); return; }
+        const entered = code.value;
+        const stillCurrent = () => !disposed && mode === "join" && code.isConnected && code.value === entered;
+        button.disabled = true;
+        try {
+          if (target.type === "gateway") {
+            const result = await fetchJSON("/api/cloud/join", { method: "POST", quiet: true, body: { invite: target.invite } });
+            if (!disposed) await gateway.load();
+            if (stillCurrent()) {
+              finish();
+              toast(`已加入 ${hubHost(result.hub)}`);
+            }
+            return;
+          }
+          const preview = await fetchJSON(API + "/inspect", { method: "POST", quiet: true, body: { invite: target.invite }, keepCache: true });
+          if (!stillCurrent()) return;
+          const locked = state?.locked;
+          const dialog = modal({
+            title: preview.network_name || "设备网络",
+            description: preview.name_verified
+              ? "已验证网络名称和设备签名。验签通过不代表您认识或信任邀请者。"
+              : "设备签名已验证；此邀请码没有经网络创建者签名的名称。",
+            body: el("div", { class: "stack" },
+              el("strong", {}, "已签名设备"),
+              (preview.devices || [{ fingerprint: preview.issuer, inviter: true }]).map(d =>
+                el("div", { class: "stack", style: { minWidth: 0 } },
+                  el("span", {}, [d.name, d.inviter ? "邀请设备" : "已签名成员"].filter(Boolean).join(" · ")),
+                  el("code", { class: "truncate", title: d.fingerprint }, d.fingerprint))),
+              el("strong", {}, "邀请设备联系地址"),
+              ...preview.contacts.map(address => el("code", { class: "truncate", title: address }, address)),
+              el("p", { class: "hint" }, "这些是签发时的信息，不表示设备在线或已经授权。请通过你信任的渠道核对邀请设备指纹。"),
+              locked ? el("p", { class: "hint" }, "解锁本机后才能加入。") : null),
+            actions: [{ label: "关闭" }, ...(!locked ? [{ label: "信任邀请并加入", variant: "primary", onClick: async () => {
+              if (!stillCurrent()) return;
+              try { await post("join", { invite: target.invite, start_transport: true }); }
+              catch { return false; }
+              if (stillCurrent()) finish();
+              toast("已加入设备网络，工具权限需要对方单独授予");
+              await load();
+            } }] : [])] });
+          ctx.onLeave(() => dialog.close());
+          await dialog.closed;
+        } catch (err) {
+          const errors = { expired: "邀请已过期，请重新生成", used: "这个邀请已经使用过了", revoked: "这个邀请已被作废",
+            hub_unreachable: "无法连接网关，请检查邀请中的地址是否可达", invalid_invite: "邀请码无效", already_joined: "这台设备已经加入了网关" };
+          if (stillCurrent()) fail(errors[err.data?.code] || err.message);
+        } finally { button.disabled = false; }
+      } }, field("邀请码", code), error, hint, button)));
   }
 
   function showPorts(net, device) {
@@ -227,7 +252,8 @@ export function peerNetworkPage(ctx) {
           modal({ title: "设备网络邀请码", description: "网络名、邀请设备指纹和联系地址是明文。谁拿到都能读，并可能在 15 分钟内使用一次。只发给你想邀请的人。",
             body: text({ rows: 4, value: issued.invite, readOnly: true, "aria-label": "已签发的邀请码" }),
             actions: [{ label: "关闭" }, { label: "复制", variant: "primary", onClick: async () => copyText(issued.invite) }] });
-        })) : null),
+        })) : net.can_invite && !state.locked ?
+        el("p", { class: "hint" }, "暂时无法签发邀请码：尚无其他设备可达的直连或中转地址。") : null),
       shareModels(net),
       state.port_scope ? el("div", { class: "card-body" }, action("授权本机端口", async () => showPorts(net, { self: true }),
         !net.peers.some(item => !item.revoked))) : null,
@@ -236,30 +262,31 @@ export function peerNetworkPage(ctx) {
   }
 
   function createNetwork() {
-    const owned = state.networks.find(n => n.owner);
+    const owned = state?.networks.find(n => n.owner);
     const name = input({ maxlength: 64, required: true, placeholder: "例如：我的设备网络",
-      value: owned?.name || "", disabled: state.locked });
-    const submit = el("button", { class: "btn btn-primary", type: "submit", disabled: state.locked },
-      owned ? "保存网络名称" : "创建自己的网络");
+      value: owned?.name || "", disabled: !state || state.locked });
+    const submit = el("button", { class: "btn btn-primary", type: "submit", disabled: !state || state.locked },
+      owned ? "保存名称" : "创建网络");
     const form = el("form", { class: "form", onsubmit: async (e) => {
       e.preventDefault();
       submit.disabled = true;
-      try { await post("create", { name: name.value.trim() }); await load(); }
+      try { await post("create", { name: name.value.trim(), start_transport: true }); if (!disposed) open(null); await load(); }
       catch { /* toasted */ } finally { submit.disabled = state.locked; }
     } }, field("网络名称", name, "网络名称由创建者签名，会随新邀请码公开。"), submit);
-    return el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", {}, owned ? "本机创建的网络" : "创建去中心化网络")),
-      el("div", { class: "card-body stack" }, form));
+    return el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", {}, owned ? "本机创建的网络" : "创建设备网络")),
+      el("div", { class: "card-body stack" }, el("p", { class: "hint" }, "这里创建的是设备网络。中心化网关由管理员独立部署。"), form));
   }
 
   function render() {
-    return [state.locked ? el("div", { class: "banner warn" }, "本机已锁定。解锁后才能变更独立组网配置。") : null,
-      createNetwork(), transport(),
-      el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", {}, "加入另一台设备的网络")),
-        el("div", { class: "card-body" }, join())),
+    return [state.locked ? el("div", { class: "banner warn" }, "本机已锁定。解锁后才能变更设备网络。") : null,
+      state.error ? el("div", { class: "banner warn" }, state.error) : null,
       ...state.networks.map(network),
-      el("section", { class: "card" }, el("div", { class: "card-body stack" }, el("h2", {}, "接入本机 MCP"),
+      state.networks.length ? el("details", { class: "card-body stack" },
+        el("summary", {}, "接入本机 MCP"),
         el("code", { class: "mono" }, `${location.origin}/mcp/peers`),
-        el("p", { class: "muted small" }, "设备入网不会自动授予权限。桌面、终端、文件与跨设备对话须分别授权；原网关连接保持不变。")))];
+        el("p", { class: "hint" }, "设备入网不会自动授予权限。桌面、终端、文件与跨设备对话仍使用各自的权限。")) : null];
   }
+
+  open(mode);
   load();
 }

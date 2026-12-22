@@ -123,6 +123,8 @@ code, kbd, pre, .mono { font-family: var(--font-mono); font-size: .92em; }
  * no native title bar, this 40px bar is it. --winbar-h is 0 everywhere else, so the layout above is unchanged. */
 :root[data-desktop] {
   --winbar-h: 40px;
+}
+:root[data-desktop], .desktop-caption {
   --winbar-bg: var(--bg); --winbar-fg: var(--text); --winbar-dim: var(--text-3);
   --winbar-hover: color-mix(in srgb, var(--text) 7%, transparent);
   --winbar-press: color-mix(in srgb, var(--text) 11%, transparent);
@@ -1056,13 +1058,10 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .chat-chip-dir { flex-shrink: 8; }
 .chat-chip-device { flex-shrink: 2; }
 .chat-chip-agent { flex-shrink: 0.5; }
-.chat-chip-model { flex: 0 1 auto; min-width: 48px; max-width: 160px; }
-.chat-chip-model.dim .chat-chip-value { color: var(--text-2); }
-/* no model chosen: the cpu icon alone (the title says 默认模型) */
-.chat-chip-model.icon-only { min-width: 0; padding: 0 7px; color: var(--text-2); }
-/* 思考强度 (§16.7): next to the model; the brain icon alone while the CLI's default is used */
-.chat-chip-effort { flex: 0 0 auto; }
-.chat-chip-effort.icon-only { min-width: 0; padding: 0 7px; color: var(--text-2); }
+.chat-chip-model { flex: 0 1 auto; min-width: 0; max-width: min(160px, 38vw); gap: 4px; }
+.chat-chip-model .chat-chip-icon { order: 1; }
+.chat-model-pop { width: min(272px, calc(100vw - 24px)); }
+.chat-model-pop .chat-menu-hint { max-width: 48%; overflow: hidden; text-overflow: ellipsis; }
 .chat-upgrade-log { max-height: 280px; overflow: auto; margin: 0; font-size: 11.5px; white-space: pre-wrap; word-break: break-all; }
 .chat-chip.fit { flex-shrink: 0; }  /* a short name ("本机", "Codex") is never cut; only long ones give way */
 .chat-chip-dir .chat-chip-value { font-family: var(--font-mono); font-size: 11.5px; }
@@ -1582,6 +1581,20 @@ button.chat-msg-att.img img { display: block; min-width: 56px; min-height: 56px;
 }
 
 /* ---------------------------------------------------------------- prompt fragments (ui/prompts.js, §6) */
+.prompt-library { display: grid; gap: var(--sp-4); min-width: 0; }
+.prompt-library .prompt-scope { display: flex; align-items: end; gap: var(--sp-3) var(--sp-5); flex-wrap: wrap; }
+.prompt-library .prompt-scope .field { flex: 0 1 230px; min-width: 0; }
+.prompt-library .prompt-scope-note { margin: 0; padding-bottom: 8px; flex: 1 1 240px; }
+.prompt-library .pe-source { width: 100%; border: 0; background: none; color: var(--text); text-align: left;
+  align-items: center; cursor: pointer; font: inherit; }
+.prompt-library .pe-source[aria-pressed="true"] { background: var(--accent-subtle); color: var(--accent-text); }
+.prompt-library .pe-source:focus-visible { outline-offset: -2px; }
+.prompt-library .pe-source .pe-item-main { display: inline-flex; }
+.prompt-library .pe-source .pe-item-peek { white-space: normal; }
+@media (max-width: 540px) {
+  .prompt-library .prompt-scope .field { flex-basis: 100%; }
+  .prompt-library .prompt-scope-note { padding-bottom: 0; }
+}
 .pe { display: flex; flex-direction: column; gap: var(--sp-4); container: pe / inline-size; }
 .pe-toolbar { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
 .pe-toolbar-label { font-size: var(--fs-sm); color: var(--text-2); }

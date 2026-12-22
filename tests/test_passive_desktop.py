@@ -169,7 +169,7 @@ def test_windows_capture_does_not_issue_wake_for_passive(monkeypatch):
     monkeypatch.delenv("ANX_DESKTOP_CAPTURE",raising=False)
     vnc.open_screen(platform="win32")
     vnc.open_screen(platform="win32",passive=True)
-    assert calls==[{},{"wake":False}]
+    assert calls==[{},{"wake":False,"manage_power":False}]
 
 
 def test_passive_server_refuses_extension_clip_without_starting_backend():

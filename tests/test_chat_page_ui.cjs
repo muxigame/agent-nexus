@@ -153,12 +153,12 @@ test("the settings are one chip row under the composer; a light head line replac
   assert.match(chat, /el\("div", \{ class: "chat-composer-wrap" \}, composerTop, composer, composerFoot\)/);
   assert.ok(!chat.includes("stopBtn") && !chat.includes("chat-stop"), "no separate stop button");
   // each chip: a button with the full text as its name, reusing the existing menus
-  assert.match(chat, /class: `chat-chip \$\{cls\}`, type: "button", "aria-haspopup": "true", "aria-expanded": "false", title: name, "aria-label": name/);
+  assert.match(chat, /class: `chat-chip \$\{cls\}`, type: "button", "aria-haspopup": cls === "chat-chip-model" \? "menu" : "true", "aria-expanded": "false", title: name, "aria-label": name/);
   const panel = chat.slice(chat.indexOf("function configurationPanel("), chat.indexOf("function agentChipMark("));
   for (const action of ["deviceMenu(", "agentMenu(", "dirMenu(", "cliByModel()", "模型运行设备", "提示词预设", "临时目录"]) {
     assert.ok(panel.includes(action), action);
   }
-  assert.ok(chat.includes("mount(chips, tools, perm)") && chat.includes("mount(chipsEnd, effortChip)"));
+  assert.ok(chat.includes("mount(chips, tools, perm)") && chat.includes("mount(chipsEnd, model)"));
   assert.match(chat, /agentChipMark\(status\)/, "the Agent chip shows the CLI's mark");
   assert.match(chat, /mark\.dataset\.tone = status\.tone/, "with a status dot when the CLI is not ready");
   // head line: session toggle · current title · ⋯ (the ⋯ menu keeps presets / temp dirs / 新对话; the work context
@@ -601,4 +601,16 @@ test("a gate-lowered switch is remembered as the owner's choice; an untouched ch
   assert.doesNotMatch(chat, /if \(ev\.chosen\) rememberSessionPermission\(ev\.permission\)/);
   // open says false (not undefined) when the chip was not changed in this window, so the device keeps its stored choice
   assert.match(chat, /permission_explicit: S\.project \? undefined : !!S\.chosenPermission,/);
+});
+
+test("composer model choices are compact and exact-provider settings remain gated", () => {
+  const chat = read("ui/chat.js");
+  assert.ok(chat.includes('el("option", { value: "all" }, "全部")'));
+  assert.match(chat, /mount\(chipsEnd, model\)/);
+  assert.doesNotMatch(chat, /chat-chip-effort/);
+  const picker = chat.slice(chat.indexOf("async function modelMenu"), chat.indexOf("function otherModel"));
+  assert.ok(picker.includes('label: "思考强度"') && picker.includes("disabled: unavailable"));
+  assert.ok(picker.includes("e.device.id === device && apiRealm(e) === apiRealm(active) && e.enabled"));
+  const apply = chat.slice(chat.indexOf("async function applyApiModel"), chat.indexOf("function configurationPanel"));
+  assert.ok(apply.includes("e.key === key && e.enabled") && apply.includes("confirmDialog") && apply.includes("所选模型已不可用"));
 });

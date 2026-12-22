@@ -162,23 +162,36 @@ class PeerRuntime:
         async with self.edit:
             self.lock.require_unlocked()
             cfg = transport_config(body, self.config)
-            previous = self.config
+            await self._save_config(cfg)
+
+    async def ensure_private_transport(self):
+        """Wizard opt-in may start loopback only; preserve existing relay credentials."""
+        async with self.edit:
+            self.lock.require_unlocked()
+            if self.service is not None:
+                return
+            if self.error or not ipaddress.ip_address(self.config["bind"]).is_loopback:
+                raise trust.PeerError("现有设备网络监听不可用，请联系管理员检查")
+            await self._save_config({**self.config, "enabled": True})
+
+    async def _save_config(self, cfg):
+        previous = self.config
+        await self.stop()
+        try:
+            await self.prepare(cfg)
+            await asyncio.to_thread(trust._replace, self.file, trust._json(cfg))
+            # Announce changed endpoints only after the new listener and durable
+            # config are ready. The normal authenticated, bounded refresh is reused.
+            changed_contacts = self.contacts != [*previous["contacts"], *previous["relays"]]
+            if self.service and (not previous["enabled"] or changed_contacts):
+                self.announce_soon.set()
+        except BaseException:
             await self.stop()
             try:
-                await self.prepare(cfg)
-                await asyncio.to_thread(trust._replace, self.file, trust._json(cfg))
-                # Announce changed endpoints only after the new listener and durable
-                # config are ready. The normal authenticated, bounded refresh is reused.
-                changed_contacts = self.contacts != [*previous["contacts"], *previous["relays"]]
-                if self.service and (not previous["enabled"] or changed_contacts):
-                    self.announce_soon.set()
-            except BaseException:
-                await self.stop()
-                try:
-                    await self.prepare(previous)
-                except Exception:
-                    self.error = "无法恢复先前的独立组网监听，请检查端口"
-                raise
+                await self.prepare(previous)
+            except Exception:
+                self.error = "无法恢复先前的独立组网监听，请检查端口"
+            raise
 
     def _private(self, request):
         return (is_loopback(self.local_mcp.cfg.host) and request.client is not None and is_loopback(request.client.host))
@@ -212,7 +225,11 @@ class PeerRuntime:
                 await self.save(body)
                 return self.response({"ok": True})
             if op == "create":
-                return self.response({"network": await asyncio.to_thread(self.store.create, body.get("name"))})
+                name = body.get("name")
+                if body.get("start_transport") is True:
+                    trust._name(name)
+                    await self.ensure_private_transport()
+                return self.response({"network": await asyncio.to_thread(self.store.create, name)})
             if op == "inspect":
                 return self.response(trust.inspect_invite(body.get("invite")))
             if op == "invite":
@@ -223,9 +240,12 @@ class PeerRuntime:
                                                device_name=body.get("device_name", ""), share_devices=body.get("share_devices", False))
                 return self.response({"invite": code})
             if op == "join":
-                if self.service is None:
-                    raise trust.PeerError("请先开启独立组网")
-                return self.response({"network": await self.service.join(body.get("invite"))})
+                invite = body.get("invite")
+                if self.service is None and body.get("start_transport") is True:
+                    # Validate before starting a listener; join() still validates and authenticates.
+                    trust.inspect_invite(invite, now=int(self.store.clock()))
+                    await self.ensure_private_transport()
+                return self.response({"network": await self.require_service().join(invite)})
             if op in ("models-share", "models-grant") and self.agents:
                 peer = body.get("peer") if op == "models-grant" else None
                 if op == "models-grant" and not isinstance(peer, str):

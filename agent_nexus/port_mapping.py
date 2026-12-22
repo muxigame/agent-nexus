@@ -19,6 +19,8 @@ from typing import Any
 from .remote_hub import BEGIN, DATA, ERROR, EXIT, READY, frame, read_frame
 
 FEATURE = "ports/1"
+AUTO_FEATURE = "ports-auto-grant/1"
+AUTO_WINDOW_S = 45
 HOST = "127.0.0.1"
 TTL = 15 * 60
 SHORT_TTL_MAX = 8 * 60
@@ -62,6 +64,12 @@ def short_ttl(value: Any) -> int:
 def peer_id(value: Any) -> str:
     if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
         raise PortError("无效的设备标识", "bad_device", 400)
+    return value
+
+
+def intent_id(value: Any) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise PortError("invalid mapping intent", "bad_port_intent", 400)
     return value
 
 
@@ -154,6 +162,8 @@ class Grant:
     leases: dict[str, set] = field(default_factory=dict)
     controls: set = field(default_factory=set)
     expiry: asyncio.TimerHandle | None = None
+    intent: str | None = None
+    lease_until: float = 0
 
     def view(self):
         return {"id": self.id, "peer": self.peer, "port": self.port,
@@ -173,6 +183,7 @@ class Mapping:
     tasks: set = field(default_factory=set)
     last_error: str = ""
     expiry: asyncio.TimerHandle | None = None
+    intent: str | None = None
 
     def view(self):
         return {"id": self.id, "peer": self.peer, "port": self.port,
@@ -187,6 +198,7 @@ class PortMaps:
         self.grants: dict[str, Grant] = {}
         self.mappings: dict[str, Mapping] = {}
         self.pending = 0
+        self.on_stop = None
 
     def _valid(self, item):
         return time.monotonic() < item.until and item.context == self.current()
@@ -210,7 +222,7 @@ class PortMaps:
         if peer == context[1]:
             raise PortError("请授权给另一台设备", "bad_device", 400)
         self.sweep()
-        if any(g.peer == peer and g.port == port for g in self.grants.values()):
+        if any(g.peer == peer and g.port == port and g.intent is None for g in self.grants.values()):
             raise PortError("已有对此设备和端口的授权，请先撤销")
         if len(self.grants) >= LIMIT:
             raise PortError("设备授权已达上限")
@@ -222,6 +234,36 @@ class PortMaps:
             )
         self.grants[grant.id] = grant
         return grant.view()
+
+    def _expiry(self, grant):
+        if grant.expiry:
+            grant.expiry.cancel()
+        grant.expiry = asyncio.get_running_loop().call_later(max(0, grant.until - time.monotonic()), self.revoke, grant.id)
+
+    def auto_grant(self, peer, port, intent, binding):
+        context = self._context(binding)
+        peer, port, intent = peer_id(peer), port_number(port), intent_id(intent)
+        if port in self.protected():
+            raise PortError("mapped port is protected", "protected_port", 403)
+        if peer == context[1]:
+            raise PortError("mapping must target a different device", "bad_device", 400)
+        self.sweep()
+        if any(g.intent == intent for g in self.grants.values()):
+            raise PortError("mapping intent already exists", "port_intent_exists")
+        if len(self.grants) >= LIMIT:
+            raise PortError("port grant limit reached", "port_limit")
+        now = time.monotonic()
+        grant = Grant(secrets.token_hex(12), peer, port, context, now + AUTO_WINDOW_S,
+                      intent=intent, lease_until=now + TTL)
+        self._expiry(grant)
+        self.grants[grant.id] = grant
+
+    def auto_revoke(self, peer, port, intent, binding):
+        self._context(binding)
+        peer, port, intent = peer_id(peer), port_number(port), intent_id(intent)
+        grant = next((g for g in self.grants.values() if (g.peer,g.port,g.intent)==(peer,port,intent)),None)
+        if grant is not None:
+            self.revoke(grant.id)
 
     def permits_peer(self, peer):
         return any(g.peer == peer and self._grant_valid(g) for g in self.grants.values())
@@ -243,6 +285,8 @@ class PortMaps:
             mapping.server.close()
             _close(mapping.writer)
             _cancel(mapping.tasks)
+            if mapping.intent is not None and self.on_stop is not None:
+                self.on_stop(mapping)
 
     def clear(self):
         for id in tuple(self.mappings):
@@ -273,19 +317,26 @@ class PortMaps:
         try:
             info = await _hello(reader)
             port = port_number(info.get("port"))
+            intent = intent_id(info["intent"]) if "intent" in info else None
+            anchor = {"port":port, **({"intent":intent} if intent else {})}
             grant = next((g for g in self.grants.values()
-                          if g.peer == caller and g.port == port and self._grant_valid(g)), None)
+                          if (g.peer,g.port,g.intent)==(caller,port,intent) and self._grant_valid(g)), None)
             _ensure(grant is not None)
-            if info == {"op": "lease", "port": port}:
-                if len(grant.leases) >= 2:
+            if info == {"op":"lease", **anchor}:
+                if len(grant.leases) >= (1 if intent else 2):
                     raise PortError("授权连接已达上限")
                 lease = secrets.token_urlsafe(24)
                 tasks = grant.leases[lease] = set()
                 task = asyncio.current_task()
                 grant.controls.add(task)
                 try:
+                    if intent:
+                        grant.until = grant.lease_until
+                        self._expiry(grant)
                     result = {"lease": lease, "remaining_s": grant.view()["remaining_s"]}
-                    if grant.expiry is not None:
+                    if intent:
+                        result["intent"] = intent
+                    elif grant.expiry is not None:
                         result["short_ttl"] = True
                     await _send(writer, READY, result)
                     await reader.read(1)  # lifetime; arbitrary data closes it too
@@ -293,9 +344,11 @@ class PortMaps:
                     grant.leases.pop(lease, None)
                     grant.controls.discard(task)
                     _cancel(tasks)
+                    if intent:
+                        self.revoke(grant.id)
                 return
             lease = info.get("lease")
-            if info != {"op": "connect", "port": port, "lease": lease} or not isinstance(lease, str):
+            if info != {"op":"connect",**anchor,"lease":lease} or not isinstance(lease,str):
                 raise ValueError("invalid operation")
             tasks = grant.leases.get(lease)
             _ensure(tasks is not None)
@@ -318,7 +371,7 @@ class PortMaps:
             with contextlib.suppress(TimeoutError, OSError):
                 await asyncio.wait_for(_send(writer, ERROR, {"error": "port unavailable"}), 1)
 
-    async def create(self, peer, port, local_port, binding):
+    async def create(self, peer, port, local_port, binding, *, intent=None):
         context = self._context(binding)
         peer, port, local_port = peer_id(peer), port_number(port), port_number(local_port, automatic=True)
         if peer == context[1]:
@@ -331,9 +384,12 @@ class PortMaps:
             reader, writer = await asyncio.wait_for(self.dial(peer, context), 20)
             self._context(binding)
             lease_started = time.monotonic()
-            await _send(writer, BEGIN, {"op": "lease", "port": port})
+            anchor = {"intent":intent_id(intent)} if intent is not None else {}
+            await _send(writer, BEGIN, {"op":"lease","port":port,**anchor})
             result = await _ready(reader)
             self._context(binding)
+            if intent is not None and result.get("intent") != intent:
+                raise PortError("target did not confirm the exact mapping intent", "port_intent_mismatch", 403)
             lease, lifetime = result.get("lease"), result.get("remaining_s")
             if not isinstance(lease, str) or len(lease) != 32 or type(lifetime) is not int or not 0 < lifetime <= TTL:
                 raise PortError("目标授权已到期或返回无效", "port_denied", 403)
@@ -343,8 +399,8 @@ class PortMaps:
             # The peer rounds remaining seconds down. For an explicit short lease,
             # start the caller deadline before sending BEGIN, not after READY arrives.
             # Round trip latency can only shorten the caller deadline.
-            until = (lease_started if short else time.monotonic()) + lifetime
-            mapping = Mapping(secrets.token_hex(12), peer, port, context, until, lease, writer)
+            until = (lease_started if short or intent else time.monotonic()) + lifetime
+            mapping = Mapping(secrets.token_hex(12), peer, port, context, until, lease, writer, intent=intent)
 
             def accept(local_reader, local_writer):
                 if not self._map_valid(mapping) or len(mapping.tasks) >= CONNECTIONS + 1:
@@ -367,7 +423,7 @@ class PortMaps:
             except BaseException:
                 self.stop(mapping.id)
                 raise
-            if short:
+            if short or intent:
                 mapping.expiry = asyncio.get_running_loop().call_later(
                     max(0, mapping.until - time.monotonic()), self.stop, mapping.id
                 )
@@ -397,7 +453,8 @@ class PortMaps:
             _ensure(valid())
             reader, writer = await asyncio.wait_for(self.dial(mapping.peer, mapping.context), 20)
             _ensure(valid())
-            await _send(writer, BEGIN, {"op": "connect", "port": mapping.port, "lease": mapping.lease})
+            anchor = {"intent":mapping.intent} if mapping.intent is not None else {}
+            await _send(writer, BEGIN, {"op":"connect","port":mapping.port,"lease":mapping.lease,**anchor})
             await _ready(reader)
             _ensure(valid())
             mapping.last_error = ""

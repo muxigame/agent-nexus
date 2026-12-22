@@ -360,8 +360,12 @@ class Console:
             return self.unauthorized()
         if request.method == "GET":
             result = {"devices": self.facade.devices.console_list()}
-            if getattr(self.facade, "_exec_observer", None) is not None:
+            audit_owner = getattr(self.facade, "_owner_workspace_projection", None)
+            private_view = audit_owner is not None and await audit_owner(request) == "cookie"
+            if getattr(self.facade, "_exec_observer", None) is not None or private_view:
                 result["active_exec_shares"] = True
+            if private_view and getattr(self.facade, "_mcp_activity", None) is not None:
+                result["active_exec_sessions"] = True
             return self._json(result)
         if request.method == "DELETE":
             try:

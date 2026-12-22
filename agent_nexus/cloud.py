@@ -183,7 +183,19 @@ def build_cloud_app(config: dict, root: Path):
     # Wait URLs (wait_urls.py): <public_url>/wait/<token>; a lock or revocation of the device that
     # minted one ends it.
     facade.public_url = str(config.get("public_url") or "").rstrip("/") or None
-    enrollment.on_revoke = facade.wait_urls.revoke_device
+    private_ports = section.get("private_port_mapping", False)
+    if type(private_ports) is not bool:
+        raise ConfigError("gateway.private_port_mapping must be a boolean")
+    if private_ports:
+        from .private_port_mapping import PrivatePortMapping
+        facade.private_ports = PrivatePortMapping(facade)
+
+    def on_device_revoked(agent_id):
+        facade.wait_urls.revoke_device(agent_id)
+        if facade.private_ports is not None:
+            facade.private_ports.revoke_device(agent_id)
+
+    enrollment.on_revoke = on_device_revoked
     # Third-party MCP connectors hosted on the gateway (decision D10, design §7):
     # hub/<name> for every client, with no device online.
     connectors = ConnectorHost(store, state_dir=state_db_path(config, root).parent, public_url=config.get("public_url"))
@@ -218,7 +230,42 @@ def build_cloud_app(config: dict, root: Path):
         server.auth = StaticBearer([env_secret(anx_env.resolve_token_env(config.get("token_env"), "SERVER_TOKEN"))],
                                    ["tools"], required_scopes=["tools"])
 
+    mcp_activity_enabled = section.get("active_mcp_connections", False)
+    if type(mcp_activity_enabled) is not bool:
+        raise ConfigError("gateway.active_mcp_connections must be a boolean")
+    auto_clients = section.get("active_exec_owner_clients", {})
     shares = section.get("active_exec_shares", {})
+    if sum(map(bool, (auto_clients, shares, mcp_activity_enabled))) > 1:
+        raise ConfigError("choose one active execution projection")
+    if (type(auto_clients) is not dict or len(auto_clients) > 64 or any(
+            not isinstance(actor, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", actor)
+            or actor.startswith("device:") or actor in {"local-bearer", "anx-inbox"}
+            or type(allowed) is not list or not 1 <= len(allowed) <= 64
+            or not all(isinstance(device, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", device)
+                       for device in allowed)
+            for actor, allowed in auto_clients.items())):
+        raise ConfigError("gateway.active_exec_owner_clients must map OAuth client IDs to enrolled devices")
+    if auto_clients:
+        from .live_exec_workspace import OwnerWorkspaceExec
+        from fastmcp.server.dependencies import get_access_token
+        from mcpkit.oauth import digest
+        auto_provider = oauth_provider(server.auth)
+        if auto_provider is None:
+            raise ConfigError("active Workspace projection requires per-client OAuth")
+
+        def valid_auto_grant(actor, ref):
+            row = auto_provider.state.get("access", ref) if ref else None
+            return bool(row and row.get("client_id") == actor and row.get("resource") == auto_provider.resource
+                        and (row.get("expires_at") is None or row["expires_at"] > time.time())
+                        and auto_provider.scopes_ok(row.get("scopes", [])))
+
+        def current_auto_grant(actor):
+            token = get_access_token()
+            if token is not None and token.client_id == actor and isinstance(token.token, str):
+                return digest(token.token)
+            return None
+
+        facade._owner_workspace_exec = OwnerWorkspaceExec(facade, auto_clients, valid_auto_grant, current_auto_grant)
     if (type(shares) is not dict or len(shares) > 64 or any(
             not isinstance(actor, str) or not 1 <= len(actor) <= 200 or actor.startswith("device:")
             or actor in {"local-bearer", "anx-inbox"}
@@ -301,6 +348,46 @@ def build_cloud_app(config: dict, root: Path):
             matches = [prefix for prefix in groups if agent_id.startswith(prefix) and len(agent_id) > len(prefix)]
             expected = groups[max(matches, key=len)] if matches else None
         return expected is not None and hmac.compare_digest(digest, expected)
+
+    if mcp_activity_enabled:
+        from mcpkit.oauth import digest
+        from .live_mcp_activity import MCPActivity, MCPActivityMiddleware
+        activity_provider = oauth_provider(server.auth)
+        if activity_provider is None:
+            raise ConfigError("active MCP connections requires the first-party OAuth owner console")
+
+        def mcp_grant(actor, ref):
+            if actor.startswith("device:"):
+                ident = actor.removeprefix("device:")
+                if not devices_may_use_mcp():
+                    return False
+                peer = hub.peers.get(ident)
+                if not peer or peer.locked:
+                    return False
+                expected = agents.get(ident)
+                if expected is not None:
+                    return hmac.compare_digest(ref, expected.hex())
+                match = store.device_token_match(ident, ref)
+                if match is not None:
+                    return match == "ok"
+                prefixes = [prefix for prefix in groups if ident.startswith(prefix) and len(ident) > len(prefix)]
+                return bool(prefixes and hmac.compare_digest(ref, groups[max(prefixes, key=len)].hex()))
+            row = activity_provider.state.get("access", ref)
+            return bool(row and row.get("client_id") == actor and row.get("resource") == activity_provider.resource
+                        and (row.get("expires_at") is None or row["expires_at"] > time.time())
+                        and activity_provider.scopes_ok(row.get("scopes", [])))
+
+        def mcp_auth(token, ctx):
+            if token is None or not isinstance(token.client_id, str):
+                return None, None
+            actor = token.client_id
+            if actor.startswith("device:"):
+                ref = ctx.request_context.request.scope.get("anx_device_credential_ref")
+                return (actor, ref) if token.subject == "device" and isinstance(ref, str) else (None, None)
+            return (actor, digest(token.token)) if isinstance(token.token, str) else (None, None)
+
+        facade._mcp_activity = MCPActivity(facade, mcp_grant)
+        server.add_middleware(MCPActivityMiddleware(facade._mcp_activity, mcp_auth, not config.get("stateless", True)))
 
     async def ingress(socket: WebSocket):
         # Credentials (design §11.5): the agents env map first, then per-device
@@ -389,6 +476,8 @@ def build_cloud_app(config: dict, root: Path):
             if peer:
                 current = hub.peers.get(agent_id) is peer
                 hub.unregister(peer)
+                if facade.private_ports is not None:
+                    facade.private_ports.revoke_device(agent_id,exact=peer)
                 if current:  # a reconnect that replaced this socket keeps the device online
                     with contextlib.suppress(Exception):
                         store.device_disconnected(agent_id)
@@ -489,10 +578,18 @@ def build_cloud_app(config: dict, root: Path):
     for index, route in enumerate(app.router.routes):
         if isinstance(route, Route) and route.path == config.get("path", "/mcp"):
             inner = getattr(route.endpoint, "app", route.endpoint)
+            if mcp_activity_enabled:
+                def live_mcp_transport(ident, endpoint=inner):
+                    # FastMCP instantiates/replaces the manager inside lifespan.
+                    registry = getattr(getattr(endpoint, "session_manager", None), "_server_instances", {})
+                    transport = registry.get(ident)
+                    return bool(transport is not None and not transport.is_terminated)
+                facade._mcp_activity.transport_live = live_mcp_transport
             app.router.routes.insert(index, Route(
                 f"{mcp_path}/device", endpoint=DeviceMcpAuth(
                     inner, check=device_credential, hub=hub, enabled=devices_may_use_mcp,
-                    scopes=list(getattr(server.auth, "required_scopes", None) or ["tools"])),
+                    scopes=list(getattr(server.auth, "required_scopes", None) or ["tools"]),
+                                               activity_ref=mcp_activity_enabled),
                 methods=["POST", "DELETE"]))
             break
     else:  # pragma: no cover - fastmcp changed its routes: the device MCP is simply absent
@@ -514,10 +611,34 @@ def build_cloud_app(config: dict, root: Path):
     console = Console(config=config, facade=facade, hub=hub, store=store, server=server, inbox_web=inbox_web,
                       enrollment=enrollment, downloads=downloads)
     app.router.routes[0:0] = console.routes()
-    if shares:
+    if shares or auto_clients or mcp_activity_enabled:
         from .live_exec_owner_share import owner_exec_share_route, owner_exec_share_page
-        app.router.routes[0:0] = [owner_exec_share_route(console, facade._exec_observer),
-                                 owner_exec_share_page(console, facade._exec_observer)]
+        authorize = None
+        observer = facade._exec_observer
+        if auto_clients or mcp_activity_enabled:
+            from .inbox_web import CLIENT_ID, COOKIE
+
+            async def authorize(request):
+                # The legacy console's general OAuth tools scope is broader;
+                # only its first-party web login may read the auto projection.
+                if request.headers.get("authorization"):
+                    return None
+                token = request.cookies.get(COOKIE)
+                if not token:
+                    return None
+                if await inbox_web.owner(request) != "cookie":
+                    return None
+                allowed = (mcp_grant if mcp_activity_enabled else valid_auto_grant)(CLIENT_ID, digest(token))
+                return "cookie" if allowed else None
+
+            facade._owner_workspace_projection = authorize
+            observer = facade._mcp_activity if mcp_activity_enabled else facade._owner_workspace_exec
+        app.router.routes[0:0] = [owner_exec_share_route(console, observer, authorize=authorize),
+                                 owner_exec_share_page(console, observer, authorize=authorize, connections=mcp_activity_enabled)]
+        if mcp_activity_enabled:
+            app.router.routes[0:0] = [owner_exec_share_route(console, observer, authorize=authorize, global_view=True),
+                                     owner_exec_share_page(console, observer, authorize=authorize,
+                                                          global_view=True, connections=True)]
     if facade.projects is not None:
         # 项目 (docs/projects.md §4.1): /api/projects/*, in-process; the local console reaches the same operations
         # through hub_call project_local.

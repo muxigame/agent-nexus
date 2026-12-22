@@ -254,6 +254,61 @@ const CAPTION = {
   close: '<svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9" stroke="currentColor" fill="none"/></svg>',
 };
 
+/** Shared caption buttons, independent of the main console menu and navigation. */
+function captionControls(call, { close, tabIndex = "-1" }) {
+  const max = el("button", { class: "winbar-cap max", type: "button", tabindex: tabIndex,
+    "aria-label": "最大化", title: "最大化", onclick: () => call("toggle_maximize"), html: CAPTION.maximize });
+  const controls = el("div", { class: "winbar-caps", role: "group", "aria-label": "窗口控制" },
+    el("button", { class: "winbar-cap min", type: "button", tabindex: tabIndex,
+      "aria-label": "最小化", title: "最小化", onclick: () => call("minimize"), html: CAPTION.minimize }),
+    max,
+    el("button", { class: "winbar-cap close", type: "button", tabindex: tabIndex,
+      "aria-label": "关闭", title: close.title, onclick: close.run, html: CAPTION.close }));
+  const apply = (state) => {
+    if (!state) return;
+    const maximized = Boolean(state.maximized || state.fullscreen);
+    max.innerHTML = maximized ? CAPTION.restore : CAPTION.maximize;
+    const label = state.fullscreen ? "退出全屏" : maximized ? "向下还原" : "最大化";
+    max.setAttribute("aria-label", label);
+    max.title = label;
+  };
+  return { controls, apply };
+}
+
+/** Native remote popup only. The supplied close action follows the viewer's own teardown. */
+export function mountViewerCaption(bar, drag, close, win = globalThis) {
+  const bridge = win.__ANX_VIEWER_CAPTION__;
+  if (!bridge || typeof bridge.call !== "function") return null;
+  const call = (action) => Promise.resolve().then(() => bridge.call(action)).then(apply, () => {});
+  const { controls, apply: update } = captionControls(call, {
+    tabIndex: "0", close: { title: "断开并关闭这个窗口", run: close },
+  });
+  let active = true;
+  const apply = (state) => {
+    if (!active || !state) return;
+    update(state);
+    bar.dataset.windowFocused = String(state.focused !== false);
+  };
+  const onWindow = (event) => apply(event.detail);
+  win.addEventListener("anx:window", onWindow);
+  const onDrag = (event) => {
+    if (event.button !== 0 || event.target !== drag || !event.detail) return;
+    event.preventDefault();
+    call(event.detail === 2 ? "toggle_maximize" : "start_dragging");
+  };
+  drag.addEventListener("mousedown", onDrag);
+  bar.classList.add("desktop-caption", "winbar");
+  drag.classList.add("winbar-drag");
+  bar.append(controls);
+  apply(win.__ANX_WINDOW__);
+  call("state");
+  return () => {
+    active = false;
+    win.removeEventListener("anx:window", onWindow);
+    drag.removeEventListener("mousedown", onDrag);
+  };
+}
+
 // ---------------------------------------------------------------- the bar
 
 /**
@@ -283,12 +338,10 @@ export function mountWindowBar(shell, { bridge = desktopBridge(), win = globalTh
   const menubar = mode !== "app" ? null : el("div", { class: "winbar-menus", role: "menubar", "aria-label": "菜单栏" }, tops);
 
   // ---- right: caption buttons
-  const maxButton = el("button", { class: "winbar-cap max", type: "button", tabindex: "-1", "aria-label": "最大化", title: "最大化",
-    onclick: () => call("toggle_maximize"), html: CAPTION.maximize });
-  const controls = mode !== "app" || bridge.controls === false ? null : el("div", { class: "winbar-caps" },
-    el("button", { class: "winbar-cap min", type: "button", tabindex: "-1", "aria-label": "最小化", title: "最小化", onclick: () => call("minimize"), html: CAPTION.minimize }),
-    maxButton,
-    el("button", { class: "winbar-cap close", type: "button", tabindex: "-1", "aria-label": "关闭", title: "关闭（Agent Nexus 继续在托盘运行）", onclick: () => call("close"), html: CAPTION.close }));
+  const caption = mode === "app" && bridge.controls !== false ? captionControls(call, {
+    close: { title: "关闭（Agent Nexus 继续在托盘运行）", run: () => call("close") },
+  }) : null;
+  const controls = caption?.controls;
 
   const drag = el("div", { class: "winbar-drag", "aria-hidden": "true" });
   const bar = mode === "native" ? null
@@ -319,10 +372,7 @@ export function mountWindowBar(shell, { bridge = desktopBridge(), win = globalTh
     root.dataset.windowMaximized = String(maximized);
     root.dataset.windowFocused = String(state.focused !== false);
     root.dataset.windowFullscreen = String(Boolean(state.fullscreen));
-    maxButton.innerHTML = maximized ? CAPTION.restore : CAPTION.maximize;
-    const label = state.fullscreen ? "退出全屏" : maximized ? "向下还原" : "最大化";
-    maxButton.setAttribute("aria-label", label);
-    maxButton.title = label;
+    caption?.apply(state);
   };
   const onWindow = (event) => applyState(event.detail);
   win.addEventListener("anx:window", onWindow);

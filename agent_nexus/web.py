@@ -589,6 +589,13 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         body["remote"] = REMOTE in hub.features
         # Never attach a new connection's binding to a preceding gateway's list.
         body["gateway_id"] = binding if binding == hub.connection_id else None
+        # Owner records stay on the gateway. Publish a navigation hint, not credentials,
+        # only for the same authenticated connection that produced this catalog.
+        if binding and binding == hub.connection_id and body.pop("active_exec_shares", False) is True:
+            body["owner_exec_origin"] = hub.gateway_origin
+        else:
+            body.pop("active_exec_shares", None)
+            body.pop("owner_exec_origin", None)
         return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
     async def network_topology(_request: Request) -> JSONResponse:
@@ -2372,7 +2379,11 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             from .agents.sidebar import LOCAL_ACTOR
             agent = agents_state["hub"]
             if op == "agent_sidebar":
-                return peer_runtime.response(await agent.agent_sidebar(params, actor=LOCAL_ACTOR, can_read_external=True))
+                from .agents.sidebar import CATALOGUE_SOURCES
+                source = params.get("source", "mine")
+                grouped = isinstance(source,str) and source in CATALOGUE_SOURCES
+                return peer_runtime.response(await agent.agent_sidebar(params, actor=LOCAL_ACTOR, can_read_external=True,
+                                                                        catalogue=grouped))
             reference = params.get("prompt_ref")
             net = reference.get("scope") if isinstance(reference, dict) else None
             if isinstance(net, str) and net != "gateway":
@@ -2481,6 +2492,43 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         return (sup.cfg.port, getattr(p2p_state.get("hub"), "port", 0))
 
     port_maps = port_mapping.PortMaps(port_context, port_dial, protected_ports)
+    port_cleanup_tasks = set()
+
+    def release_port_intent(target, port, intent, context):
+        if len(port_cleanup_tasks) >= 24 or port_context() != context:
+            return  # the authenticated control or short startup expiry still owns cleanup
+        async def close():
+            if port_context() == context:
+                with contextlib.suppress(Exception):
+                    await hub.call("port_map_intent", {"action":"close","target":target,"port":port,"intent":intent},timeout=8)
+        task = asyncio.create_task(close())
+        port_cleanup_tasks.add(task)
+        task.add_done_callback(port_cleanup_tasks.discard)
+
+    def mapping_stopped(mapping):
+        release_port_intent(mapping.peer,mapping.port,mapping.intent,mapping.context)
+
+    port_maps.on_stop = mapping_stopped
+
+    async def private_port_intent(args):
+        # This reverse method exists only on the authenticated central
+        # gateway connection, not as a local/public MCP or HTTP method.
+        try:
+            if not isinstance(args,dict) or set(args)!={"action","caller","port","intent"}:
+                raise port_mapping.PortError("invalid mapping intent","bad_port_intent",400)
+            current = port_context()
+            if not current or p2p_state.get("hub") is None:
+                raise port_mapping.PortError("device offline or locked","port_denied",403)
+            args_binding = (args["caller"],args["port"],args["intent"],current[0])
+            if args["action"]=="open":
+                port_maps.auto_grant(*args_binding)
+            elif args["action"]=="close":
+                port_maps.auto_revoke(*args_binding)
+            else:
+                raise port_mapping.PortError("invalid mapping intent","bad_port_intent",400)
+            return {"ok":True}
+        except port_mapping.PortError as exc:
+            return {"ok":False,"code":exc.code}
 
     async def port_mapping_api(request: Request) -> JSONResponse:
         import ipaddress
@@ -2513,10 +2561,13 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 return respond(port_maps.view())
             body = await json_body(request)
             fields = {"peer", "port"} if kind == "grants" else {"peer", "port", "local_port"}
-            allowed = (fields, fields | {"ttl_seconds"}) if kind == "grants" else (fields,)
+            allowed = (fields, fields | {"ttl_seconds"}) if kind == "grants" else (fields, fields | {"auto_grant"})
             if not isinstance(body, dict) or set(body) not in allowed:
                 raise port_mapping.PortError("请求参数不符", "bad_request", 400)
             ttl = port_mapping.short_ttl(body["ttl_seconds"]) if "ttl_seconds" in body else None
+            automatic = body.get("auto_grant",False)
+            if type(automatic) is not bool:
+                raise port_mapping.PortError("auto_grant must be boolean","bad_request",400)
             device_id = port_mapping.peer_id(body["peer"])
             port = port_mapping.port_number(body["port"])
             devices = await hub.call("device_admin", {"op": "list", "include_offline": False}, timeout=10)
@@ -2532,8 +2583,31 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 return respond(port_maps.grant(device_id, port, binding, ttl_seconds=ttl), 201)
             if not device.get("port_mapping") or p2p_state.get("connector") is None:
                 raise port_mapping.PortError("两端客户端及网关需支持端口映射", "port_unsupported")
-            return respond(await port_maps.create(device_id, port,
-                            port_mapping.port_number(body["local_port"], automatic=True), binding), 201)
+            local_port = port_mapping.port_number(body["local_port"], automatic=True)
+            if not automatic:
+                return respond(await port_maps.create(device_id,port,local_port,binding),201)
+            if device.get("port_mapping_auto") is not True:
+                raise port_mapping.PortError("automatic grant unavailable; authorize the port on the target device",
+                                             "port_auto_unavailable")
+            import secrets
+            intent = secrets.token_hex(16)
+            mapped = False
+            try:
+                try:
+                    result = await hub.call("port_map_intent",
+                                            {"action":"open","target":device_id,"port":port,"intent":intent},timeout=12)
+                except (RoutingError, asyncio.TimeoutError) as exc:
+                    if str(exc) == "protected_port":
+                        raise port_mapping.PortError("target port is protected","protected_port",403) from None
+                    raise port_mapping.PortError("target did not authorize the exact mapping","port_auto_denied") from None
+                if port_context() != context or not isinstance(result,dict) or result.get("ok") is not True:
+                    raise port_mapping.PortError("automatic port grant could not be verified","port_auto_denied")
+                response = await port_maps.create(device_id,port,local_port,binding,intent=intent)
+                mapped = True
+                return respond(response,201)
+            finally:
+                if not mapped:
+                    release_port_intent(device_id,port,intent,context)
         except LockError as exc:
             return respond(exc.body(), exc.status)
         except port_mapping.PortError as exc:
@@ -2583,13 +2657,14 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         p2p_state["hub"] = remote_hub
         apply_relay_role({"relay": relay_state["local"] == "on"})  # until the gateway says otherwise
         hub.handlers.update(remote_hub.handlers())
+        hub.handlers["private_port_intent"] = private_port_intent
         hub.handlers["relay_role"] = relay_role_call
         hub.handlers["relay_udp_alloc"] = relay_udp_alloc_call
         if getattr(sup.cfg, "relay_udp", True):  # relay-udp/1: the lane's forwarder while it relays
             from .features import RELAY_UDP as RELAY_UDP_FEATURE
             hub.extra_features = (*hub.extra_features, RELAY_UDP_FEATURE)
         # resume/1: end-to-end on direct streams too, resumable desktop sessions (resume.py)
-        hub.extra_features = (*hub.extra_features, REMOTE_HUB_FEATURE, RESUME_FEATURE, port_mapping.FEATURE)
+        hub.extra_features = (*hub.extra_features, REMOTE_HUB_FEATURE, RESUME_FEATURE, port_mapping.FEATURE, port_mapping.AUTO_FEATURE)
         # lane/1: the desktop's video over a direct UDP lane (lane.py), when remote.udp_lane is lan / on
         # (auto: the stage the gateway names, lane-metrics/1 -- off until it says otherwise)
         remote_hub.lane_mode = lane_mode_now()

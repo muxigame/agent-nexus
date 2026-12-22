@@ -6,7 +6,7 @@ const COMMANDS = new Set(["git status", "git status --short", "git diff --check"
 const FALLBACK = "Workspace 命令（详情未记录）";
 
 function contents(text, ...nodes) {
-  return el("div", { class: "card-body stack" }, el("h3", {}, "活跃会话"),
+  return el("div", { class: "card-body stack" }, el("h3", {}, "活跃连接"),
     text ? el("p", { class: "muted small", role: "status" }, text) : null, ...nodes);
 }
 
@@ -70,11 +70,11 @@ export function createDeviceActivity(source) {
       }
       const active = result.sessions.filter((session) =>
         session?.device_id === device && session.state === "active" && TASKS.has(session.task_label)).slice(0, 8);
-      mount(node, contents(active.length ? null : "当前没有活跃会话。", ...active.map((session) =>
+      mount(node, contents(active.length ? null : "当前没有活跃连接。", ...active.map((session) =>
         el("article", { class: "device-activity-session stack" }, el("h4", {}, session.task_label),
           ...(Array.isArray(session.commands) ? session.commands.slice(-32).map(execution) : [])))));
     };
-    mount(node, contents("正在加载活跃会话…"));
+    mount(node, contents("正在加载活跃连接…"));
     try {
       unsubscribe = source.subscribe(device, render);
     } catch {

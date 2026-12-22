@@ -71,7 +71,9 @@ test("the console routes every nav entry and uses only local modules", () => {
   assert.match(html, /name="viewport" content="width=device-width/);
   assert.ok(!/https?:\/\//.test(html.replace(/http:\/\/www\.w3\.org\/2000\/svg/g, "")));
   const join = fs.readFileSync(path.join(STATIC, "local/cloud.js"), "utf8");
-  for (const text of ["连接中心化网关", "创建/加入去中心化网络", "/api/cloud/join", "/api/cloud/leave", "此设备已被吊销", "暂时仅本机使用"]) assert.ok(join.includes(text), text);
+  for (const text of ["gatewayMembership", "/api/cloud/leave", "此设备的网关凭据已被吊销"]) assert.ok(join.includes(text), text);
+  const network = fs.readFileSync(path.join(STATIC, "local/peer-network.js"), "utf8");
+  for (const text of ["networkPage", "组网", "创建", "加入", "粘贴网关或设备网络的邀请码", "decodeInvite(", "/api/cloud/join", "/inspect", 'post("join"']) assert.ok(network.includes(text), text);
 });
 
 test("every os_family the gateway reports has a mark, and the device page offers delete", async () => {

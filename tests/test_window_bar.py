@@ -48,7 +48,8 @@ def test_only_the_startup_page_has_a_static_capability_and_it_grants_only_the_wi
     build = (TAURI / "build.rs").read_text(encoding="utf-8")
     assert 'AppManifest::new().commands(&["window_shell"])' in build
     shell = (TAURI / "src" / "window_shell.rs").read_text(encoding="utf-8")
-    assert '.remote(pattern.clone()).local(false).window(LABEL).permission(PERMISSION)' in shell
+    assert "allow_window(app, url, LABEL)" in shell
+    assert ".remote(pattern).local(false).window(label).permission(PERMISSION)" in shell
     # the console asks for the remote desktop's macOS permissions over HTTP (POST /api/desktop/permissions), not IPC
     assert 'macos' not in build and 'crate::macos::PERMISSION' not in shell
     assert 'format!("http://{host}:{port}/*")' in shell
@@ -393,6 +394,93 @@ async def _browser_checks(base: str, executable: str | None) -> list[str]:
         check(not errors, f"page errors {errors}")
         await browser.close()
     return problems
+
+
+def test_remote_caption_without_a_live_viewer():
+    """Real Chromium CSS and DOM; all requests are intercepted, no real session."""
+    pytest.importorskip("playwright")
+    from playwright.sync_api import sync_playwright
+
+    origin = "https://caption-fixture.invalid"
+    static = (REPO / "agent_nexus/static").resolve()
+    blocked = []
+
+    with sync_playwright() as p:
+        executable = os.environ.get("ANX_PW_CHROMIUM")
+        browser = p.chromium.launch(executable_path=executable, chromium_sandbox=True)
+        try:
+            context = browser.new_context(viewport={"width": 1000, "height": 550}, service_workers="block")
+
+            def serve(route):
+                url = route.request.url
+                if route.request.method == "GET" and url.startswith(origin + "/"):
+                    path = url[len(origin):].split("?")[0]
+                    if path == "/":
+                        return route.fulfill(content_type="text/html; charset=utf-8", body="""<!doctype html><meta charset=utf-8>
+                          <link rel=stylesheet href=/ui/tokens.css><link rel=stylesheet href=/ui/ui.css>
+                          <link rel=stylesheet href=/local/local.css>
+                          <body><section class="desktop-shell"><div class="desktop-bar" id="bar">
+                          <div class="desktop-bar-left"><span class="desktop-mark"></span><span class="desktop-name truncate">模拟工作台 · 屏幕 1</span></div>
+                          <div id="drag"></div><div class="desktop-bar-right"><span class="desktop-chip is-warn">屏幕权限待确认</span>
+                          <span class="desktop-status"><span class="pill">正在直连</span></span>
+                          <button class="desktop-btn desk-cc-button" id="tools" aria-label="控制中心">⚙</button></div>
+                          </div></section></body>""")
+                    if path == "/favicon.ico":
+                        return route.fulfill(status=204)
+                    item = (static / path.lstrip("/")).resolve()
+                    if static in item.parents and item.suffix in (".css", ".js") and item.is_file():
+                        return route.fulfill(path=item)
+                blocked.append(url)
+                return route.abort()
+
+            context.route("**/*", serve)
+            page = context.new_page()
+            page.goto(origin + "/")
+            page.evaluate("""async () => {
+                const { mountViewerCaption } = await import("/ui/winbar.js");
+                const bar = document.querySelector("#bar"), drag = document.querySelector("#drag");
+                if (mountViewerCaption(bar, drag, () => {}) !== null) throw Error("browser exception enabled");
+                window.actions = [];
+                let maximized = false;
+                window.__ANX_VIEWER_CAPTION__ = { call(action) {
+                    actions.push(action);
+                    if (action === "toggle_maximize") maximized = !maximized;
+                    return { maximized };
+                } };
+                window.detach = mountViewerCaption(bar, drag, () => actions.push("own-viewer-close"));
+                document.querySelector("#tools").onclick = () => actions.push("tools");
+            }""")
+            for width in (1000, 400):
+                page.set_viewport_size({"width": width, "height": 550})
+                boxes = page.evaluate("""() => Object.fromEntries(
+                  ["#drag", "#tools", ".winbar-caps", ".winbar-cap.close"].map(key => {
+                    const b = document.querySelector(key).getBoundingClientRect();
+                    return [key, {left: b.left, right: b.right, width: b.width, height: b.height}];
+                  }))""")
+                assert boxes["#drag"]["width"] >= 18
+                assert boxes["#tools"]["right"] + 5 <= boxes[".winbar-caps"]["left"]
+                assert boxes[".winbar-cap.close"]["right"] <= width
+                assert boxes[".winbar-cap.close"]["height"] >= 36
+                print(f"caption {width}px: {boxes}")
+            page.locator("#tools").click()
+            page.get_by_role("button", name="最小化").click()
+            page.get_by_role("button", name="最大化").click()
+            page.get_by_role("button", name="向下还原").click()
+            page.locator("#drag").dblclick()
+            page.get_by_role("button", name="向下还原").wait_for()
+            page.get_by_role("button", name="关闭").click()
+            assert page.evaluate("window.actions") == [
+                "state", "tools", "minimize", "toggle_maximize", "toggle_maximize",
+                "start_dragging", "toggle_maximize", "own-viewer-close",
+            ]
+            page.evaluate("""() => {
+              window.detach();
+              window.dispatchEvent(new CustomEvent("anx:window", {detail: {maximized: false}}));
+            }""")
+            assert page.get_by_role("button", name="向下还原").count() == 1
+        finally:
+            browser.close()
+    assert blocked == []
 
 
 def test_the_bar_in_a_browser(tmp_path):

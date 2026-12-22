@@ -4,8 +4,7 @@ import { mountInbox } from "/ui/inbox.js";
 import { hubHost } from "/ui/invite.js";
 import { workbenchHeader, workbenchPage, connectionsPage } from "/local/overview.js";
 import { rememberRemote } from "/local/remote-history.js";
-import { cloudPage } from "/local/cloud.js";
-import { peerNetworkPage } from "/local/peer-network.js";
+import { networkPage } from "/local/peer-network.js";
 import { settingsPage } from "/local/settings.js";
 import { devicesPage, lockButton } from "/local/devices.js";
 import { desktopPage, loadNoVNC } from "/local/desktop.js";
@@ -24,11 +23,11 @@ const GATEWAY_GETS = ["/api/devices", "/api/inbox/threads", "/api/inbox/summary"
 cacheGets(GATEWAY_GETS);
 
 const HOME = "/connections";
-// "/cloud?invite=…" (the old join page) and "#/enroll?invite=…" (agentnexus:// deep links) land on #/cloud.
+// "/cloud?invite=…" (the old join page) and "#/enroll?invite=…" (agentnexus:// deep links) land on #/network.
 if (location.pathname === "/cloud") {
-  history.replaceState(null, "", `/#/cloud${location.search}`);
+  history.replaceState(null, "", `/#/network${location.search}`);
 } else if (location.hash.startsWith("#/enroll")) {
-  history.replaceState(null, "", `/#/cloud${location.hash.slice("#/enroll".length)}`);
+  history.replaceState(null, "", `/#/network${location.hash.slice("#/enroll".length)}`);
 } else if (!location.hash) {
   // A normal desktop/browser launch has no fragment. An explicit #/ still opens Agent 工作台.
   history.replaceState(history.state, "", "#" + HOME);
@@ -38,8 +37,7 @@ const NAV = [
   { path: HOME, label: "设备与连接", short: "连接", icon: "network", primary: true, children: [
     { path: "/devices", label: "设备", icon: "monitor", primary: true, also: ["/desktop", "/terminal"] },
     { path: "/connectors", label: "连接器", icon: "plug" },
-    { path: "/cloud", label: "网关", icon: "cloud" },
-    { path: "/peer-network", label: "去中心化网络", icon: "network" },
+    { path: "/network", label: "组网", icon: "network" },
   ] },
   { path: "/", label: "Agent 工作台", short: "工作台", icon: "bot", primary: true, also: ["/inbox"], badgeFor: "/inbox", children: [
     { path: "/chat", label: "对话", icon: "message-square", primary: true },
@@ -155,8 +153,8 @@ function cloudOnly(holder, title) {
     emptyState({ icon: "cloud-off", title: title + "需要连接网关",
       text: title === "项目" ? "独立组网尚不支持项目调度。项目成员、消息、文档和记忆保存在中心化网关；断开后仍可使用本机和已配对设备进行普通对话。"
         : "这里的数据由中心化网关保存。无网关时仍可使用本机和已配对设备。",
-      action: { label: "连接中心化网关", icon: "cloud", href: "#/cloud" } }),
-    el("div", { class: "row wrap" }, el("button", { class: "btn", type: "button", onclick: refreshStatus }, "刷新连接状态"), el("a", { class: "btn", href: "#/peer-network" }, "打开去中心化网络")))));
+      action: { label: "打开组网", icon: "network", href: "#/network" } }),
+    el("div", { class: "row wrap" }, el("button", { class: "btn", type: "button", onclick: refreshStatus }, "刷新连接状态")))));
 }
 
 // One transport for the 对话 page: its chat instance outlives the page (docs/agent-chat.md §16.2).
@@ -176,13 +174,14 @@ const router = createRouter({
   "/plugins/:name?": ({ params, query }) => router.go("/connectors" + (params.name ? "/plugin/" + encodeURIComponent(params.name) : "") +
     (query.size ? "?" + query : ""), { replace: true }),
   "/connectors/plugin/:name": (route) => localConnectorsPage(context("连接器"), route),
-  "/cloud": (route) => cloudPage(context("网关"), route),
-  "/peer-network": () => peerNetworkPage(context("独立组网")),
+  "/network": (route) => networkPage(context("组网"), route),
+  "/cloud": ({ query }) => router.go("/network" + (query.size ? "?" + query : ""), { replace: true }),
+  "/peer-network": ({ query }) => router.go("/network" + (query.size ? "?" + query : ""), { replace: true }),
   "/devices": (route) => devicesPage(context("设备", { wide: true }), route),
   "/terminal/:device": (route) => terminalPage(remoteContext("终端"), route,
     route.params.device.startsWith("peer.") ? { ...CLIENT_TERMINAL_API, external: null,
       devices: `/api/peer-network/device/${encodeURIComponent(route.params.device)}`,
-      back: { label: "独立组网", href: "#/peer-network" } } : CLIENT_TERMINAL_API),
+      back: { label: "组网", href: "#/network" } } : CLIENT_TERMINAL_API),
   "/desktop-passive/:device": (route) => desktopPage(remoteContext("Passive desktop"), { ...route, passive: true }),
   "/desktop/:device": (route) => desktopPage(remoteContext("远程桌面"), route),
   "/connectors": (route) => localConnectorsPage(context("连接器"), route),

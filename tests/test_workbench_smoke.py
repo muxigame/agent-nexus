@@ -84,14 +84,13 @@ def test_connections_is_launch_page(console):
     expect(page).to_have_url(ORIGIN + "/?desktop#/connections")
     expect(page.locator("html")).to_have_attribute("data-desktop", "windows")
     expect(page.locator("main h1")).to_have_text("设备与连接")
-    page.locator('main a[href="#/cloud"]').first.click()
+    page.locator('main a[href="#/network"]').first.click()
+    page.get_by_role("button", name="加入", exact=True).click()
     expect(page.locator("#invite")).to_be_visible()
-    page.get_by_text("暂时仅本机使用").click()
-    expect(page.locator("main h1")).to_have_text("设备与连接")
     for route in ("/cloud?invite=test-code", "/?link#/enroll?invite=test-code"):
         page.goto(ORIGIN + route)
         expect(page.locator("#invite")).to_have_value("test-code")
-        expect(page.locator(".sidebar .active")).to_have_attribute("href", "#/cloud")
+        expect(page.locator(".sidebar .active")).to_have_attribute("href", "#/network")
 
 
 def test_workbench_navigation(console):
@@ -99,7 +98,7 @@ def test_workbench_navigation(console):
     page.goto(ORIGIN + "/#/")
     sidebar = page.locator(".sidebar")
     expect(sidebar.locator(".nav-label")).to_have_text(
-        ["设备与连接", "设备", "连接器", "网关", "去中心化网络", "Agent 工作台", "对话", "项目", "Agent 配置", "设置"])
+        ["设备与连接", "设备", "连接器", "组网", "Agent 工作台", "对话", "项目", "Agent 配置", "设置"])
     expect(sidebar.locator(".sidebar-foot a")).to_have_attribute("href", "#/settings")
     expect(page.locator(".chat-card-item")).to_have_attribute("href", "#/chat?device=local&kind=claude&session=c+1")
     expect(page.locator(".chat-card-item")).not_to_contain_text("hidden-dir")

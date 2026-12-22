@@ -11,93 +11,160 @@ from playwright.sync_api import expect  # noqa: E402
 from test_workbench_smoke import ORIGIN, console  # noqa: E402,F401
 
 
-def test_independent_network_landing_settings_and_invite(console):
+@pytest.fixture
+def invitation_codes(tmp_path):
+    from agent_nexus.invites import encode_invite, invite_link
+    from agent_nexus.peer_trust import PeerStore, inspect_invite
+
+    store = PeerStore(tmp_path / "fixture-only")
+    net = store.create("测试网络")
+    contacts = ["anx+tls://peer.example.test:443"]
+    current = store.invite(net, contacts, preview=True, device_name="测试工作站")
+    legacy_store = PeerStore(tmp_path / "fixture-legacy")
+    legacy = legacy_store.invite(legacy_store.create(), contacts)
+    assert legacy.startswith("anxp1.") and current.startswith("anxp2.")
+    gateway = encode_invite("https://hub.example.test", "d" * 32, "x" * 48)
+    return gateway, invite_link(gateway), current, legacy, inspect_invite
+
+
+def empty_network():
+    return {"networks": [], "listener": None, "locked": False, "error": None,
+            "transport": {"enabled": False, "contacts": [], "relays": []}}
+
+
+def test_unified_navigation_create_and_role_gated_invite(console, invitation_codes):
     page, data = console
     writes = []
-    state = {
-        "networks": [], "transport": {"enabled": False, "bind": "127.0.0.1", "port": 0, "contacts": [], "relays": []},
-        "listener": None, "locked": False, "error": None
-    }
-    data["/api/peer-network"] = state
+    _, _, peer_code, _, _ = invitation_codes
+    state = data["/api/peer-network"] = empty_network()
     data["/api/cloud"] = {"state": "not_joined"}
-
     def controls(route):
         action = route.request.url.rsplit("/", 1)[-1]
         body = route.request.post_data_json
         writes.append((action, body))
-        if action == "settings":
-            state["transport"] = {**body, "relays": list(body["relays"])}
-            state["listener"] = ["127.0.0.1", 32001]
         if action == "create":
-            state["networks"] = [{"id": "fixture-net", "name": body["name"], "owner": True, "can_invite": True, "peers": []}]
-        if action == "invite":
-            route.fulfill(json={"invite": "anxp1.synthetic"})
-            return
-        route.fulfill(json={"ok": True})
-
+            state["networks"] = [{"id": "fixture-net", "name": body["name"], "owner": True,
+                                  "can_invite": True, "peers": []}]
+            state["listener"] = ["127.0.0.1", 32001]
+        route.fulfill(json={"invite": peer_code} if action == "invite" else {"ok": True})
     page.route("**/api/peer-network/*", controls)
     page.goto(ORIGIN)
-    page.get_by_role("link", name="创建/加入去中心化网络").click()
-    expect(page.get_by_role("heading", name="独立组网")).to_be_visible()
-    expect(page.get_by_text(ORIGIN + "/mcp/peers", exact=True)).to_be_visible()
-    expect(page.get_by_role("button", name="验签并预览")).to_be_enabled()
-    page.get_by_role("checkbox", name="开启独立组网").check()
-    page.get_by_role("button", name="添加中转").click()
-    page.get_by_label("中转地址", exact=True).fill("wss://relay.example.test/peer/relay")
-    page.get_by_label("中转密钥", exact=True).fill("synthetic_relay_access_token_only")
-    page.get_by_role("button", name="保存连接配置").click()
-    expect(page.get_by_role("button", name="验签并预览")).to_be_enabled()
-    expect(page.get_by_label("中转密钥", exact=True)).to_have_value("")
+    page.get_by_role("link", name="打开组网", exact=True).click()
+    expect(page.get_by_role("heading", name="组网", exact=True)).to_be_visible()
+    main = page.locator("main")
+    expect(main.get_by_role("button")).to_have_text(["创建", "加入"])
+    expect(main.get_by_text("连接配置", exact=True)).to_have_count(0)
+    assert not writes
+    main.get_by_role("button", name="创建", exact=True).click()
     page.get_by_label("网络名称").fill("测试网络")
-    page.get_by_role("button", name="创建自己的网络").click()
+    page.get_by_role("button", name="创建网络", exact=True).click()
     expect(page.get_by_role("heading", name="测试网络")).to_be_visible()
+    expect(page.get_by_text("暂时无法签发邀请码", exact=False)).to_be_visible()
+    expect(page.get_by_role("button", name="签发单次邀请")).to_have_count(0)
+    state["transport"]["relays"] = ["wss://relay.example.test/peer/relay"]
+    page.reload()
     page.get_by_role("checkbox", name="允许对方继续邀请").check()
     page.get_by_role("button", name="签发单次邀请").click()
-    expect(page.get_by_label("已签发的邀请码")).to_have_value("anxp1.synthetic")
+    expect(page.get_by_label("已签发的邀请码")).to_have_value(peer_code)
     page.get_by_role("dialog").get_by_role("button", name="关闭", exact=True).last.click()
-    assert writes[-1] == ("invite", {"network": "fixture-net", "can_invite": True, "device_name": "", "share_devices": False})
-    assert [action for action, _ in writes] == ["settings", "create", "invite"]
+    assert writes == [("create", {"name": "测试网络", "start_transport": True}),
+                      ("invite", {"network": "fixture-net", "can_invite": True,
+                                  "device_name": "", "share_devices": False})]
+    state["networks"][0]["can_invite"] = False
+    page.reload()
+    expect(page.get_by_role("heading", name="测试网络")).to_be_visible()
+    expect(page.get_by_role("button", name="签发单次邀请")).to_have_count(0)
     for width in (320, 768, 1280):
         page.set_viewport_size({"width": width, "height": 780})
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
-    assert page.evaluate("location.hash") == "#/peer-network"
-    assert page.evaluate("!location.href.includes('synthetic')")
-    page.get_by_role("link", name="连接中心化网关").click()
-    expect(page).to_have_url(ORIGIN + "/#/cloud")
+    expect(page).to_have_url(ORIGIN + "/#/network")
 
 
-def test_hung_cloud_does_not_block_local_navigation_or_invitation_preview(console):
+@pytest.mark.parametrize("width", [320, 1280])
+def test_one_join_form_dispatches_gateway_and_signed_mesh(console, invitation_codes, width):
+    page, data = console
+    page.set_viewport_size({"width": width, "height": 780})
+    gateway, gateway_link, current, legacy, inspect_invite = invitation_codes
+    calls = []
+    data["/api/cloud"] = {"state": "not_joined"}
+    state = data["/api/peer-network"] = empty_network()
+
+    def cloud(route):
+        calls.append(("gateway", route.request.post_data_json))
+        assert route.request.post_data_json == {"invite": gateway}
+        data["/api/cloud"] = {"state": "connected", "hub": "https://hub.example.test", "agent_id": "fixture"}
+        route.fulfill(json=data["/api/cloud"])
+
+    def peer(route):
+        op = route.request.url.rsplit("/", 1)[-1]
+        body = route.request.post_data_json
+        calls.append((op, body))
+        if op == "inspect":
+            route.fulfill(json=inspect_invite(body["invite"]))
+        elif op == "join":
+            state["networks"] = [{"id": "fixture-peer", "name": "测试网络",
+                                  "owner": False, "can_invite": False, "peers": []}]
+            route.fulfill(json={"network": "fixture-peer"})
+        else:
+            pytest.fail(f"Unexpected peer operation: {op}")
+
+    page.route("**/api/cloud/join", cloud)
+    page.route("**/api/peer-network/*", peer)
+    page.goto(ORIGIN + "/#/peer-network")
+    expect(page).to_have_url(ORIGIN + "/#/network")
+    page.get_by_role("button", name="加入", exact=True).click()
+    code = page.get_by_role("textbox", name="邀请码", exact=True)
+    submit = page.get_by_role("button", name="继续", exact=True)
+    code.fill("unknown-invite")
+    submit.click()
+    expect(page.get_by_text("无法识别这个邀请码，请检查是否完整。")).to_be_visible()
+    assert not calls
+    code.fill(gateway_link)
+    expect(page.get_by_text("网关：hub.example.test")).to_be_visible()
+    submit.click()
+    expect(page.get_by_text("fixture", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="退出网关")).to_be_visible()
+    page.get_by_role("button", name="加入", exact=True).click()
+    code.fill(legacy)
+    submit.click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_text("设备签名已验证", exact=False)).to_be_visible()
+    dialog.get_by_role("button", name="关闭", exact=True).last.click()
+    code.fill(current)
+    submit.click()
+    expect(dialog.get_by_text("测试工作站 · 邀请设备")).to_be_visible()
+    assert [op for op, _ in calls] == ["gateway", "inspect", "inspect"]
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    dialog.get_by_role("button", name="信任邀请并加入").click()
+    expect(page.get_by_role("heading", name="测试网络")).to_be_visible()
+    assert calls[-1] == ("join", {"invite": current, "start_transport": True})
+    assert [op for op, _ in calls] == ["gateway", "inspect", "inspect", "join"]
+    expect(page.get_by_role("button", name="退出网关")).to_be_visible()
+    expect(page).to_have_url(ORIGIN + "/#/network")
+
+
+def test_slow_cloud_does_not_block_signed_preview_and_lock(console, invitation_codes):
     page, data = console
     held = []
-    writes = []
-    data["/api/peer-network"] = {"networks": [], "locked": False, "listener": None,
-        "transport": {"enabled": False, "bind": "127.0.0.1", "port": 0, "contacts": [], "relays": []}}
+    _, _, current, _, inspect_invite = invitation_codes
+    data["/api/peer-network"] = {**empty_network(), "locked": True}
     page.route("**/api/cloud", lambda route: held.append(route))
-
-    def inspect(route):
-        writes.append(route.request.post_data_json)
-        route.fulfill(json={"network_name": "测试网络", "name_verified": True, "issuer": "ab" * 32,
-                            "contacts": ["anx+tls://peer.example.test:443"],
-                            "devices": [{"fingerprint": "ab" * 32, "name": "测试工作站", "inviter": True}]})
-    page.route("**/api/peer-network/inspect", inspect)
+    page.route("**/api/peer-network/inspect", lambda route:
+               route.fulfill(json=inspect_invite(route.request.post_data_json["invite"])))
     started = time.perf_counter()
     page.goto(ORIGIN, wait_until="domcontentloaded")
-    page.get_by_role("link", name="创建/加入去中心化网络").click(timeout=2200)
-    expect(page.get_by_role("heading", name="独立组网")).to_be_visible(timeout=2200)
-    elapsed = time.perf_counter() - started
-    assert held and elapsed < 2.4, elapsed
-    print(f"local peer page with a hung cloud request: {elapsed * 1000:.0f} ms")
-    page.get_by_label("设备邀请码").fill("anxp2.synthetic")
-    page.get_by_role("button", name="验签并预览").click()
+    page.get_by_role("link", name="打开组网", exact=True).click(timeout=2200)
+    expect(page.get_by_role("heading", name="组网", exact=True)).to_be_visible(timeout=2200)
+    assert held and time.perf_counter() - started < 2.4
+    expect(page.get_by_text("本机已锁定", exact=False)).to_be_visible()
+    page.get_by_role("button", name="加入", exact=True).click()
+    page.get_by_role("textbox", name="邀请码", exact=True).fill(current)
+    page.get_by_role("button", name="继续", exact=True).click()
     dialog = page.get_by_role("dialog")
-    expect(dialog.get_by_role("heading", name="测试网络")).to_be_visible()
     expect(dialog.get_by_text("测试工作站 · 邀请设备")).to_be_visible()
     expect(dialog.get_by_role("button", name="信任邀请并加入")).to_have_count(0)
-    assert writes == [{"invite": "anxp2.synthetic"}]
-    assert "anxp2.synthetic" not in page.url
-    dialog.get_by_role("button", name="关闭", exact=True).last.click()
-    page.goto(ORIGIN + "/#/projects", wait_until="domcontentloaded")
-    expect(page.get_by_text("项目需要连接网关")).to_be_visible(timeout=2000)
+    expect(dialog.get_by_text("解锁本机后才能加入。")).to_be_visible()
+
 
 def test_peer_port_dialog_uses_only_independent_scope(console):
     page, data = console

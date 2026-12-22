@@ -505,6 +505,9 @@ class Gateway:
         self.devices = Devices(hub, self.store)
         # Installation-owned opt-in; no public route and disabled by default.
         self._exec_observer = None
+        self._owner_workspace_exec = None
+        self._mcp_activity = None
+        self.private_ports = None
         # Hub's routing errors name devices the way the owner sees them.
         hub.display = self.devices.display_name
         self.legacy_tools = legacy_tools
@@ -914,6 +917,9 @@ class Gateway:
             # workspace_id only identifies the caller, it never routes.
             if workspace_id:
                 await self.selection(workspace_id)
+            if self._mcp_activity is not None:
+                from .live_mcp_activity import note_route
+                note_route(None, "MCP tool", {}, workspace_id)
             async with progress_heartbeat(f"{mcp_id}/{tool}"):
                 return await self.hub.connectors.call_tool(mcp_id[4:], tool, arguments)
         peer, name, mcp = self.hub.mcp(mcp_id)
@@ -973,21 +979,70 @@ class Gateway:
             scope = selection.get("scope", scope)
         wait_s = self._wait_of(upstream_tool, arguments) if is_device and upstream_tool in SEGMENTED_TOOLS else None
         segmented = wait_s is not None and wait_s > self.tool_wait_max_s + 0.001
+        audit = self._owner_workspace_exec.events if is_device and self._owner_workspace_exec else None
+        marker = None
+        mcp_attempt = None
+        if self._mcp_activity is not None:
+            from .live_mcp_activity import note_route
+            handle = selection.get("scope") if selection and selection["agent_id"] == peer.agent_id else None
+            mcp_attempt = note_route(peer, tool, arguments if is_device else {}, handle,
+                                     registered=True, execution=is_device)
+        if audit and selection and selection["agent_id"] == peer.agent_id:
+            with contextlib.suppress(Exception):
+                marker = audit.start(_client_id(), peer, selection.get("scope"), upstream_tool, arguments)
+
+        def observed_sent():
+            if mcp_attempt:
+                with contextlib.suppress(Exception):
+                    mcp_attempt.sent()
+            if marker:
+                with contextlib.suppress(Exception):
+                    audit.sent(marker)
+
+        def observed_result(value, *, final=True, confirmed=False):
+            if mcp_attempt:
+                with contextlib.suppress(Exception):
+                    mcp_attempt.finish(value, final=final, confirmed=confirmed)
+            if marker:
+                with contextlib.suppress(Exception):
+                    audit.finish(marker, value, final=final)
+
         try:
             async with progress_heartbeat(f"{tool} ({self.devices.display_name(peer.agent_id)})"):
                 if segmented:
-                    result = await self._segmented(peer, name, mcp, upstream_tool, arguments, workspace_name, scope)
+                    result = await self._segmented(peer, name, mcp, upstream_tool, arguments, workspace_name, scope,
+                                                   sent=observed_sent if marker or mcp_attempt else None,
+                                                   receipt=(lambda value: observed_result(value, final=False)) if marker or mcp_attempt else None)
                 else:
                     params = {"mcp": name, "tool": upstream_tool, "arguments": arguments,
                               "workspace": workspace_name, "scope": scope}
                     observer = self._exec_observer
                     if observer is not None and is_device and upstream_tool == "exec_command" and workspace_id:
                         result = await observer.dispatch(_client_id(), peer, workspace_id, params)
+                    elif marker or mcp_attempt:
+                        result = await peer.call("tool_call", params, after_send=observed_sent)
                     else:
                         result = await peer.call("tool_call", params)
         except asyncio.TimeoutError:
+            observed_result(None)
             raise RoutingError("local MCP call timed out; execution outcome may be unknown") from None
-        result = ToolResult.from_mcp_result(CallToolResult.model_validate(result))
+        except (Exception, asyncio.CancelledError):
+            observed_result(None)
+            raise
+        try:
+            validated = CallToolResult.model_validate(result)
+        except Exception:
+            observed_result(None)
+            raise
+        # The MCP schema defaults a missing isError to false, but do not
+        # turn an arbitrary dict or a coercible string flag into a receipt.
+        if (isinstance(result, dict) and "isError" not in result
+                and isinstance(result.get("content"), list)):
+            observation = {**result, "isError": validated.isError}
+        else:
+            observation = result
+        observed_result(observation, confirmed=True)
+        result = ToolResult.from_mcp_result(validated)
         return self.present(peer, tool, result, clamped=clamped, mcp_name=name) if is_device else result
 
     @staticmethod
@@ -1000,7 +1055,7 @@ class Gateway:
         return None
 
     async def _segmented(self, peer: Peer, name: str, mcp: dict, tool: str, arguments: dict,
-                         workspace: str | None, scope: str) -> dict:
+                         workspace: str | None, scope: str, *, sent=None, receipt=None) -> dict:
         """One long wait as device calls of at most ``tool_wait_max_s`` each (each within Peer.call's
         budget and the device's own call cap); the outputs are joined into one result.
 
@@ -1011,8 +1066,15 @@ class Gateway:
         deadline = time.monotonic() + float(arguments[argument]) / factor
 
         async def device(tool_name: str, args: dict) -> dict:
-            return await peer.call("tool_call", {"mcp": name, "tool": tool_name, "arguments": args,
-                                                 "workspace": workspace, "scope": scope})
+            params = {"mcp": name, "tool": tool_name, "arguments": args, "workspace": workspace, "scope": scope}
+            reply = await (peer.call("tool_call", params, after_send=sent) if sent else peer.call("tool_call", params))
+            if receipt:
+                from .live_exec_audit_gateway import reply_status
+                # A confirmed intermediate running receipt refreshes the live
+                # observation while preserving normal segmented tool semantics.
+                if reply_status(reply)[0] == "device_running":
+                    receipt(reply)
+            return reply
 
         def as_number(seconds: float) -> int:
             return max(1, int(seconds * factor))
@@ -1164,7 +1226,7 @@ class Gateway:
             result.content = [*(result.content or []), *(TextContent(type="text", text=note) for note in notes)]
         return result
 
-    async def _previous_handle(self, previous: Any, ctx: Context, client_id: str | None) -> str | None:
+    async def _previous_handle(self, previous: Any, ctx: Context, client_id: str | None, *, details=False):
         """The caller's earlier handle: the workspace_id it passed, else this MCP session's selection.
 
         Only a live handle of the same OAuth client counts (layers 1 and 3 of §8.2 reuse or rename
@@ -1183,7 +1245,7 @@ class Gateway:
             return None
         if record.get("client_id") and client_id and record["client_id"] != client_id:
             return None
-        return previous
+        return (previous, record) if details else previous
 
     async def select(self, device: str, workspace: str | None, ctx: Context, meta: dict,
                      previous: str | None = None) -> dict:
@@ -1208,6 +1270,12 @@ class Gateway:
         via = caller_device()
         if via:  # selected through a device's 本机 MCP: who asked, for the gateway's own records
             meta = {**(meta or {}), "via": f"device:{via}"}
+        explicit = isinstance(previous, str) and bool(previous)
+        prior = await self._previous_handle(previous, ctx, client_id, details=True)
+        previous, prior_record = prior if prior else (None, None)
+        if self._mcp_activity is not None:
+            from .live_mcp_activity import selected_meta
+            meta = selected_meta(meta, client_id, explicit, prior_record)
         self.store.put_handle(handle, agent_id, workspace, client_id=client_id, meta=meta or None)
         # Identity (design §8.2): every handle gets a mailbox address.
         kind_hint = client_name = None
@@ -1215,7 +1283,6 @@ class Gateway:
             kind_hint = self.client_kind(client_id)
         with contextlib.suppress(Exception):
             client_name = self.client_name(client_id)
-        previous = await self._previous_handle(previous, ctx, client_id)
         try:
             bound = self.mailbox.bind(handle, agent_id, workdir=descriptor.get("path"), meta=meta,
                                       client_id=client_id, kind_hint=kind_hint, client_name=client_name,
@@ -1224,6 +1291,9 @@ class Gateway:
             self.store.drop_handle(handle)
             raise
         selection["scope"] = handle
+        if self._mcp_activity is not None:
+            from .live_mcp_activity import note_route
+            note_route(peer, "use_device", {}, handle)
         await ctx.set_state("mcpm_workspace", selection)
         # Older stateful transports support notifications; modern clients
         # rediscover per request and use the explicit workspace handle.
@@ -1466,12 +1536,18 @@ class Gateway:
             if self.p2p is None:
                 raise RoutingError("p2p is not available on this gateway")
             return await self.p2p.udp_alloc(peer, args)
+        if op == "port_map_intent":
+            if self.private_ports is None:
+                raise RoutingError("automatic port grant unavailable; authorize the port on the target device")
+            return await self.private_ports.handle(peer,args)
         if op == "lock_report":
             # The client's 锁定 (private-network model): a locked device can be operated on
             # but may not operate on other devices. Reported on connect and on every change.
             peer.locked = bool(args.get("locked"))
             if peer.locked:
                 self.wait_urls.revoke_device(peer.agent_id)
+                if self.private_ports is not None:
+                    self.private_ports.revoke_device(peer.agent_id,exact=peer)
             return {"locked": peer.locked}
         if op == "links_report":
             # How this device reaches the others right now; the console's 拓扑 draws all of them.
@@ -1486,8 +1562,15 @@ class Gateway:
             if action == "list":
                 if self.enrollment is not None:
                     # ``relay``: the relays that serve this device (relay_policy.py)
-                    return {"devices": self.devices.console_list(viewer=peer.agent_id),
+                    data = {"devices": self.devices.console_list(viewer=peer.agent_id),
                             "gateway": {"geo": self.devices.gateway_geo()}}
+                    if self._mcp_activity is not None or self._owner_workspace_exec is not None or self._exec_observer is not None:
+                        data["active_exec_shares"] = True  # capability, never observation data
+                    if self.private_ports is not None:
+                        for device in data["devices"]:
+                            if self.private_ports.supported(peer,device["device_id"]):
+                                device["port_mapping_auto"] = True
+                    return data
                 return {"devices": self.devices.list(include_offline=bool(args.get("include_offline", True)))}
             if action == "topology":
                 return self.devices.topology()

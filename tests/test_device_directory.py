@@ -80,8 +80,12 @@ def test_device_directory_and_quick_links(directory):
     expect(page.locator(".device-detail a[href]")).to_have_count(0)
     expect(page.get_by_role("button", name="文件传输")).to_be_disabled()
     page.locator('[data-device="self"]').click()
-    expect(page.locator(".device-local")).to_contain_text("本机")
-    expect(page.locator(".device-detail .device-screen")).to_have_count(0)
+    expect(page.locator(".device-row").first).to_have_attribute("data-device", "self")
+    expect(page.locator(".device-name .tag")).to_have_text("本机")
+    expect(page.locator(".device-detail .device-screen")).to_have_count(1)
+    expect(page.get_by_role("region", name="本机概况")).to_be_visible()
+    expect(page.get_by_role("region", name="活跃连接")).to_be_visible()
+    expect(page.locator(".device-detail .device-stage")).to_have_count(0)
     page.locator(".device-rail input").fill("linux")
     expect(page.locator(".device-row:visible")).to_have_count(1)
     page.locator(".device-row:visible").click()
@@ -212,8 +216,7 @@ def test_device_disconnected_and_mobile(directory):
     page.route("**/api/devices", lambda route: route.fulfill(status=409, json={"error": "offline"}))
     page.reload()
     expect(page.locator("main")).to_contain_text("还没有连接网关")
-    expect(page.get_by_role("link", name="连接网关", exact=True)).to_have_attribute("href", "#/cloud")
-    expect(page.get_by_role("link", name="打开去中心化网络", exact=True)).to_have_attribute("href", "#/peer-network")
+    expect(page.get_by_role("link", name="打开组网", exact=True)).to_have_attribute("href", "#/network")
 
 
 def test_device_previews_are_explicit_ephemeral_and_bound(directory):

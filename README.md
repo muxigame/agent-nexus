@@ -15,7 +15,7 @@ Agent Nexus：MCP 插件管理器与云端网关（gateway）：本机服务管�
 2. **安装并启动**：按向导安装（只装到当前用户，不需要管理员权限）。安装后托盘出现 Agent Nexus 图标，默认随登录自动启动，可以在托盘菜单里关闭。右键托盘“打开控制台”进入本机控制台。
 3. **加入你的网关**（设计 §11.5）：
    - 网关 owner 打开云端控制台 `https://hub.example.test/`（owner 密码登录），在“设备 → 邀请新设备”生成一次性邀请码（形如 `anx1.…`，或 `agentnexus://enroll?invite=…` 链接，附二维码；默认 24 小时有效，只能用一次）。也可以在网关主机上执行 `anx-gateway invite create --config /etc/agent-nexus/gateway.json`。
-   - 在新设备的本机控制台打开“连接云端”页（`http://127.0.0.1:8399/cloud`，总览页上也有入口），粘贴邀请码，点“加入网关”；或者在命令行执行 `anx join <邀请码>`。设备得到自己的凭据（`secrets/cloud/device-token`），在云端控制台的设备列表里以主机名出现，可以改备注名，也可以随时“吊销”（吊销后该设备立即断开，不再重连）。
+   - 在新设备的本机控制台打开「组网 → 加入」（`http://127.0.0.1:8399/#/network`），粘贴邀请码并继续；或者在命令行执行 `anx join <邀请码>`。设备得到自己的凭据（`secrets/cloud/device-token`），在云端控制台的设备列表里以主机名出现，可以改备注名，也可以随时“吊销”（吊销后该设备立即断开，不再重连）。
    - 0.2 之前的做法仍然有效：网关运维人员在 `gateway.json` 的 `agents` 里给这台设备分配一个 id，并把对应的设备 token 交给你。在本机执行 `anx secrets set cloud/device-token --from-file <token 文件>`（token 不会被打印），然后在控制台（或 `agent-nexus.json`）里设置 `cloud`：`{"enabled": true, "url": "wss://hub.example.test", "agent_id": "<分配的 id>", "token_secret": "cloud/device-token"}`，保存后托盘图标右下角出现绿点即表示已连接。
 4. **把 ChatGPT / Claude 连到你的网关**：
    - MCP 地址是 `https://hub.example.test/mcp`。

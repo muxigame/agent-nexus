@@ -13,6 +13,7 @@
 // clip_dir) on the host's, then sends the paste chord; a copy on the host lands in this clipboard, or as a
 // 下载 chip for files.
 import { desktopTransfers } from "/local/desktop-transfers.js";
+import { mountViewerCaption } from "/ui/winbar.js";
 import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
 import { InlineCommitGaps } from "/local/desktop-commit-gaps.js";
@@ -121,7 +122,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
   const askedScreen = /^\d{1,2}$/.test(query?.get?.("screen") || "") ? Number(query.get("screen")) : null;
   const peer = deviceId.startsWith("peer.");
   const deviceCatalog = peer ? `/api/peer-network/device/${encodeURIComponent(deviceId)}` : "/api/devices";
-  const back = peer ? "#/peer-network" : "#/devices";
+  const back = peer ? "#/network" : "#/devices";
   appShell.setTitle("远程桌面", [{ label: peer ? "独立组网" : "设备", href: back }]);
   page.classList.add("wide", "page-desktop");
   // a monitor in a window of its own: only the remote screen, none of the console around it
@@ -492,9 +493,15 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     if (index === ext.current && others.length) selectScreen((others.find((s) => s.primary) || others[0]).index);
   }
 
+  const captionDrag = el("div", { "aria-hidden": "true" });
   const bar = el("div", { class: "desktop-bar" },
     el("div", { class: "desktop-bar-left" }, markNode, nameNode, tabs),
     el("div", { class: "desktop-bar-right" }, permTag, status, statusLive, ccButton));
+  let unmountCaption = null;
+  if (window.__ANX_VIEWER_CAPTION__ && (solo || ctx.detached)) {
+    bar.insertBefore(captionDrag, bar.lastElementChild);
+    unmountCaption = mountViewerCaption(bar, captionDrag, () => exitButton.click());
+  }
 
   // -- the screen, with an overlay for every state that is not a live picture
   const screen = el("div", { class: "desktop-screen" });
@@ -1074,6 +1081,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
   connect();
 
   ctx.onLeave(() => {
+    unmountCaption?.();
     stop();
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("visibilitychange", commitBoundary);

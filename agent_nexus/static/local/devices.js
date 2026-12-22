@@ -5,10 +5,28 @@ import { el, mount, icon, iconHTML, fetchJSON, toast, modal, confirmDialog, empt
 import { osMark } from "/ui/os-icons.js";
 import { openFiles } from "/local/files.js";
 import { createDeviceActivity } from "/local/device-activity.js";
-import { portMappingDialog } from "/local/port-mapping.js";
+import { portMappingDialog, trustedPortTargets } from "/local/port-mapping.js";
 import { topology, topologySignature, localEdges, loadWorld, linkText } from "/ui/topology.js";
 import { relayDialog, relayEditable, relayTag } from "/ui/relay.js";
 import { macPermissionGaps, macPermissionText } from "/local/desktop-protocol.js";
+
+// Read access remains entirely on the Gateway's first-party owner console.
+function ownerExecutionLink(origin, gatewayId, device) {
+  if (!gatewayId || typeof origin !== "string" || device.revoked) return null;
+  const id = device.device_id;
+  if (typeof id !== "string" || !id.length || id.length > 200 || [".", ".."].includes(id)
+      || /[\\/\x00-\x1f\x7f]/u.test(id)) return null;
+  try {
+    const url = new URL(origin);
+    if (url.username || url.password || url.search || url.hash) return null;
+    if (url.protocol !== "https:" && !(url.protocol === "http:" &&
+        ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))) return null;
+    url.pathname = url.pathname.replace(/\/+$/, "") + "/devices/" + encodeURIComponent(id) + "/active-exec";
+    return url.href;
+  } catch {
+    return null;
+  }
+}
 
 const warmedAt = new Map();
 /** The pointer is on a 终端 / 远程桌面 button: the client fetches the ticket and starts the
@@ -142,9 +160,8 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
       forgetDetail();
       mount(alerts);
       if (error.status === 409) {
-        mount(holder, emptyState({ icon: "cloud-off", title: "还没有连接网关", text: "这里列出中心化网关管理的设备。与网关断开时，已配对设备仍可从去中心化网络打开。",
-          action: { label: "连接网关", icon: "cloud", href: "#/cloud" } }),
-          el("div", { class: "row" }, el("a", { class: "btn", href: "#/peer-network" }, "打开去中心化网络")));
+        mount(holder, emptyState({ icon: "cloud-off", title: "还没有连接网关", text: "这里列出中心化网关管理的设备。与网关断开时，已配对设备仍可从组网打开。",
+          action: { label: "打开组网", icon: "network", href: "#/network" } }));
       } else mount(holder, errorState(error, load));
     }
   }
@@ -206,7 +223,7 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
     if (view === "list") {
       if (!devices.length) {
         forgetDetail();
-        mount(holder, emptyState({ icon: "monitor", title: "暂无设备", action: { label: "查看网关", href: "#/cloud" } }));
+        mount(holder, emptyState({ icon: "monitor", title: "暂无设备", action: { label: "查看网关", href: "#/network" } }));
         return;
       }
       renderList(devices);
@@ -392,20 +409,20 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
     }
     for (const row of list.querySelectorAll(".device-row")) row.setAttribute("aria-current", String(row.dataset.device === selected));
 
-    const { lock, remote = true, conns, gateway_id } = last;
+    const { lock, remote = true, conns, gateway_id, owner_exec_origin } = last;
     const locked = !!lock?.locked;
     const d = target;
     // Do not retain a screen across enrollments, reconnects, capability changes or lock transitions.
-    const key = JSON.stringify([gateway_id, conns.gateway?.origin, conns.me, selected, locked, remote,
+    const key = JSON.stringify([gateway_id, owner_exec_origin, conns.gateway?.origin, conns.me, selected, locked, remote,
       d.self, d.online, d.revoked, d.last_connected_at, d.desktop, d.desktop_mac_permissions, d.files,
-      d.terminal, d.port_mapping, d.display_name, d.locked, d.relay_capable, d.relay_on, d.relay_tier, d.relay_mode, d.relay_allow,
+      d.terminal, d.port_mapping, d.port_mapping_auto, d.display_name, d.locked, d.relay_capable, d.relay_on, d.relay_tier, d.relay_mode, d.relay_allow,
       d.relay_local, d.relay_managed, d.relay_max_streams, d.relay_max_members, d.enrolled_via]);
     if (currentKey !== key) {
       forgetDetail();
       currentKey = key;
       mount(detail, deviceDetail(d, abilities(d, locked, remote), locked));
       if (!locked && (!narrow.matches || directory.classList.contains("picked"))) {
-        activity.attach(detail.querySelector(".device-activity"), d.device_id);
+        activity.attach(detail.querySelector(".device-activity[data-inline]"), d.device_id);
       }
       detail.scrollTop = 0;
     }
@@ -448,6 +465,7 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
     const terminal = viewerLink("terminal", device.device_id, last.gateway_id);
     const me = device.self ? device : null;
     const gatewayId = last.gateway_id;
+    const selfAutoPorts = !!gatewayId && !!me && trustedPortTargets(last.devices || []).length > 0;
     const portsBlocked = locked ? "本机已锁定" : !device.online || device.revoked ? "设备不可用"
       : !gatewayId || last.remote === false || !device.port_mapping ? "这台设备或网关尚不支持端口映射" : "";
     const showPorts = () => portMappingDialog(device, last.devices, gatewayId, () =>
@@ -461,6 +479,19 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
     // This is gateway-side administration, so an offline relay can still be configured.
     const relayBlocked = locked ? "本机已锁定"
       : device.revoked ? "设备已吊销" : !relayEditable(device) ? "对方不支持中转" : "";
+    const ownerHref = !locked && ownerExecutionLink(last.owner_exec_origin, gatewayId, device);
+    const activeExecution = el("section", { class: "card device-activity", "aria-label": "活跃连接",
+      "data-inline": me && !ownerHref && !device.revoked ? "" : null },
+      el("div", { class: "card-body stack" },
+        el("h3", {}, "活跃连接"),
+        ownerHref
+          ? el("div", { class: "row wrap" },
+            el("a", { class: "btn btn-sm", href: ownerHref, target: "_blank", rel: "noopener noreferrer" },
+              icon("terminal", { size: 16 }), "查看执行"),
+            el("span", { class: "muted small" }, "在网关控制台打开，仅所有者登录后可查看。"))
+          : el("p", { class: "muted small", role: "status" }, locked ? "解锁本机后可查看。"
+            : device.revoked ? "设备已吊销，无法查看。"
+              : "当前网关未提供执行记录入口，暂时无法显示活跃连接。")));
     const host = me ? el("div", { class: "device-screen" },
       el("section", { class: "card", "aria-label": "本机概况" },
         el("div", { class: "card-body stack" },
@@ -472,15 +503,13 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
             me.locked || locked ? el("span", { class: "tag" }, icon("lock", { size: 12 }), "已锁定") : null),
           macGrant(me))),
       el("div", { class: "device-actions device-actions-local", role: "group", "aria-label": "本机操作" },
-        button("查看网关", "cloud", { enabled: true, href: "#/cloud" }),
-        me.port_mapping ? button("授权本机端口", "plug", {
-          enabled: !portsBlocked, title: portsBlocked || "授权其他设备连接本机指定端口", action: showPorts }) : null,
+        button("查看网关", "cloud", { enabled: true, href: "#/network" }),
+        me.port_mapping ? button(selfAutoPorts ? "端口映射" : "授权本机端口", "plug", {
+          enabled: !portsBlocked, title: portsBlocked || (selfAutoPorts ? "映射可信设备的指定本地端口" : "授权其他设备连接本机指定端口"),
+          action: showPorts }) : null,
         relayEditable(me) ? button("中转设置", "network", {
           enabled: !locked, title: locked ? "本机已锁定" : "配置本机中转", action: () => editRelay(me) }) : null),
-      el("section", { class: "card device-activity", "aria-label": "活跃会话" },
-        el("div", { class: "card-body stack" },
-          el("h3", {}, "活跃会话"),
-          el("p", { class: "muted small" }, "执行记录尚未接入会话归属，暂时无法显示本机的活跃会话。"))))
+      activeExecution)
       : el("div", { class: "device-screen" }, desktopCard(device, can),
           el("div", { class: "device-actions", role: "group", "aria-label": "设备操作" },
             button("文件传输", "folder-open", { enabled: can.files, title: can.files ? "浏览与传输文件" : can.whyFiles,
@@ -491,7 +520,7 @@ export async function devicesPage(ctx, { query, activitySource } = {}) {
               action: showPorts, note: !device.port_mapping ? "暂不支持" : null }),
             button("中转配置", "network", { enabled: !relayBlocked, title: relayBlocked || "设置这台设备如何为其他设备中转",
               action: () => editRelay(device) }),
-            moreButton(device, can, locked)));
+            moreButton(device, can, locked)), activeExecution);
     return el("div", { class: "device-content" },
       el("button", { class: "btn btn-ghost btn-sm device-back", type: "button", onclick: backToList },
         icon("arrow-left", { size: 14 }), "设备列表"),

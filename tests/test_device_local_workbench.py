@@ -98,9 +98,9 @@ def test_own_device_detail(fixture_browser, width):
         detail = page.locator(".device-detail")
         pw.expect(detail.get_by_role("heading", name="This device")).to_be_visible()
         pw.expect(detail.get_by_text("Agent Nexus 0.8.61")).to_be_visible()
-        pw.expect(detail.get_by_role("heading", name="活跃会话")).to_be_visible()
+        pw.expect(detail.get_by_role("heading", name="活跃连接")).to_be_visible()
         pw.expect(detail.get_by_text("暂时无法显示", exact=False)).to_be_visible()
-        pw.expect(detail.get_by_role("link", name="查看网关")).to_have_attribute("href", "#/cloud")
+        pw.expect(detail.get_by_role("link", name="查看网关")).to_have_attribute("href", "#/network")
         assert detail.get_by_role("button", name="更多操作").count() == 0
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         if target := os.environ.get("ANX_DEVICE_TEST_SCREENSHOTS"):
@@ -145,14 +145,14 @@ def test_injected_activity_lifecycle(fixture_browser, width):
         rows = page.locator(".device-row")
         pw.expect(rows).to_have_count(3)
         rows.first.click()
-        card = page.get_by_role("region", name="活跃会话")
-        pw.expect(card.get_by_role("status")).to_have_text("正在加载活跃会话…")
+        card = page.get_by_role("region", name="活跃连接")
+        pw.expect(card.get_by_role("status")).to_have_text("正在加载活跃连接…")
 
         def render(result, callback=0):
             page.evaluate("([i,data]) => window.fixtureListeners[i].render(data)", [callback, result])
 
         render({"sessions": []})
-        pw.expect(card.get_by_role("status")).to_have_text("当前没有活跃会话。")
+        pw.expect(card.get_by_role("status")).to_have_text("当前没有活跃连接。")
         response = live_response()
         other = {"id": "other", "device_id": "peer", "task_label": "维护", "state": "active"}
         ended = {"id": "ended", "device_id": "local", "task_label": "设备检查", "state": "closed"}
@@ -184,11 +184,12 @@ def test_injected_activity_lifecycle(fixture_browser, width):
         rows.nth(1).click()
         assert page.evaluate("window.fixtureListeners[0].detached")
         render(live_response())  # Late reply from the previous selected device.
-        pw.expect(card).to_have_count(0)
+        pw.expect(card.get_by_role("heading", name="诊断")).to_have_count(0)
+        pw.expect(card.get_by_text("暂时无法显示活跃连接", exact=False)).to_be_visible()
         if width < 680:
             page.get_by_role("button", name="设备列表").click()
         rows.first.click()
-        pw.expect(card.get_by_role("status")).to_have_text("正在加载活跃会话…")
+        pw.expect(card.get_by_role("status")).to_have_text("正在加载活跃连接…")
         render(live_response(), callback=0)
         pw.expect(card.get_by_role("heading", name="诊断")).to_have_count(0)
         render(live_response(), callback=1)
@@ -197,3 +198,57 @@ def test_injected_activity_lifecycle(fixture_browser, width):
         pw.expect(card.get_by_role("status")).to_have_text("执行记录暂不可用。")
         render(live_response(), callback=1)
         pw.expect(card.get_by_role("heading", name="诊断")).to_have_count(0)
+
+@pytest.mark.parametrize("width", [1360, 390])
+def test_owner_execution_link_on_local_and_remote_device(fixture_browser, width):
+    browser, origin = fixture_browser
+    gateway = origin.replace("127.0.0.1", "localhost")
+    with browser.new_context(viewport={"width": width, "height": 820}) as context:
+        requests = []
+
+        def route_request(route):
+            url = route.request.url
+            if url.startswith(origin + "/"):
+                route.continue_()
+            elif url.startswith(gateway + "/devices/"):
+                requests.append(dict(route.request.headers))
+                route.fulfill(content_type="text/plain", body="Owner console for the selected device")
+            else:
+                route.abort()
+
+        context.route("**/*", route_request)
+        devices = {"devices": [*PEERS, dict(device_id="revoked", display_name="Revoked", revoked=True)],
+                   "lock": {}, "remote": True, "gateway_id": "fixture", "owner_exec_origin": gateway}
+        context.route(origin + "/api/devices", lambda route: route.fulfill(json=devices))
+        page = context.new_page()
+        page.goto(origin)
+        detail = page.locator(".device-detail")
+        link = detail.get_by_role("link", name="查看执行")
+        for ident in ("local", "peer"):
+            page.locator(f'.device-row[data-device="{ident}"]').click()
+            pw.expect(link).to_have_attribute("href", gateway + "/devices/" + ident + "/active-exec")
+            pw.expect(link).to_have_attribute("rel", "noopener noreferrer")
+            if width < 680:
+                detail.get_by_role("button", name="设备列表").click()
+        assert not requests  # selection and hover cause no console request
+        page.locator('.device-row[data-device="local"]').click()
+        with context.expect_page() as opened:
+            link.click()
+        console = opened.value
+        console.wait_for_load_state()
+        assert console.url == gateway + "/devices/local/active-exec"
+        assert console.evaluate("window.opener === null")
+        assert requests and "referer" not in requests[-1]
+        console.close()
+
+        devices["owner_exec_origin"] = "https://account:secret@example.invalid"
+        page.reload()
+        page.locator('.device-row[data-device="local"]').click()
+        pw.expect(link).to_have_count(0)
+        pw.expect(detail.get_by_text("暂时无法显示活跃连接", exact=False)).to_be_visible()
+        devices["owner_exec_origin"] = gateway
+        devices["lock"] = {"locked": True}
+        page.reload()
+        page.locator('.device-row[data-device="local"]').click()
+        pw.expect(link).to_have_count(0)
+        pw.expect(detail.get_by_text("解锁本机后可查看。")).to_be_visible()

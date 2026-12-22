@@ -99,6 +99,17 @@ export function cloudAgentApi() {
       ? post(`/api/devices/${enc(device)}/agents/${enc(op)}`, params)
       : Promise.resolve({ error: "先选择一台设备", code: "no_device" })),
     sidebar: (device, params, signal) => post(`/api/devices/${enc(device)}/agents/agent_sidebar`, params, signal),
+    async conversations(source, device, signal) {
+      const params = new URLSearchParams({ source });
+      if (typeof device === "string") params.set("device", device);
+      try {
+        const result = await fetchJSON("/api/agents/conversations?" + params, { quiet: true, signal });
+        return Array.isArray(result?.sessions) && Array.isArray(result?.devices) ? result : null;
+      } catch (error) {
+        if ([404, 405].includes(error?.status)) return null; // older same-origin gateway
+        return { error: error?.message || "读取会话失败" };
+      }
+    },
     async devices() {
       const list = await fetchJSON("/api/devices", { quiet: true });
       return (list.devices || []).filter((d) => !d.revoked).map((d) => {
@@ -279,12 +290,13 @@ function recall(key, fallback) { try { const raw = localStorage.getItem(PAGE_KEY
  * folders all live on the runner device (本机 = this console's device in the local console).
  */
 function mountPromptLibraries(container, api, { local, device, asked }) {
-  const body = el("div", { class: "stack" });
-  const title = el("p", { class: "hint", role: "status" });
+  const title = el("p", { class: "hint prompt-scope-note", role: "status" });
   const choose = el("select", { class: "select", "aria-label": "提示词库范围" });
   const stage = el("div", { class: "stack lg" });
-  mount(container, el("div", { class: "card-body stack" }, el("label", { class: "field" },
-    el("span", { class: "field-label" }, "提示词库范围"), choose), title), stage);
+  mount(container, el("div", { class: "prompt-library" },
+    el("div", { class: "prompt-scope card card-body" },
+      el("label", { class: "field" }, el("span", { class: "field-label" }, "提示词库范围"), choose), title),
+    stage));
   let alive = true, seq = 0, editor = null;
   let scopes = new Map();
   async function update() {
@@ -308,10 +320,10 @@ function mountPromptLibraries(container, api, { local, device, asked }) {
       (result.writable ? " · 发布前不会同步；不要填写密钥、私有绝对路径或具体会话内容。" :
         scope === "gateway" ? " · 在网关网页以所有者身份编辑" : " · 成员只读，由网络所有者发布");
     if (!result.writable) {
-      mount(stage, el("section", { class: "card-body stack" },
-        el("h3", {}, "可选预设"), el("ul", {}, (result.presets || []).map(p => el("li", {}, p.name || p.id))),
-        el("h3", {}, "模板原文"), (result.fragments || []).map(f =>
-          el("details", {}, el("summary", {}, f.title), el("pre", { style: { whiteSpace: "pre-wrap" } }, f.text)))));
+      editor = mountPromptEditor(stage, { call: (op) => {
+        if (op !== "agent_prompts") return { error: "此提示词库只读", code: "prompt_read_only" };
+        return result;
+      } }, { readOnly: true });
       return;
     }
     let base = result;
@@ -407,8 +419,7 @@ export async function agentPage(ctx, { query } = {}, { api, local = false } = {}
       return;
     }
     if (tab === "prompts") {
-      holder.classList.add("flush");
-      current = mountPromptLibraries(inner, api, { local, device, asked: query?.get?.("scope") });
+      current = mountPromptLibraries(body, api, { local, device, asked: query?.get?.("scope") });
     } else if (tab === "cli") {
       current = mountCliManager(inner, api, { device, onLogin: loginHandler({ local }) });
     } else if (EXTRA_TABS.some((t) => t.id === tab)) {
