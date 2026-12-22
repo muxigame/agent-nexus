@@ -175,8 +175,12 @@ pub const FALLBACK_BAR: &str = r#"  window.addEventListener("load", function () 
 /// The console window's hooks into this file (console_window.rs [`Chrome`]).
 pub fn chrome() -> crate::console_window::Chrome {
     let install = if crate::system::system_mode() { "system" } else { "user" };
-    crate::console_window::Chrome { script: bridge_script(install), allow: allow_console, sync: sync_state,
-        external: |url| { let _ = open_external(url.as_str()); } }
+    crate::console_window::Chrome { script: bridge_script(install), allow: allow_console,
+        viewer: |app, url, label| {
+            if cfg!(target_os = "windows") && crate::console_window::desktop_caption_label(url).as_deref() == Some(label)
+                && allow_window(app, url, label) { Some(viewer_caption_script()) } else { None }
+        },
+        sync: sync_state, external: |url| { let _ = open_external(url.as_str()); } }
 }
 
 /// The window's state for the bar (the maximise / restore glyph, the dimmed inactive bar).

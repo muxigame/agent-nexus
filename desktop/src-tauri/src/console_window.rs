@@ -115,6 +115,8 @@ impl Lifecycle {
 pub struct Chrome {
     pub script: String,
     pub allow: fn(&AppHandle, &Url),
+    /// Authorize this exact viewer and return its caption script, or keep native decorations.
+    pub viewer: fn(&AppHandle, &Url, &str) -> Option<String>,
     pub sync: fn(&WebviewWindow),
     pub external: fn(&Url),
 }
@@ -234,8 +236,8 @@ fn open_popup(app: AppHandle, url: Url, size: Option<LogicalSize<f64>>, profile:
     }
     let (sub_app, sub_parent, sub_profile, sub_origin) = (app.clone(), label.clone(), profile.clone(), console.clone());
     // Leave the native frame intact if the exact viewer grant is unavailable.
-    let caption = cfg!(target_os = "windows") && desktop_caption_label(&url).is_some()
-        && crate::window_shell::allow_window(&app, &url, &label);
+    let caption = app.state::<ConsoleWindowState>().chrome.as_ref()
+        .and_then(|chrome| (chrome.viewer)(&app, &url, &label).map(|script| (script, chrome.sync)));
     let mut builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url))
         .title("Agent Nexus · 远程会话")
         .visible(false)
@@ -262,18 +264,18 @@ fn open_popup(app: AppHandle, url: Url, size: Option<LogicalSize<f64>>, profile:
             next.as_str() == "about:blank" || same_origin(next, &console)
         })
         .on_document_title_changed(|window, title| { let _ = window.set_title(&title); });
-    if caption {
-        builder = builder.decorations(false).initialization_script(crate::window_shell::viewer_caption_script());
+    if let Some((script, _)) = &caption {
+        builder = builder.decorations(false).initialization_script(script.clone());
     }
     if let Some(profile) = profile { builder = builder.data_directory(profile); }
     match builder.build() {
         Ok(view) => {
-            if caption {
+            if let Some((_, sync)) = caption {
                 let own_app = app.clone();
                 let own_label = view.label().to_owned();
                 view.on_window_event(move |event| {
                     if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_)) {
-                        if let Some(own) = own_app.get_webview_window(&own_label) { crate::window_shell::sync_state(&own); }
+                        if let Some(own) = own_app.get_webview_window(&own_label) { sync(&own); }
                     }
                 });
             }
