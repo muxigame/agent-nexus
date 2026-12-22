@@ -1,6 +1,9 @@
 /* Android-only audio preview worker: the framework codecs read one private fd. */
 #include <errno.h>
 #include <limits.h>
+#ifdef ANX_AUDIO_SMOKE_TRACE
+#include <inttypes.h>
+#endif
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
@@ -85,6 +88,12 @@ int main(int argc, char **argv) {
     long written = 0;
     int32_t rate = 0, channels = 0;
     int result = 3;
+#ifdef ANX_AUDIO_SMOKE_TRACE
+    int64_t trace_origin = -1, trace_seek_pts = -1, trace_first_pts = -1, trace_last_pts = -1;
+    int64_t trace_frames = 0;
+    size_t trace_cap = 0;
+    int32_t trace_offset = -1, trace_size = -1;
+#endif
     if (!x || AMediaExtractor_setDataSourceFd(x, (int)fd, 0, st.st_size) != AMEDIA_OK) goto cleanup;
     size_t tracks = AMediaExtractor_getTrackCount(x);
     if (!tracks || tracks > 32) goto cleanup;
@@ -105,6 +114,10 @@ int main(int argc, char **argv) {
     if (origin < 0 || origin > 24LL * 60 * 60 * 1000000) goto cleanup;
     if (start && AMediaExtractor_seekTo(x, origin + (int64_t)start * 1000000 / RATE,
                                       AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC) != AMEDIA_OK) goto cleanup;
+#ifdef ANX_AUDIO_SMOKE_TRACE
+    trace_origin = origin;
+    trace_seek_pts = AMediaExtractor_getSampleTime(x);
+#endif
     if (AMediaCodec_configure(codec, track, NULL, NULL, 0) != AMEDIA_OK || AMediaCodec_start(codec) != AMEDIA_OK)
         goto cleanup;
     started = true;
@@ -149,10 +162,20 @@ int main(int argc, char **argv) {
             if (!rate && !format_pcm(codec, &rate, &channels)) goto cleanup;
             size_t cap = 0;
             uint8_t *p = AMediaCodec_getOutputBuffer(codec, (size_t)id, &cap);
+#ifdef ANX_AUDIO_SMOKE_TRACE
+            if (trace_first_pts < 0) trace_first_pts = info.presentationTimeUs;
+            trace_last_pts = info.presentationTimeUs;
+            trace_cap = cap;
+            trace_offset = info.offset;
+            trace_size = info.size;
+#endif
             if (!p || info.offset < 0 || (size_t)info.offset > cap
                 || (size_t)info.size > cap - (size_t)info.offset || info.size % (2 * channels)) goto cleanup;
             p += info.offset;
             size_t frames = (size_t)info.size / (size_t)(2 * channels);
+#ifdef ANX_AUDIO_SMOKE_TRACE
+            trace_frames += (int64_t)frames;
+#endif
             int64_t pts = info.presentationTimeUs;
             if (pts < 0 || pts > 24LL * 60 * 60 * 1000000) goto cleanup;
             for (;;) {
@@ -182,6 +205,13 @@ int main(int argc, char **argv) {
     if (written > 0 && fputc(more, stdout) != EOF
         && fwrite(output, 2, (size_t)written, stdout) == (size_t)written && fflush(stdout) == 0) result = 0;
 cleanup:
+#ifdef ANX_AUDIO_SMOKE_TRACE
+    fprintf(stderr, "ANX_AUDIO_TRACE kind=%ld result=%d origin=%" PRId64 " seek_pts=%" PRId64
+            " first_pts=%" PRId64 " last_pts=%" PRId64 " pcm_frames=%" PRId64 " rate=%d channels=%d"
+            " last_cap=%zu last_offset=%d last_size=%d output_done=%d written=%ld more=%d\n",
+            kind, result, trace_origin, trace_seek_pts, trace_first_pts, trace_last_pts, trace_frames,
+            rate, channels, trace_cap, trace_offset, trace_size, output_done, written, more);
+#endif
     if (started) AMediaCodec_stop(codec);
     if (codec) AMediaCodec_delete(codec);
     if (track) AMediaFormat_delete(track);

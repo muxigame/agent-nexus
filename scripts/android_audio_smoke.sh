@@ -103,7 +103,7 @@ for port in (console, console + 1, server):
 PY
 export ANDROID_ADB_SERVER_PORT="$server_port"
 timeout 30 "$avdmanager" create avd --name AnxAudioSmoke --package "$image" --path "$lab/avd/AnxAudioSmoke.avd" <<<no
-"$compiler" -O2 -Wall -Wextra -Werror -std=c11 -D_FILE_OFFSET_BITS=64 -fPIE -pie \
+"$compiler" -O2 -Wall -Wextra -Werror -std=c11 -D_FILE_OFFSET_BITS=64 -DANX_AUDIO_SMOKE_TRACE -fPIE -pie \
   -Wl,-z,max-page-size=16384 "$repo/android/native/audio_preview.c" -lmediandk -o "$lab/libanxaudio.so"
 for spec in "mp3:libmp3lame" "m4a:aac" "ogg:libvorbis" "opus:libopus"; do
   ext="${spec%:*}"; codec="${spec#*:}"
@@ -150,11 +150,23 @@ timeout 150 bash -c 'until [ "$(timeout 3 "$1" -P "$2" -s "$3" shell getprop sys
 device shell "mkdir -m 700 '$guest'"
 device push "$lab/libanxaudio.so" "$guest/"
 device shell "chmod 700 '$guest/libanxaudio.so'"
+failures=0
 for spec in mp3:1 m4a:2 ogg:3 opus:3; do
   ext="${spec%:*}"; kind="${spec#*:}"
   device push "$lab/clip.$ext" "$guest/"
-  device exec-out "exec 3<'$guest/clip.$ext'; exec '$guest/libanxaudio.so' 3 '$kind' 8000 16000" >"$lab/$ext.preview"
-  device exec-out "exec 3<'$guest/clip.$ext'; exec '$guest/libanxaudio.so' 3 '$kind' 44000 16000" >"$lab/$ext.tail"
+  for span in preview:8000 tail:44000; do
+    label="${span%:*}"; start="${span#*:}"
+    # shell v2 checks the worker's exit status. Keep binary PCM separate from
+    # codec/linker stderr and retrieve it with the ADB file-transfer protocol.
+    if device shell -T "exec 3<'$guest/clip.$ext' || exit; exec '$guest/libanxaudio.so' 3 '$kind' '$start' 16000 >'$guest/$ext.$label'" > /dev/null 2>"$lab/$ext.$label.trace"; then
+      device pull "$guest/$ext.$label" "$lab/$ext.$label"
+    else
+      rc=$?
+      printf '%s %s: remote command exit=%d\n' "$ext" "$label" "$rc"
+      failures=1
+    fi
+    LC_ALL=C grep -Ex 'ANX_AUDIO_TRACE( [a-z_]+=-?[0-9]{1,16}){1,16}' "$lab/$ext.$label.trace" | head -2 || true
+  done
 done
 printf 'bad' >"$lab/bad.mp3"
 device push "$lab/bad.mp3" "$guest/"
@@ -166,15 +178,25 @@ python3 - "$lab" <<'PY'
 from pathlib import Path
 import struct, sys
 root = Path(sys.argv[1])
+errors = []
 for ext in ("mp3", "m4a", "ogg", "opus"):
-    preview = (root / (ext + ".preview")).read_bytes()
-    tail = (root / (ext + ".tail")).read_bytes()
-    assert len(preview) == 32001 and preview[0] == 1, (ext, "wrong preview size / more bit")
-    assert 3001 <= len(tail) < 16001 and len(tail) % 2 and tail[0] == 0, (ext, "wrong EOF framing")
-    samples = tuple(v for (v,) in struct.iter_unpack("<h", preview[1:]))
+    p, t = (root / (ext + "." + span) for span in ("preview", "tail"))
+    preview = p.read_bytes() if p.is_file() else b""
+    tail = t.read_bytes() if t.is_file() else b""
+    samples = tuple(v for (v,) in struct.iter_unpack("<h", preview[1:])) if len(preview) % 2 else ()
     crossings = sum(a < 0 <= b for a, b in zip(samples, samples[1:]))
-    assert 420 < crossings < 460 and max(samples) > 1000, (ext, "expected real 440 Hz audio", crossings)
-    print(f"{ext}: 16 kHz mono PCM, {crossings} rising zero crossings, seek and EOF PASS")
+    peak = max(samples, default=0)
+    print(f"{ext}: preview_bytes={len(preview)} preview_more={preview[0] if preview else None} "
+          f"tail_bytes={len(tail)} tail_more={tail[0] if tail else None} peak={peak} rising_crossings={crossings}", flush=True)
+    if len(preview) != 32001 or preview[0] != 1:
+        errors.append(f"{ext}: wrong preview size / more bit")
+    if not (3001 <= len(tail) < 16001 and len(tail) % 2 and tail[0] == 0):
+        errors.append(f"{ext}: wrong EOF framing")
+    if not (420 < crossings < 460 and peak > 1000):
+        errors.append(f"{ext}: expected real 440 Hz audio")
+if errors:
+    raise SystemExit("\n".join(errors))
 PY
 device shell "rm -rf -- '$guest'"
+(( failures == 0 ))
 echo "System-codec Android $arch smoke PASS (4 synthetic formats and refusal boundaries)"
