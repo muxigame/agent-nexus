@@ -1,0 +1,60 @@
+name: Experimental Android audio smoke
+
+"on":
+  push:
+    branches: ["test/android-native-audio-smoke-1222"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: experimental-android-audio-smoke
+  cancel-in-progress: true
+
+jobs:
+  android-audio-x86_64:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test/android-native-audio-smoke-1222'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      ANX_AUDIO_EMULATOR_ABI: x86_64
+      ANX_AUDIO_SYSTEM_IMAGE: system-images;android-35;google_apis;x86_64
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Prepare official Android tools and ephemeral KVM access
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -c /dev/kvm
+          if ! { test -r /dev/kvm && test -w /dev/kvm; }; then
+            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y ffmpeg
+          fi
+          sdk="${ANDROID_HOME:?GitHub runner Android SDK is required}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then sdkmanager="$(command -v sdkmanager)"; fi
+          ndk=27.3.13750724
+          packages=()
+          [[ -x "$sdk/emulator/emulator" ]] || packages+=(emulator)
+          [[ -x "$sdk/platform-tools/adb" ]] || packages+=(platform-tools)
+          [[ -x "$sdk/ndk/$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android29-clang" ]] || packages+=("ndk;$ndk")
+          [[ -f "$sdk/${ANX_AUDIO_SYSTEM_IMAGE//;/\/}/system.img" ]] || packages+=("$ANX_AUDIO_SYSTEM_IMAGE")
+          printf 'SDK packages to install if absent: %s\n' "${packages[@]}"
+          if (( ${#packages[@]} )); then
+            timeout 480 "$sdkmanager" --sdk_root="$sdk" --install "${packages[@]}"
+          fi
+          printf 'ANDROID_NDK_HOME=%s\n' "$sdk/ndk/$ndk" >> "$GITHUB_ENV"
+          "$sdk/emulator/emulator" -accel-check
+
+      - name: Exercise four MediaCodec formats and reject invalid inputs
+        shell: bash
+        run: timeout --signal=TERM --kill-after=15s 300 bash scripts/android_audio_smoke.sh

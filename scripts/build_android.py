@@ -302,6 +302,13 @@ def launcher(prefix: Path, out: Path) -> None:
     source.unlink()
 
 
+def android_audio_worker(out: Path) -> None:
+    """APK-extracted native executable; only Android's system media libraries are linked."""
+    run([ndk_bin() / f"{TRIPLET}29-clang", "-O2", "-Wall", "-Wextra", "-Werror",
+         "-std=c11", "-D_FILE_OFFSET_BITS=64", "-fPIE", "-pie", "-Wl,-z,max-page-size=16384",
+         ANDROID / "native" / "audio_preview.c", "-lmediandk", "-o", out])
+
+
 def install_site(name: str, target: Path) -> None:
     project = PROJECTS[name]
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as handle:
@@ -383,6 +390,8 @@ def build_apk(out: Path) -> Path:
     for name in ("libpython3.14.so", "libssl_python.so", "libcrypto_python.so", "libsqlite3_python.so"):
         shutil.copy2(prefix / "lib" / name, libs / name)
     launcher(prefix, libs / "libpyexe.so")
+    if os.environ.get("ANX_ANDROID_AUDIO_PREVIEW_EXPERIMENTAL") == "1":
+        android_audio_worker(libs / "libanxaudio.so")
     # The P2P tunnel tools (libmuxip2p.so, the agent; libmsquic.so), built for linux-bionic-arm64
     # by the muxi-p2p build; agent_nexus/p2p.py finds them through ANX_ANDROID_NATIVE_LIBS.
     p2p = os.environ.get("ANX_ANDROID_P2P_TOOLS")

@@ -300,6 +300,9 @@ TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "patch_file": ToolAnnotations(
         read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
     ),
+    "view_audio": ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+    ),
     "view_image": ToolAnnotations(
         read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
     ),
@@ -788,6 +791,21 @@ class DeviceServer:
                     ),
                 ],
             )
+
+        @tool(
+            name="view_audio",
+            title="Preview a local audio file",
+            description=("Read a bounded PCM WAV preview as standard MCP audio. For longer files, call again "
+                         "using next_start_seconds. Path must be inside the device's allowed roots. "
+                         "No public link is created."),
+        )
+        async def view_audio(
+            path: str, start_seconds: float = 0.0, seconds: float = 8.0, workdir: str | None = None,
+        ) -> ToolResult:
+            from .audio_preview import view
+            result = await asyncio.to_thread(view, self.policy, path, workdir, start_seconds, seconds)
+            self._record("view_audio", None, ok=not result.is_error)
+            return result
 
         @tool(
             name="update_plan",

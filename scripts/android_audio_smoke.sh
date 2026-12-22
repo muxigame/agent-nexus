@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Opt-in sandbox check; not a release workflow or an Android production deployment.
+set -euo pipefail
+
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK directory required}}"
+ndk="${ANDROID_NDK_HOME:-$sdk/ndk/27.3.13750724}"
+arch="${ANX_AUDIO_EMULATOR_ABI:-x86_64}"
+image="${ANX_AUDIO_SYSTEM_IMAGE:-system-images;android-35;google_apis;$arch}"
+case "$arch" in
+  x86_64) target=x86_64-linux-android ;;
+  arm64-v8a) target=aarch64-linux-android ;;
+  *) echo "Use x86_64 or arm64-v8a system image" >&2; exit 2 ;;
+esac
+case "$(uname -m):$arch" in
+  x86_64:x86_64|aarch64:arm64-v8a|arm64:arm64-v8a) ;;
+  *) echo "Run this smoke on a native host for the selected emulator architecture" >&2; exit 2 ;;
+esac
+test -r /dev/kvm && test -w /dev/kvm || {
+  echo "This isolated test requires an already accessible /dev/kvm; no permissions are changed" >&2
+  exit 2
+}
+image_dir="$sdk/${image//;/\/}"
+[[ -f "$image_dir/system.img" ]] || { echo "Preinstall $image in the runner SDK" >&2; exit 2; }
+grep -Fx "SystemImage.Abi=$arch" "$image_dir/source.properties"
+adb="$sdk/platform-tools/adb"
+emulator="$sdk/emulator/emulator"
+avdmanager="$sdk/cmdline-tools/latest/bin/avdmanager"
+[[ -x "$avdmanager" ]] || avdmanager="$(command -v avdmanager)"
+compiler="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/${target}29-clang"
+[[ -x "$compiler" ]] || compiler="$ndk/toolchains/llvm/prebuilt/linux-aarch64/bin/${target}29-clang"
+for item in "$adb" "$emulator" "$avdmanager" "$compiler"; do
+  [[ -x "$item" ]] || { echo "Required preinstalled tool missing: $item" >&2; exit 2; }
+done
+for item in ffmpeg setsid python3 timeout; do command -v "$item" >/dev/null; done
+
+lab="$(mktemp -d "${TMPDIR:-/tmp}/anx-android-audio-ci.XXXXXXXX")"
+adb_pid= emu_pid=
+cleanup() {
+  status=$?
+  trap - EXIT INT TERM
+  for pid in "$emu_pid" "$adb_pid"; do
+    [[ -z "$pid" ]] || kill -TERM -- "-$pid" 2>/dev/null || true
+  done
+  for _ in 1 2 3 4 5; do
+    active=false
+    for pid in "$emu_pid" "$adb_pid"; do
+      if [[ -n "$pid" ]] && kill -0 -- "-$pid" 2>/dev/null; then active=true; fi
+    done
+    if [[ "$active" == false ]]; then break; fi
+    sleep .2
+  done
+  for pid in "$emu_pid" "$adb_pid"; do
+    if [[ -n "$pid" ]]; then
+      kill -KILL -- "-$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  if ((status)); then tail -15 "$lab/emulator.log" 2>/dev/null | grep -vi 'adb public key' || true; fi
+  rm -rf -- "$lab"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$lab/home" "$lab/avd" "$lab/guest"
+export HOME="$lab/home" ANDROID_USER_HOME="$lab/home" ANDROID_EMULATOR_HOME="$lab/home"
+export ANDROID_AVD_HOME="$lab/avd" ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
+unset ADB_VENDOR_KEYS ADB_SERVER_SOCKET ANDROID_SDK_HOME ANDROID_ADB_SERVER_PORT
+console_port="${ANX_AUDIO_CONSOLE_PORT:-5558}"
+server_port="${ANX_AUDIO_ADB_SERVER_PORT:-15037}"
+python3 - "$console_port" "$server_port" <<'PY'
+import socket,sys
+console, server = map(int, sys.argv[1:])
+assert console % 2 == 0 and 5554 <= console <= 5584 and 1024 <= server <= 65535
+assert server not in (console, console + 1, 5037)
+sockets = []
+for port in (console, console + 1, server):
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", port))
+    sockets.append(sock)
+PY
+export ANDROID_ADB_SERVER_PORT="$server_port"
+timeout 30 "$avdmanager" create avd --name AnxAudioSmoke --package "$image" --path "$lab/avd/AnxAudioSmoke.avd" <<<no
+"$compiler" -O2 -Wall -Wextra -Werror -std=c11 -D_FILE_OFFSET_BITS=64 -fPIE -pie \
+  -Wl,-z,max-page-size=16384 "$repo/android/native/audio_preview.c" -lmediandk -o "$lab/libanxaudio.so"
+for spec in "mp3:libmp3lame" "m4a:aac" "ogg:libvorbis" "opus:libopus"; do
+  ext="${spec%:*}"; codec="${spec#*:}"
+  ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=3:sample_rate=48000" \
+    -ac 1 -c:a "$codec" "$lab/clip.$ext"
+done
+
+setsid "$adb" -L "tcp:127.0.0.1:$server_port" nodaemon server >"$lab/adb.log" 2>&1 & adb_pid=$!
+timeout 15 python3 - "$server_port" <<'PY'
+import socket,sys,time
+port = int(sys.argv[1]); until = time.monotonic() + 10
+while time.monotonic() < until:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=.5): break
+    except OSError: time.sleep(.2)
+else: raise SystemExit("Private ADB server did not bind")
+PY
+setsid "$emulator" -avd AnxAudioSmoke -port "$console_port" -datadir "$lab/guest" \
+  -no-window -no-audio -no-metrics -no-snapshot -read-only -no-boot-anim -gpu swiftshader_indirect \
+  -camera-front none -camera-back none -qemu -net none >"$lab/emulator.log" 2>&1 & emu_pid=$!
+serial="emulator-$console_port"
+guest="/data/local/tmp/${lab##*/}"
+device() { timeout 20 "$adb" -P "$server_port" -s "$serial" "$@"; }
+timeout 150 bash -c 'until [ "$(timeout 3 "$1" -P "$2" -s "$3" shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = 1 ]; do sleep 2; done' _ "$adb" "$server_port" "$serial"
+[[ "$(device shell getprop ro.product.cpu.abi | tr -d '\r')" == "$arch" ]]
+device shell "mkdir -m 700 '$guest'"
+device push "$lab/libanxaudio.so" "$guest/"
+device shell "chmod 700 '$guest/libanxaudio.so'"
+for spec in mp3:1 m4a:2 ogg:3 opus:3; do
+  ext="${spec%:*}"; kind="${spec#*:}"
+  device push "$lab/clip.$ext" "$guest/"
+  device exec-out "exec 3<'$guest/clip.$ext'; exec '$guest/libanxaudio.so' 3 '$kind' 8000 16000" >"$lab/$ext.preview"
+  device exec-out "exec 3<'$guest/clip.$ext'; exec '$guest/libanxaudio.so' 3 '$kind' 44000 16000" >"$lab/$ext.tail"
+done
+printf 'bad' >"$lab/bad.mp3"
+device push "$lab/bad.mp3" "$guest/"
+device shell "if (exec 3<'$guest/bad.mp3'; '$guest/libanxaudio.so' 3 1 0 16000 >'$guest/bad.output'); then exit 1; fi; test ! -s '$guest/bad.output'"
+device shell "if (exec 3<'$guest/clip.mp3'; '$guest/libanxaudio.so' 3 2 0 16000 >'$guest/spoof.output'); then exit 1; fi; test ! -s '$guest/spoof.output'"
+device shell "if (exec 3<'$guest/clip.mp3'; '$guest/libanxaudio.so' 3 1 1920001 16000 >'$guest/seek.output'); then exit 1; fi; test ! -s '$guest/seek.output'"
+device shell "truncate -s 8388609 '$guest/large.mp3'; if (exec 3<'$guest/large.mp3'; '$guest/libanxaudio.so' 3 1 0 16000 >'$guest/large.output'); then exit 1; fi; test ! -s '$guest/large.output'"
+python3 - "$lab" <<'PY'
+from pathlib import Path
+import struct, sys
+root = Path(sys.argv[1])
+for ext in ("mp3", "m4a", "ogg", "opus"):
+    preview = (root / (ext + ".preview")).read_bytes()
+    tail = (root / (ext + ".tail")).read_bytes()
+    assert len(preview) == 32001 and preview[0] == 1, (ext, "wrong preview size / more bit")
+    assert 3001 <= len(tail) < 16001 and len(tail) % 2 and tail[0] == 0, (ext, "wrong EOF framing")
+    samples = tuple(v for (v,) in struct.iter_unpack("<h", preview[1:]))
+    crossings = sum(a < 0 <= b for a, b in zip(samples, samples[1:]))
+    assert 420 < crossings < 460 and max(samples) > 1000, (ext, "expected real 440 Hz audio", crossings)
+    print(f"{ext}: 16 kHz mono PCM, {crossings} rising zero crossings, seek and EOF PASS")
+PY
+device shell "rm -rf -- '$guest'"
+echo "System-codec Android $arch smoke PASS (4 synthetic formats and refusal boundaries)"

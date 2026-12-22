@@ -4,7 +4,7 @@ name: ci
 
 on:
   push:
-    branches: ["**"]
+    branches: ["**", "!test/android-native-audio-smoke-1222"]
   pull_request:
   workflow_dispatch:
 
