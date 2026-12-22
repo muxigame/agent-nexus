@@ -154,26 +154,44 @@ failures=0
 for spec in mp3:1 m4a:2 ogg:3 opus:3; do
   ext="${spec%:*}"; kind="${spec#*:}"
   device push "$lab/clip.$ext" "$guest/"
+  if [[ "$ext" == mp3 ]]; then
+    # A one-off contrast with the old invocation: Android mksh may mark a
+    # separately assigned FD >2 close-on-exec. This never counts as the codec result.
+    old_rc=0
+    device shell -T "exec 3<'$guest/clip.mp3' || exit 91; exec '$guest/libanxaudio.so' 3 1 8000 16000 >'$guest/old-fd-probe'"       >/dev/null 2>"$lab/old-fd-probe.trace" || old_rc=$?
+    printf 'legacy_fd3_probe_exit=%d\n' "$old_rc"
+    LC_ALL=C grep -Ex 'ANX_AUDIO_INPUT_REJECT stage=[1-4] errno=[0-9]{1,4}' "$lab/old-fd-probe.trace" || true
+  fi
   for span in preview:8000 tail:44000; do
     label="${span%:*}"; start="${span#*:}"
     # shell v2 checks the worker's exit status. Keep binary PCM separate from
     # codec/linker stderr and retrieve it with the ADB file-transfer protocol.
-    if device shell -T "exec 3<'$guest/clip.$ext' || exit; exec '$guest/libanxaudio.so' 3 '$kind' '$start' 16000 >'$guest/$ext.$label'" > /dev/null 2>"$lab/$ext.$label.trace"; then
+    if device shell -T "exec '$guest/libanxaudio.so' 0 '$kind' '$start' 16000 <'$guest/clip.$ext' >'$guest/$ext.$label'" > /dev/null 2>"$lab/$ext.$label.trace"; then
       device pull "$guest/$ext.$label" "$lab/$ext.$label"
     else
       rc=$?
       printf '%s %s: remote command exit=%d\n' "$ext" "$label" "$rc"
       failures=1
     fi
-    LC_ALL=C grep -Ex 'ANX_AUDIO_TRACE( [a-z_]+=-?[0-9]{1,16}){1,16}' "$lab/$ext.$label.trace" | head -2 || true
+    LC_ALL=C grep -Ex 'ANX_AUDIO_TRACE( [a-z_]+=-?[0-9]{1,16}){1,16}|ANX_AUDIO_INPUT_REJECT stage=[1-4] errno=[0-9]{1,4}' "$lab/$ext.$label.trace" | head -2 || true
   done
 done
 printf 'bad' >"$lab/bad.mp3"
 device push "$lab/bad.mp3" "$guest/"
-device shell "if (exec 3<'$guest/bad.mp3'; '$guest/libanxaudio.so' 3 1 0 16000 >'$guest/bad.output'); then exit 1; fi; test ! -s '$guest/bad.output'"
-device shell "if (exec 3<'$guest/clip.mp3'; '$guest/libanxaudio.so' 3 2 0 16000 >'$guest/spoof.output'); then exit 1; fi; test ! -s '$guest/spoof.output'"
-device shell "if (exec 3<'$guest/clip.mp3'; '$guest/libanxaudio.so' 3 1 1920001 16000 >'$guest/seek.output'); then exit 1; fi; test ! -s '$guest/seek.output'"
-device shell "truncate -s 8388609 '$guest/large.mp3'; if (exec 3<'$guest/large.mp3'; '$guest/libanxaudio.so' 3 1 0 16000 >'$guest/large.output'); then exit 1; fi; test ! -s '$guest/large.output'"
+expect_refusal() {
+  local label="$1" file="$2" kind="$3" start="$4" stage="$5" rc=0
+  device shell -T "exec '$guest/libanxaudio.so' 0 '$kind' '$start' 16000 <'$guest/$file' >'$guest/$label.output'"     >/dev/null 2>"$lab/$label.trace" || rc=$?
+  if [[ "$rc" != 2 ]] || ! grep -Fxq "ANX_AUDIO_INPUT_REJECT stage=$stage errno=0" "$lab/$label.trace"; then
+    printf '%s: expected worker rejection stage=%s (exit=%d)\n' "$label" "$stage" "$rc" >&2
+    return 1
+  fi
+  device shell -T "test -f '$guest/$label.output' && test ! -s '$guest/$label.output'"
+}
+expect_refusal bad bad.mp3 1 0 4
+expect_refusal spoof clip.mp3 2 0 4
+expect_refusal seek clip.mp3 1 1920001 1
+device shell -T "truncate -s 8388609 '$guest/large.mp3'"
+expect_refusal large large.mp3 1 0 3
 python3 - "$lab" <<'PY'
 from pathlib import Path
 import struct, sys

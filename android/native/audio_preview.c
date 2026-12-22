@@ -73,13 +73,25 @@ static int32_t mono(const uint8_t *frame, int32_t channels) {
     return sum / channels;
 }
 
+static int reject_input(int stage, int error) {
+#ifdef ANX_AUDIO_SMOKE_TRACE
+    fprintf(stderr, "ANX_AUDIO_INPUT_REJECT stage=%d errno=%d\n", stage, error);
+#else
+    (void)stage;
+    (void)error;
+#endif
+    return 2;
+}
+
 int main(int argc, char **argv) {
     long fd, kind, start, count;
     if (argc != 5 || !number(argv[1], INT_MAX, &fd) || !number(argv[2], OGG, &kind)
-        || !number(argv[3], 120 * RATE, &start) || !number(argv[4], MAX_SAMPLES, &count) || !count) return 2;
+        || !number(argv[3], 120 * RATE, &start) || !number(argv[4], MAX_SAMPLES, &count) || !count)
+        return reject_input(1, 0);
     struct stat st;
-    if (fstat((int)fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > INPUT_MAX
-        || !container((int)fd, (int)kind)) return 2;
+    if (fstat((int)fd, &st)) return reject_input(2, errno);
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > INPUT_MAX) return reject_input(3, 0);
+    if (!container((int)fd, (int)kind)) return reject_input(4, 0);
     AMediaExtractor *x = AMediaExtractor_new();
     AMediaCodec *codec = NULL;
     AMediaFormat *track = NULL;
