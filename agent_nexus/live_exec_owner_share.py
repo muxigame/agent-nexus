@@ -1,4 +1,4 @@
-﻿"""Private owner console bridge; mount only on the observer's own Gateway app."""
+"""Private owner console bridge; mount only on the observer's own Gateway app."""
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 

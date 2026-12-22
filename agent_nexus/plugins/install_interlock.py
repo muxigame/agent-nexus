@@ -1,4 +1,4 @@
-﻿"""Experimental fail-closed installation interlock, not a rollback routine.
+"""Experimental fail-closed installation interlock, not a rollback routine.
 
 All calls require the root's exclusive Supervisor lease. Pending or untrusted
 state is a maintenance condition: never infer that a crashed job is safe to

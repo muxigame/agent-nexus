@@ -37,7 +37,8 @@ def test_cas_never_merges_private_fields_and_protects_the_runtime_explanation(tm
     assert initial["authority"] != separate["authority"] and initial["digest"] == separate["digest"]
     with pytest.raises(words.LibraryError, match="未同步"):
         words.resolve(separate, words.ref(initial, "default"))
-    for bad in ("open C:/Users/private/key.env", "api_key: sk-proj-testkeyfake_1234567890", "path = /home/someone/private"):
+    # Placeholder usernames keep these synthetic absolute paths safe to publish.
+    for bad in ("open C:/Users/example/key.env", "api_key: sk-proj-testkeyfake_1234567890", "path = /home/example/private"):
         with pytest.raises(words.LibraryError) as refused:
             first.save(edited(initial, bad))
         assert refused.value.code == "private_content"
