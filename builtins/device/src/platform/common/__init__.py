@@ -26,7 +26,7 @@ CAPABILITIES: dict[str, dict[str, Any]] = {
     "edit": {"v": 1, "tier": "standard", "tools": ["edit_file", "patch_file"]},
     "search": {"v": 1, "tier": "standard", "tools": ["file_glob", "file_grep"]},
     "plan": {"v": 1, "tier": "standard", "tools": ["update_plan"]},
-    "media": {"v": 1, "tier": "standard", "tools": ["view_image"]},
+    "media": {"v": 1, "tier": "standard", "tools": ["view_image", "view_audio"]},
     "watch": {"v": 1, "tier": "standard", "tools": ["watch_create", "watch_training", "watch_list",
                                                     "watch_cancel", "watch_event", "watch_events"]},
     "ask": {"v": 1, "tier": "standard", "tools": ["request_user_input", "request_user_input_async",

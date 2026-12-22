@@ -22,7 +22,7 @@ _SILENT = frozenset({"exec_tail", "exec_list", "fxjob_wait", "fxjob_status", "ma
                      "health", "ping", "workspace_status", "session_probe", "mcpdetail", "mcplist",
                     "curr_time", "watch_list", "watch_event", "watch_events", "companion_routes", "control_status"})
 _FILES = frozenset({"file_read", "read_file", "file_write", "write_file", "file_edit", "edit_file", "file_list",
-                   "list_files", "file_grep", "file_glob", "file_copy", "file_move", "file_stat", "apply_patch", "patch_file", "view_image"})
+                   "list_files", "file_grep", "file_glob", "file_copy", "file_move", "file_stat", "apply_patch", "patch_file", "view_image", "view_audio"})
 _JOBS = frozenset({"exec_wait", "exec_kill"})
 _KNOWN = _FILES | _JOBS | {"exec_command", "write_stdin", "use_device", "set_workspace", "system_info", "search",
                            "device_list", "notify", "ask_user", "mail_send", "mail_read", "device_info", "update_plan",

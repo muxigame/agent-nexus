@@ -217,7 +217,7 @@ def freeze_core(out: Path, uv: str, scratch: Path, version: str, env: dict[str, 
     return out / "core"
 
 
-def entry_source(module: str) -> str:
+def entry_source(module: str, *, device: bool = False) -> str:
     """The frozen builtin's entry: runpy, as ``python -m`` ran it, so the module keeps its own
     ``if __name__ == "__main__"`` block. On Windows the bootloader pointed the DLL search at ``_internal``
     (SetDllDirectoryW) and every shell, git or python the device plugin runs would inherit it and load our
@@ -230,7 +230,10 @@ def entry_source(module: str) -> str:
             "        ctypes.windll.kernel32.SetDllDirectoryW(None)\n"
             "    except Exception:\n"
             "        pass\n"
-            "import runpy\n"
+            + ("if sys.argv[1:2] == ['--audio-preview-worker']:\n"
+               "    from src.audio_decode import worker\n"
+               "    sys.exit(worker(sys.argv[2:]))\n" if device else "")
+            + "import runpy\n"
             f"runpy.run_module({module!r}, run_name='__main__', alter_sys=True)\n")
 
 
@@ -253,7 +256,7 @@ def freeze_builtin(name: str, project: Path, flags: list[str], module: str, out:
     target = out / "builtins" / name
     remove(target)
     entry = scratch / f"{name}_entry.py"
-    entry.write_text(entry_source(module), encoding="utf-8")
+    entry.write_text(entry_source(module, device=name == "device"), encoding="utf-8")
     version_file = None
     if WINDOWS:
         version_file = scratch / f"{name}-version.txt"

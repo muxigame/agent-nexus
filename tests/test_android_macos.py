@@ -341,3 +341,28 @@ def test_the_android_core_survives_its_task_and_honours_the_owner_stop():
     keepalive = (java / "KeepAlive.java").read_text(encoding="utf-8")
     assert keepalive.count("if (stoppedByOwner(context)) return;") >= 2  # the alarm and the watchdog
     assert "TEMP.incrementAndGet()" in keepalive  # one temp file per write, not per process
+
+
+def test_android_audio_worker_apk_entry_is_executable_arm64_pie(tmp_path):
+    import build_android
+
+    apk = tmp_path / "audio-test.apk"
+    name = "lib/arm64-v8a/libanxaudio.so"
+    header = bytearray(64)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    header[16:20] = b"\x03\x00\xb7\x00"
+    header[24:32] = (0x4000).to_bytes(8, "little")
+
+    with zipfile.ZipFile(apk, "w") as archive:
+        archive.writestr("lib/x86_64/libanxaudio.so", header)
+    with pytest.raises(RuntimeError, match="exactly one"):
+        build_android.verify_android_audio(apk)
+
+    with zipfile.ZipFile(apk, "w") as archive:
+        archive.writestr(name, header[:24] + bytearray(40))
+    with pytest.raises(RuntimeError, match="not an ARM64 ELF PIE"):
+        build_android.verify_android_audio(apk)
+
+    with zipfile.ZipFile(apk, "w") as archive:
+        archive.writestr(name, header)
+    build_android.verify_android_audio(apk)

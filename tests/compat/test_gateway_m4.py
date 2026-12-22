@@ -433,7 +433,15 @@ def test_local_console_device_page_goes_through_hub_call(tmp_path):
         asyncio.get_running_loop().call_soon(hub.resolve, {"id": message["id"], "result": result})
 
     client = TestClient(app, base_url="http://127.0.0.1:8399")
-    assert client.get("/api/devices").status_code == 409  # no gateway with hub_call/1 yet
+    standalone = client.get("/api/devices")
+    assert standalone.status_code == 200 and standalone.headers["Cache-Control"] == "no-store"
+    body = standalone.json()
+    assert len(body["devices"]) == 1
+    assert body["devices"][0]["device_id"] == "local-self"
+    assert body["devices"][0]["self"] is True and body["devices"][0]["online"] is True
+    assert body["active_exec_self"] is True
+    assert body["gateway_id"] is None and body["remote"] is False and "active_exec_local" not in body
+    assert sent == []  # the disconnected local catalog must not call the gateway
     hub.attach(send, {"version": "0.2.0", "features": ["hub_call/1"], "display_name": HOST_A})
     listed = client.get("/api/devices").json()
     assert listed["devices"] == [] and listed["lock"] == {"locked": False, "has_password": False} and listed["remote"] is False

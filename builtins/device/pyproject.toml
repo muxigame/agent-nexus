@@ -8,6 +8,8 @@ dependencies = [
     "comtypes>=1.4.16; sys_platform == 'win32'",
     # The shared foundation pins FastMCP, the SDK and the server stack.
     "mcpkit",
+    "av==18.1.0; python_version < '3.12' and (sys_platform == 'win32' or sys_platform == 'darwin' or sys_platform == 'linux')",
+    "av==19.0.2; python_version >= '3.12' and (sys_platform == 'win32' or sys_platform == 'darwin' or sys_platform == 'linux')",
     "pillow>=12.3.0",
     "winrt-runtime>=3.2.1; sys_platform == 'win32'",
     "winrt-windows-foundation>=3.2.1; sys_platform == 'win32'",

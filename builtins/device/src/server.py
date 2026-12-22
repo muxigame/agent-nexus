@@ -300,6 +300,9 @@ TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "patch_file": ToolAnnotations(
         read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
     ),
+    "view_audio": ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+    ),
     "view_image": ToolAnnotations(
         read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
     ),
@@ -788,6 +791,21 @@ class DeviceServer:
                     ),
                 ],
             )
+
+        @tool(
+            name="view_audio",
+            title="Preview a local audio file",
+            description=("Read a bounded preview from WAV, MP3, M4A or Ogg as standard MCP WAV audio. For longer files, call again "
+                         "using next_start_seconds. Path must be inside the device's allowed roots. "
+                         "No public link is created."),
+        )
+        async def view_audio(
+            path: str, start_seconds: float = 0.0, seconds: float = 8.0, workdir: str | None = None,
+        ) -> ToolResult:
+            from .audio_preview import view
+            result = await asyncio.to_thread(view, self.policy, path, workdir, start_seconds, seconds)
+            self._record("view_audio", None, ok=not result.is_error)
+            return result
 
         @tool(
             name="update_plan",
@@ -1799,6 +1817,10 @@ def build(service: Service) -> FastMCP:
 
 
 def cli(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ["--audio-preview-worker"]:
+        from .audio_decode import worker
+        return worker(args[1:])
     return main(__file__, build, version=__version__, argv=argv,
                 description="agent-nexus device tools over MCP")
 

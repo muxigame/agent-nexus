@@ -109,7 +109,7 @@ punching works where the system has none. MIT, copy: `tools/LICENSE-msquic.txt`.
 
 ## PyAV and FFmpeg (dependency)
 
-The remote desktop encodes H.264 with PyAV (`av`, BSD-3-Clause), whose binary wheels bundle FFmpeg
+The remote desktop encodes H.264, and the desktop device plugin decodes audio previews, with PyAV (`av`, BSD-3-Clause), whose binary wheels bundle FFmpeg
 (LGPL-2.1+, built with libx264, GPL-2.0+). The hardware encoders (NVENC, Quick Sync, AMF, Media
 Foundation, VAAPI) are used first; FFmpeg's sources are available from https://ffmpeg.org and PyAV's
 wheel build from https://github.com/PyAV-Org/pyav-ffmpeg.

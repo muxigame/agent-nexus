@@ -26,6 +26,7 @@ async def test_expected_tool_surface(server: DeviceServer) -> None:
         "edit_file",
         "patch_file",
         "view_image",
+        "view_audio",
         "update_plan",
         "curr_time",
         "sleep",

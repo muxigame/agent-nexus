@@ -103,6 +103,14 @@ def smoke(out: Path, timeout: float = 120, require_git: bool = False) -> dict:
         raise FreezeError(f"self-check failed: {result}")
     report["optional_missing"] = result.get("optional_missing")
 
+    device = out / "builtins" / "device" / "bin" / ("anx-device" + EXE_SUFFIX)
+    decoder, report["audio_decoder_check_s"] = _timed(
+        [str(device), "--audio-preview-worker", "--health"], timeout=30)
+    if decoder.returncode or decoder.stdout.strip() != "compressed-audio-ready":
+        raise FreezeError("frozen device compressed audio decoder unavailable")
+    report["audio_decoder"] = True
+
+
     requests = "".join(json.dumps(r) + "\n" for r in (
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))

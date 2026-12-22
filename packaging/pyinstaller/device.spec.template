@@ -10,7 +10,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata, collect_delvewheel_libs_directory
 
 PROJECT = Path(@PROJECT@)
 ENTRY = @ENTRY@
@@ -32,6 +32,16 @@ datas = [*copy_metadata("fastmcp"), *copy_metadata("mcp"), *copy_metadata("opent
 if importlib.util.find_spec("certifi") is not None:
     datas += collect_data_files("certifi")
 binaries = []
+if NAME == "device":
+    # Desktop device plugin is a separate Python environment from the core.
+    av_datas, av_binaries, av_hidden = collect_all("av")
+    if not av_hidden:
+        raise RuntimeError("bundled device audio decoder is missing")
+    datas += av_datas + copy_metadata("av")
+    binaries += av_binaries
+    if WINDOWS:
+        datas, binaries = collect_delvewheel_libs_directory("av", datas=datas, binaries=binaries)
+    hiddenimports += av_hidden
 
 if WINDOWS:
     # winrt: one distribution per namespace, imported lazily by the OCR code

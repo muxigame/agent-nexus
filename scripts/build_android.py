@@ -302,6 +302,27 @@ def launcher(prefix: Path, out: Path) -> None:
     source.unlink()
 
 
+def android_audio_worker(out: Path) -> None:
+    """Build the extracted APK audio worker against the public Android NDK media API."""
+    run([ndk_bin() / f"{TRIPLET}29-clang", "-O2", "-Wall", "-Wextra", "-Werror",
+         "-std=c11", "-D_FILE_OFFSET_BITS=64", "-fPIE", "-pie", "-Wl,-z,max-page-size=16384",
+         ANDROID / "native" / "audio_preview.c", "-lmediandk", "-o", out])
+
+
+def verify_android_audio(apk: Path) -> None:
+    """Fail the APK build if Gradle does not package the ARM64 PIE executable."""
+    name = f"lib/{ABI}/libanxaudio.so"
+    with zipfile.ZipFile(apk) as archive:
+        if archive.namelist().count(name) != 1:
+            raise RuntimeError("APK must contain exactly one ARM64 Android audio worker")
+        with archive.open(name) as worker:
+            header = worker.read(64)
+    if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+            or header[16:20] != b"\x03\x00\xb7\x00"
+            or int.from_bytes(header[24:32], "little") == 0):
+        raise RuntimeError("APK Android audio worker is not an ARM64 ELF PIE executable")
+
+
 def install_site(name: str, target: Path) -> None:
     project = PROJECTS[name]
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as handle:
@@ -392,12 +413,14 @@ def build_apk(out: Path) -> Path:
             print(f"p2p: {library.name} {hashlib.sha256(library.read_bytes()).hexdigest()[:16]}")
     else:
         print("warning: ANX_ANDROID_P2P_TOOLS is not set; the app has no P2P (gateway relay only)", flush=True)
+    android_audio_worker(libs / "libanxaudio.so")
     shutil.copy2(ROOT / "desktop" / "src-tauri" / "icons" / "128x128.png", drawable / "ic_launcher.png")
     tag = runtime_zip(prefix, assets / "runtime.zip")
     (assets / "runtime.tag").write_text(tag + "\n", encoding="utf-8")
     run([gradle(), "--no-daemon", "-p", ANDROID, ":app:assembleRelease", f"-PanxVersion={version}",
          f"-PanxVersionCode={version_code(version)}"])
     built = ANDROID / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk"
+    verify_android_audio(built)
     out.mkdir(parents=True, exist_ok=True)
     target = out / f"agent-nexus_{version}_arm64.apk"
     shutil.copy2(built, target)
