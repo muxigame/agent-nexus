@@ -56,7 +56,28 @@ cleanup() {
       wait "$pid" 2>/dev/null || true
     fi
   done
-  if ((status)); then tail -15 "$lab/emulator.log" 2>/dev/null | grep -vi 'adb public key' || true; fi
+  if ((status)); then
+    # Print only recognized startup diagnostic categories, never raw ADB logs.
+    python3 - "$lab" <<'PYLOG' || true
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+checks = {
+    "adb.log": ("listening on specified hostname currently unsupported", "address already in use",
+                "cannot bind", "could not install", "permission denied", "failed to start"),
+    "emulator.log": ("kvm", "failed to initialize", "no space left on device", "address already in use",
+                     "permission denied", "error:"),
+}
+for name, messages in checks.items():
+    try:
+        with (root / name).open("rb") as f:
+            f.seek(max(0, (root / name).stat().st_size - 8192))
+            data = f.read(8192).decode("utf-8", "replace").lower()
+    except OSError:
+        continue
+    print(f"{name} diagnostic categories:", ", ".join(m for m in messages if m in data) or "none recognized")
+PYLOG
+  fi
   rm -rf -- "$lab"
   exit "$status"
 }
@@ -66,7 +87,7 @@ trap 'exit 143' TERM
 mkdir "$lab/home" "$lab/avd" "$lab/guest"
 export HOME="$lab/home" ANDROID_USER_HOME="$lab/home" ANDROID_EMULATOR_HOME="$lab/home"
 export ANDROID_AVD_HOME="$lab/avd" ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
-unset ADB_VENDOR_KEYS ADB_SERVER_SOCKET ANDROID_SDK_HOME ANDROID_ADB_SERVER_PORT
+unset ADB_VENDOR_KEYS ADB_SERVER_SOCKET ANDROID_SDK_HOME ANDROID_ADB_SERVER_PORT ANDROID_ADB_SERVER_ADDRESS ADB_TRACE
 console_port="${ANX_AUDIO_CONSOLE_PORT:-5558}"
 server_port="${ANX_AUDIO_ADB_SERVER_PORT:-15037}"
 python3 - "$console_port" "$server_port" <<'PY'
@@ -90,16 +111,34 @@ for spec in "mp3:libmp3lame" "m4a:aac" "ogg:libvorbis" "opus:libopus"; do
     -ac 1 -c:a "$codec" "$lab/clip.$ext"
 done
 
-setsid "$adb" -L "tcp:127.0.0.1:$server_port" nodaemon server >"$lab/adb.log" 2>&1 & adb_pid=$!
-timeout 15 python3 - "$server_port" <<'PY'
-import socket,sys,time
-port = int(sys.argv[1]); until = time.monotonic() + 10
+# ADB's listener accepts an empty hostname or "localhost", not a numeric IPv4
+# hostname in -L. -P selects the default loopback listener on our private port.
+ulimit -c 0
+setsid "$adb" -P "$server_port" nodaemon server >"$lab/adb.log" 2>&1 & adb_pid=$!
+timeout 15 python3 - "$server_port" "$adb_pid" <<'PY'
+import os, socket, sys, time
+port, pid = map(int, sys.argv[1:])
+until = time.monotonic() + 10
 while time.monotonic() < until:
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=.5): break
-    except OSError: time.sleep(.2)
-else: raise SystemExit("Private ADB server did not bind")
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        raise SystemExit("Private ADB process exited before readiness")
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=.5) as sock:
+            sock.sendall(b"000chost:version")
+            with sock.makefile("rb") as protocol:
+                if protocol.read(4) == b"OKAY" and protocol.read(4) == b"0004":
+                    version = protocol.read(4)
+                    if len(version) == 4 and int(version, 16) > 0:
+                        break
+    except (OSError, ValueError):
+        pass
+    time.sleep(.2)
+else:
+    raise SystemExit("Private ADB server did not complete its loopback version handshake")
 PY
+kill -0 "$adb_pid"
 setsid "$emulator" -avd AnxAudioSmoke -port "$console_port" -datadir "$lab/guest" \
   -no-window -no-audio -no-metrics -no-snapshot -read-only -no-boot-anim -gpu swiftshader_indirect \
   -camera-front none -camera-back none -qemu -net none >"$lab/emulator.log" 2>&1 & emu_pid=$!
