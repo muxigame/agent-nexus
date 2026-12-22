@@ -20,6 +20,33 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import test_no_private_payload as payload  # noqa: E402
 
 
+@pytest.mark.parametrize("name", ("cryptography", "pydantic-core", "rpds-py", "watchfiles", "cffi"))
+def test_android_native_backend_pip_resolution_is_constrained(monkeypatch, tmp_path, name):
+    import build_android
+
+    pip_calls = []
+
+    def run(argv, *, env):
+        assert argv[1:8] == ["tool", "run", "--from", "cibuildwheel==4.3.5", "cibuildwheel", "--platform", "android"]
+        assert (env["CIBW_ARCHS"], env["CIBW_BUILD"]) == ("arm64_v8a", "cp314-*")
+        path = Path(env["PIP_CONSTRAINT"])
+        assert path.is_absolute()
+        pip_calls.extend(line for line in path.read_text(encoding="utf-8").splitlines() if not line.startswith("#"))
+        if name == "cryptography":
+            assert "OPENSSL_LIBS=ssl_python:crypto_python" in env["CIBW_ENVIRONMENT_ANDROID"]
+        else:
+            assert "CIBW_ENVIRONMENT_ANDROID" not in env
+
+    monkeypatch.delenv("CIBW_ENVIRONMENT", raising=False)
+    monkeypatch.delenv("CIBW_ENVIRONMENT_ANDROID", raising=False)
+    monkeypatch.setenv("PIP_CONSTRAINT", str(tmp_path / "unrelated.txt"))
+    monkeypatch.setattr(build_android, "uv", lambda: "uv")
+    monkeypatch.setattr(build_android, "run", run)
+    build_android.cibuildwheel(name, tmp_path / "source", tmp_path / "prefix")
+    assert pip_calls == ["maturin==1.16.0"]
+    assert os.environ["PIP_CONSTRAINT"] == str(tmp_path / "unrelated.txt")
+
+
 def test_plugins_run_with_the_apps_interpreter_and_their_own_packages(tmp_path):
     argv, env = android.plugin_command(["uv", "run", "--frozen", "--project", ".", "python", "-m", "src.server"],
                                        tmp_path, {"PYTHONPATH": "/manager/site", "X": "1"}, executable="/lib/libpyexe.so")

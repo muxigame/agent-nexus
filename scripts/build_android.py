@@ -47,6 +47,7 @@ PYTHON_TGZ = f"python-{PYTHON_VERSION}-aarch64-linux-android.tar.gz"
 #: ANX_ANDROID_PYTHON_MIRROR replaces https://www.python.org/ftp/python (the SHA-256 pin still applies).
 PYTHON_URL = f"{os.environ.get('ANX_ANDROID_PYTHON_MIRROR') or 'https://www.python.org/ftp/python'}/{PYTHON_VERSION}/{PYTHON_TGZ}"
 CIBUILDWHEEL = "cibuildwheel==4.3.5"
+NATIVE_BUILD_CONSTRAINTS = Path(__file__).with_name("android-build-constraints.txt").resolve()
 NDK_VERSION = "27.3.13750724"
 API_LEVEL = 24  # the CPython build's minimum; the app itself needs 29
 ABI = "arm64-v8a"
@@ -230,6 +231,9 @@ def libffi() -> Path:
 
 def cibuildwheel(name: str, source: Path, prefix: Path) -> None:
     env = dict(os.environ, CIBW_BUILD="cp314-*", CIBW_ARCHS="arm64_v8a", CIBW_TEST_SKIP="*")
+    # Android cibuildwheel installs each PEP 517 backend with pip inside the
+    # host build venv. Its dependency-versions option does not cover that call.
+    env["PIP_CONSTRAINT"] = str(NATIVE_BUILD_CONSTRAINTS)
     if name == "cryptography":
         # Link the OpenSSL that ships with CPython's Android build (renamed *_python.so).
         include = prefix / "include"
