@@ -162,7 +162,9 @@ for spec in mp3:1 m4a:2 ogg:3 opus:3; do
     printf 'legacy_fd3_probe_exit=%d\n' "$old_rc"
     LC_ALL=C grep -Ex 'ANX_AUDIO_INPUT_REJECT stage=[1-4] errno=[0-9]{1,4}' "$lab/old-fd-probe.trace" || true
   fi
-  for span in preview:8000 tail:44000; do
+  spans=(preview:8000 tail:44000)
+  if [[ "$ext" == m4a ]]; then spans+=(origin:0); fi
+  for span in "${spans[@]}"; do
     label="${span%:*}"; start="${span#*:}"
     # shell v2 checks the worker's exit status. Keep binary PCM separate from
     # codec/linker stderr and retrieve it with the ADB file-transfer protocol.
@@ -173,7 +175,7 @@ for spec in mp3:1 m4a:2 ogg:3 opus:3; do
       printf '%s %s: remote command exit=%d\n' "$ext" "$label" "$rc"
       failures=1
     fi
-    LC_ALL=C grep -Ex 'ANX_AUDIO_TRACE( [a-z_]+=-?[0-9]{1,16}){1,16}|ANX_AUDIO_INPUT_REJECT stage=[1-4] errno=[0-9]{1,4}' "$lab/$ext.$label.trace" | head -2 || true
+    LC_ALL=C grep -Ex 'ANX_AUDIO_TRACE( [a-z_]+=-?[0-9]{1,16}){1,16}|ANX_AUDIO_INIT( [a-z_]+=-?[0-9]{1,16}){1,8}|ANX_AUDIO_INPUT_REJECT stage=[1-4] errno=[0-9]{1,4}' "$lab/$ext.$label.trace" | head -2 || true
   done
 done
 printf 'bad' >"$lab/bad.mp3"
@@ -204,14 +206,24 @@ for ext in ("mp3", "m4a", "ogg", "opus"):
     samples = tuple(v for (v,) in struct.iter_unpack("<h", preview[1:])) if len(preview) % 2 else ()
     crossings = sum(a < 0 <= b for a, b in zip(samples, samples[1:]))
     peak = max(samples, default=0)
+    head = samples[:1600]
+    head_crossings = sum(a < 0 <= b for a, b in zip(head, head[1:]))
     print(f"{ext}: preview_bytes={len(preview)} preview_more={preview[0] if preview else None} "
-          f"tail_bytes={len(tail)} tail_more={tail[0] if tail else None} peak={peak} rising_crossings={crossings}", flush=True)
+          f"tail_bytes={len(tail)} tail_more={tail[0] if tail else None} peak={peak} rising_crossings={crossings} first_100ms_crossings={head_crossings}", flush=True)
     if len(preview) != 32001 or preview[0] != 1:
         errors.append(f"{ext}: wrong preview size / more bit")
     if not (3001 <= len(tail) < 16001 and len(tail) % 2 and tail[0] == 0):
         errors.append(f"{ext}: wrong EOF framing")
-    if not (420 < crossings < 460 and peak > 1000):
+    if not (420 < crossings < 460 and peak > 1000 and 35 <= head_crossings <= 47):
         errors.append(f"{ext}: expected real 440 Hz audio")
+initial = root / "m4a.origin"
+origin = initial.read_bytes() if initial.is_file() else b""
+samples = tuple(v for (v,) in struct.iter_unpack("<h", origin[1:])) if len(origin) % 2 else ()
+crossings = sum(a < 0 <= b for a, b in zip(samples, samples[1:]))
+peak = max(samples, default=0)
+print(f"m4a origin: bytes={len(origin)} more={origin[0] if origin else None} peak={peak} crossings={crossings}", flush=True)
+if len(origin) != 32001 or origin[0] != 1 or not (420 < crossings < 460 and peak > 1000):
+    errors.append("m4a: gapless AAC origin did not produce expected 440 Hz audio")
 if errors:
     raise SystemExit("\n".join(errors))
 PY

@@ -18,6 +18,10 @@
 
 enum { INPUT_MAX = 8 * 1024 * 1024, RATE = 16000, MAX_SAMPLES = 8 * RATE };
 enum { MP3 = 1, M4A, OGG };
+/* MP3 frames can depend on preceding reservoir bytes. AAC-in-MP4 can have
+   bounded negative timestamps for priming data before the audible edit. */
+enum { MP3_PREROLL_US = 250000, AAC_PRIMING_MAX_US = 1000000 };
+static const int64_t MAX_PTS_US = 24LL * 60 * 60 * 1000000;
 
 static bool number(const char *text, long max, long *out) {
     char *end = NULL;
@@ -101,37 +105,73 @@ int main(int argc, char **argv) {
     int32_t rate = 0, channels = 0;
     int result = 3;
 #ifdef ANX_AUDIO_SMOKE_TRACE
+    int trace_phase = 0, trace_status = 0;
+    int64_t trace_raw_origin = INT64_MIN, trace_bias = 0;
+#define TRACE_INIT(phase, status) do { trace_phase = (phase); trace_status = (status); } while (0)
     int64_t trace_origin = -1, trace_seek_pts = -1, trace_first_pts = -1, trace_last_pts = -1;
     int64_t trace_frames = 0;
     size_t trace_cap = 0;
     int32_t trace_offset = -1, trace_size = -1;
+#else
+#define TRACE_INIT(phase, status) ((void)0)
 #endif
-    if (!x || AMediaExtractor_setDataSourceFd(x, (int)fd, 0, st.st_size) != AMEDIA_OK) goto cleanup;
+    TRACE_INIT(1, 0);
+    if (!x) goto cleanup;
+    media_status_t status = AMediaExtractor_setDataSourceFd(x, (int)fd, 0, st.st_size);
+    TRACE_INIT(2, status);
+    if (status != AMEDIA_OK) goto cleanup;
     size_t tracks = AMediaExtractor_getTrackCount(x);
+    TRACE_INIT(3, tracks > 32 ? 33 : (int)tracks);
     if (!tracks || tracks > 32) goto cleanup;
+    TRACE_INIT(4, 0);
     for (size_t i = 0; i < tracks; ++i) {
         track = AMediaExtractor_getTrackFormat(x, i);
         const char *mime = NULL;
         if (track && AMediaFormat_getString(track, AMEDIAFORMAT_KEY_MIME, &mime)
             && expected_mime((int)kind, mime)) {
             codec = AMediaCodec_createDecoderByType(mime);
-            if (!codec || AMediaExtractor_selectTrack(x, i) != AMEDIA_OK) goto cleanup;
+            TRACE_INIT(5, 0);
+            if (!codec) goto cleanup;
+            status = AMediaExtractor_selectTrack(x, i);
+            TRACE_INIT(6, status);
+            if (status != AMEDIA_OK) goto cleanup;
             break;
         }
         if (track) AMediaFormat_delete(track);
         track = NULL;
     }
     if (!codec || !track) goto cleanup;
-    const int64_t origin = AMediaExtractor_getSampleTime(x);
-    if (origin < 0 || origin > 24LL * 60 * 60 * 1000000) goto cleanup;
-    if (start && AMediaExtractor_seekTo(x, origin + (int64_t)start * 1000000 / RATE,
-                                      AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC) != AMEDIA_OK) goto cleanup;
+    const int64_t raw_origin = AMediaExtractor_getSampleTime(x);
+#ifdef ANX_AUDIO_SMOKE_TRACE
+    trace_raw_origin = raw_origin;
+#endif
+    const int64_t min_pts = kind == M4A ? -AAC_PRIMING_MAX_US : 0;
+    TRACE_INIT(7, 0);
+    if (AMediaExtractor_getSampleSize(x) <= 0 || raw_origin < min_pts || raw_origin > MAX_PTS_US)
+        goto cleanup;
+    const int64_t origin = raw_origin < 0 ? 0 : raw_origin;
+    /* The codec API takes unsigned input timestamps. A fixed bounded AAC
+       bias preserves relative timestamps without passing a wrapped negative. */
+    const int64_t pts_bias = raw_origin < 0 ? AAC_PRIMING_MAX_US : 0;
+    if (start) {
+        int64_t seek = (int64_t)start * 1000000 / RATE;
+        if (kind == MP3) seek = seek > MP3_PREROLL_US ? seek - MP3_PREROLL_US : 0;
+        status = AMediaExtractor_seekTo(x, origin + seek, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+        TRACE_INIT(8, status);
+        if (status != AMEDIA_OK) goto cleanup;
+    }
 #ifdef ANX_AUDIO_SMOKE_TRACE
     trace_origin = origin;
+    trace_bias = pts_bias;
     trace_seek_pts = AMediaExtractor_getSampleTime(x);
 #endif
-    if (AMediaCodec_configure(codec, track, NULL, NULL, 0) != AMEDIA_OK || AMediaCodec_start(codec) != AMEDIA_OK)
-        goto cleanup;
+    status = AMediaCodec_configure(codec, track, NULL, NULL, 0);
+    TRACE_INIT(9, status);
+    if (status != AMEDIA_OK) goto cleanup;
+    status = AMediaCodec_start(codec);
+    TRACE_INIT(10, status);
+    if (status != AMEDIA_OK) goto cleanup;
+    TRACE_INIT(11, 0);
     started = true;
 
     const int64_t begin = micros();
@@ -153,10 +193,10 @@ int main(int argc, char **argv) {
                     input_done = true;
                 } else {
                     int64_t pts = AMediaExtractor_getSampleTime(x);
-                    if (!p || !want || (size_t)want > cap || pts < 0 || pts > 24LL * 60 * 60 * 1000000)
+                    if (!p || !want || (size_t)want > cap || pts < -pts_bias || pts > MAX_PTS_US)
                         goto cleanup;
                     if (AMediaExtractor_readSampleData(x, p, cap) != want
-                        || AMediaCodec_queueInputBuffer(codec, (size_t)id, 0, (size_t)want, (uint64_t)pts, 0) != AMEDIA_OK)
+                        || AMediaCodec_queueInputBuffer(codec, (size_t)id, 0, (size_t)want, (uint64_t)(pts + pts_bias), 0) != AMEDIA_OK)
                         goto cleanup;
                     AMediaExtractor_advance(x);
                 }
@@ -188,8 +228,8 @@ int main(int argc, char **argv) {
 #ifdef ANX_AUDIO_SMOKE_TRACE
             trace_frames += (int64_t)frames;
 #endif
-            int64_t pts = info.presentationTimeUs;
-            if (pts < 0 || pts > 24LL * 60 * 60 * 1000000) goto cleanup;
+            if (info.presentationTimeUs < 0 || info.presentationTimeUs > MAX_PTS_US + pts_bias) goto cleanup;
+            int64_t pts = info.presentationTimeUs - pts_bias;
             for (;;) {
                 int64_t target = origin + ((int64_t)start + written) * 1000000 / RATE;
                 int64_t delta = target - pts;
@@ -218,6 +258,8 @@ int main(int argc, char **argv) {
         && fwrite(output, 2, (size_t)written, stdout) == (size_t)written && fflush(stdout) == 0) result = 0;
 cleanup:
 #ifdef ANX_AUDIO_SMOKE_TRACE
+    fprintf(stderr, "ANX_AUDIO_INIT phase=%d status=%d raw_origin=%" PRId64 " pts_bias=%" PRId64 "\n",
+            trace_phase, trace_status, trace_raw_origin == INT64_MIN ? -2 : trace_raw_origin, trace_bias);
     fprintf(stderr, "ANX_AUDIO_TRACE kind=%ld result=%d origin=%" PRId64 " seek_pts=%" PRId64
             " first_pts=%" PRId64 " last_pts=%" PRId64 " pcm_frames=%" PRId64 " rate=%d channels=%d"
             " last_cap=%zu last_offset=%d last_size=%d output_done=%d written=%ld more=%d\n",
