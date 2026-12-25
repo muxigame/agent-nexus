@@ -390,15 +390,30 @@ class PluginRepoWeb:
             return self._json({"error": "body must be a JSON object"}, 400)
         try:
             agent_id, name, peer = self._peer(request.path_params["device_id"])
-            row = await run_in_threadpool(self.repo.pick, body.get("name"), body.get("version"))
-            platforms = ((row.get("info") or {}).get("manifest") or {}).get("platforms") or []
-            device_platform = (self.facade.devices.describe(agent_id).get("platform") or "")
-            if platforms and device_platform and not any(_platform_ok(p, device_platform) for p in platforms):
-                raise RepoError(409, "unsupported_platform",
-                                f"{row['name']} 只支持 {', '.join(platforms)}，{name} 是 {device_platform}")
-            params = {"name": row["name"], "version": row["version"], "sha256": row["sha256"], "size": row["size"],
-                      "path": f"/api/plugin-repo/{row['name']}/{row['version']}/download",
-                      "enable": body.get("enable", True) is not False}
+            if body.get("source") == "git" or body.get("url"):
+                git_url = str(body.get("url") or "").strip()
+                if not git_url or not re.match(r"^(https?|ssh|git)://|^[\w.-]+@[\w.-]+:", git_url):
+                    raise RepoError(400, "invalid_source", "请填写有效的 Git 仓库地址（https:// 或 git@）")
+                params = {
+                    "source": "git",
+                    "url": git_url,
+                    "ref": str(body.get("ref") or "").strip(),
+                    "enable": body.get("enable", True) is not False,
+                }
+                pkg_name = git_url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git") or "git-plugin"
+                pkg_version = params["ref"] or "git"
+            else:
+                row = await run_in_threadpool(self.repo.pick, body.get("name"), body.get("version"))
+                platforms = ((row.get("info") or {}).get("manifest") or {}).get("platforms") or []
+                device_platform = (self.facade.devices.describe(agent_id).get("platform") or "")
+                if platforms and device_platform and not any(_platform_ok(p, device_platform) for p in platforms):
+                    raise RepoError(409, "unsupported_platform",
+                                    f"{row['name']} 只支持 {', '.join(platforms)}，{name} 是 {device_platform}")
+                params = {"name": row["name"], "version": row["version"], "sha256": row["sha256"], "size": row["size"],
+                          "path": f"/api/plugin-repo/{row['name']}/{row['version']}/download",
+                          "enable": body.get("enable", True) is not False}
+                pkg_name = row["name"]
+                pkg_version = row["version"]
             try:
                 reply = await asyncio.wait_for(peer.call("plugin_repo_install", params), 30)
             except (RoutingError, asyncio.TimeoutError, OSError) as exc:
@@ -409,7 +424,7 @@ class PluginRepoWeb:
             error = reply.get("error") if isinstance(reply, dict) else None
             return self._json({"error": error or f"{name} 拒绝了安装请求", "code": (reply or {}).get("code") or "device_error"}, 409)
         return self._json({"job_id": reply["job_id"], "device_id": agent_id, "display_name": name,
-                           "name": row["name"], "version": row["version"]}, 202)
+                           "name": pkg_name, "version": pkg_version}, 202)
 
     async def job(self, request: Request) -> Response:
         if await self.console.owner(request) is None:

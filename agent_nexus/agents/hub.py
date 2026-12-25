@@ -30,7 +30,7 @@ from . import prompts as prompts_mod
 from . import commands as commands_mod
 from . import registry, sessions, workdirs
 from .api import config as api_config
-from .api import service as api_service
+from .api import proxy_ops, service as api_service
 from . import model_catalog
 from .installs import InstallError, Installs, npm_latest
 from .mcp_probe import NAME as MCP_NAME
@@ -60,12 +60,15 @@ OPS: tuple[str, ...] = (
     "agent_file_stat", "agent_file_read", "agent_commands",
     "agent_attach_begin", "agent_attach_put", "agent_attach_drop", "agent_scratch",
     *api_service.OPS,
+    *proxy_ops.OPS,
 )
 READ_WAIT_S = 20.0
 #: How long a forwarded call may take before the caller gives up waiting (it is never cancelled).
 CALL_TIMEOUT_S = {"agent_info": 45.0, "agent_install": 45.0, "agent_sessions": 45.0, "agent_session_read": 45.0,
                   "agent_run_open": 60.0, "agent_api_test": 45.0, "agent_api_models": 45.0,
-                  "agent_models": 45.0, "agent_model_check": 60.0}
+                  "agent_models": 45.0, "agent_model_check": 60.0,
+                  "model_proxy_account_login": 180.0, "model_proxy_account_quota": 60.0,
+                  "model_proxy_account_refresh": 60.0}
 DEFAULT_TIMEOUT_S = 30.0
 SWEEP_EVERY_S = 6 * 3600.0
 #: how long a run waits for the target device's scratch folder (gateway mode) before it goes on without one (the
@@ -289,13 +292,13 @@ def devices_cli_hint(*, kind: str, adapter: str, permission: str, runnable: bool
         example = "`anx exec nas --stdin <<'EOF'`"
     # run_in_background is Claude Code's Bash parameter; the other CLIs' shell calls time out on their own.
     if kind == "claude":
-        long_jobs = "长任务用 run_in_background 作为后台任务运行；或加 --detach，之后 `anx wait <会话>` / `anx kill <会话>`"
+        long_jobs = "长任务用 run_in_background 或 --detach；完整会话号原样传给 `anx wait` / `anx kill`"
     else:
-        long_jobs = "长任务加 --detach，之后 `anx wait <会话>` 接着等，`anx kill <会话>` 结束"
-    return ("操作其他设备也可以在你自己的 shell 里用 anx 命令（经本机客户端）：`anx devices` 列出设备；"
-            "`anx exec <设备> [--shell S] [--cwd 目录] [--timeout 秒] -- <命令>` "
-            f"在那台设备上运行，输出和退出码原样返回（{long_jobs}）；"
-            "`anx cp <设备>:<路径> <设备>:<路径>` 复制文件或文件夹。设备写名称或ID。命令含引号、$、反斜杠或通配符时"
+        long_jobs = "长任务加 --detach；完整会话号原样传给 `anx wait` 接着等或 `anx kill` 结束"
+    return ("经本机客户端操作其他设备：`anx devices` 列出设备；"
+            "`anx exec <设备> [--shell S] [--cwd 目录] [--workspace 绝对目录] [--timeout 秒] -- <命令>` "
+            f"在那台设备上运行，输出和退出码原样返回（{long_jobs}）；远程写入先显式指定 --workspace，--cwd 仅指定起始目录；"
+            "`anx cp <设备>:<路径> <设备>:<路径>` 复制文件或文件夹。设备用名称或ID；含引号、$、反斜杠或通配符时"
             f"用 --stdin 传原文（如 {example}），免得本地 shell 先展开。")
 
 
@@ -456,6 +459,7 @@ class AgentHub:
         #: API providers as agents (§16.4): kinds ``api:<provider>/<model>``, in-process runs
         self.api = api_service.ApiAgents(self.root, config=self._config, gateway=self._gateway_call,
                                          env=lambda: self._env(self._account()))
+        self.proxy_ops = proxy_ops.ProxyOps(self.root, api_agents=self.api)
         self._sweeper: asyncio.Task | None = None
         self._last_sweep = 0.0
         self._releases: set[asyncio.Task] = set()
@@ -3282,6 +3286,7 @@ class AgentHub:
             "agent_attach_drop": threaded(self.agent_attach_drop),
             "agent_scratch": self.agent_scratch,
             **self.api.handlers(),
+            **self.proxy_ops.handlers(),
         }
         assert set(table) == set(OPS), set(table) ^ set(OPS)
         return {name: guard(name, table[name]) for name in OPS}

@@ -667,7 +667,7 @@ def test_migration_8_adds_displaced_to_existing_handles(tmp_path):
         store.close()
 
 
-async def test_first_workspace_id_keeps_mail_and_renames_over_mcp(tmp_path, monkeypatch):
+async def test_workspace_replacement_keeps_mail_and_renames_over_mcp(tmp_path, monkeypatch):
     from test_compat_matrix import AGENT_ID
     from test_gateway_m4 import mcp_client, running_gateway
     from test_mailbox_m6 import NOTICE, start
@@ -682,13 +682,17 @@ async def test_first_workspace_id_keeps_mail_and_renames_over_mcp(tmp_path, monk
             hb = (await b.call_tool("use_device", {"device_id": AGENT_ID, "session_name": "beta",
                                                    "kind": "claude"})).data["workspace_id"]
             await b.call_tool("mail_send", {"workspace_id": hb, "to": auto, "body": "to the first id"})
-            # The first workspace_id still reads the conversation's mail and gets its notices.
-            status = await a.call_tool_mcp("toolsearch", {"query": "execute", "workspace_id": h1})
+            # The address follows the conversation, but an expired routing handle
+            # cannot be reused after the connection replaces its selection.
+            current = second["workspace_id"]
+            stale = await a.call_tool_mcp("mail_read", {"workspace_id": h1, "mark_read": False})
+            assert stale.is_error and "unknown or expired" in stale.content[0].text
+            status = await a.call_tool_mcp("toolsearch", {"query": "execute", "workspace_id": current})
             assert any(NOTICE in block.text for block in status.content)
-            read = (await a.call_tool("mail_read", {"workspace_id": h1, "mark_read": False})).data
+            read = (await a.call_tool("mail_read", {"workspace_id": current, "mark_read": False})).data
             assert [m["body"] for m in read["messages"]] == ["to the first id"]
             renamed = (await a.call_tool("set_workspace", {"agent_id": AGENT_ID, "workspace": "project",
-                                                           "session_name": "mine", "workspace_id": h1})).data
+                                                           "session_name": "mine", "workspace_id": current})).data
             assert renamed["address"] == f"mine@{AGENT_ID}" and renamed["renamed_from"].split("@")[0] == auto.split("@")[0]
             assert renamed["mail"]["unread"] == 1
-            assert app.state.gateway.mailbox.address_for_handle(h1) == f"mine@{AGENT_ID}"
+            assert app.state.gateway.mailbox.address_for_handle(renamed["workspace_id"]) == f"mine@{AGENT_ID}"

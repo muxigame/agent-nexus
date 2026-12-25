@@ -28,17 +28,25 @@ def workspace_server(machine):
     server = FastMCP(f"workspace-{machine}")
 
     @server.tool
-    async def execute(value: str, workdir: str | None = None) -> dict:
+    async def file_read(value: str, workdir: str | None = None) -> dict:
         return {"machine": machine, "value": value, "workdir": workdir}
 
     @server.tool
-    async def picture() -> ToolResult:
+    async def view_image() -> ToolResult:
         return ToolResult(content=[ImageContent(type="image", data="YWJj", mime_type="image/png")],
                           structured_content={"machine": machine}, meta={"origin": machine})
 
     @server.tool
-    async def failure() -> ToolResult:
+    async def file_stat() -> ToolResult:
         return ToolResult(content=[TextContent(type="text", text="expected failure")], is_error=True)
+
+    @server.tool
+    async def execute(value: str) -> dict:
+        raise AssertionError("Unclassified native action must not reach the device")
+
+    @server.tool
+    async def report_progress(description: str) -> dict:
+        raise AssertionError("The gateway's reserved tool must not route to the device")
 
     return server
 
@@ -160,15 +168,18 @@ async def test_two_computers_full_reverse_mcp_roundtrip(tmp_path, monkeypatch):
         async with client() as first, client() as second:
             names = {tool.name for tool in await first.list_tools()}
             # 0.8.35 defaults: legacy aliases and rare gateway tools are hidden from tools/list (still callable).
-            assert names == (RESERVED_TOOLS - LEGACY_TOOL_NAMES - HIDDEN_GATEWAY_TOOLS) | {"execute", "picture", "failure"}
+            assert names == (RESERVED_TOOLS - LEGACY_TOOL_NAMES - HIDDEN_GATEWAY_TOOLS) | {"file_read", "view_image", "file_stat", "execute"}
             assert "internal_action" not in names
+            assert "report_progress" in RESERVED_TOOLS
+            report = await first.call_tool("report_progress", {"description": "checking"})
+            assert report.data == {"status": "unavailable"}
             choices = await first.call_tool("workspace_list")
             assert len(choices.data["workspaces"]) == 2
             selected_a = (await first.call_tool("set_workspace", {"agent_id": "pc-a", "workspace": "project"})).data
             selected_b = (await second.call_tool("set_workspace", {"agent_id": "pc-b", "workspace": "project"})).data
             args_a = {"value": "A", "workspace_id": selected_a["workspace_id"]}
             args_b = {"value": "B", "workspace_id": selected_b["workspace_id"]}
-            result_a, result_b = await asyncio.gather(first.call_tool("execute", args_a), second.call_tool("execute", args_b))
+            result_a, result_b = await asyncio.gather(first.call_tool("file_read", args_a), second.call_tool("file_read", args_b))
             assert result_a.data == {"machine": "pc-a", "value": "A", "workdir": str(tmp_path / "pc-a")}
             assert result_b.data == {"machine": "pc-b", "value": "B", "workdir": str(tmp_path / "pc-b")}
             inventory = (await first.call_tool("mcplist")).data["mcps"]
@@ -179,13 +190,15 @@ async def test_two_computers_full_reverse_mcp_roundtrip(tmp_path, monkeypatch):
             assert search["total"] == 2
             used = await first.call_tool("tooluse", {"mcp_id": "pc-b/extra", "tool": "internal_action", "arguments": {"number": 21}})
             assert used.data == {"answer": 42}
-            image = await first.call_tool_mcp("picture", {"workspace_id": selected_a["workspace_id"]})
+            image = await first.call_tool_mcp("view_image", {"workspace_id": selected_a["workspace_id"]})
             assert image.content[0].type == "image" and image.content[0].data == "YWJj"
             assert image.structured_content == {"machine": "pc-a"}
             assert image.meta["origin"] == "pc-a"
-            error = await first.call_tool_mcp("failure", {"workspace_id": selected_a["workspace_id"]})
-            assert error.is_error
-            invalid = await first.call_tool_mcp("execute", {"value": "test", "workspace_id": "unknown"})
+            error = await first.call_tool_mcp("file_stat", {"workspace_id": selected_a["workspace_id"]})
+            assert error.is_error and error.content[0].text == "expected failure"
+            denied = await first.call_tool_mcp("execute", {"value": "test", "workspace_id": selected_a["workspace_id"]})
+            assert denied.is_error and "use_workspace" in denied.content[0].text
+            invalid = await first.call_tool_mcp("file_read", {"value": "test", "workspace_id": "unknown"})
             assert invalid.is_error
 
             agents[0].cancel()
@@ -194,9 +207,9 @@ async def test_two_computers_full_reverse_mcp_roundtrip(tmp_path, monkeypatch):
                 if "pc-a" not in app.state.hub.peers:
                     break
                 await asyncio.sleep(.02)
-            offline = await first.call_tool_mcp("execute", args_a)
+            offline = await first.call_tool_mcp("file_read", args_a)
             assert offline.is_error
-            assert (await second.call_tool("execute", args_b)).data["machine"] == "pc-b"
+            assert (await second.call_tool("file_read", args_b)).data["machine"] == "pc-b"
     finally:
         for task in agents:
             task.cancel()
@@ -419,7 +432,7 @@ async def test_parallel_reads_share_workspace_without_blocking_or_response_mixup
     slow_started = asyncio.Event()
 
     @upstream.tool
-    async def parallel_read(value: str, workdir: str = "", wait_ms: int = 0) -> dict:
+    async def file_read(value: str, workdir: str = "", wait_ms: int = 0) -> dict:
         calls[value] += 1
         if value == "cancelled":
             slow_started.set()
@@ -459,11 +472,11 @@ async def test_parallel_reads_share_workspace_without_blocking_or_response_mixup
             other = (await branch.call_tool("set_workspace",
                                            {"agent_id": "pc-a", "workspace": "project"})).data
             handle = selected["workspace_id"]
-            slow = asyncio.create_task(branch.call_tool("parallel_read", {
+            slow = asyncio.create_task(branch.call_tool("file_read", {
                 "value": "cancelled", "wait_ms": 1500, "workspace_id": handle}))
             await asyncio.wait_for(slow_started.wait(), 5)
             requests = [
-                (main if index % 2 else branch).call_tool("parallel_read", {
+                (main if index % 2 else branch).call_tool("file_read", {
                     "value": f"read-{index}", "wait_ms": (index % 4) * 15,
                     "workspace_id": handle if index < 20 else other["workspace_id"]})
                 for index in range(24)
@@ -474,7 +487,7 @@ async def test_parallel_reads_share_workspace_without_blocking_or_response_mixup
             replies = await asyncio.wait_for(asyncio.gather(*requests), 5)
             assert [reply.data for reply in replies] == [
                 {"value": f"read-{index}", "workdir": str(tmp_path)} for index in range(24)]
-            followup = await main.call_tool("parallel_read", {"value": "after", "workspace_id": handle})
+            followup = await main.call_tool("file_read", {"value": "after", "workspace_id": handle})
             assert followup.data == {"value": "after", "workdir": str(tmp_path)}
             assert calls == Counter({**{f"read-{index}": 1 for index in range(24)},
                                      "cancelled": 1, "after": 1})

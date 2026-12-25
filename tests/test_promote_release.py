@@ -204,6 +204,49 @@ def test_service_adapters_check_md5_independent_sha_and_reject_changed_github_as
         promotion.GitHub._assets({"assets": assets}, {p.name: record})
 
 
+def test_github_draft_contains_every_verified_asset_before_publication(tmp_path, monkeypatch):
+    dist = artifacts(tmp_path, "0.9.0")
+    (dist / "SHA256SUMS").write_text("fixture sums", encoding="utf8")
+    files = {p.name: p for p in dist.iterdir()}
+    records = {name: {"size": p.stat().st_size, "sha256": promotion.digest(p)} for name, p in files.items()}
+    tag = "v0.9.0"
+    github = promotion.GitHub("owner/repo", "fixture-token")
+    release = {"id": 1, "tag_name": tag, "draft": True, "prerelease": False, "assets": []}
+    created = False
+    calls = []
+
+    def gh(*args):
+        nonlocal created
+        calls.append(args)
+        if args[0] == "create":
+            assert args[:5] == ("create", tag, "--draft", "--latest=false", "--verify-tag")
+            created = True
+        elif args[0] == "upload":
+            assert created and release["draft"] and args[1] == tag
+            for path in map(Path, args[2:]):
+                entry = records[path.name]
+                release["assets"].append({"name": path.name, "state": "uploaded", "size": entry["size"],
+                                           "digest": "sha256:" + entry["sha256"]})
+        else:
+            raise AssertionError(args)
+
+    def request(path, *, data=None, allow_missing=False):
+        if path.startswith("?per_page="):
+            assert data is None
+            return [deepcopy(release)] if created else []
+        assert path == "/1"
+        assert data is None  # no public pointer write during draft staging
+        return deepcopy(release)
+
+    monkeypatch.setattr(github, "_gh", gh)
+    monkeypatch.setattr(github, "_request", request)
+    staged = github.ensure_release(tag, files, records, False)
+    assert staged["draft"] and set(github._assets(staged, records)) == set(files)
+    assert [c[0] for c in calls] == ["create", "upload"]
+    assert github.ensure_release(tag, files, records, False) == staged
+    assert len(calls) == 2  # same immutable artifacts alone are idempotent
+
+
 def test_missing_github_digest_fails_closed():
     release = {"assets": [{"name": "test.apk", "state": "uploaded", "size": 4}]}
     with pytest.raises(oss.PublishError, match="differs"):

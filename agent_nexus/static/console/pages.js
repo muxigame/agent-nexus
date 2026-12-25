@@ -613,20 +613,81 @@ export async function pluginsPage(ctx, route = { params: {}, query: new URLSearc
   const fileInput = el("input", { type: "file", accept: ".zip,application/zip", hidden: true, "aria-label": "选择插件包",
     onchange: () => { const file = fileInput.files[0]; fileInput.value = ""; uploadPackage(file); } });
   const upload = () => fileInput.click();
+  function openGitInstall() {
+    const readyDevices = state.devices.filter((d) => repoDeviceState(d) === "ok");
+    const target = el("select", { class: "select" },
+      ...(readyDevices.length
+        ? readyDevices.map((d) => el("option", { value: d.id }, d.display_name || d.id))
+        : [el("option", { value: "" }, "没有支持插件安装的在线设备")]));
+    const urlIn = el("input", { class: "input mono", type: "url", placeholder: "https://github.com/muxigame/anx-model-proxy.git" });
+    const refIn = el("input", { class: "input", placeholder: "可选分支或 tag（默认 main）" });
+    const logPre = el("pre", { class: "log", hidden: true, style: { maxHeight: "180px", overflow: "auto" } });
+    const dlg = modal({
+      title: "从 Git URL 安装插件到设备",
+      body: el("div", { class: "stack" },
+        el("label", { class: "field" }, el("span", { class: "field-label" }, "目标设备"), target),
+        el("label", { class: "field" }, el("span", { class: "field-label" }, "Git 仓库地址"), urlIn),
+        el("label", { class: "field" }, el("span", { class: "field-label" }, "分支 / Tag（可选）"), refIn),
+        logPre),
+      actions: [
+        { label: "取消" },
+        {
+          label: "开始安装",
+          variant: "primary",
+          async onClick() {
+            const dev = target.value;
+            const url = urlIn.value.trim();
+            if (!dev) { toast("没有可安装的目标设备", { type: "warn" }); return false; }
+            if (!url) { toast("请输入 Git 仓库地址", { type: "warn" }); return false; }
+            try {
+              const started = await fetchJSON(`/api/devices/${encodeURIComponent(dev)}/plugins/install`, {
+                method: "POST", body: { source: "git", url, ref: refIn.value.trim() }, quiet: true,
+              });
+              logPre.hidden = false;
+              logPre.textContent = `已下发安装任务 ${started.job_id}…\n`;
+              let since = 0;
+              while (!disposed) {
+                await new Promise((r) => setTimeout(r, 1200));
+                const job = await fetchJSON(`/api/devices/${encodeURIComponent(started.device_id)}/plugins/jobs/${encodeURIComponent(started.job_id)}?since=${since}`, { quiet: true });
+                if (Array.isArray(job.log) && job.log.length) {
+                  logPre.textContent += job.log.join("\n") + "\n";
+                  logPre.scrollTop = logPre.scrollHeight;
+                }
+                if (Number.isFinite(job.next)) since = job.next;
+                if (!["queued", "running", "starting"].includes(job.state)) {
+                  if (job.state === "done" || job.state === "ok") {
+                    toast("插件安装完成", { type: "ok" });
+                    reload();
+                    return true;
+                  }
+                  toast(job.error || "插件安装失败", { type: "bad" });
+                  return false;
+                }
+              }
+            } catch (err) {
+              toast(err?.data?.error || err.message || "安装失败", { type: "bad" });
+              return false;
+            }
+          },
+        },
+      ],
+    });
+  }
   const step = (title, desc) => el("div", { class: "step" }, el("div", { class: "step-body" }, el("span", { class: "step-title" }, title), el("span", { class: "step-desc" }, desc)));
   const howTo = el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", {}, "怎么把插件放进插件库")),
     el("div", { class: "card-body stack lg" }, el("div", { class: "steps" },
       step("在一台电脑上打包", "anx plugin pack <插件文件夹>：不带 .venv、node_modules、日志、凭据和数据，含疑似凭据的文件夹会被拒绝。"),
       step("上传到插件库", "在这里点“上传插件包”，或在已加入网关的设备上 anx plugin publish <文件夹>。"),
-      step("安装到设备", "点“安装到…”选设备。设备从网关下载、校验后安装，需要账号的插件装好后在设备上填写。")),
+      step("安装到设备", "点“安装到…”选设备，或点“从 Git URL 安装”直接从 Git 仓库安装到在线设备。")),
     el("div", { class: "banner" }, icon("lock", { size: 18 }), el("div", { class: "banner-body" },
       el("div", { class: "banner-title" }, "插件包只保存在网关上"),
       el("div", { class: "muted" }, "不出现在下载页；只有你和已加入的设备能下载。凭据从不随包上传。"))),
     el("div", { class: "banner" }, icon("plug", { size: 18 }), el("div", { class: "banner-body" },
       el("div", { class: "banner-title" }, "远程 MCP 不用装在设备上"),
       el("div", { class: "muted" }, "阿里云、Cloudflare 等 HTTP / SSE 服务在", el("a", { href: "#/connectors" }, "连接器"), "页添加，运行在网关上。")))));
-  mount(page, head("连接器", "把网关上的插件包安装到在线设备，或查看各设备提供的连接器。",
-    [el("button", { class: "btn btn-primary", type: "button", onclick: upload }, icon("upload", { size: 16 }), "上传插件包")]),
+  mount(page, head("连接器", "把网关上的插件包或 Git 仓库插件安装到在线设备，或查看各设备提供的连接器。",
+    [el("button", { class: "btn", type: "button", onclick: openGitInstall }, icon("download", { size: 16 }), "从 Git URL 安装"),
+     el("button", { class: "btn btn-primary", type: "button", onclick: upload }, icon("upload", { size: 16 }), "上传插件包")]),
   connectorTabs(true), fileInput, el("div", { class: "grid side" }, el("div", { class: "stack lg" }, repoHolder, holder), howTo));
 
   // -- 插件库 ---------------------------------------------------------------------------------

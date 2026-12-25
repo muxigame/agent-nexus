@@ -3,7 +3,9 @@
 Transport (docs/agent-chat.md, README 命令行): only this computer's running client, on loopback, with no credential.
 Other devices are reached through the 本机 MCP (``/mcp``, the gateway's tools called as this device, so the lock,
 revocation and the owner's device-MCP switch apply exactly as for the CLIs' own MCP connector); device tools go
-through ``tooluse(mcp_id="<device_id>/device")`` (no handle, no mailbox per call). This computer itself (``.``) is
+through ``use_device`` and ``tooluse(mcp_id="<device_id>/device", workspace_id=...)`` on the same actor scope.
+A remote command token carries its opaque routing scope so wait/kill can resume it; no device credentials.
+This computer itself (``.``) is
 reached through ``/mcp/self``, the local device plugin, which works without the gateway. Bulk data (``anx cp``) is a
 ``file_copy`` job: the devices move the bytes themselves over direct P2P, a mesh relay or the gateway relay.
 
@@ -19,6 +21,7 @@ import json
 import locale
 import os
 import re
+import secrets
 import signal
 import sys
 import threading
@@ -237,6 +240,16 @@ class Mcp:
         self.version = PROTOCOL
         self.ready = False
         self._next = 0
+        self.bound_scope = False
+
+    def resume(self, session: str | None, version: str) -> None:
+        """Reuse a negotiated stateful connection, not a device credential. Stateless calls retain their scope."""
+        self.session = session
+        self.version = version
+        self.ready = session is not None
+        self.bound_scope = True
+        # The same stateful connection may already have a long request in flight.
+        self._next = secrets.randbelow(1 << 48) + (1 << 48)
 
     def _headers(self) -> dict:
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
@@ -350,6 +363,8 @@ class Mcp:
         try:
             answer = self._post(payload, read)
         except _Expired:
+            if self.bound_scope:
+                raise CliError(EXIT_TOOL, "命令会话不存在或已过期（原 MCP 连接已失效）") from None
             # the server forgot the session before dispatching: safe to repeat, even exec_command
             self.session, self.ready = None, False
             self.initialize()
@@ -464,18 +479,76 @@ class Target:
     shells: list[str] = field(default_factory=list)
     shell_default: str | None = None
     workdir: str | None = None
+    workspace_id: str | None = None
 
     @property
     def token(self) -> str:
         return "." if self.local else str(self.device_id)
 
+    def select(self, workspace: str | None = None) -> None:
+        if self.local:
+            if workspace is not None:
+                raise CliError(EXIT_USAGE, "本机无需 --workspace；请用 --cwd")
+            return
+        mcp = self.ctx.mcp(GATEWAY_PATH)
+        if self.workspace_id is None:
+            try:
+                selected = data_of(mcp.call("use_device", {"device_id": self.device_id}))
+            except ToolFailure as exc:
+                raise tool_failure(exc, self) from None
+            handle = selected.get("workspace_id") if isinstance(selected, dict) else None
+            if not valid_scope(handle):
+                raise CliError(EXIT_PROTOCOL, "网关没有返回有效的设备 workspace_id")
+            self.workspace_id = handle
+            mcp.bound_scope = True
+        if workspace is not None:
+            try:
+                selected = data_of(mcp.call("use_workspace", {"workspace_id": self.workspace_id,
+                                                                "workdir": workspace}))
+            except ToolFailure as exc:
+                raise tool_failure(exc, self) from None
+            handle = selected.get("workspace_id") if isinstance(selected, dict) else None
+            path = selected.get("workdir") if isinstance(selected, dict) else None
+            if not valid_scope(handle) or not isinstance(path, str) or not path:
+                raise CliError(EXIT_PROTOCOL, "网关没有返回有效的可写工作区")
+            self.workspace_id, self.workdir = handle, path
+
+    def resume(self, ref: "SessionRef") -> None:
+        if self.local:
+            if ref.workspace_id is not None:
+                raise CliError(EXIT_TOOL, "命令会话不属于本机")
+            return
+        if ref.workspace_id is None:
+            raise CliError(EXIT_TOOL, "会话不存在或已过期（远程会话号缺少原工作区，请使用完整会话号）")
+        self.workspace_id = ref.workspace_id
+        mcp = self.ctx.mcp(GATEWAY_PATH)
+        mcp.resume(ref.connection, ref.version)
+
+    def reference(self, session: int | None) -> str:
+        prefix = f"{self.token}:{session}"
+        if self.local or self.workspace_id is None:
+            return prefix
+        mcp = self.ctx.mcp(GATEWAY_PATH)
+        suffix = f":w{self.workspace_id}"
+        if mcp.session is not None:
+            suffix += f":m{mcp.session}:p{mcp.version}"
+        return prefix + suffix
+
     def call(self, tool: str, arguments: dict, read: float = 30.0, *, fresh: bool = False) -> dict:
-        mcp = self.ctx.mcp(SELF_PATH if self.local else GATEWAY_PATH, fresh=fresh)
+        if not self.local and self.workspace_id is None:
+            if tool != "exec_command":
+                raise CliError(EXIT_TOOL, "会话不存在或已过期（缺少原工作区）")
+            self.select()
+        path = SELF_PATH if self.local else GATEWAY_PATH
+        mcp = self.ctx.mcp(path, fresh=fresh)
         try:
             if self.local:
                 return mcp.call(tool, arguments, read)
-            return mcp.call("tooluse", {"tool": tool, "arguments": arguments, "mcp_id": f"{self.device_id}/device"},
-                            read)
+            if fresh:
+                original = self.ctx.mcp(path)
+                mcp.resume(original.session, original.version)
+            return mcp.call("tooluse", {"tool": tool, "arguments": arguments, "mcp_id": f"{self.device_id}/device",
+                                        "workspace_id": self.workspace_id}, read)
         finally:
             if fresh:
                 mcp.close()
@@ -654,7 +727,7 @@ def _shell_name(value: str) -> str:
 
 def tool_failure(exc: ToolFailure, target: Target) -> CliError:
     text = str(exc)
-    if re.search(r"unknown exec session", text, re.IGNORECASE):
+    if re.search(r"unknown exec session|命令会话已结束或不属于当前设备连接", text, re.IGNORECASE):
         return CliError(EXIT_TOOL, "会话不存在或已过期（命令结束 10 分钟后、闲置 1 小时后会被清理）")
     if re.search(r"shell .* is not available|not available on .*available:", text, re.IGNORECASE):
         return CliError(EXIT_SHELL, f"{target.label}：{text}")
@@ -683,7 +756,7 @@ class ExecRun:
 
     @property
     def token(self) -> str:
-        return f"{self.target.token}:{self.session}"
+        return self.target.reference(self.session)
 
     def emit(self, text: str, stream: Out | None = None) -> None:
         if not text:
@@ -823,9 +896,9 @@ class ExecRun:
 def parse_exec(argv: list[str]) -> dict:
     """``exec [device] [opts] [--] <command...>``: everything after ``--`` (or after the device, like ssh) is the
     command; options only before it."""
-    opts: dict[str, Any] = {"device": None, "shell": None, "cwd": None, "timeout": None, "detach": False,
+    opts: dict[str, Any] = {"device": None, "shell": None, "cwd": None, "workspace": None, "timeout": None, "detach": False,
                             "stdin": False, "console": None, "command": None}
-    values = {"--shell": "shell", "--cwd": "cwd", "--timeout": "timeout", "--console": "console"}
+    values = {"--shell": "shell", "--cwd": "cwd", "--workspace": "workspace", "--timeout": "timeout", "--console": "console"}
     flags = {"--detach": "detach", "--stdin": "stdin"}
     index = 0
     while index < len(argv):
@@ -865,6 +938,8 @@ def parse_exec(argv: list[str]) -> dict:
             raise Usage("--timeout 要大于 0")
     if opts["shell"] is not None and not opts["shell"].strip():
         raise Usage("--shell 不能是空的")
+    if opts["workspace"] is not None and not opts["workspace"].strip():
+        raise Usage("--workspace 不能是空的")
     if opts["stdin"] and opts["command"]:
         raise Usage("--stdin 和 -- <命令> 只能选一个")
     if not opts["stdin"] and not opts["command"]:
@@ -872,10 +947,11 @@ def parse_exec(argv: list[str]) -> dict:
     return opts
 
 
-EXEC_USAGE = ("用法：anx exec [设备] [--shell bash|sh|zsh|pwsh|powershell|cmd] [--cwd 目录] [--timeout 秒] "
+EXEC_USAGE = ("用法：anx exec [设备] [--shell bash|sh|zsh|pwsh|powershell|cmd] [--cwd 目录] [--workspace 绝对目录] [--timeout 秒] "
               "[--detach] [--stdin] [--console URL] [--] <命令…>\n"
               "  设备写名称或 ID，. 或省略表示本机；输出实时显示，退出码就是远程命令的退出码。\n"
-              "  --stdin：从标准输入读命令原文（不经本地 shell 再解析一遍）；--detach：立即返回会话号。")
+              "  --workspace：显式选择远程可写工作区；--cwd 只指定起始目录。\n"
+              "  --stdin：从标准输入读命令原文（不经本地 shell 再解析一遍）；--detach：立即返回完整会话号。")
 
 
 def read_stdin(stdin: Any) -> str:
@@ -912,6 +988,9 @@ def cmd_exec(argv: list[str], root: str | None, io: "Io") -> int:
                 raise CliError(EXIT_SHELL, f"设备 {target.label} 上没有 {shell}；可用：{', '.join(target.shells)}"
                                f"（默认 {target.shell_default or target.shells[0]}）")
             arguments["shell"] = opts["shell"]
+        if job.cancel.is_set():
+            return job.cancel_code
+        target.select(opts["workspace"])
         workdir = opts["cwd"] or target.workdir
         if workdir:
             arguments["workdir"] = workdir
@@ -930,18 +1009,41 @@ def cmd_exec(argv: list[str], root: str | None, io: "Io") -> int:
         ctx.close()
 
 
-def parse_token(value: str) -> tuple[str, int]:
-    device, sep, session = value.strip().rpartition(":")
+def valid_scope(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
+@dataclass(frozen=True)
+class SessionRef:
+    device: str
+    session: int
+    workspace_id: str | None = None
+    connection: str | None = None
+    version: str = PROTOCOL
+
+
+def parse_session_ref(value: str) -> SessionRef:
+    value = value.strip()
+    match = re.fullmatch(r"(.+):(\d{1,12}):w([0-9a-f]{32})(?::m([A-Za-z0-9_-]{1,128}):p(\d{4}-\d{2}-\d{2}))?", value)
+    if match:
+        device, session, scope, connection, version = match.groups()
+        return SessionRef(device, int(session), scope, connection, version or PROTOCOL)
+    device, sep, session = value.rpartition(":")
     if not sep:
         device = "."
     if not re.fullmatch(r"\d{1,12}", session):
-        raise Usage(f"会话要写成 <设备>:<会话号>（anx exec --detach 打印的那样），收到 {value}")
-    return device or ".", int(session)
+        raise Usage("会话号格式不正确，请使用 anx exec --detach 或超时提示打印的完整会话号")
+    return SessionRef(device or ".", int(session))
+
+
+def parse_token(value: str) -> tuple[str, int]:
+    ref = parse_session_ref(value)
+    return ref.device, ref.session
 
 
 def _session_parser(name: str, help_text: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=f"{PROG} {name}", description=help_text)
-    parser.add_argument("session", help="<设备>:<会话号>，anx exec --detach 或超时提示里打印的那样")
+    parser.add_argument("session", help="完整会话号，anx exec --detach 或超时提示里打印的那样")
     parser.add_argument("--console", help="本机客户端地址（默认 $ANX_CONSOLE_URL 或配置的端口）")
     return parser
 
@@ -951,7 +1053,7 @@ def cmd_wait(argv: list[str], root: str | None, io: "Io") -> int:
     parser.add_argument("--timeout", type=float, help="最多等多少秒（默认一直等）")
     args = parser.parse_args(argv)
     try:
-        device, session = parse_token(args.session)
+        ref = parse_session_ref(args.session)
     except Usage as exc:
         io.err.line(f"{PROG} wait: {exc}")
         return EXIT_USAGE
@@ -962,9 +1064,10 @@ def cmd_wait(argv: list[str], root: str | None, io: "Io") -> int:
     run: dict = {}
 
     def work(job: Job) -> int:
-        target = ctx.resolve(device)
+        target = ctx.resolve(ref.device)
+        target.resume(ref)
         execution = ExecRun(target, io.out, io.err, timeout=args.timeout)
-        execution.session = session
+        execution.session = ref.session
         job.abandon_hint = f"远程命令仍在运行：anx kill {execution.token}"
         run["exec"] = execution
         return execution.follow(job, {})
@@ -984,20 +1087,21 @@ def cmd_kill(argv: list[str], root: str | None, io: "Io") -> int:
     parser = _session_parser("kill", "停止一个远程命令（连同它启动的所有进程），打印它剩下的输出")
     args = parser.parse_args(argv)
     try:
-        device, session = parse_token(args.session)
+        ref = parse_session_ref(args.session)
     except Usage as exc:
         io.err.line(f"{PROG} kill: {exc}")
         return EXIT_USAGE
     ctx = Ctx(console_base(args.console, root, io.env), io.out, io.err)
     try:
-        target = ctx.resolve(device)
+        target = ctx.resolve(ref.device)
+        target.resume(ref)
         try:
-            fields = exec_fields(target.call("exec_kill", {"session_id": session}, KILL_TIMEOUT_S + 20))
+            fields = exec_fields(target.call("exec_kill", {"session_id": ref.session}, KILL_TIMEOUT_S + 20))
         except ToolFailure as exc:
             raise tool_failure(exc, target) from None
         io.out.write(fields.get("output") or "")
         code = fields.get("exit_code")
-        io.err.line(f"{PROG}: 已停止 {target.token}:{session}" + (f"（退出码 {code}）" if code is not None else ""))
+        io.err.line(f"{PROG}: 已停止 {target.token}:{ref.session}" + (f"（退出码 {code}）" if code is not None else ""))
         return 0
     except CliError as exc:
         io.err.line(f"{PROG}: {exc.message}")

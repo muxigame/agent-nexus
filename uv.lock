@@ -19,6 +19,7 @@ constraints = [{ name = "cryptography", marker = "platform_machine == 'x86_64' a
 name = "agent-nexus"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "av", version = "18.1.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "av", version = "19.0.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'" },
@@ -52,6 +53,7 @@ freeze = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4" },
     { name = "av", specifier = ">=14" },
     { name = "cryptography", specifier = ">=42" },
     { name = "httpx", specifier = ">=0.28.1" },

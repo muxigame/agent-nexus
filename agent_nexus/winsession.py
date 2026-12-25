@@ -202,6 +202,17 @@ def process_logon_scope(pid: int | None = None) -> tuple[str, int, int, int] | N
             _k32.CloseHandle(process)
 
 
+def session_logon_scope(session: int) -> tuple[str, int, int, int] | None:
+    """Only the existing trusted SYSTEM token can independently prove a session's TokenUser SID & LUID."""
+    if not WINDOWS or not is_system():
+        return None
+    try:
+        with _Token(session) as token:
+            return _token_logon_scope(token, session)
+    except OSError:
+        return None
+
+
 def active_logon_scope() -> tuple[str, int, int, int] | None:
     """Only the existing trusted SYSTEM token can independently prove WTS identity."""
     if not WINDOWS or not is_system():
@@ -209,12 +220,7 @@ def active_logon_scope() -> tuple[str, int, int, int] | None:
     active = active_session()
     if active is None:
         return None
-    session = active["uid"]
-    try:
-        with _Token(session) as token:
-            return _token_logon_scope(token, session)
-    except OSError:
-        return None
+    return session_logon_scope(active["uid"])
 
 
 def _session_text(session: int, kind: int) -> str:

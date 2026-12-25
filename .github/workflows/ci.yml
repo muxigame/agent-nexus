@@ -333,6 +333,8 @@ jobs:
       - name: Ubuntu package on a server without a desktop (join, systemd service)
         if: runner.os == 'Linux'
         timeout-minutes: 20
+        env:
+          ANX_EPHEMERAL_INSTALLER_SMOKE: "1"
         run: bash scripts/ubuntu_headless_smoke.sh build/ubuntu/agent-nexus_*_amd64.deb
       - name: Installer / app bundle (unsigned)
         if: runner.os != 'Linux'

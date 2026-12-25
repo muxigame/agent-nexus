@@ -90,12 +90,22 @@ def test_release_creates_a_draft_with_every_asset():
     yaml = pytest.importorskip("yaml")
     text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
     jobs = yaml.safe_load(text)["jobs"]
-    assert {"version-gate", "windows", "linux", "draft-release"} <= set(jobs)
+    assert {"version-gate", "windows", "linux", "macos", "android", "feed", "promote-release"} <= set(jobs)
+    assert {"draft-release", "publish-oss", "publish-release"}.isdisjoint(jobs)
+    promote = jobs["promote-release"]
+    assert set(promote["needs"]) == {"windows", "macos", "android", "linux", "feed"}
+    steps = promote["steps"]
+    collect = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/download-artifact"))
+    private = next(i for i, step in enumerate(steps) if "test_no_private_payload.py" in step.get("run", ""))
+    sums = next(i for i, step in enumerate(steps) if step.get("name") == "SHA256SUMS")
+    publish = next(i for i, step in enumerate(steps) if "scripts/promote_release.py" in step.get("run", ""))
+    assert steps[collect]["with"] == {"path": "release", "merge-multiple": True}
+    assert collect < private < sums < publish
     for job in ("windows", "linux"):
         assert jobs[job]["needs"] == "version-gate"
     for needle in ("version.py check --tag", "TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
                    "make_latest_json.py", "build_release.py gateway", "build_ubuntu.py", "test_no_private_payload.py",
-                   "SHA256SUMS", "--draft", "x64-setup.exe.sig", "_amd64.deb"):
+                   "SHA256SUMS", "scripts/promote_release.py", "x64-setup.exe.sig", "_amd64.deb"):
         assert needle in text, needle
 
 
@@ -113,8 +123,7 @@ def test_release_builds_both_macos_architectures_and_one_feed_for_all():
     for needle in ("x64-setup.exe", "for arch in aarch64 x64", ".app.tar.gz", "--macos-bundle", "make_latest_json.py"):
         assert needle in feed, needle
     assert "make_latest_json.py" not in json.dumps(jobs["windows"])  # one latest.json, from the feed job
-    for job in ("publish-oss", "draft-release"):
-        assert {"windows", "macos", "linux", "feed"} <= set(jobs[job]["needs"])
+    assert set(jobs["promote-release"]["needs"]) == {"windows", "macos", "android", "linux", "feed"}
 
 
 def test_mac_release_never_publishes_an_unsigned_or_partial_upgrade():
@@ -126,13 +135,12 @@ def test_mac_release_never_publishes_an_unsigned_or_partial_upgrade():
     checks = next(i for i, s in enumerate(steps) if "verify_macos_release.py" in s.get("run", ""))
     assert checks < next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact"))
     assert "matrix.arch" in steps[checks]["run"]
-    for job in ("feed", "publish-oss", "draft-release"):
+    for job in ("feed", "promote-release"):
         condition = jobs[job]["if"]
         assert "!cancelled()" in condition
         for need in jobs[job]["needs"]:
             assert f"needs.{need}.result == 'success'" in condition, (job, need)
-    publish = jobs["publish-release"]["if"]
-    assert "needs.publish-oss.result == 'success'" in publish and "needs.draft-release.result == 'success'" in publish
+    assert set(jobs["promote-release"]["needs"]) == {"windows", "macos", "android", "linux", "feed"}
     feed = json.dumps(jobs["feed"])
     assert "::error::missing macOS asset" in feed
     assert "verify_macos_release.py" in feed and "--feed feed/latest.json" in feed
@@ -229,8 +237,8 @@ def test_release_builds_the_signed_android_app():
     for needle in ("ANDROID_KEYSTORE_BASE64", "build_android.py wheels", "build_android.py apk",
                    "--rid linux-bionic-arm64", "ANX_ANDROID_P2P_TOOLS", "test_no_private_payload.py"):
         assert needle in android, needle
-    for job in ("publish-oss", "draft-release"):
-        assert "android" in jobs[job]["needs"]
+    assert "android" in jobs["promote-release"]["needs"]
+    assert "needs.android.result == 'success'" in jobs["promote-release"]["if"]
 
 
 def test_without_the_keystore_the_android_job_skips_instead_of_failing_the_release():
@@ -289,9 +297,14 @@ def test_release_tags_publish_and_the_gateway_updates_itself():
     yaml = pytest.importorskip("yaml")
     jobs = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))["jobs"]
     assert "deploy-gateway" not in jobs
-    publish = jobs["publish-release"]
-    assert set(publish["needs"]) == {"publish-oss", "draft-release"}
-    assert "--draft=false --latest" in json.dumps(publish)
+    publish = jobs["promote-release"]
+    assert set(publish["needs"]) == {"windows", "macos", "android", "linux", "feed"}
+    assert publish["environment"] == "release"
+    assert publish["concurrency"] == {"group": "agent-nexus-production-release-promotion", "queue": "max"}
+    assert publish["permissions"] == {"contents": "write", "id-token": "write"}
+    assert [name for name, job in jobs.items() if "scripts/promote_release.py" in json.dumps(job)] == ["promote-release"]
+    assert [name for name, job in jobs.items() if job.get("permissions", {}).get("contents") == "write"] == ["promote-release"]
+    assert "scripts/publish_oss.py" not in json.dumps(jobs)
     deploy = ROOT / "deploy" / "gateway"
     for name in ("auto_update.py", "agent-nexus-gateway-update.service", "agent-nexus-gateway-update.timer"):
         assert (deploy / name).is_file(), name

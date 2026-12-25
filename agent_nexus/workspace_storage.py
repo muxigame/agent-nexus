@@ -40,10 +40,13 @@ def _account(root):
     if accounts.switching_supported():
         if effective is None:
             raise StorageError("无法验证设备插件的执行账户，写入暂不可用")
-        # A delegated Windows worker must verify the token SID and not only a
-        # recycled interactive session number. Until verified, fail closed.
         if effective.session is not None:
-            raise StorageError("当前 Windows 服务模式尚不能验证工作区写入账户")
+            from .winsession import session_logon_scope
+            logon = session_logon_scope(effective.session)
+            if not logon or not logon[0]:
+                raise StorageError("无法验证设备插件的执行账户，写入暂不可用")
+            # Verified TokenUser SID (identity[3]) plus logon LUID so recycled session numbers never match.
+            return (None, None, effective.home, logon[0], logon[2], logon[3]), effective
         return (effective.uid, effective.gid, effective.home, effective.name), effective
     if os.name == "nt":
         from .winsession import process_logon_scope
@@ -241,6 +244,9 @@ class Authority:
         if key is None or key not in self.commands:
             raise StorageError("命令会话已结束或不属于当前设备连接")
         job, _ = self.commands[key]
+        # Internal wait URL tail must prove the specific job, not just its session id.
+        if tool == "exec_tail" and args.get("job") != job:
+            raise StorageError("命令会话的任务标识不匹配")
         self.commands[key] = (job, self.clock())
         return {**args, "job": job}
 

@@ -1,7 +1,8 @@
 // Local-only actual Edge WebSocket, noVNC H.264 decoder and Canvas fixture.
+// Manual Windows QA: node tests/fixtures/qa_media_return_browser.cjs (requires Edge, ffmpeg and Node 22).
 const assert=require("node:assert/strict"),http=require("node:http"),crypto=require("node:crypto"),
  fs=require("node:fs"),path=require("node:path"),os=require("node:os"),{spawn,spawnSync,execFileSync}=require("node:child_process");
-const staticRoot=path.resolve(__dirname,"../agent_nexus/static"),fixture=path.join(__dirname,"fixtures/desktop_inline_browser.js");
+const staticRoot=path.resolve(__dirname,"../../agent_nexus/static"),fixture=path.join(__dirname,"desktop_inline_browser.js");
 const edge=[process.env["ProgramFiles(x86)"],process.env.ProgramFiles].filter(Boolean).map(x=>path.join(x,"Microsoft/Edge/Application/msedge.exe")).find(fs.existsSync);
 assert(edge&&typeof WebSocket==="function");
 const width=2560,height=1440,count=6;
