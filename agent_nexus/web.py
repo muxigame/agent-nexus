@@ -151,6 +151,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     from .agent import HubLink
     from . import join as joining
     hub = HubLink()  # device -> gateway requests (hub_call/1), across reconnects
+    from . import storage_policy
+    storage = storage_policy.Storage(sup.cfg.root)
+    hub.storage_policy = storage
     #: The cloud link task; joining or leaving a gateway restarts it (design §11.5).
     link: dict[str, Any] = {"task": None}
 
@@ -189,7 +192,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     def update_busy(*, strict: bool = False) -> list[str]:
         return auto_update.busy_reasons(agents=agents_state.get("hub"), remote=p2p_state.get("hub"),
-                                        terminals=terminals, copies=copy_jobs, share=file_share,
+                                        terminals=terminals, copies=copy_jobs, pulls=getattr(hub, "local_copy_pull", None),
+                                        share=file_share,
                                         transfers=lambda: file_moves["n"], mcp_local=local_mcp,
                                         mcp_gateway=hub.update_mcp_activity, strict=strict)
 
@@ -319,6 +323,33 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     from .local_mcp import LocalMcp
     from .agents import mcp_link as mcp_link_mod
     local_mcp = LocalMcp(sup.cfg, cloud_status, hub, lock)
+
+    async def storage_settings(request: Request) -> JSONResponse:
+        if (not peer_runtime._private(request) or request.headers.get("host") not in local_mcp.hosts
+                or (request.headers.get("origin") and request.headers["origin"] not in local_mcp.origins)):
+            return peer_runtime.response({"error": "只能在本机设置存储目录"}, 403)
+        from . import accounts
+        from .lock import LockError
+        try:
+            lock.require_unlocked()
+            if request.method == "PUT":
+                if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+                    return peer_runtime.response({"error": "需要 JSON"}, 415)
+                body = bytearray()
+                async for chunk in request.stream():
+                    if len(body) + len(chunk) > 16384:
+                        return peer_runtime.response({"error": "目录设置太长"}, 413)
+                    body.extend(chunk)
+                await asyncio.to_thread(storage.save, json.loads(body))
+            account = accounts.effective(sup.cfg.root, "terminal")
+            return peer_runtime.response(await asyncio.to_thread(storage.view, getattr(account, "home", None)
+                                                                or Path.home(), account))
+        except LockError as exc:
+            return peer_runtime.response(exc.body(), exc.status)
+        except (ValueError, OSError) as exc:
+            return peer_runtime.response({"error": str(exc) if isinstance(exc, storage_policy.StorageError)
+                                          else "存储目录无法保存", "code": "storage_invalid"}, 400)
+
     from .peer_console import PEER_MCP, PeerRuntime
     peer_runtime = PeerRuntime(sup.cfg.root, local_mcp, lock)
 
@@ -1227,14 +1258,14 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         for session in list(desktop_live.get(target, ())):
             with contextlib.suppress(Exception):
                 session.lane_recheck()
-            if not session.resumable or not session.path.relayed:
-                continue
+            session.request_direct_upgrade(
+                HubPath(port, resume=True),
+                lambda session=session: note_route(session.device_id, "direct", route),
+            )
 
-            async def move(session=session) -> None:
-                if await session.migrate(HubPath(port, resume=True)):
-                    note_route(session.device_id, "direct", route)
-            task = asyncio.ensure_future(move())
-            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    def desktop_ready(session) -> None:
+        """A relay can become READY after the direct punch's one-shot callback ran."""
+        session.request_connected_direct_upgrade(p2p_state["connector"], note_route)
 
     def direct_task(target: str) -> asyncio.Task:
         task = direct_pending.get(target)
@@ -1656,7 +1687,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return await take_udp_alloc(lane_target)
         session = remote.DesktopSession(path, ticket, screen=index if index is not None and index < 64 else None,
                                         fresh_ticket=fresh_ticket if path.resume else None,
-                                        redial=redial if path.resume else None, lane_mode=lane_mode,
+                                        redial=redial if path.resume else None, on_ready=desktop_ready, lane_mode=lane_mode,
                                         lane_reflectors=[r for r in config.get("reflectors") or [] if isinstance(r, str)],
                                         lane_options={"relay_fn": lane_relay} if lane_mode == "on" else None,
                                         telemetry=telemetry, measure=configured == "auto")
@@ -2287,6 +2318,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         from . import accounts as anx_accounts_files
         file_share = anx_file_share.FileShare(account=lambda: anx_accounts_files.effective(sup.cfg.root, "terminal"))
         hub.handlers.update(file_share.handlers())
+        hub.workspace_copy_unlocked = lambda: not lock.locked
         hub.extra_features = (*hub.extra_features, anx_file_share.FEATURE, anx_file_share.FEATURE_V2)
 
     # -- copy jobs (fxjob/1, docs/design.md §18): file_copy runs here, the bytes go straight to the other device --
@@ -2309,6 +2341,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         copy_jobs = CopyJobs(sup.cfg.root, file_share, links=Links(copy_link, files_drop, copy_hold),
                              me=lambda: joining.cloud_config(sup.cfg.root).get("agent_id") or "", lock=lock)
         hub.handlers.update(copy_jobs.handlers())
+        hub.workspace_copy_routes = copy_jobs
         hub.extra_features = (*hub.extra_features, FXJOB_FEATURE)
 
     # -- the agent chat (agents/1, docs/agent-chat.md): CLIs, sessions and runs of this device --
@@ -2352,7 +2385,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
         agents = agents_hub_mod.AgentHub(sup.cfg.root, account=lambda: anx_accounts_agents.effective(sup.cfg.root, "terminal"),
                                          gateway=agents_gateway, device=agents_device, mcp_link=mcp_link,
-                                         allow_full_remote=allow_full_remote)
+                                         allow_full_remote=allow_full_remote, storage=storage)
         agents_state["hub"] = agents
         agents_state["handlers"] = agents.handlers()
         # The owner's mail to a chat run's address becomes a turn of that run (docs/agent-chat.md §10): only the
@@ -2437,6 +2470,97 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                                          else 409 if exc.code in ("prompt_library_unavailable", "prompt_revision_changed") else 400)
         except (PeerError, RoutingError, OSError, TimeoutError):
             return peer_runtime.response({"error": "无法确认此范围的提示词库", "code": "prompt_library_unavailable"}, 409)
+
+    async def active_prompt_library(request: Request):
+        """Same-origin editor. A mode/binding from the read cannot target a different library."""
+        from .agents import prompt_library as library
+        from .agents.prompts import PromptError
+        from .federation import RoutingError
+        from .network_mode import change, mode, NetworkModeError
+        origin = request.headers.get("origin")
+        if (not peer_runtime._private(request) or request.headers.get("X-ANX") != "1"
+                or request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}
+                or (origin and origin != str(request.base_url).rstrip("/"))):
+            return peer_runtime.response({"error": "只能在本机管理提示词库", "code": "forbidden"}, 403)
+
+        def reject(message, code="prompt_scope", status=409):
+            return peer_runtime.response({"error": message, "code": code}, status)
+
+        def selection():
+            lock.require_unlocked()
+            network = mode(sup.cfg.root)
+            if network == "gateway":
+                binding = hub.connection_id or ""
+                return {"scope": "gateway", "binding": "gateway:" + binding}
+            if network in ("none", "peer"):
+                return {"scope": "local", "binding": "local:" + network}
+            raise NetworkModeError("网络模式冲突，请先确认使用的网络")
+
+        action = request.path_params["action"]
+        if ((request.method == "GET" and action not in ("scope", "read"))
+                or (request.method == "POST" and action not in ("save", "preview"))):
+            return reject("不支持的提示词操作", "unknown_op", 404)
+        try:
+            selected = selection()
+            scope = selected["scope"]
+            if action == "scope":
+                return peer_runtime.response(selected)
+            if request.headers.get("X-ANX-Prompt-Binding") != selected["binding"]:
+                return reject("连接或网络模式已改变，请重新读取提示词库")
+            payload = await library.request_body(request) if request.method == "POST" else {}
+            if not isinstance(payload, dict):
+                return reject("请求内容必须是 JSON 对象", "bad_request", 400)
+            if selection() != selected:
+                return reject("连接或网络模式已改变，请重新读取提示词库")
+            if scope == "gateway":
+                if not hub.available or not hub.connection_id or features.PROMPT_LIBRARY not in hub.features:
+                    return reject("网关未连接或不支持提示词库，没有改用本机", "prompt_library_unavailable")
+                args = {} if action == "read" else {"action": action, "data": payload}
+                if action == "save":
+                    with change(sup.cfg.root):
+                        if selection() != selected or not hub.available:
+                            return reject("连接或网络模式已改变，请重新读取提示词库")
+                        result = await hub.call("prompt_library_manage", args, timeout=7)
+                else:
+                    result = await hub.call("prompt_library_get" if action == "read" else "prompt_library_manage", args, timeout=7)
+            else:
+                agent = agents_state["hub"]
+                if agent is None:
+                    return reject("本机未开启 Agent 提示词库", "disabled")
+                prompts = agent.prompts
+                if action == "read":
+                    result = {**await asyncio.to_thread(prompts.op_prompts, {}), "writable": True}
+                elif action == "preview":
+                    result = await asyncio.to_thread(prompts.op_preview, payload)
+                else:
+                    def allowed():
+                        try:
+                            return selection() == selected
+                        except (LockError, NetworkModeError, OSError):
+                            return False
+                    def save_local():
+                        with change(sup.cfg.root):
+                            if not allowed():
+                                return {"error": "网络模式已改变", "code": "prompt_scope"}
+                            if set(payload) == {"reset"} and isinstance(payload["reset"], str):
+                                return prompts.reset(payload["reset"], allowed=allowed)
+                            if set(payload) == {"fragments", "presets"}:
+                                return prompts.save(payload, allowed=allowed)
+                            return {"error": "请保存当前本机文档", "code": "bad_request"}
+                    result = await asyncio.to_thread(save_local)
+            if selection() != selected:
+                return reject("连接或网络模式已改变，请重新读取并确认结果")
+            if not isinstance(result, dict):
+                return reject("提示词库返回了无效内容", "prompt_library_unavailable")
+            return peer_runtime.response(result, 403 if result.get("code") == "forbidden" else 409 if result.get("error") else 200)
+        except LockError as exc:
+            return peer_runtime.response(exc.body(), exc.status)
+        except NetworkModeError:
+            return reject("无法确认网络模式，请检查网关或本机组网设置")
+        except (library.LibraryError, PromptError) as exc:
+            return reject(str(exc), exc.code)
+        except (PeerError, RoutingError, OSError, TimeoutError):
+            return reject("当前提示词库暂不可用，没有改用其他库", "prompt_library_unavailable")
 
     async def gateway_models(request: Request) -> JSONResponse:
         from .agents.api.managed import local_admin
@@ -3351,6 +3475,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/devices", list_devices),
         Route("/api/active-exec", local_active_exec),
         Route("/api/active-exec-self", self_active_exec),
+        Route("/api/storage", storage_settings, methods=["GET", "PUT"]),
         Route("/api/active-exec/{device}", local_active_exec),
         Route("/api/topology", network_topology),
         Route("/api/devices/{device_id}/alias", put_device_alias, methods=["PUT"]),
@@ -3429,6 +3554,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/mcp/peer-run/{handle}", peer_runtime.mcp, methods=["POST"]),
         Route("/api/agents/peer-catalog", peer_agents_catalog, methods=["GET"]),
         Route("/api/agents/prompt-libraries", prompt_libraries, methods=["GET"]),
+        Route("/api/agents/prompt-library-active/{action}", active_prompt_library, methods=["GET", "POST"]),
         Route("/api/agents/prompt-libraries/{scope}/{action}", prompt_libraries, methods=["GET", "POST"]),
         Route("/api/peer-network/device/{ref}", peer_device_catalog, methods=["GET"]),
         Route("/api/peer-network/ports/{network}", peer_runtime.ports.admin, methods=["GET"]),

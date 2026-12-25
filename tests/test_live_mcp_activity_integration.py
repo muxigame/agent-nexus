@@ -19,7 +19,7 @@ DEVICES=("fixture-connection-one","fixture-connection-two")
 
 @pytest.mark.parametrize("stateless",[False,True])
 def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkeypatch,stateless):
-    cfg=oauth_config(tmp_path,monkeypatch,stateless=stateless,gateway={"active_mcp_connections":True})
+    cfg=oauth_config(tmp_path,monkeypatch,stateless=stateless,gateway={"active_mcp_connections":True,"mcp_intent_free_text":True})
     monkeypatch.setenv("ANX_FIXTURE_SHARED", "x"*40)
     cfg["agent_groups"] = {"fixture-shared-": "ANX_FIXTURE_SHARED"}
     app=build_cloud_app(cfg,tmp_path)
@@ -41,36 +41,55 @@ def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkey
         {"name":"exec_command","inputSchema":{"type":"object","required":["cmd"],"properties":{"cmd":{"type":"string"}}}},
         {"name":"exec_wait","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"integer"}}}},
         {"name":"file_read","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},
-        {"name":"edit_file","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},
-        *({"name":name,"inputSchema":{"type":"object"}} for name in
-          ("fixture_index_query","sk_secret123_fixture","fixture_broken_receipt","fixture_malformed_reply","write_stdin")),
+        {"name":"edit_file","inputSchema":{"type":"object","required":["path","old_string","new_string"],
+         "properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}}}},
+        {"name":"write_stdin","inputSchema":{"type":"object","required":["session_id","chars"],
+         "properties":{"session_id":{"type":"integer"},"chars":{"type":"string"}}}},
     ]
+    cats["mcps"]["fixture"] = {"tools":[
+        {"name":name,"inputSchema":{"type":"object"}}
+        for name in ("fixture_index_query","sk_secret123_fixture","fixture_broken_receipt","fixture_malformed_reply")
+    ]}
     for d in DEVICES:
         e=app.state.enrollment.create_invite(agent_id=d)
         signup[d]=app.state.enrollment.enroll({"invite":e["code"],"hostname":"Synthetic Device"})
     threads=[]
+    dispatched=[]
+    label="\u68c0\u67e5\u5de5\u4f5c\u7535\u8111\u7684\u8fdc\u63a7\u5ef6\u8fdf\u539f\u56e0"
+    sensitive="\u68c0\u67e5\u5bc6\u7801\u6e17\u6f0f"
     with TestClient(app,base_url=ORIGIN) as client:
         with ExitStack() as stack:
             for d in DEVICES:
                 sock=stack.enter_context(client.websocket_connect("/ingress/"+d,headers={
                     "Authorization":"Bearer "+signup[d]["token"]}))
-                sock.send_json({"protocol":1,"agent_id":d,"catalog":cats,"anx":{"features":[],"version":"0.8.62"}})
+                sock.send_json({"protocol":1,"agent_id":d,"catalog":cats,
+                                "anx":{"features":["workspace-command/1","workspace-edit-existing/1"],"version":"0.8.67"}})
                 assert sock.receive_json()["method"]=="ready"
 
                 def serve(s):
+                    running_scopes=set()
                     try:
                         while True:
                             req=s.receive_json()
                             if req.get("method")=="tool_call":
-                                tool=req["params"]["tool"]
-                                cmd=req["params"]["arguments"].get("cmd")
+                                params=req["params"]
+                                tool=params["tool"]
+                                dispatched.append((tool,dict(params["arguments"])))
+                                cmd=params["arguments"].get("cmd")
+                                if tool in ("exec_wait","write_stdin") and params.get("scope") not in running_scopes:
+                                    s.send_json({"id":req["id"],"result":{"isError":True,"content":[]}})
+                                    continue
+                                if tool=="exec_command" and cmd!="git diff --check synthetic-private-slow":
+                                    running_scopes.add(params["scope"])
+                                if tool in ("exec_wait","write_stdin"):
+                                    running_scopes.discard(params["scope"])
                                 if cmd=="git diff --check synthetic-private-slow":
                                     slow_entered.set()
                                     if not release_slow.wait(3):
                                         raise TimeoutError("fixture did not release")
                                     data={"exit_code":8}
                                 else:
-                                    data=({"session_id":71} if tool=="exec_command" else {"exit_code":0} if tool=="exec_wait"
+                                    data=({"session_id":71,"job":"synthetic-job-token"} if tool=="exec_command" else {"exit_code":0} if tool=="exec_wait"
                                       else {"contents":"synthetic-file-private","status":"ok"})
                                 if tool=="write_stdin":
                                     data={"exit_code":9}
@@ -110,27 +129,37 @@ def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkey
                 assert not ret.get("isError"),ret
                 return ret.get("structuredContent") or {}
 
-            def route(h,work,d,tool,**args):
-                return call(h,"tooluse",{"mcp_id":d+"/device","tool":tool,"workspace_id":work,"arguments":args})
+            def route(h,work,d,tool,*,mcp="device",**args):
+                return call(h,"tooluse",{"mcp_id":d+"/"+mcp,"tool":tool,"workspace_id":work,"arguments":args})
 
-            a=call(first,"use_device",{"device_id":DEVICES[0],"session_name":"private-label"})["workspace_id"]
-            b=call(first,"use_device",{"device_id":DEVICES[1],"workspace_id":a})["workspace_id"]
+            def edit(work,path):
+                return route(first,work,DEVICES[1],"edit_file",path=path,old_string="fixture-old",new_string="fixture-new")
+
+            a=call(first,"use_device",{"device_id":DEVICES[0],"session_name":"private-label","intent":label})["workspace_id"]
             independent=call(second,"use_device",{"device_id":DEVICES[0]})["workspace_id"]
             route(first,a,DEVICES[0],"exec_command",cmd="python -B -m pytest -q hidden-test")
-            route(first,b,DEVICES[1],"edit_file",path="synthetic-path-private")
-            route(first,a,DEVICES[0],"exec_wait",session_id=71)
-            route(second,independent,DEVICES[0],"file_read",path="synthetic-path-private")
-            call(other_conn,"local_example",{})
-            t=Thread(target=lambda:route(first,a,DEVICES[0],"exec_command",cmd="git diff --check synthetic-private-slow"),
-                     daemon=True)
+            slow_result=[]
+            def slow_command():
+                try:
+                    slow_result.append(route(first,a,DEVICES[0],"exec_command",cmd="git diff --check synthetic-private-slow"))
+                except Exception as exc:
+                    slow_result.append(exc)
+            t=Thread(target=slow_command,daemon=True)
             t.start()
             try:
                 assert slow_entered.wait(3)
-                route(first,b,DEVICES[1],"edit_file",path="last-private-path")
+                # Starting commands on a happens while a is live. Selecting b retires a's
+                # start/write permission; an already-running command is allowed to finish.
+                b=call(first,"use_device",{"device_id":DEVICES[1],"workspace_id":a})["workspace_id"]
+                edit(b,"synthetic-path-private")
+                edit(b,"last-private-path")
             finally:
                 release_slow.set()
                 t.join(timeout=3)
-            assert not t.is_alive()
+            assert not t.is_alive() and len(slow_result)==1 and isinstance(slow_result[0],dict),slow_result
+            route(first,a,DEVICES[0],"exec_wait",session_id=71)
+            route(second,independent,DEVICES[0],"file_read",path="synthetic-path-private")
+            call(other_conn,"local_example",{})
 
             # A real local Manager GET uses HubLink.call/resolve over the enrolled
             # WebSocket; no browser OAuth cookie, Gateway credentials, or live device.
@@ -233,23 +262,29 @@ def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkey
             assert execution[0]["seq"] < primary["commands"][0]["seq"]
             assert "hidden-test" not in execution[1]["summary"]
             assert len(primary["history"])==6 and "exec_wait" not in repr(primary["history"])
+            assert any(x.get("intent") == label and x["tool_name"]=="use_device" for x in primary["history"])
             device_rows=client.get("/api/owner/active-exec/"+DEVICES[1]).json()["sessions"]
             assert len(device_rows)==1 and device_rows[0]["id"]==primary["id"]
             assert all(x["target_device_id"]==DEVICES[1] for x in device_rows[0]["history"])
             for secret in ("private-label","synthetic-path-private","synthetic-file-private",
                            "synthetic-output-private","synthetic-private-slow","last-private-path",a,b,independent):
                 assert secret not in repr(rows)
-            route(first,b,DEVICES[1],"fixture_index_query",value="private-arguments")
-            route(first,b,DEVICES[1],"sk_secret123_fixture")
-            route(first,b,DEVICES[1],"fixture_broken_receipt")
+            route(first,b,DEVICES[1],"fixture_index_query",mcp="fixture",value="private-arguments")
+            route(first,b,DEVICES[1],"sk_secret123_fixture",mcp="fixture")
+            route(first,b,DEVICES[1],"fixture_broken_receipt",mcp="fixture")
             bad,v=rpc(client,"/mcp","tools/call",{"name":"tooluse","arguments":{
-                "mcp_id":DEVICES[1]+"/device","tool":"fixture_malformed_reply","workspace_id":b,"arguments":{}}},
+                "mcp_id":DEVICES[1]+"/fixture","tool":"fixture_malformed_reply","workspace_id":b,"arguments":{}}},
                 first,rid=next(ids))
             assert bad.status_code==200 and ("error" in v or v.get("result",{}).get("isError"))
-            route(first,a,DEVICES[0],"exec_command",cmd="git status")
-            route(first,a,DEVICES[0],"write_stdin",session_id=71,chars="private-user-input")
+            call(first,"tooluse",{"mcp_id":DEVICES[1]+"/fixture","tool":"fixture_index_query",
+                                    "workspace_id":b,"intent":label,"arguments":{"intent":"native arbitrary field"}})
+            assert dispatched[-1] == ("fixture_index_query",{"intent":"native arbitrary field"})
+            active_a=call(first,"use_device",{"device_id":DEVICES[0],"workspace_id":b})["workspace_id"]
+            route(first,active_a,DEVICES[0],"exec_command",cmd="git status")
+            route(first,active_a,DEVICES[0],"write_stdin",session_id=71,chars="private-user-input")
             targeted=next(r for r in client.get("/api/owner/active-exec").json()["sessions"] if r["id"]==primary["id"])
-            history=targeted["history"]
+            history=[event for event in targeted["history"] if event["tool_name"]!="use_device"
+                     and not (event["tool_name"]=="fixture_index_query" and event.get("intent")==label)]
             assert history[0]["tool_name"]=="write_stdin" and history[0]["state"]=="tool_succeeded"
             assert "exit_code" not in history[0] and history[1]["state"]=="device_running"
             assert history[2]["tool_name"]=="fixture_malformed_reply" and history[2]["state"]=="unconfirmed"
@@ -257,9 +292,39 @@ def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkey
             assert history[4]["tool_name"]=="MCP tool" and history[4]["state"]=="tool_succeeded"
             assert history[5]["tool_name"]=="fixture_index_query" and history[5]["state"]=="tool_succeeded"
             for value in ("private-arguments","private-user-input","sk_secret123_fixture"):
-                assert value not in repr(history)
+                assert value not in repr(targeted["history"])
+            call(first,"exec_command",{"cmd":"git status","workspace_id":active_a,"intent":label})
+            assert dispatched[-1] == ("exec_command",{"cmd":"git status"})
+            call(first,"exec_command",{"cmd":"git status","workspace_id":active_a,"intent":sensitive})
+            assert dispatched[-1] == ("exec_command",{"cmd":"git status"})
+            refreshed = next(r for r in client.get("/api/owner/active-exec").json()["sessions"] if r["id"]==primary["id"])
+            events=refreshed["history"][:2]
+            assert "intent" not in events[0] and events[1]["intent"]==label
+            assert any(event["tool_name"]=="fixture_index_query" and event.get("intent")==label
+                       for event in refreshed["history"])
+            assert sensitive not in repr(refreshed) and "native arbitrary field" not in repr(refreshed)
+            prior_dispatches = len(dispatched)
+            # A retained historical association cannot issue a new report or command.
+            assert call(first,"report_progress",{"description":label,"workspace_id":a})["status"] == "workspace_unavailable"
+            refused, failure=rpc(client,"/mcp","tools/call",{"name":"tooluse","arguments":{
+                "mcp_id":DEVICES[0]+"/device","tool":"exec_command","workspace_id":a,"arguments":{"cmd":"git status"}}},
+                first,rid=next(ids))
+            assert refused.status_code==200 and failure["result"]["isError"] and len(dispatched)==prior_dispatches
+            assert call(other_conn,"report_progress",{"description":label,"workspace_id":active_a})["status"] == "workspace_unavailable"
+            assert call(first,"report_progress",{"description":sensitive,"workspace_id":active_a})["status"] == "invalid_description"
+            assert call(first,"report_progress",{"description":label,"workspace_id":active_a})["status"] == "accepted"
+            expected = next(r for r in client.get("/api/owner/active-exec").json()["sessions"] if r["id"]==primary["id"])
+            report = expected["report"]
+            assert report == expected["history"][0] == expected["commands"][0]
+            assert report["kind"]=="report" and report["state"]=="reported" and report["summary"]==label
+            assert report["target_device_id"]==DEVICES[0] and "exit_code" not in report and "duration_ms" not in report
+            assert len(dispatched) == prior_dispatches
+            assert all("report" not in r for r in client.get("/api/owner/active-exec/"+DEVICES[1]).json()["sessions"])
+            route(first,active_a,DEVICES[0],"exec_command",cmd="git status")
+            expected = next(r for r in client.get("/api/owner/active-exec").json()["sessions"] if r["id"]==primary["id"])
+            assert expected["commands"][0]["kind"] == "exec" and expected["report"]["id"] == report["id"]
             if stateless:
-                foreign=call(other_conn,"use_device",{"device_id":DEVICES[1],"workspace_id":a})["workspace_id"]
+                foreign=call(other_conn,"use_device",{"device_id":DEVICES[1],"workspace_id":active_a})["workspace_id"]
                 route(other_conn,foreign,DEVICES[1],"file_read",path="foreign-private")
                 rows_after=client.get("/api/owner/active-exec").json()["sessions"]
                 assert len(rows_after)==4
@@ -286,7 +351,7 @@ def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkey
 
 
 def test_current_2026_protocol_plain_mcp_client_is_unlinked_not_a_fake_session(tmp_path,monkeypatch):
-    cfg=oauth_config(tmp_path,monkeypatch,stateless=True,gateway={"active_mcp_connections":True})
+    cfg=oauth_config(tmp_path,monkeypatch,stateless=True,gateway={"active_mcp_connections":True,"mcp_intent_free_text":True})
     app=build_cloud_app(cfg,tmp_path)
     provider=InboxWeb(app.state.gateway,app.state.mcp,cfg).provider
     token=provider.issue("modern-external",["tools"]).access_token
@@ -312,3 +377,14 @@ def test_current_2026_protocol_plain_mcp_client_is_unlinked_not_a_fake_session(t
         assert len(rows)==2 and {x["source"] for x in rows}=={"unlinked-mcp-call"}
         assert len({x["id"] for x in rows})==2
         assert "only-synthetic-output" not in repr(rows)
+
+        report_headers={**headers,"Mcp-Name":"report_progress"}
+        emitted=client.post("/mcp",headers=report_headers,json={"jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"report_progress","arguments":{"description":"\u68c0\u67e5\u76ee\u524d\u8fdb\u5ea6"},
+                      "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                               "io.modelcontextprotocol/clientCapabilities":{}}}})
+        assert emitted.status_code==200 and "accepted" in emitted.text
+        records=client.get("/api/owner/active-exec").json()["sessions"]
+        entry=next(row for row in records if "report" in row)
+        assert entry["source"]=="unlinked-mcp-call" and entry["report"]["target_device_id"] is None
+        assert entry["report"]["kind"]=="report" and entry["report"]["state"]=="reported"

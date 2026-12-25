@@ -83,6 +83,41 @@ def stop_all(sup: Supervisor) -> None:
     sup.shutdown()
 
 
+def test_device_raw_config_exec_capacity_validation_and_round_trip(root, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    directory = tmp_path / "device-fixture"
+    directory.mkdir()
+    (directory / "mcp-service.json").write_text('{"name":"device"}', encoding="utf-8")
+    spec = SimpleNamespace(installed=True, dir=directory, port=8400,
+                           autostart=True, autorestart=True, missing=[])
+    sup = SimpleNamespace(cfg=SimpleNamespace(root=root), spec=lambda name: spec)
+    applied = []
+    monkeypatch.setattr(manage, "_apply", lambda _sup, name: applied.append(name) or {"message": "saved"})
+
+    assert manage.get_config(sup, "device")["settings"] == {}
+    before = (root / CONFIG_NAME).read_bytes()
+    for invalid in (0, -1, True, 1.5, "100", None):
+        with pytest.raises(manage.PluginError) as caught:
+            manage.put_config(sup, "device", {"settings": {"limits": {"max_sessions": invalid}}})
+        assert caught.value.status == 422
+        assert (root / CONFIG_NAME).read_bytes() == before
+    with pytest.raises(manage.PluginError) as caught:
+        manage.put_config(sup, "device", {"settings": {"limits": 100}})
+    assert caught.value.status == 422
+    assert (root / CONFIG_NAME).read_bytes() == before and applied == []
+
+    for maximum in (6, 100, 200):
+        expected = {"default_workdir": "example", "limits": {"max_sessions": maximum, "max_output_chars": 10000}}
+        manage.put_config(sup, "device", {"settings": expected})
+        assert manage.get_config(sup, "device")["settings"] == expected
+    # Removing the override leaves the other settings and restores the runtime default.
+    without_override = {"default_workdir": "example", "limits": {"max_output_chars": 10000}}
+    manage.put_config(sup, "device", {"settings": without_override})
+    assert manage.get_config(sup, "device")["settings"] == without_override
+    assert applied == ["device"] * 4
+
+
 # -- sources ---------------------------------------------------------------------------
 
 def test_install_from_folder_copies_without_venv_and_runs(root, tmp_path):

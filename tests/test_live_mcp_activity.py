@@ -11,6 +11,37 @@ def fixture():
                        hub=SimpleNamespace(peers={"device":peer}))
     return MCPActivity(gw,lambda actor,grant:actor=="client" and grant in active,clock=lambda:now[0]),peer,rows,now,active
 
+def test_explicit_retirement_preserves_only_peer_bound_historical_provenance():
+    from agent_nexus.gateway_workspace import WorkspaceWrites
+
+    activity, peer, stored, clock, active = fixture()
+    # Even a legacy read-capable device can contribute historical activity.
+    # Its retirement must not manufacture command control.
+    stored["h1"]["workspace"] = "default"
+    stored["h1"]["meta"]["workspace_actor"] = "verified-actor"
+    writes = activity.gateway._workspace_writes = WorkspaceWrites(activity.gateway)
+    writes.park("h1", peer, "verified-actor")
+    stored.pop("h1")  # Commands on an expired handle can purge the persisted row.
+    assert writes.observe("h1", "verified-actor", "exec_wait") is None
+    assert writes.historical_activity("h1", "different-client", peer) is None
+
+    key = activity.begin_prepared("client", peer, (None, "h1"), "file_read", "grant",
+                                  ("safe summary", None, False), observed_at=clock[0])
+    activity.finish_prepared(key, "tool_succeeded", None, None, observed_at=clock[0])
+    rows = activity.owner_payload()["sessions"]
+    assert len(rows) == 1 and rows[0]["source"] == "workspace-context"
+    assert rows[0]["history"][0]["summary"] == "safe summary"
+    assert activity.begin_prepared("client", peer, (None, "h1"), "report_progress", "grant",
+                                   ("no new report", None, False), observed_at=clock[0]) is None
+
+    replacement = SimpleNamespace(agent_id=peer.agent_id, _closed=False, locked=False)
+    activity.gateway.hub.peers[peer.agent_id] = replacement
+    assert writes.historical_activity("h1", "client", peer) is None
+    assert writes.historical_activity("h1", "client", replacement) is None
+    assert not activity.owner_payload()["sessions"]
+    active.clear()
+
+
 def test_unlinked_calls_with_same_grant_never_fake_connection():
     a,p,_,clock,_=fixture()
     for _ in range(2):
@@ -60,3 +91,38 @@ def test_only_safe_catalog_names_are_displayed():
     for unsafe in ("ghp_012345678abcd","sk_secret123_fixture","my_api-key","reallylongsinglewordthatlooksencoded",
                    "foo bar","foo\nbar","foo/bar","foo='.env'", "a_0951342812197","t_"+("a"*51),None):
         assert display_tool(unsafe,True)=="MCP tool"
+
+
+def test_live_report_remains_pinned_after_history_wrap_and_never_creates_a_running_call():
+    a,p,_,clock,grants=fixture()
+    label="\u68c0\u67e5\u76ee\u524d\u8fdb\u5ea6"
+    assert a.begin_prepared("client",p,(None,"h1"),"report_progress","grant",(label,None,False,label),
+                            observed_at=clock[0]) is None
+    for index in range(45):
+        key=a.begin_prepared("client",p,(None,"h1"),"file_read","grant",("file_read",None,False),
+                             observed_at=clock[0]+1+(index/100))
+        a.finish_prepared(key,"tool_succeeded",None,None,observed_at=clock[0]+1+(index/100))
+    clock[0]+=2
+    row=a.owner_payload("device")["sessions"][0]
+    assert row["commands"][0]["kind"]=="file"
+    assert row["report"]["state"]=="reported" and row["report"]["summary"]==label
+    assert "sid" not in row["report"] and "exit_code" not in row["report"]
+    assert any(x["id"]==row["report"]["id"] for x in row["history"])
+    clock[0]+=43.1
+    row=a.owner_payload("device")["sessions"][0]
+    assert row["report"]["summary"] == label  # ongoing valid work keeps the pinned description
+    replacement = label+"\u540e"
+    assert a.begin_prepared("client",p,(None,"h1"),"report_progress","grant",(replacement,None,False,replacement),
+                            observed_at=clock[0]) is None
+    assert a.owner_payload("device")["sessions"][0]["report"]["summary"] == replacement
+    grants.clear()
+    assert not a.owner_payload("device")["sessions"]
+
+def test_report_without_later_activity_expires_with_the_connection():
+    a,p,_,clock,_=fixture()
+    label="\u68c0\u67e5\u76ee\u524d\u8fdb\u5ea6"
+    a.begin_prepared("client",p,(None,"h1"),"report_progress","grant",(label,None,False,label),
+                     observed_at=clock[0])
+    assert a.owner_payload()["sessions"][0]["report"]["summary"] == label
+    clock[0]+=46
+    assert not a.owner_payload()["sessions"]

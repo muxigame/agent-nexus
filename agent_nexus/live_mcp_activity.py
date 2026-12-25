@@ -66,6 +66,7 @@ class Attempt:
     routed: bool = False
     execution: bool = False
     reported: bool = False
+    intent: str | None = None
 
     def route(self, peer, tool, args, handle, *, registered=False, execution=False):
         if self.routed:
@@ -82,7 +83,7 @@ class Attempt:
         ticket = token_urlsafe(10)
         binding = self.transport, handle if isinstance(handle, str) and len(handle) <= 200 else None
         if self.activity.events.push(("start", ticket, self.actor, peer, binding, label, self.grant,
-                                      (cmd, sid, self.execution), self.started)):
+                                      (cmd, sid, self.execution, self.intent), self.started)):
             self.ticket = ticket
 
     def sent(self):
@@ -103,6 +104,40 @@ class Attempt:
             failed = result["isError"] or isinstance(body, dict) and body.get("status") == "error"
             state = "tool_failed" if failed else "tool_succeeded"
         self.activity.events.push(("finish", self.ticket, state, None, None, final, self.activity.clock()))
+
+async def gateway_report(gateway, description, handle=None):
+    from .display_intent import visible_intent
+    attempt = CURRENT.get()
+    if attempt:
+        attempt.routed = True  # a refused report must not appear as a successful generic tool
+    if attempt is None or attempt.activity.gateway is not gateway or not attempt.activity.allow_display_intent:
+        return {"status":"unavailable"}
+    text = visible_intent(description)
+    if text is None:
+        return {"status":"invalid_description"}
+    peer = None
+    if handle is not None:
+        if not isinstance(handle, str) or not 0 < len(handle) <= 200:
+            return {"status":"workspace_unavailable"}
+        record = await asyncio.to_thread(attempt.activity._handle, attempt.actor, handle)
+        if not record:
+            return {"status":"workspace_unavailable"}
+        peer = attempt.activity._online(record["agent_id"])
+        if peer is None:
+            return {"status":"workspace_unavailable"}
+    ticket = token_urlsafe(10)
+    queued = attempt.activity.events.push(("start", ticket, attempt.actor, peer, (attempt.transport,handle),
+                                            "report_progress", attempt.grant, (text,None,False,text),
+                                            attempt.started))
+    return {"status":"accepted" if queued else "busy"}
+
+
+def note_intent(value):
+    attempt = CURRENT.get()
+    if attempt and attempt.activity.allow_display_intent:
+        from .display_intent import visible_intent
+        attempt.intent = visible_intent(value)
+
 
 def note_route(peer, tool, args, handle, *, registered=False, execution=False):
     attempt = CURRENT.get()
@@ -169,6 +204,7 @@ class Event:
     finished: float | None = None
     sid: int | None = None
     code: int | None = None
+    intent: str | None = None
 
     @property
     def device(self):
@@ -178,15 +214,17 @@ class Event:
 class Connection:
     ident: str
     events: deque
+    report: Event | None = None
 
 
 class MCPActivity:
     enabled = True
 
-    def __init__(self, gateway, valid_grant, *, clock=monotonic):
+    def __init__(self, gateway, valid_grant, *, clock=monotonic, allow_display_intent=False):
         self.gateway = gateway
         self.valid_grant = valid_grant
         self.clock = clock
+        self.allow_display_intent = allow_display_intent
         self.transport_live = lambda sid: True
         self.lock = RLock()
         self.runs = {}
@@ -196,22 +234,37 @@ class MCPActivity:
         row = self.gateway.store.handle_record(handle) if handle else None
         return row if row and row["client_id"] == actor and row["expires_at"] > self.gateway.store.clock() else None
 
+    def _history_handle(self, actor, handle, peer):
+        row = self._handle(actor, handle)
+        if row or not handle or peer is None:
+            return row
+        writes = getattr(self.gateway, "_workspace_writes", None)
+        return writes.historical_activity(handle, actor, peer) if writes else None
+
     def _purge(self, now):
         for key, row in list(self.runs.items()):
             for item in row.events:
                 if item.finished is None and item.until <= now:
                     item.state, item.finished, item.until = "unconfirmed", item.until, item.until + 45
-            if not any(x.until > now for x in row.events):
+            # A report can keep an otherwise idle connection alive only for its
+            # own normal duration. While other calls are active it stays pinned,
+            # even after it has aged out of the normal 40-entry history.
+            report_active = row.report is not None and row.report.until > now
+            if not any(x.until > now for x in row.events) and not report_active:
                 del self.runs[key]
 
     def begin_prepared(self, actor, peer, binding, tool, grant, value, *, observed_at):
         transport, handle = binding
-        summary, sid, execution = value
+        summary, sid, execution, *optional = value
+        intent = optional[0] if optional else None
         if not self.valid_grant(actor, grant):
             return None
         now = self.clock()
         target = peer.agent_id if peer is not None else None
-        row = self._handle(actor, handle)
+        row = self._handle(actor, handle) if tool == "report_progress" else self._history_handle(actor, handle, peer)
+        if tool == "report_progress" and handle is not None and (
+                not row or not peer or row["agent_id"] != target or self._online(target) is not peer):
+            return None
         group = (row.get("meta") or {}).get(_GROUP) if row and (target is None or row["agent_id"] == target) else None
         if not isinstance(group, str) or not re.fullmatch("[0-9a-f]{32}", group):
             group, handle = None, None
@@ -239,8 +292,12 @@ class MCPActivity:
                     return None
                 run = self.runs[key] = Connection(token_urlsafe(12), deque(maxlen=40))
             seq = run.events[0].seq + 1 if run.events else 1
-            item = Event(token_urlsafe(10), seq, grant, handle, peer, tool, execution, summary, observed_at, observed_at + 300)
+            item = Event(token_urlsafe(10), seq, grant, handle, peer, tool, execution, summary, observed_at, observed_at + 300, intent=intent)
             run.events.appendleft(item)
+            if tool == "report_progress":
+                item.state, item.finished, item.until = "reported", observed_at, observed_at + 45
+                run.report = item
+                return None  # no running command or async receipt to track
             route = "unmatched-kill" if execution and tool in _JOBS else "exec_command" if execution else "tool"
             return key, item.ident, route, grant
 
@@ -286,18 +343,24 @@ class MCPActivity:
                 if (actor, g) not in grants:
                     grants[actor, g] = self.valid_grant(actor, g)
                 return grants[actor, g]
-            def live_handle(actor, handle):
+            def visible_handle(actor, handle, peer):
                 if handle is None:
                     return True
-                if (actor, handle) not in handles:
-                    handles[actor, handle] = bool(self._handle(actor, handle))
-                return handles[actor, handle]
+                key = (actor, handle, id(peer))
+                if key not in handles:
+                    handles[key] = bool(self._history_handle(actor, handle, peer))
+                return handles[key]
             for key, run in list(self.runs.items()):
                 actor, source, ident = key
                 if source == "mcp-session" and not self.transport_live(ident):
                     del self.runs[key]
                     continue
-                usable = [x for x in run.events if granted(actor, x.grant) and live_handle(actor, x.handle)]
+                usable = [x for x in run.events if granted(actor, x.grant) and visible_handle(actor, x.handle, x.peer)]
+                report = run.report
+                if report and (not granted(actor, report.grant) or not visible_handle(actor, report.handle, report.peer)):
+                    run.report = report = None
+                if report and report not in usable:
+                    usable.append(report)
                 if not any(x.until > now for x in usable):
                     del self.runs[key]
                     continue
@@ -308,9 +371,11 @@ class MCPActivity:
                     state = x.state
                     if x.finished is None and (x.until <= now or x.peer and self._online(x.device) is not x.peer):
                         state = "unconfirmed"
-                    kind = "file" if x.tool in _FILES else "exec" if x.execution else "tool"
+                    kind = "report" if x.tool == "report_progress" else "file" if x.tool in _FILES else "exec" if x.execution else "tool"
                     event = {"id": x.ident, "seq": x.seq, "summary": x.summary, "state":state, "tool_name":x.tool,
                              "kind":kind,"target_device_id":x.device,"age_ms":max(0,int((now-x.start)*1000))}
+                    if x.intent is not None:
+                        event["intent"] = x.intent
                     label_for = getattr(getattr(self.gateway, "devices", None), "display_name", None)
                     if x.device and label_for:
                         if x.device not in labels:
@@ -318,16 +383,18 @@ class MCPActivity:
                         event["target_device_label"] = labels[x.device]
                     if x.finished is not None:
                         event["completed_age_ms"] = max(0,int((now-x.finished)*1000))
-                        if state != "unconfirmed":
+                        if state not in {"unconfirmed", "reported"}:
                             event["duration_ms"] = max(0,int((x.finished-x.start)*1000))
                     if x.code is not None:
                         event["exit_code"] = x.code
                     return event
                 history = [project(x) for x in chosen]
+                visible_report = project(report) if report and report in chosen else None
                 rows.append({"id":run.ident,"state":"active","source":source,"device_id":device,
                              "task_label":{"mcp-session":"MCP connection","workspace-context":"Workspace connection",
                                            "unlinked-mcp-call":"Unlinked MCP call"}[source],
                              "device_ids":sorted({x.device for x in usable if x.device}),
-                             "commands":history[:1],"history":history})
+                             "commands":history[:1],"history":history,
+                             **({"report":visible_report} if visible_report else {})})
             availability = "ready" if device is None or self._online(device) else "offline"
             return {"enabled":True,"availability":availability,"sessions":rows}

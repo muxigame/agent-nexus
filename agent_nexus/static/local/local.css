@@ -152,11 +152,25 @@
 .device-heading h1 { font-size: var(--fs-xl); }
 .device-heading + :empty, .device-meta .device-link:empty { display: none; }
 .device-views, .device-body, .device-name h2 { min-width: 0; }
+/* Let the actual shell place the title bar, alerts, and mobile tab padding.
+   Only the rail and detail panes own content scrolling. */
+.main:has(> .page-device-list) { height: calc(100dvh - var(--winbar-h)); min-height: 0; }
+.main:has(> .page-device-list) > .topbar { flex: none; }
+.page.page-device-list { flex: 1 1 auto; min-width: 0; min-height: 0; }
+/* Embedded device panes can be mounted without the surrounding Manager
+   shell. Give that root its own block size so the same scroll panes can
+   shrink and remain hit-testable. */
+:not(.main) > .page-device-list {
+  display: flex; flex-direction: column; block-size: 100dvh; min-block-size: 0;
+}
+.page-device-list > :not(.device-body) { flex: none; }
+.page-device-list > :empty { display: none; }
+.page-device-list > .device-body { flex: 1 1 0; min-width: 0; min-height: 0; }
 .device-directory { display: grid; grid-template-columns: clamp(192px, 21vw, 248px) minmax(0,1fr);
-  min-height: 420px; height: calc(100dvh - var(--topbar-h) - var(--winbar-h) - 160px); }
+  grid-template-rows: minmax(0,1fr); flex: 1 1 0; min-width: 0; min-height: 0; }
 .device-rail { display: flex; flex-direction: column; gap: 12px; padding-right: var(--sp-3); border-right: 1px solid var(--border); min-height: 0; }
 .device-rail .input { flex: none; width: 100%; max-width: 100%; }
-.device-rows { overflow: auto; min-height: 0; }
+.device-rows { overflow: auto; min-height: 0; min-width: 0; overscroll-behavior: contain; }
 .device-row { position: relative; display: flex; align-items: center; gap: 9px; border: 0; background: transparent; color: var(--text);
   font: inherit; font-size: var(--fs-sm); text-align: left; width: 100%; min-width: 0; height: 42px; padding: 0 10px; cursor: pointer;
   border-radius: var(--radius-md); }
@@ -170,7 +184,8 @@
 .device-dot[data-state=online] { background: var(--ok); border-color: var(--ok); }
 .device-dot[data-state=revoked] { background: var(--bad); border-color: var(--bad); }
 .device-no-results { text-align: center; padding: var(--sp-4) 0; }
-.device-detail { padding: 0 clamp(16px, 3.2vw, 56px); overflow: auto; }
+.device-detail { position: relative; min-width: 0; min-height: 0; padding: 0 clamp(16px, 3.2vw, 56px);
+  overflow: auto; overscroll-behavior: contain; }
 .device-content { width: 100%; max-width: 860px; margin-inline: auto; display: flex; flex-direction: column; gap: 16px; }
 .device-content .device-back { display: none; align-self: flex-start; }
 .device-name { min-height: var(--control-h); }
@@ -225,8 +240,11 @@
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
 @media (max-width: 768px) {
-  .device-directory { height: calc(100dvh - var(--topbar-h) - var(--winbar-h) - var(--tabbar-h) - 110px); }
   .device-detail { padding-right: 0; }
+}
+@media (max-height: 300px) {
+  .main:has(> .page-device-list) { height: auto; min-height: calc(100dvh - var(--winbar-h)); }
+  .page-device-list > .device-body { flex: none; height: 200px; }
 }
 @media (max-width: 680px) {
   .device-directory { grid-template-columns: minmax(0,1fr); }

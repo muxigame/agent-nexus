@@ -1134,12 +1134,22 @@ class DxgiScreen:
                 with original.lend_held_texture() as native:
                     if native.info.size != size:
                         raise GpuRejected("native DXGI requires the exact output dimensions")
-                    # This pilot uses native fixed-rate sessions. Only a
-                    # substantial rate change restarts the encoder, at IDR.
-                    if encoder is not None and (native.info != encoder.info or fps != encoder.fps or
-                                                bitrate < encoder.bitrate * 0.80 or bitrate > encoder.bitrate * 1.25):
-                        self._close_native_encoder()
-                        encoder = None
+                    if encoder is not None:
+                        incompatible = native.info != encoder.info or fps != encoder.fps
+                        rate_changed = bitrate < encoder.bitrate * 0.80 or bitrate > encoder.bitrate * 1.25
+                        if rate_changed and not incompatible:
+                            # Optional, same codec/geometry/FPS only. A rejected
+                            # reconfigure uses the existing reopen/first IDR.
+                            if not getattr(self, "_native_retune_rejected", False):
+                                from .vnc_nvenc_native import live_rate_enabled
+                                if live_rate_enabled():
+                                    if encoder.reconfigure_bitrate(bitrate):
+                                        rate_changed = False
+                                    else:
+                                        self._native_retune_rejected = True
+                        if incompatible or rate_changed:
+                            self._close_native_encoder()
+                            encoder = None
                     if encoder is None:
                         self._native_encoder = encoder = NativeEncoder(native.info, fps, bitrate)
                     encoder.queue(native, keyframe=keyframe, started=started)

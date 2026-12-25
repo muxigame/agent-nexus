@@ -23,12 +23,12 @@ def invitation_codes(tmp_path):
     legacy_store = PeerStore(tmp_path / "fixture-legacy")
     legacy = legacy_store.invite(legacy_store.create(), contacts)
     assert legacy.startswith("anxp1.") and current.startswith("anxp2.")
-    gateway = encode_invite("https://hub.example.test", "d" * 32, "x" * 48)
+    gateway = encode_invite("https://hub.example.test", "inv_" + "d" * 16, "x" * 48)
     return gateway, invite_link(gateway), current, legacy, inspect_invite
 
 
 def empty_network():
-    return {"networks": [], "listener": None, "locked": False, "error": None,
+    return {"network_mode": "none", "networks": [], "listener": None, "locked": False, "error": None,
             "transport": {"enabled": False, "contacts": [], "relays": []}}
 
 
@@ -45,7 +45,7 @@ def test_unified_navigation_create_and_role_gated_invite(console, invitation_cod
         if action == "create":
             state["networks"] = [{"id": "fixture-net", "name": body["name"], "owner": True,
                                   "can_invite": True, "peers": []}]
-            state["listener"] = ["127.0.0.1", 32001]
+            state.update(network_mode="peer", listener=["127.0.0.1", 32001])
         route.fulfill(json={"invite": peer_code} if action == "invite" else {"ok": True})
     page.route("**/api/peer-network/*", controls)
     page.goto(ORIGIN)
@@ -59,6 +59,8 @@ def test_unified_navigation_create_and_role_gated_invite(console, invitation_cod
     page.get_by_label("网络名称").fill("测试网络")
     page.get_by_role("button", name="创建网络", exact=True).click()
     expect(page.get_by_role("heading", name="测试网络")).to_be_visible()
+    expect(page.get_by_role("button", name="创建", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="加入", exact=True)).to_have_count(0)
     expect(page.get_by_text("暂时无法签发邀请码", exact=False)).to_be_visible()
     expect(page.get_by_role("button", name="签发单次邀请")).to_have_count(0)
     state["transport"]["relays"] = ["wss://relay.example.test/peer/relay"]
@@ -92,7 +94,8 @@ def test_one_join_form_dispatches_gateway_and_signed_mesh(console, invitation_co
     def cloud(route):
         calls.append(("gateway", route.request.post_data_json))
         assert route.request.post_data_json == {"invite": gateway}
-        data["/api/cloud"] = {"state": "connected", "hub": "https://hub.example.test", "agent_id": "fixture"}
+        state["network_mode"] = "gateway"
+        data["/api/cloud"] = {"state": "error", "joined": True, "hub": "https://hub.example.test", "agent_id": "fixture"}
         route.fulfill(json=data["/api/cloud"])
 
     def peer(route):
@@ -102,13 +105,24 @@ def test_one_join_form_dispatches_gateway_and_signed_mesh(console, invitation_co
         if op == "inspect":
             route.fulfill(json=inspect_invite(body["invite"]))
         elif op == "join":
+            state["network_mode"] = "peer"
             state["networks"] = [{"id": "fixture-peer", "name": "测试网络",
                                   "owner": False, "can_invite": False, "peers": []}]
             route.fulfill(json={"network": "fixture-peer"})
+        elif op == "leave":
+            state["network_mode"] = "none"
+            route.fulfill(json={"ok": True})
         else:
             pytest.fail(f"Unexpected peer operation: {op}")
 
+    def leave_cloud(route):
+        calls.append(("cloud-leave", {}))
+        state["network_mode"] = "none"
+        data["/api/cloud"] = {"state": "not_joined", "joined": False}
+        route.fulfill(json=data["/api/cloud"])
+
     page.route("**/api/cloud/join", cloud)
+    page.route("**/api/cloud/leave", leave_cloud)
     page.route("**/api/peer-network/*", peer)
     page.goto(ORIGIN + "/#/peer-network")
     expect(page).to_have_url(ORIGIN + "/#/network")
@@ -123,7 +137,16 @@ def test_one_join_form_dispatches_gateway_and_signed_mesh(console, invitation_co
     expect(page.get_by_text("网关：hub.example.test")).to_be_visible()
     submit.click()
     expect(page.get_by_text("fixture", exact=True)).to_be_visible()
+    expect(page.get_by_text("连接不上网关")).to_be_visible()
+    expect(page.get_by_role("button", name="加入", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="创建", exact=True)).to_have_count(0)
     expect(page.get_by_role("button", name="退出网关")).to_be_visible()
+    data["/api/cloud"]["state"] = "connected"
+    page.reload()
+    expect(page.get_by_role("button", name="退出网关")).to_be_visible()
+    expect(page.get_by_role("button", name="加入", exact=True)).to_have_count(0)
+    page.get_by_role("button", name="退出网关").click()
+    page.get_by_role("dialog").get_by_role("button", name="退出", exact=True).click()
     page.get_by_role("button", name="加入", exact=True).click()
     code.fill(legacy)
     submit.click()
@@ -133,13 +156,20 @@ def test_one_join_form_dispatches_gateway_and_signed_mesh(console, invitation_co
     code.fill(current)
     submit.click()
     expect(dialog.get_by_text("测试工作站 · 邀请设备")).to_be_visible()
-    assert [op for op, _ in calls] == ["gateway", "inspect", "inspect"]
+    assert [op for op, _ in calls] == ["gateway", "cloud-leave", "inspect", "inspect"]
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     dialog.get_by_role("button", name="信任邀请并加入").click()
     expect(page.get_by_role("heading", name="测试网络")).to_be_visible()
     assert calls[-1] == ("join", {"invite": current, "start_transport": True})
-    assert [op for op, _ in calls] == ["gateway", "inspect", "inspect", "join"]
-    expect(page.get_by_role("button", name="退出网关")).to_be_visible()
+    assert [op for op, _ in calls] == ["gateway", "cloud-leave", "inspect", "inspect", "join"]
+    expect(page.get_by_role("button", name="退出网关")).to_have_count(0)
+    expect(page.get_by_role("button", name="创建", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="加入", exact=True)).to_have_count(0)
+    expect(page.get_by_text("已登记，未连接")).to_be_visible()
+    page.get_by_role("button", name="断开设备网络").click()
+    page.get_by_role("dialog").get_by_role("button", name="断开", exact=True).click()
+    expect(page.get_by_role("button", name="创建", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="测试网络")).to_have_count(0)
     expect(page).to_have_url(ORIGIN + "/#/network")
 
 
@@ -166,11 +196,24 @@ def test_slow_cloud_does_not_block_signed_preview_and_lock(console, invitation_c
     expect(dialog.get_by_text("解锁本机后才能加入。")).to_be_visible()
 
 
+def test_legacy_conflict_keeps_both_exit_actions_and_suppresses_invitation(console):
+    page, data = console
+    data["/api/cloud"] = {"joined": True, "state": "revoked", "hub": "https://hub.example.test"}
+    data["/api/peer-network"] = {**empty_network(), "network_mode": "conflict"}
+    page.goto(ORIGIN + "/#/network?invite=retained")
+    expect(page.get_by_text("本机保留了两种组网登记", exact=False)).to_be_visible()
+    expect(page.get_by_role("button", name="退出网关")).to_be_visible()
+    expect(page.get_by_role("button", name="断开设备网络")).to_be_visible()
+    expect(page.get_by_role("button", name="创建", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="加入", exact=True)).to_have_count(0)
+    expect(page.get_by_role("textbox", name="邀请码")).to_have_count(0)
+
+
 def test_peer_port_dialog_uses_only_independent_scope(console):
     page, data = console
     net, member = "a" * 64, "b" * 64
     data["/api/cloud"] = {"state": "not_joined"}
-    data["/api/peer-network"] = {"networks": [{"id": net, "name": "测试网络", "can_invite": False,
+    data["/api/peer-network"] = {"network_mode": "peer", "networks": [{"id": net, "name": "测试网络", "can_invite": False,
         "peers": [{"id": member, "grants": [], "revoked": False}]}],
         "transport": {"enabled": True, "bind": "127.0.0.1", "port": 0, "contacts": [], "relays": []},
         "listener": ["127.0.0.1", 12345], "locked": False, "port_scope": "fixture-binding"}

@@ -4,6 +4,7 @@
 // (ANX_EXT in SetEncodings, type-251 JSON messages both ways: desktop-ext.js). No DOM and no /ui/ imports:
 // node's tests subclass a stub RFB with it (tests/test_desktop_viewer.cjs).
 import { ViewerFenceProbe } from "./desktop-fence-probe.js";
+import { ViewerMediaWireTrace } from "./desktop-media-wire.js";
 import { SteadyH264Decoder, pruneRenderQueue } from "./desktop-h264.js";
 import { ANX_VIDEO, MOUSE_MOVE_DELAY, effectiveFps, fpsEncodings, mouseDelay } from "./desktop-protocol.js";
 import { ANX_EXT, EXT_TYPE, encodeExt, readExt } from "./desktop-ext.js";
@@ -33,6 +34,16 @@ export function withH264(RFB, Parser) {
       this.anxStats = { updates: 0 };
       if (typeof this._sock?.rQlen === "function")
         this._sock._anxFenceProbe = new ViewerFenceProbe(this._sock.rQlen());
+      // Private QA profile explicitly sets this sessionStorage flag before navigation.
+      // No trace object in an ordinary viewer.
+      try {
+        if (!this.anxPassive && typeof this._sock?.rQlen === "function" &&
+            window.sessionStorage.getItem("anx.qa.mediaWire") === "1") {
+          const trace = new ViewerMediaWireTrace(this._sock.rQlen());
+          this._sock._anxMediaWire = trace;
+          window.__anxMediaWireTrace = trace;
+        }
+      } catch { /* diagnostic cannot prevent normal viewer start */ }
       this.anxEvents = {};
       /** pseudo-encodings added to SetEncodings (the 帧率 and heartbeats: anxSetFps) */
       this.anxExtra = [];
@@ -94,7 +105,8 @@ export function withH264(RFB, Parser) {
       if (!display || this._rfbConnectionState !== "connected") return true;  // nothing to draw on: dropped
       if (Array.isArray(display._renderQ) && display._renderQ.length) return false;
       if (width !== this._fbWidth || height !== this._fbHeight) return true;
-      if (display._anxCommitObserver && !display._anxLaneBoundary) {
+      this._sock?._anxMediaWire?.boundary();
+    if (display._anxCommitObserver && !display._anxLaneBoundary) {
         display._anxLaneBoundary = true; display._anxInlineEpoch = null;
         display._anxCommitObserver.reset();
       }

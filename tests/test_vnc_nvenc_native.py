@@ -213,5 +213,188 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertTrue(first[-1] and second[-1])
         self.assertEqual([abi.events for abi in abis], [["submit", "close"], ["submit", "close"]])
 
+
+class LiveRateABI(NativeABI):
+    KEY = b"\0\0\0\1\x67x\0\0\1\x68y\0\0\0\1\x65z"
+    PICTURE = b"\0\0\1\x41p"
+    def __init__(self, status=0):
+        super().__init__()
+        self.status = status
+        self.rates = []
+        self.malformed = False
+
+    def bind(self):
+        api = super().bind()
+        api["reconfigure_bitrate"] = self.reconfigure_bitrate
+        return api
+
+    def reconfigure_bitrate(self, session, bitrate):
+        assert session.value == 99
+        self.rates.append(bitrate)
+        self.events.append("retune")
+        return self.status
+
+    def poll(self, session, a):
+        status = super().poll(session, a)
+        if status == 0:
+            payload = self.PICTURE if self.malformed or not self.pic[2] else self.KEY
+            self.buf = C.create_string_buffer(payload)
+            a._obj.payload = C.addressof(self.buf)
+            a._obj.n = len(payload)
+        return status
+
+
+class LiveRateTests(unittest.TestCase):
+    def make(self, abi):
+        from agent_nexus import vnc_nvenc_native as nv
+        with patch.dict(nv.os.environ, {"ANX_DESKTOP_GPU_LIVE_RATE": "1"}):
+            return NativeEncoder(INFO, 60, 6_000_000, bind=abi.bind)
+
+    def initial(self, enc):
+        enc.queue(TextureBorrow(INFO, 7), keyframe=False, started=1)
+        self.assertTrue(enc.finish()[1])
+
+    def test_success_keeps_serial_and_real_requested_idr(self):
+        abi = LiveRateABI()
+        enc = self.make(abi)
+        self.initial(enc)
+        self.assertTrue(enc.reconfigure_bitrate(9_000_000))
+        self.assertEqual(enc.bitrate, 9_000_000)
+        enc.queue(TextureBorrow(INFO, 7), keyframe=False, started=2)
+        self.assertEqual(enc.finish(), (abi.PICTURE, False))
+        self.assertEqual(abi.pic[:2], (2, 2_000_000))
+        enc.queue(None, keyframe=True, started=3)
+        self.assertEqual(enc.finish(), (abi.KEY, True))
+        enc.close()
+        self.assertEqual(abi.rates, [9_000_000])
+        self.assertEqual(abi.releases, [1, 2, 3])
+
+    def test_failed_driver_status_retires_session_without_fake_success(self):
+        abi = LiveRateABI(-3)
+        enc = self.make(abi)
+        self.initial(enc)
+        self.assertFalse(enc.reconfigure_bitrate(9_000_000))
+        self.assertEqual(enc.bitrate, 6_000_000)
+        self.assertFalse(enc.reconfigure_bitrate(9_000_000))
+        with self.assertRaisesRegex(GpuRejected, "requires reopen"):
+            enc.queue(TextureBorrow(INFO, 7), keyframe=False, started=2)
+        enc.close()
+        self.assertEqual(abi.rates, [9_000_000])
+        self.assertEqual(abi.events, ["submit", "retune", "close"])
+
+    def test_pending_invalid_and_incompatible_are_not_success(self):
+        abi = LiveRateABI(-2)
+        enc = self.make(abi)
+        enc.queue(TextureBorrow(INFO, 7), keyframe=False, started=1)
+        with self.assertRaisesRegex(GpuRejected, "pending"):
+            enc.reconfigure_bitrate(9_000_000)
+        self.assertEqual(abi.rates, [])
+        enc.finish()
+        self.assertFalse(enc.reconfigure_bitrate(0))
+        self.assertFalse(enc.reconfigure_bitrate(100_000_001))
+        self.assertFalse(enc.reconfigure_bitrate(9_000_000))
+        self.assertEqual(enc.bitrate, 6_000_000)
+        self.assertEqual(abi.rates, [9_000_000])
+        enc.close()
+
+    def test_busy_is_contract_failure_not_reopen_success(self):
+        abi = LiveRateABI(2)
+        enc = self.make(abi)
+        self.initial(enc)
+        with self.assertRaisesRegex(GpuRejected, "reconfigure_bitrate: 2"):
+            enc.reconfigure_bitrate(9_000_000)
+        self.assertEqual(enc.bitrate, 6_000_000)
+        enc.close()
+
+    def test_false_keyflag_must_not_reach_viewer(self):
+        abi = LiveRateABI()
+        enc = self.make(abi)
+        abi.malformed = True
+        enc.queue(TextureBorrow(INFO, 7), keyframe=True, started=1)
+        with self.assertRaisesRegex(GpuRejected, "lacks Annex-B"):
+            enc.finish()
+        self.assertEqual(abi.releases, [1])
+        enc.close()
+
+    def test_random_access_order_and_annexb_required(self):
+        from agent_nexus.vnc_nvenc_native import _has_random_access_au
+        self.assertTrue(_has_random_access_au(LiveRateABI.KEY))
+        for invalid in (b"\0\0\1\x65x\0\0\1\x67a\0\0\1\x68b",
+                        b"x"+LiveRateABI.KEY, b"\0\0\1\xe7x"+LiveRateABI.KEY,
+                        b"\0\0\1\x67x\0\0\1\x68y\0\0\1\x41z"+LiveRateABI.KEY):
+            self.assertFalse(_has_random_access_au(invalid))
+
+    def test_old_dll_optional_export_and_default_off(self):
+        from agent_nexus import vnc_nvenc_native as nv
+        old = NativeABI()
+        with patch.dict(nv.os.environ, {"ANX_DESKTOP_GPU_LIVE_RATE": "1"}):
+            enc = NativeEncoder(INFO, 60, 6_000_000, bind=old.bind)
+        self.assertFalse(enc.reconfigure_bitrate(9_000_000))
+        enc.close()
+        abi = LiveRateABI()
+        with patch.dict(nv.os.environ, {"ANX_DESKTOP_GPU_LIVE_RATE": ""}):
+            enc = NativeEncoder(INFO, 60, 6_000_000, bind=abi.bind)
+        self.assertFalse(enc.reconfigure_bitrate(9_000_000))
+        self.assertEqual(abi.rates, [])
+        enc.close()
+
+    def test_optional_symbol_loading_keeps_all_old_exports(self):
+        from agent_nexus import vnc_nvenc_native as nv
+        class Fn:
+            pass
+        names = ("open", "try_submit", "poll", "release", "repeat", "close", "error")
+        for include in (False, True):
+            library = SimpleNamespace(**{"anx_media_"+name+"_v1": Fn() for name in names})
+            if include:
+                library.anx_media_reconfigure_bitrate_v1 = Fn()
+            nv.bindings.cache_clear()
+            with patch.object(nv.Path, "is_file", return_value=True), patch.object(nv.C, "CDLL", return_value=library):
+                got = nv.bindings()
+                self.assertEqual(set(got), set(names)|({"reconfigure_bitrate"} if include else set()))
+                if include:
+                    self.assertEqual(got["reconfigure_bitrate"].argtypes, (nv.P, nv.U))
+            nv.bindings.cache_clear()
+
+    def test_dxgi_success_reuses_same_encoder_and_failure_reopens(self):
+        from agent_nexus import vnc_nvenc_native as nv
+        for status in (0, -2, -3):
+            with self.subTest(status=status):
+                screen = NativeAdapterTests().make_screen([])
+                first, second = LiveRateABI(status), LiveRateABI()
+                enc1, enc2 = self.make(first), self.make(second)
+                with patch.dict(nv.os.environ, {"ANX_DESKTOP_GPU_LIVE_RATE": "1"}), \
+                     patch.object(nv, "NativeEncoder", side_effect=(enc1, enc2)) as factory:
+                    a = screen.gpu_h264_step(SIZE, 60, 6_000_000, False, False, 0)
+                    screen.held = True
+                    b = screen.gpu_h264_step(SIZE, 60, 9_000_000, False, False, 0)
+                    self.assertTrue(a[-1])
+                    self.assertEqual(b[0], "frame")
+                    self.assertEqual(b[-1], status != 0)
+                    self.assertEqual(factory.call_count, 1 if status == 0 else 2)
+                    self.assertEqual(first.rates, [9_000_000])
+                    self.assertIs(screen._native_encoder, enc1 if status == 0 else enc2)
+                    screen.stop_gpu_h264()
+                if status != 0:
+                    self.assertEqual(first.events, ["submit", "retune", "close"])
+                    self.assertEqual(second.events, ["submit", "close"])
+                else:
+                    self.assertEqual(first.events, ["submit", "retune", "submit", "close"])
+                    enc2.close()
+
+    def test_fps_change_and_default_off_keep_ordinary_reopen(self):
+        from agent_nexus import vnc_nvenc_native as nv
+        for enable, fps in (("1", 30), ("", 60)):
+            screen = NativeAdapterTests().make_screen([])
+            abi1, abi2 = LiveRateABI(), LiveRateABI()
+            enc1, enc2 = self.make(abi1), self.make(abi2)
+            with patch.dict(nv.os.environ, {"ANX_DESKTOP_GPU_LIVE_RATE": enable}), \
+                 patch.object(nv, "NativeEncoder", side_effect=(enc1, enc2)):
+                self.assertTrue(screen.gpu_h264_step(SIZE, 60, 6_000_000, False, False, 0)[-1])
+                screen.held = True
+                self.assertTrue(screen.gpu_h264_step(SIZE, fps, 9_000_000, False, False, 0)[-1])
+                screen.stop_gpu_h264()
+            self.assertEqual(abi1.rates, [])
+            self.assertEqual(abi1.events, ["submit", "close"])
+
 if __name__ == "__main__":
     unittest.main()

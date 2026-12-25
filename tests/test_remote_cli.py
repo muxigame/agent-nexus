@@ -184,19 +184,48 @@ def test_stdin_command_text_and_usage_errors(mock):
         assert run(*argv)[0] == R.EXIT_USAGE, argv
 
 
+def cp_tools(**extra):
+    def ok(**result):
+        return {"structuredContent": result, "content": [], "isError": False}
+    return {"use_device": lambda args: ok(workspace_id="target-device-handle"),
+            "use_workspace": lambda args: ok(workspace_id="target-write-handle"),
+            "release_workspace": lambda args: ok(released=True),
+            **extra}
+
+
+def test_cp_requires_explicit_target_scope_and_no_legacy_retry(mock):
+    legacy = {"content": [{"type": "text", "text": "Unknown tool: use_workspace"}], "isError": True}
+    server = mock(FakeMcp(cp_tools(device_list=lambda a: listing(NAS), use_workspace=lambda a: legacy)))
+    assert run("cp", "nas:/srv/x", ".:/tmp/y")[0] == R.EXIT_USAGE and not server.calls
+    code, _, err = run("cp", "nas:/srv/x", ".:/tmp/y", "--workspace", "/tmp")
+    assert code == R.EXIT_UNAVAILABLE and "请更新网关" in err
+    assert "file_copy" not in [name for _, name, _ in server.calls]
+
+    server = mock(FakeMcp(cp_tools(device_list=lambda a: listing(NAS),
+        file_copy=lambda a: {"structuredContent": {"job_id": "gateway:1"}, "isError": False},
+        file_copy_status=lambda a: {"structuredContent": {"job_id": "gateway:1", "state": "completed"}, "isError": False})))
+    assert run("cp", "nas:/srv/x", ".:/tmp/y/", "--workspace", "/tmp")[0] == 0
+    calls = {name: args for _, name, args in server.calls}
+    assert calls["use_device"] == {"device_id": "me"}
+    assert calls["use_workspace"] == {"workspace_id": "target-device-handle", "workdir": "/tmp"}
+    assert calls["file_copy"]["dst_path"] == "/tmp/y/"
+    for name in ("file_copy", "file_copy_status", "release_workspace"):
+        assert calls[name]["workspace_id"] == "target-write-handle"
+
+
 def test_kill_prints_the_rest_and_cp_outcomes(mock, monkeypatch):
     states = {"completed": 0, "completed_with_errors": 3, "failed": 4, "cancelled": 5, "interrupted": 6}
     for state, expected in states.items():
-        mock(FakeMcp({"device_list": lambda a: listing(NAS),
+        mock(FakeMcp({**cp_tools(), "device_list": lambda a: listing(NAS),
                       "file_copy": lambda a: {"structuredContent": {"job_id": "me:1", "state": "queued"},
                                               "content": [], "isError": False},
                       "file_copy_status": lambda a, state=state: {
                           "structuredContent": {"job_id": "me:1", "state": state, "files": {"done": 2},
                                                 "bytes": {"done": 10}}, "content": [], "isError": False}}))
-        code, out, err = run("cp", "nas:/srv/x", ".:/tmp/y")
+        code, out, err = run("cp", "nas:/srv/x", ".:/tmp/y", "--workspace", "/tmp")
         assert code == expected, (state, out, err)
         if state == "interrupted":
-            assert "续传" in err
+            assert "从头重传" in err
     server = mock(FakeMcp({"exec_kill": lambda a: {"structuredContent": {"output": "bye\n", "exit_code": -15},
                                                    "content": [], "isError": False}}))
     assert run("kill", ".:12")[:2] == (0, "bye\n")
@@ -306,22 +335,22 @@ def test_cp_rides_out_an_unknown_status_while_the_runner_is_away(mock, monkeypat
 
     def started(_a):
         return {"structuredContent": {"job_id": "pc:1", "state": "queued"}, "content": [], "isError": False}
-    mock(FakeMcp({"device_list": lambda a: listing(NAS), "file_copy": started,
+    mock(FakeMcp({**cp_tools(), "device_list": lambda a: listing(NAS), "file_copy": started,
                   "file_copy_status": lambda a: {"structuredContent": next(snaps), "content": [], "isError": False}}))
-    code, out, err = run("cp", "nas:/srv/x", ".:/tmp/y")
+    code, out, err = run("cp", "nas:/srv/x", ".:/tmp/y", "--workspace", "/tmp")
     assert code == 0 and out.startswith("完成") and err.count("设备离线") == 1, (out, err)
 
     # still away past the grace: unknown (6), the job id, and no invitation to start a second job right now
     monkeypatch.setattr(R, "LOST_GRACE_S", 0.05)
-    mock(FakeMcp({"device_list": lambda a: listing(NAS), "file_copy": started,
+    mock(FakeMcp({**cp_tools(), "device_list": lambda a: listing(NAS), "file_copy": started,
                   "file_copy_status": lambda a: {"structuredContent": away, "content": [], "isError": False}}))
-    code, out, err = run("cp", "nas:/srv/x", ".:/tmp/y")
+    code, out, err = run("cp", "nas:/srv/x", ".:/tmp/y", "--workspace", "/tmp")
     assert code == 6 and "pc:1" in err and "等它结束后" in err and "重新运行同一条命令即可续传\n" not in err
     # a status ask that failed in transit (a RoutingError): retried the same way
     failing = {"content": [{"type": "text", "text": "设备没有回应"}], "isError": True}
-    mock(FakeMcp({"device_list": lambda a: listing(NAS), "file_copy": started,
+    mock(FakeMcp({**cp_tools(), "device_list": lambda a: listing(NAS), "file_copy": started,
                   "file_copy_status": lambda a: failing}))
-    code, _, err = run("cp", "nas:/srv/x", ".:/tmp/y")
+    code, _, err = run("cp", "nas:/srv/x", ".:/tmp/y", "--workspace", "/tmp")
     assert code == R.EXIT_UNAVAILABLE and "pc:1" in err and "可能仍在后台运行" in err
 
 
@@ -371,7 +400,7 @@ def test_a_failed_kill_or_cancel_is_not_reported_as_done(mock, monkeypatch):
 
     # anx cp: Ctrl+C while the runner cannot be reached to cancel
     monkeypatch.setattr(R, "CP_WAIT_MS", 10)
-    mock(FakeMcp({"device_list": lambda a: listing(NAS),
+    mock(FakeMcp({**cp_tools(), "device_list": lambda a: listing(NAS),
                   "file_copy": lambda a: {"structuredContent": {"job_id": "pc:2", "state": "queued"}, "content": [],
                                           "isError": False},
                   "file_copy_status": lambda a: {"structuredContent": {"job_id": "pc:2", "state": "copying"},
@@ -380,7 +409,7 @@ def test_a_failed_kill_or_cancel_is_not_reported_as_done(mock, monkeypatch):
                                                               "运行任务的设备 pc 不在线，暂时无法取消"}],
                                                  "isError": True}}))
     threading.Timer(0.5, lambda: signal.raise_signal(signal.SIGINT)).start()
-    code, _, err_text = run("cp", "nas:/srv/x", ".:/tmp/y")
+    code, _, err_text = run("cp", "nas:/srv/x", ".:/tmp/y", "--workspace", "/tmp")
     assert code == R.EXIT_INTERRUPTED and "取消失败" in err_text and "pc:2" in err_text, err_text
     assert "已取消复制" not in err_text
 

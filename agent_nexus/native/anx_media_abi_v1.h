@@ -70,6 +70,12 @@ ANX_MEDIA_API int32_t anx_media_release_v1(anx_media_session *s, uint64_t lease)
  * all leases first. On success the handle is invalid. */
 ANX_MEDIA_API int32_t anx_media_close_v1(anx_media_session *s);
 
+/* Optional additive v1 export. Same owner, no in-flight work or borrowed AU.
+ * Only bitrate changes; picture references and all other settings are retained.
+ * INCOMPATIBLE means unavailable, BUSY means unchanged; RESOURCE means the
+ * session must be retired and reopened before any new output is consumed. */
+ANX_MEDIA_API int32_t anx_media_reconfigure_bitrate_v1(anx_media_session *s, uint32_t bitrate);
+
 /* Re-encode the last owned image without reading or borrowing another desktop resource. */
 ANX_MEDIA_API int32_t anx_media_repeat_v1(anx_media_session *s, uint64_t frame_id,
                                           uint64_t pts_us, uint32_t request_idr);

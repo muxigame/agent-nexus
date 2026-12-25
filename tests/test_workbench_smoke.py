@@ -18,6 +18,7 @@ def console():
     data = {
         "/api/cloud": {"state": "connected", "hub": "https://hub.example.test", "agent_id": "self"},
         "/api/plugins": {"plugins": []},
+        "/api/peer-network": {"network_mode": "none", "networks": [], "locked": False},
         "/api/services": {"manager": {"anx": "test"}},
         "/api/agents/local/agent_sessions": {"sessions": [
             {"kind": "claude", "id": "c 1", "title": "优化帧率", "cwd": "/path/hidden-dir", "updated_at": 1700000000}]},
@@ -93,6 +94,36 @@ def test_connections_is_launch_page(console):
         expect(page.locator(".sidebar .active")).to_have_attribute("href", "#/network")
 
 
+@pytest.mark.parametrize("target,other,child", [
+    ("/", "/connections", "/chat"),
+    ("/connections", "/", "/devices"),
+])
+def test_group_heading_navigates_before_toggling(console, target, other, child):
+    page, _ = console
+    page.goto(ORIGIN + "/#" + other)
+    sidebar = page.locator(".sidebar")
+    group = sidebar.locator(f'[data-nav="{target}"]')
+    target_child = sidebar.locator(f'[data-nav="{child}"]')
+    expect(group).to_have_attribute("aria-expanded", "true")
+    group.click()
+    expect(page).to_have_url(ORIGIN + "/#" + target)
+    expect(target_child).to_be_visible()
+    group.click()
+    expect(group).to_have_attribute("aria-expanded", "false")
+    expect(target_child).not_to_be_visible()
+    page.goto(ORIGIN + "/#" + other)
+    expect(group).to_have_attribute("aria-expanded", "false")
+    group.press("Enter")
+    expect(page).to_have_url(ORIGIN + "/#" + target)
+    expect(target_child).to_be_visible()
+    page.goto(ORIGIN + "/#" + target + "?navtest=1")
+    group.press("Space")
+    expect(group).to_have_attribute("aria-expanded", "false")
+    expect(page).to_have_url(ORIGIN + "/#" + target + "?navtest=1")
+    group.press("Space")
+    expect(group).to_have_attribute("aria-expanded", "true")
+    expect(page).to_have_url(ORIGIN + "/#" + target + "?navtest=1")
+
 def test_workbench_navigation(console):
     page, data = console
     page.goto(ORIGIN + "/#/")
@@ -134,6 +165,10 @@ def test_workbench_navigation(console):
     assert page.evaluate("localStorage.getItem('anx.nav.folded:/')") == "true"
     expect(sidebar.locator(".active")).to_have_attribute("href", "#/agent")
     expect(page.locator(".tab[aria-selected=true]")).to_have_text("模型与 API")
+    connections.locator(".nav-label").click()
+    expect(page).to_have_url(ORIGIN + "/#/connections")
+    expect(connections).to_have_attribute("aria-expanded", "true")
+    expect(sidebar.locator('[data-nav="/devices"]')).to_be_visible()
     connections.locator(".nav-label").click()
     expect(connections).to_have_attribute("aria-expanded", "false")
     expect(sidebar.locator('[data-nav="/devices"]')).not_to_be_visible()
@@ -187,9 +222,18 @@ def test_responsive_shell(console):
     page.locator(".tabbar button").click()
     expect(page.locator(".sidebar")).to_be_visible()
     page.locator('.sidebar [data-nav="/"]').click()
-    expect(page.locator('.sidebar [data-nav="/"]')).to_have_attribute("aria-expanded", "false")
+    expect(page).to_have_url(ORIGIN + "/#/")
+    expect(page.locator('.sidebar [data-nav="/"]')).to_have_attribute("aria-expanded", "true")
     expect(page.locator(".sidebar")).not_to_be_visible()
     expect(page.locator(".chat-card-item")).to_be_visible()
+    page.locator(".tabbar button").click()
+    page.locator('.sidebar [data-nav="/"]').click()
+    expect(page.locator('.sidebar [data-nav="/"]')).to_have_attribute("aria-expanded", "false")
+    expect(page.locator(".sidebar")).to_be_visible()
+    page.locator('.sidebar [data-nav="/"]').click()
+    expect(page.locator('.sidebar [data-nav="/"]')).to_have_attribute("aria-expanded", "true")
+    expect(page.locator(".sidebar")).to_be_visible()
+    expect(page).to_have_url(ORIGIN + "/#/")
 
 
 def test_desktop_window_survives_workbench_navigation(console):

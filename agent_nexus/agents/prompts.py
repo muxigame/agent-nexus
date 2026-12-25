@@ -567,7 +567,7 @@ class Prompts:
                 self._doc, self._stamp = normalize(raw), stamp
             return copy.deepcopy(self._doc)
 
-    def _write(self, doc: dict) -> dict:
+    def _write(self, doc: dict, *, allowed=None) -> dict:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         stored = {"version": 1,
                   "fragments": [{k: v for k, v in f.items() if k not in ("builtin", "modified")} for f in doc["fragments"]],
@@ -578,6 +578,8 @@ class Prompts:
                 json.dump(stored, handle, ensure_ascii=False, indent=1)
                 handle.flush()
                 os.fsync(handle.fileno())
+            if allowed is not None and not allowed():
+                raise PromptError("网络模式或本机权限已改变", "prompt_scope")
             os.replace(temporary, self.path)
         finally:
             try:
@@ -587,17 +589,17 @@ class Prompts:
         self._doc, self._stamp = doc, self._stat()
         return copy.deepcopy(doc)
 
-    def save(self, doc: Mapping) -> dict:
+    def save(self, doc: Mapping, *, allowed=None) -> dict:
         """Replace the whole document (validated; raises :class:`PromptError`). Built-ins left out are kept."""
         with self.lock:
             clean = normalize(doc, strict=True, previous=self.load())
-            return self._write(clean)
+            return self._write(clean, allowed=allowed)
 
-    def _mutate(self, change: Callable[[dict], None]) -> dict:
+    def _mutate(self, change: Callable[[dict], None], *, allowed=None) -> dict:
         with self.lock:
             doc = self.load()
             change(doc)
-            return self._write(normalize(doc, strict=True, previous=doc))
+            return self._write(normalize(doc, strict=True, previous=doc), allowed=allowed)
 
     # -- fragments
     def fragment(self, fid: str) -> dict | None:
@@ -630,7 +632,7 @@ class Prompts:
                 raise PromptError(f"没有这个片段：{fid}", "not_found")
         return self._mutate(change)
 
-    def reset(self, fid: str) -> dict:
+    def reset(self, fid: str, *, allowed=None) -> dict:
         """Restore a built-in fragment's shipped title, text, scope and CLIs (its position and switches stay)."""
         if fid not in _BUILTIN:
             raise PromptError("只有内置片段可以还原", "not_builtin")
@@ -639,7 +641,7 @@ class Prompts:
             for fragment in doc["fragments"]:
                 if fragment["id"] == fid:
                     fragment.update({key: copy.deepcopy(_BUILTIN[fid][key]) for key in _COMPARED})
-        return self._mutate(change)
+        return self._mutate(change, allowed=allowed)
 
     def reset_all(self) -> dict:
         """Everything back to the shipped state (custom fragments and presets are removed)."""

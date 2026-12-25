@@ -30,6 +30,9 @@ struct anx_media_session {
     NV_ENCODE_API_FUNCTION_LIST api{};
     void *enc=nullptr;
     anx_media_cfg_v1 cfg{};
+    NV_ENC_INITIALIZE_PARAMS retained_init{};
+    NV_ENC_CONFIG retained_config{};
+    int dynamic_rate=-1;  // lazily query on the optional call only
     DWORD owner=GetCurrentThreadId();
     std::array<io,io_count> ring{};
     size_t next=0;
@@ -126,6 +129,9 @@ int32_t init(anx_media_session &s,const anx_media_cfg_v1 &cfg) {
     i.enableEncodeAsync=1; i.enablePTD=1; i.encodeConfig=&ec;
     status=s.api.nvEncInitializeEncoder(s.enc,&i);
     if(status!=NV_ENC_SUCCESS) return error("nvEncInitializeEncoder",status);
+    s.retained_config=ec;
+    s.retained_init=i;
+    s.retained_init.encodeConfig=&s.retained_config;
     for(auto &v:s.ring) {
         NV_ENC_CREATE_BITSTREAM_BUFFER out{}; out.version=NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
         status=s.api.nvEncCreateBitstreamBuffer(s.enc,&out);
@@ -221,6 +227,42 @@ int32_t anx_media_release_v1(anx_media_session *s,uint64_t lease) {
     const auto r=release_complete(s->api,s->enc,s->inflight->frame);
     if(r!=result::ok) { s->broken=true; return error("release_complete",static_cast<int>(r)); }
     s->last=s->inflight; s->inflight=nullptr; s->borrowed=false;
+    return ANX_MEDIA_OK;
+}
+int32_t anx_media_reconfigure_bitrate_v1(anx_media_session *s,uint32_t rate) {
+    if(!owner(s) || s->broken || !rate || rate>100000000u) return ANX_MEDIA_INVALID;
+    if(s->inflight || s->borrowed) return ANX_MEDIA_BUSY;
+    if(rate==s->cfg.bitrate) return ANX_MEDIA_OK;
+    if(!s->api.nvEncReconfigureEncoder) return ANX_MEDIA_INCOMPATIBLE;
+    if(s->dynamic_rate<0) {
+        NV_ENC_CAPS_PARAM query{};
+        query.version=NV_ENC_CAPS_PARAM_VER;
+        query.capsToQuery=NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE;
+        int supported=0;
+        const auto cap=s->api.nvEncGetEncodeCaps(s->enc,NV_ENC_CODEC_H264_GUID,&query,&supported);
+        s->dynamic_rate=(cap==NV_ENC_SUCCESS && supported)?1:0;
+    }
+    if(!s->dynamic_rate) return ANX_MEDIA_INCOMPATIBLE;
+    NV_ENC_CONFIG config=s->retained_config;
+    config.rcParams.averageBitRate=rate;
+    config.rcParams.maxBitRate=rate;
+    // Keep the original VBV, profile, geometry, frame rate and reference state.
+    NV_ENC_RECONFIGURE_PARAMS p{};
+    p.version=NV_ENC_RECONFIGURE_PARAMS_VER;
+    p.reInitEncodeParams=s->retained_init;
+    p.reInitEncodeParams.encodeConfig=&config;
+    p.resetEncoder=0;
+    p.forceIDR=0;
+    const auto status=s->api.nvEncReconfigureEncoder(s->enc,&p);
+    if(status!=NV_ENC_SUCCESS) {
+        // Driver state after failure is not assumed valid.
+        s->broken=true;
+        return error("nvEncReconfigureEncoder",status);
+    }
+    s->retained_config=config;
+    s->retained_init=p.reInitEncodeParams;
+    s->retained_init.encodeConfig=&s->retained_config;
+    s->cfg.bitrate=rate;
     return ANX_MEDIA_OK;
 }
 int32_t anx_media_close_v1(anx_media_session *s) {

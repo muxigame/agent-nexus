@@ -517,7 +517,14 @@ export function renderShell(target, { sub = "", nav = [], home = "/", status = n
     // Keep the anchor's normal navigation, including opening deep links in a new tab.
     heading.addEventListener("click", (event) => {
       if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      const collapse = heading.getAttribute("aria-expanded") === "true";
+      const expanded = heading.getAttribute("aria-expanded") === "true";
+      const route = (location.hash.slice(1) || "/").split("?")[0];
+      const onHeading = route.replace(/\/+$/, "") === item.path.replace(/\/+$/, "");
+      // An expanded heading on another page is a normal navigation link.
+      if (expanded && !onHeading) return;
+      // On the heading page, toggle in place without losing its query or reloading it.
+      if (onHeading) event.preventDefault();
+      const collapse = expanded && onHeading;
       setExpanded(group, !collapse);
       try { localStorage.setItem(key, String(collapse)); } catch { /* private mode */ }
     });
@@ -549,7 +556,7 @@ export function renderShell(target, { sub = "", nav = [], home = "/", status = n
     sidebar.classList.toggle("open", open);
     scrim.hidden = !open;
   }
-  sidebar.addEventListener("click", (event) => { if (event.target.closest(".nav-item")) toggleMore(false); });
+  sidebar.addEventListener("click", (event) => { if (!event.defaultPrevented && event.target.closest(".nav-item")) toggleMore(false); });
   const app = el("div", { class: "app" }, sidebar, main);
   target.prepend(app, tabbar, scrim);
   window.addEventListener("scroll", () => topbar.classList.toggle("scrolled", window.scrollY > 4), { passive: true });

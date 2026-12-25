@@ -148,6 +148,7 @@ export async function devicesPage(ctx, { query } = {}) {
     } catch (error) {
       if (signal.aborted) return;
       last = null;
+      page.classList.remove("page-device-list");
       forgetDetail();
       mount(alerts);
       if (error.status === 409) {
@@ -211,6 +212,7 @@ export async function devicesPage(ctx, { query } = {}) {
     const { devices = [], lock = {}, remote = true, conns = {}, network = null, gateway: listed = {} } = data;
     const locked = !!lock.locked;
     const me = devices.find((d) => d.self);
+    page.classList.toggle("page-device-list", view === "list" && devices.length > 0);
     mount(alerts,
       locked ? el("div", { class: "banner warn" }, icon("lock", { size: 18 }), "本机已锁定，解锁后才能操作其他设备。") : null,
       !remote ? el("div", { class: "banner info" }, icon("info", { size: 18 }), "网关版本较旧，升级后才能远程操作。") : null);
@@ -679,6 +681,7 @@ export async function devicesPage(ctx, { query } = {}) {
     else load();
   }
   ctx.onLeave(() => {
+    page.classList.remove("page-device-list");
     disposed = true;
     lifetime.abort();
     request?.abort();

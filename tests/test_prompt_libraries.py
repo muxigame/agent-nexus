@@ -267,3 +267,117 @@ def test_standalone_local_console_can_choose_a_joined_network_without_a_gateway(
             runtime.agents.host.close()
 
     asyncio.run(scenario())
+
+
+def test_trusted_prompt_write_is_opt_in_and_exact_peer_scoped():
+    from agent_nexus.federation import Peer
+
+    async def scenario():
+        gateway = Gateway(Hub())
+        prompt = gateway.prompt_book
+
+        def arrive(ident, proof="invite", *, reported=True):
+            peer=Peer(ident,None,{})
+            peer.enrolled_via=proof
+            peer.lock_reported=reported
+            gateway.store.device_connected(ident,hostname=None,features=[],device=None,enrolled_via=proof)
+            gateway.hub.peers[ident]=peer
+            return peer
+
+        async def get(peer):
+            return await gateway.hub_call(peer,{"op":"prompt_library_get","args":{}})
+
+        async def update(peer,base,action="save"):
+            return await gateway.hub_call(peer,{"op":"prompt_library_manage","args":{
+                "action":action,"data":edited(base,"isolation: test template") if action=="save"
+                else {"doc":candidate(),"preset":"assistant","context":{}}}})
+
+        peer=arrive("private")
+        initial=await get(peer)
+        assert initial["writable"] is False and (await update(peer,initial))["code"]=="forbidden"
+        gateway.prompt_library_trusted_devices=True
+        assert (await get(peer))["writable"]
+        for denied in (None,arrive("shared","legacy_env"),arrive("unreported",reported=False)):
+            assert (await update(denied,initial))["code"]=="forbidden"
+        peer.locked=True
+        assert (await update(peer,initial))["code"]=="forbidden"
+        peer.locked=False
+        assert "text" in await update(peer,initial,"preview")
+        changed=await update(peer,initial)
+        assert changed["revision"]==2 and prompt.read()["digest"]==changed["digest"]
+        assert (await update(peer,initial))["code"]=="prompt_revision_changed"
+        replacement=arrive("private")
+        assert (await update(peer,changed))["code"]=="forbidden"
+        gateway.store.revoke_device("private")
+        assert (await update(replacement,changed))["code"]=="forbidden"
+        checks=iter([True,False])
+        with pytest.raises(words.LibraryError,match="权限已改变"):
+            prompt.save(edited(changed,"denied at commit"),allowed=lambda:next(checks))
+        assert prompt.read()["revision"]==2
+
+    asyncio.run(scenario())
+
+
+def test_current_mode_manager_http_pins_both_libraries(tmp_path, monkeypatch):
+    from agent_nexus import features, paths
+    from agent_nexus.federation import Peer
+
+    async def scenario():
+        config=paths.write_path(tmp_path)
+        app=build_app(Supervisor(tmp_path))
+        runtime=app.app.state.peer_runtime
+        hub=app.app.state.hub
+        gateway=Gateway(Hub())
+        peer=Peer("private",None,{})
+        peer.enrolled_via="invite"
+        peer.lock_reported=True
+        gateway.store.device_connected("private",hostname=None,features=[],device=None,enrolled_via="invite")
+        gateway.hub.peers["private"]=peer
+        gateway.prompt_library_trusted_devices=True
+
+        async def rpc(op,args,**kwargs):
+            return await gateway.hub_call(peer,{"op":op,"args":args})
+
+        monkeypatch.setattr(hub,"call",rpc)
+        prefix="/api/agents/prompt-library-active/"
+        headers={"X-ANX":"1"}
+        def bind(entry):
+            return {**headers,"X-ANX-Prompt-Binding":entry["binding"]}
+        def selected_cloud(on):
+            config.write_text(json.dumps({"cloud":{"enabled":True,"url":"https://fixture.invalid","agent_id":"private"}} if on else {}))
+        try:
+            async with httpx.AsyncClient(base_url="http://127.0.0.1:8399",transport=httpx.ASGITransport(app=app,
+                    client=("127.0.0.1",2000))) as web:
+                assert (await web.get(prefix+"scope")).status_code==403
+                local=(await web.get(prefix+"scope",headers=headers)).json()
+                assert local["scope"]=="local"
+                start=(await web.get(prefix+"read",headers=bind(local))).json()
+                assert start["writable"] and "authority" not in start
+                original=await web.post(prefix+"save",headers=bind(local),json={
+                    "fragments":[{"id":"same","title":"同名","text":"私人模板"}],"presets":[]})
+                assert original.status_code==200
+                selected_cloud(True)
+                hub._send=object()
+                hub.features=frozenset((features.HUB_CALL,features.PROMPT_LIBRARY))
+                hub.connection_id="synthetic-1"
+                chosen=(await web.get(prefix+"scope",headers=headers)).json()
+                assert chosen["scope"]=="gateway"
+                assert (await web.post(prefix+"save",headers=bind(local),json={})).json()["code"]=="prompt_scope"
+                current=(await web.get(prefix+"read",headers=bind(chosen))).json()
+                assert current["writable"] and current["authority"]
+                write=edited(current,"共享模板")
+                assert (await web.post(prefix+"save",headers=bind(chosen),json=write)).status_code==200
+                hub.connection_id="synthetic-2"
+                assert (await web.post(prefix+"save",headers=bind(chosen),json=write)).json()["code"]=="prompt_scope"
+                hub._send=None
+                unavailable=(await web.get(prefix+"scope",headers=headers)).json()
+                assert unavailable["scope"]=="gateway"
+                assert (await web.get(prefix+"read",headers=bind(unavailable))).status_code==409
+                selected_cloud(False)
+                local=(await web.get(prefix+"scope",headers=headers)).json()
+                again=(await web.get(prefix+"read",headers=bind(local))).json()
+                assert next(f for f in again["fragments"] if f["id"]=="same")["text"]=="私人模板"
+        finally:
+            runtime.agents.host.close()
+
+    asyncio.run(scenario())

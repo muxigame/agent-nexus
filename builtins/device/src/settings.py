@@ -41,7 +41,7 @@ class Limits:
 
     command_timeout_s: float = 120.0
     max_output_chars: int = 60_000
-    max_sessions: int = 6
+    max_sessions: int = 100
     max_buffer_chars: int = 200_000
     idle_session_ttl_s: float = 3600.0
     #: Finished sessions whose output was never collected are released after this.
@@ -66,7 +66,7 @@ class LimitsSettings(BaseModel):
 
     command_timeout_s: float = 120.0
     max_output_chars: int = 60_000
-    max_sessions: int = 6
+    max_sessions: int = Field(default=100, strict=True, ge=1)
     max_buffer_chars: int = 200_000
     idle_session_ttl_s: float = 3600.0
     finished_session_ttl_s: float = 600.0

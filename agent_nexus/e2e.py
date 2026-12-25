@@ -60,6 +60,18 @@ class SecureWriter:
     def __init__(self, writer: asyncio.StreamWriter, key: bytes):
         self._writer = writer
         self._sealer = _Sealer(key)
+        self.wire_cursor: int | None = None
+        self.wire_loopback_source_port: int | None = None
+
+    def enable_wire_cursor(self, prefix_bytes: int) -> None:
+        """Opt-in byte count from first raw stream byte; retain no address or payload."""
+        self.wire_cursor = prefix_bytes
+        try:
+            sock = self._writer.get_extra_info("sockname")
+            if sock and sock[0] in ("127.0.0.1", "::1") and type(sock[1]) is int and 1 <= sock[1] <= 65535:
+                self.wire_loopback_source_port = sock[1]
+        except (AttributeError, OSError, IndexError, TypeError):
+            pass
 
     def write(self, data: bytes) -> None:
         if not data:
@@ -68,7 +80,10 @@ class SecureWriter:
         while view:
             chunk, view = view[:MAX_RECORD - 64], view[MAX_RECORD - 64:]
             sealed = self._sealer.aead.encrypt(self._sealer.nonce(), bytes(chunk), None)
-            self._writer.write(struct.pack(">I", len(sealed)) + sealed)
+            packet = struct.pack(">I", len(sealed)) + sealed
+            self._writer.write(packet)
+            if self.wire_cursor is not None:
+                self.wire_cursor += len(packet)
 
     async def drain(self) -> None:
         await self._writer.drain()
@@ -97,7 +112,14 @@ class SecureReader(asyncio.StreamReader):
         super().__init__(limit=MAX_RECORD * 2)
         self._raw = raw
         self._opener = _Sealer(key)
+        self._wire_ranges = None
         self._pump = asyncio.get_running_loop().create_task(self._run())
+
+    def enable_rx_wire_timing(self, prefix_len: int, source_port=None) -> None:
+        from .host_wire_timing import WireRanges
+        self._wire_ranges = WireRanges()
+        self._wire_offset = prefix_len
+        self._wire_port = source_port
 
     async def _run(self) -> None:
         try:
@@ -107,7 +129,16 @@ class SecureReader(asyncio.StreamReader):
                 if size > MAX_RECORD:
                     raise ValueError("record too large")
                 sealed = await self._raw.readexactly(size)
-                self.feed_data(self._opener.aead.decrypt(self._opener.nonce(), sealed, None))
+                if self._wire_ranges is None:
+                    self.feed_data(self._opener.aead.decrypt(self._opener.nonce(), sealed, None))
+                else:
+                    from time import perf_counter_ns
+                    raw_ns = perf_counter_ns()
+                    plain = self._opener.aead.decrypt(self._opener.nonce(), sealed, None)
+                    end = self._wire_offset + 4 + size
+                    self._wire_ranges.append(len(plain), self._wire_offset, end, raw_ns, perf_counter_ns(), port=self._wire_port)
+                    self._wire_offset = end
+                    self.feed_data(plain)
         except asyncio.IncompleteReadError:
             pass
         except Exception as exc:  # tampering, oversize, connection errors

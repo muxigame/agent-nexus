@@ -20,7 +20,7 @@ MAX_AUTO_PIXELS = 2560 * 1600
 #: source pixels it covers) keeps thin text readable where bilinear (4 taps, whatever the factor) aliases it
 SCALE_FILTER = "AREA"
 #: the rate-control (VBV) buffer, in seconds of the bit rate (x264 and NVENC; NVENC's FFmpeg default is 2
-#: s). Not the plan's 1.5 frames: measured on roc-desktop (NVENC, 2560x1440 small text, 8 Mbit/s, 60 fps,
+#: s). Not the plan's 1.5 frames: measured on a Windows test machine (NVENC, 2560x1440 small text, 8 Mbit/s, 60 fps,
 #: the decoded picture against the source) a 1.5-frame buffer gives the frame after a big change 19 dB
 #: PSNR (0.25 s: 26, 0.5 s: 33, 2 s: 34) and, worse, the still picture stops refining at ~25 dB (the
 #: encoder's output drops to ~120-byte frames, which also ends the session's settle frames): text stays
@@ -34,7 +34,7 @@ VBV_FRAMES_ENV = "ANX_DESKTOP_VBV_FRAMES"
 #: x264: the very first frame of a stream (the picture a viewer starts from) gets at least this much
 #: buffer, then the configured one: a one-off at connect. Only the first one -- x264's buffer fill does
 #: not come back mid-stream. Not NVENC: FFmpeg reconfigures NVENC with a forced IDR for any rate-control
-#: change (measured on roc-desktop: a VBV or bit-rate change -> an IDR on the next frame).
+#: change (measured on a Windows test machine: a VBV or bit-rate change -> an IDR on the next frame).
 FIRST_VBV_SECONDS = 0.5
 
 #: PCI vendor ids of the GPUs that have their own encoder
@@ -151,6 +151,66 @@ def _starts_idr(data: bytes) -> bool | None:
     return None
 
 
+def strip_annexb_filler(data: bytes) -> bytes:
+    """Remove only complete H.264 Annex B filler_data_rbsp NALs (type 12).
+
+    NVENC's CBR emits padding even when a screen does not change. Keep the
+    encoder's rate control intact, but don't spend the remote link on it.
+    Valid filler is header 0x0c, zero or more 0xff bytes and rbsp_trailing_bits
+    0x80 (plus optional Annex B trailing zero bytes). Every other NAL is
+    copied verbatim; malformed/uncertain input and non-picture AUs pass through.
+    The no-filler path returns the original bytes without allocation.
+    """
+    code = b"\x00\x00\x01"
+    start = data.find(code, 0, 4)
+    if start not in (0, 1) or (start == 1 and data[0] != 0):
+        return data
+    nal_start = 0
+    header = start + 3
+    filler_spans = []
+    has_vcl = False
+    while header < len(data):
+        following = data.find(code, header + 1)
+        end = len(data) if following < 0 else following - int(data[following-1] == 0)
+        if end <= header + 1:
+            return data
+        h = data[header]
+        kind = h & 31
+        if h & 128 or not 1 <= kind <= 23:
+            return data
+        if 1 <= kind <= 5 or kind in (19, 20, 21):
+            has_vcl = True
+        if kind == 12:
+            # Conservatively validate the complete filler RBSP. In particular
+            # don't strip unknown/length-prefixed payloads based on a type alone.
+            stop = data.find(b"\x80", header + 1, end)
+            if (h != 0x0c or stop < 0 or
+                    data.count(b"\xff", header + 1, stop) != stop - header - 1 or
+                    data.count(b"\0", stop + 1, end) != end - stop - 1):
+                return data
+            filler_spans.append((nal_start, end))
+        if following < 0:
+            break
+        nal_start, header = end, following + 3
+        if header >= len(data):
+            return data
+    if not filler_spans or not has_vcl:
+        return data
+    # The usual CBR AU has one trailing filler NAL; one slice/copy at most.
+    if len(filler_spans) == 1 and filler_spans[0][1] == len(data):
+        return data[:filler_spans[0][0]]
+    keep = []
+    pos = 0
+    view = memoryview(data)
+    for first, last in filler_spans:
+        if pos < first:
+            keep.append(view[pos:first])
+        pos = last
+    if pos < len(data):
+        keep.append(view[pos:])
+    return b"".join(keep)
+
+
 class H264Encoder:
     """PyAV (FFmpeg) H.264, the first encoder that opens here; Annex B access units out.
 
@@ -209,7 +269,7 @@ class H264Encoder:
     FIRST_ROOM = frozenset({"libx264"})
     #: encoders that can be fed the screen's BGRA as is (``bgr0``: the alpha byte ignored), first try, with
     #: NV12 the second: no swscale pass on the CPU when the picture is not scaled. OFF unless
-    #: ``ANX_DESKTOP_RGB_INPUT=1``: measured on roc-desktop (RTX 3080, 1440p, PyAV 19's FFmpeg) the
+    #: ``ANX_DESKTOP_RGB_INPUT=1``: measured on a Windows test machine (RTX 3080, 1440p, PyAV 19's FFmpeg) the
     #: BGRA->NV12 pass is only 1.8 ms (1.0 ms CPU), while NVENC with bgr0 input takes 13.7 ms a frame
     #: instead of 6.8 (four bytes a pixel uploaded, not 1.5): 13.7 vs 8.6 ms in all, and worse scaled.
     #: Worth it once the frame is already on the GPU (DXGI -> D3D11 frames, Track D's later phase).
@@ -515,6 +575,12 @@ class H264Encoder:
             if type(self).working == self.name and type(self)._working_variant is not None:
                 pix_fmt, dropped, _, limited = type(self)._working_variant
                 type(self)._working_variant = (pix_fmt, dropped, True, limited)
+        # The session's settle/repeat decisions use the original coded size.
+        # Transport-only cleanup is on this encoder worker, never the UI/event loop.
+        self.encoded_bytes_before_transport = len(data)
+        if self.name == "h264_nvenc":
+            data = strip_annexb_filler(data)
+        self.transport_filler_bytes_removed = self.encoded_bytes_before_transport - len(data)
         return data
 
     def set_bitrate(self, bitrate: int) -> bool:

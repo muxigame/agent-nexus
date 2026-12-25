@@ -28,6 +28,8 @@ full       all                         automatic                  automatic
 """
 from __future__ import annotations
 
+from ...display_intent import SCHEMA as DISPLAY_INTENT_SCHEMA
+
 import asyncio
 import contextlib
 import json
@@ -95,7 +97,8 @@ SPECS: list[dict] = [
     {"name": "run_command", "description": "Run a shell command in the work folder (timeout 120 s). Returns its output "
      "(stdout and stderr) and exit code.",
      "parameters": _schema({"command": {"type": "string"},
-                            "timeout": {"type": "integer", "description": "Seconds, at most 120"}}, ["command"])},
+                            "timeout": {"type": "integer", "description": "Seconds, at most 120"},
+                            "intent": dict(DISPLAY_INTENT_SCHEMA)}, ["command"])},
 ]
 
 GATEWAY_SPECS: list[dict] = [
@@ -283,7 +286,8 @@ class Toolbox:
     ``env`` as ``run_as`` (``Account.popen_args()``, None = this process's user)."""
 
     def __init__(self, workdir: str, tmpdir: str = "", *, env: dict | None = None, run_as: dict | None = None,
-                 timeout_s: float = COMMAND_TIMEOUT_S, deny: list[str] | tuple = (), delegate: bool | None = None):
+                 timeout_s: float = COMMAND_TIMEOUT_S, deny: list[str] | tuple = (), delegate: bool | None = None,
+                 storage_roots=(), storage_deny=()):
         self.files = fileops.Files(workdir, [tmpdir] if tmpdir else [], list(deny))
         self.workdir = self.files.workdir
         self.roots = self.files.roots
@@ -292,6 +296,11 @@ class Toolbox:
         self.run_as = run_as
         self.timeout_s = timeout_s
         self.delegate = other_account(run_as) if delegate is None else delegate
+        self.storage_roots, self.storage_deny = storage_roots, storage_deny
+        self.storage_scope = None
+        if storage_roots:
+            from ...storage_policy import ScopedRead
+            self.storage_scope = ScopedRead(storage_roots, self.workdir, deny=storage_deny)
         self._helper: str | None = None
 
     # -- paths
@@ -306,6 +315,8 @@ class Toolbox:
         if name not in ALL_TOOLS:
             return Outcome(f"没有这个工具：{name}", error=True)
         args = args if isinstance(args, dict) else {}
+        if self.storage_roots:
+            return await asyncio.to_thread(self._scoped_run, name, args)
         if name == "run_command":
             try:
                 return await self._t_run_command(args)
@@ -317,6 +328,25 @@ class Toolbox:
             result = await asyncio.to_thread(self.files.run, name, args)
         return Outcome(str(result.get("output") or ""), bool(result.get("error")),
                        [e for e in result.get("events") or [] if isinstance(e, dict)])
+
+    def _scoped_run(self, name: str, args: dict) -> Outcome:
+        from ... import accounts
+        from ...storage_policy import DENIED, StorageError
+        mcp = {"read_file": "file_read", "list_dir": "file_list", "write_file": "file_write",
+               "edit_file": "edit_file"}.get(name)
+        if not mcp or self.delegate or accounts.switching_supported() or getattr(os, "geteuid", lambda: -1)() == 0:
+            return Outcome(DENIED, error=True)
+        scope = self.storage_scope
+        if name == "read_file":
+            # The existing read_file tool's range is 1-based; file_read is 0-based.
+            start = _int(args.get("offset"), 1)
+            args = {**args, "offset": max(start - 1, 0), "line_numbers": True}
+        try:
+            result = scope.call(mcp, args)
+        except StorageError as exc:
+            return Outcome(str(exc), error=True)
+        return Outcome(str(result.get("content", "")) if name == "read_file"
+                       else json.dumps(result, ensure_ascii=False))
 
     def _helper_script(self) -> str:
         """A copy of :mod:`.fileops` the run-as account can read (in the run's temp folder)."""

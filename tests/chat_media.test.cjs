@@ -88,7 +88,12 @@ test("chat.js wiring: images in tool rows, remote diffs, file messages, the two 
   assert.match(chat, /class: "chat-tool-images"/);
   assert.match(chat, /showImageModal\(image\.src/);
   // the one-line row keeps its ✓ / ✗ status icon first
-  assert.match(chat, /const summary = el\("summary", \{\}, statusIcon\(ev\.status\)/);
+  const card = read("ui/chat-tool-card.js");
+  assert.match(chat, /return chatToolCard\(\{ status: ev\.status, label: shown\.label, nameTip, titleNode/);
+  assert.match(chat, /extra: images.length \? el\("span", \{ class: "chat-tool-thumbs"/);
+  assert.match(chat, /body: hasBody \? \(\) => toolBody\(ev, shown, input, output, images\)/);
+  assert.match(card, /el\("summary", \{\}, mark,[\s\S]*titleNode,[\s\S]*extra/);
+  assert.match(card, /icon\("circle-x",[\s\S]*icon\("circle-check"/);
   // remote file_change: the device before the path, never opened as a run-device file
   assert.match(chat, /ev\.remote === true \? remoteDevice\(ev\.device, ev\.device_name\)/);
   assert.match(chat, /class: "chat-file-device truncate"/);

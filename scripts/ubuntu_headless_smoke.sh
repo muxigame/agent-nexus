@@ -41,6 +41,41 @@ docker run --rm -v "$(dirname "$deb"):/pkg:ro" -e DEB="/pkg/$(basename "$deb")" 
     echo "ok: installs without desktop libraries; headless commands work"
 '
 
+# This step genuinely manages the test runner's installed system service.
+# Require a disposable runner and an absent prior setup before taking ownership.
+if [[ "${ANX_EPHEMERAL_INSTALLER_SMOKE:-}" != 1 || -e /var/lib/agent-nexus/.system
+      || -e /etc/systemd/system/agent-nexus.service ]]; then
+    echo "error: the service smoke needs a disposable runner without a configured service" >&2
+    exit 1
+fi
+state="$(systemctl show -p ActiveState --value agent-nexus.service)"
+if [[ "$state" != inactive ]] || systemctl is-enabled --quiet agent-nexus.service; then
+    echo "error: a service already existed before this smoke" >&2
+    exit 1
+fi
+. "$here/scripts/owned_smoke_process.sh"
+work="$(mktemp -d)"
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    smoke_stop_group
+    if [[ -e /var/lib/agent-nexus/.system ]] || systemctl is-active --quiet agent-nexus.service; then
+        if ! timeout 60 sudo systemctl disable --now agent-nexus.service >/dev/null 2>&1; then
+            echo "error: failed to clean up the installer smoke's own system service" >&2
+            status=1
+        fi
+        if systemctl is-active --quiet agent-nexus.service || systemctl is-enabled --quiet agent-nexus.service; then
+            echo "error: the installer smoke's own system service is still active or enabled" >&2
+            status=1
+        fi
+    fi
+    rm -rf -- "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 echo "--- 2. the system service: set up by postinst, join a gateway"
 sudo apt-get update -qq
 # --reinstall: the offline check may have installed this version already (without the setup),
@@ -70,21 +105,20 @@ done
 [ -n "$core_up" ] \
     || { echo "error: the system service is not the frozen core" >&2; ps -ef | grep -i agent-nexus >&2; exit 1; }
 sudo python3 -c 'import json,sys; a=json.load(open("/var/lib/agent-nexus/agent-nexus.json")).get("accounts",{}); print("accounts:", a); sys.exit(0 if a.get("default")==sys.argv[1] else 1)' "$(id -un)"
-work="$(mktemp -d)"
-port=18440
+port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 SERVER_TOKEN="$(openssl rand -hex 24)"
 export SERVER_TOKEN
 cat >"$work/gateway.json" <<EOF
 {"token_env": "SERVER_TOKEN", "agents": {}, "public_url": "http://127.0.0.1:$port", "port": $port,
  "state_dir": "$work/state"}
 EOF
-(cd "$here" && uv run --frozen python -m agent_nexus.cloud --config "$work/gateway.json") >"$work/gateway.log" 2>&1 &
-gateway=$!
-cleanup() {
-    sudo agent-nexus service disable >/dev/null 2>&1 || true
-    kill "$gateway" 2>/dev/null || true
-}
-trap cleanup EXIT
+# This CI job already synced the project environment. The stand-in gateway
+# must not keep an orphaned uv wrapper or lock setup-uv's post-job cache.
+python="$here/${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
+if [[ "${UV_PROJECT_ENVIRONMENT:-}" == /* ]]; then python="$UV_PROJECT_ENVIRONMENT/bin/python"; fi
+test -x "$python"
+cd "$here"
+smoke_start_group "$python" -m agent_nexus.cloud --config "$work/gateway.json" >"$work/gateway.log" 2>&1
 for _ in $(seq 1 60); do curl -fsS -m 2 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1 && break; sleep 1; done
 auth=(-H "Authorization: Bearer $SERVER_TOKEN")
 code="$(curl -fsS "${auth[@]}" -H 'Content-Type: application/json' -d '{"label":"headless"}' \
@@ -105,7 +139,7 @@ sys.exit(0 if online and online[0].get("os_family") == "ubuntu" else 1)'; then
         grep -q "connected" "$work/status"
         echo "ok: joined, running as the system service, online as an Ubuntu device"
         echo "--- 3. a remote terminal through the gateway (real pty on the installed device)"
-        (cd "$here" && uv run --frozen python scripts/terminal_smoke.py --gateway "http://127.0.0.1:$port" --token "$SERVER_TOKEN")
+        (cd "$here" && "$python" scripts/terminal_smoke.py --gateway "http://127.0.0.1:$port" --token "$SERVER_TOKEN")
         exit 0
     fi
     sleep 2

@@ -35,6 +35,7 @@ import { mergeCatalog, mountSlashMenu, previewCommand, routeCommand } from "./sl
 import { sessionSections, sessionKey, forkMenuItems } from "./session-tree.js";
 import { mountSideResize } from "./side-resize.js";
 import { toolDisplay, formatToolInput, formatToolOutput, baseName, toolImages, viewPrefs } from "./tool-format.js";
+import { chatToolCard } from "./chat-tool-card.js";
 import { fileMessageNode, imagePlaceholder, showImageModal } from "./file-message.js";
 import * as SQ from "./send-queue.js";
 import { projectPermissionChip } from "./project-model.js";
@@ -2218,7 +2219,7 @@ export function mountChat(container, api, opts = {}) {
       localScopeField, field("提示词预设（下次打开会话生效）", preset), promptHint,
       el("p", { class: "hint" }, "工作目录、提示词预设和临时目录各自独立。"),
       el("div", { class: "row wrap" }, jump("打开提示词库", "sliders-horizontal", () => {
-        if (api.promptLibrary) location.hash = `#/agent?tab=prompts&scope=${encodeURIComponent(promptScope)}`;
+        if (api.promptLibrary) location.hash = "#/agent?tab=prompts";
         else editPrompts();
       }),
         !independent() ? jump("临时目录", "folder", tmpDrawer) : null));
@@ -4077,11 +4078,6 @@ export function mountChat(container, api, opts = {}) {
       el("summary", {}, xicon("lightbulb", { size: 14 }), el("span", { class: "chat-think-label" }, "思考过程"), el("span", { class: "chat-think-peek truncate" }, first), icon("chevron-right", { size: 14, cls: "chat-caret" }))),
     () => el("div", { class: "chat-think-body" }, String(text || "")));
   }
-  function statusIcon(status) {
-    if (status === "running" || status === "pending" || status === "in_progress") return el("span", { class: "spinner chat-tool-spin", "aria-label": "运行中" });
-    if (status === "error" || status === "failed") return icon("circle-x", { size: 15, cls: "chat-tool-bad", label: "失败" });
-    return icon("circle-check", { size: 15, cls: "chat-tool-ok", label: "完成" });
-  }
   // A tool call (§4): a short localized name (tool-format.js; the full name stays in its tooltip and the body), the
   // argument that matters as its title, and in the body the input readably (the command as code, other arguments
   // as key: value lines) and the output (an exec result's own text with 退出码 / 用时 / shell chips, JSON pretty).
@@ -4098,15 +4094,9 @@ export function mountChat(container, api, opts = {}) {
       ? fileSpan({ path: file, text: title || baseName(file), code: false, line: null }, null, fileTarget(), "chat-tool-title truncate")
       : el("span", { class: "chat-tool-title truncate", title: shown.detail || title || null }, title);
     const nameTip = shown.inner ? `${shown.raw} → ${shown.inner.raw}` : shown.raw;
-    const summary = el("summary", {}, statusIcon(ev.status),
-      el("span", { class: "chat-tool-name", title: nameTip, "aria-label": `${shown.label}（${nameTip}）` }, shown.label),
-      titleNode,
-      ev.status === "error" ? el("span", { class: "chat-tool-flag" }, "失败") : null,
-      hasBody ? icon("chevron-right", { size: 14, cls: "chat-caret" }) : null,
-      // the images stay visible under the one-line row while it is collapsed (a second line of the summary)
-      images.length ? el("span", { class: "chat-tool-thumbs" }, images.map((image, i) => toolImage(image, shown, i, "thumb"))) : null);
-    return lazyDetails(el("details", { class: `chat-tool ${hasBody ? "" : "no-body"} ${images.length ? "has-images" : ""}`, dataset: { status: ev.status || "ok" } }, summary),
-      hasBody ? () => toolBody(ev, shown, input, output, images) : null);
+    return chatToolCard({ status: ev.status, label: shown.label, nameTip, titleNode, images: !!images.length,
+      extra: images.length ? el("span", { class: "chat-tool-thumbs" }, images.map((image, i) => toolImage(image, shown, i, "thumb"))) : null,
+      body: hasBody ? () => toolBody(ev, shown, input, output, images) : null });
   }
   /** One image of a tool result: a thumbnail (in the row) or a larger view (in the body); a click opens it full size.
    *  A stub says it was too large; with 显示图片 off a one-line placeholder shows it on click. */

@@ -29,7 +29,7 @@ import logging
 import secrets
 
 from .federation import RoutingError
-from .features import FILES, FILES2, FXJOB, REMOTE_HUB
+from .features import FILES, FILES2, FXJOB, REMOTE_HUB, WORKSPACE_COPY, WORKSPACE_COPY_PULL
 from .file_copy import TERMINAL, CopyJob, RelayEndpoint
 
 log = logging.getLogger(__name__)
@@ -76,11 +76,51 @@ class PeerTransport:
         pass
 
 
+class ScopedCopyTransport(PeerTransport):
+    """Pin the real peers. A reconnect can never fall back to legacy writes."""
+
+    DEST = {"fx_stat_many": "stat_many", "fx_mkdirs": "mkdirs", "fx_put_begin": "begin",
+            "fx_put_write": "write", "fx_put_end": "end", "fx_put_abort": "abort"}
+    READ = frozenset({"fx_walk", "fx_list", "fx_read", "fx_hash"})
+
+    def __init__(self, hub, peer, grant, validate, *, target):
+        super().__init__(hub, peer.agent_id)
+        self.peer, self.grant, self.validate, self.target = peer, grant, validate, target
+
+    async def rpc(self, method, params, timeout=None):
+        from .file_transfer import TransferError
+        if self.hub.peers.get(self.agent_id) is not self.peer:
+            raise TransferError("设备重新连接，当前复制不能继续", 422, "locked")
+        if method != "fx_put_abort":
+            try:
+                self.validate()
+                if self.target and getattr(self.peer, "locked", False):
+                    raise RoutingError("设备已锁定")
+            except RoutingError as exc:
+                raise TransferError(str(exc), 422, "locked") from exc
+        if self.target:
+            if method not in self.DEST:
+                raise TransferError("目标只接收受限复制操作", 422, "locked")
+            method, params = "workspace_copy", {**params, "op": self.DEST[method],
+                      "scope": self.grant.handle, "lease_id": self.grant.lease_id}
+        elif method not in self.READ:
+            raise TransferError("复制来源仅允许读操作", 422, "locked")
+        result = await asyncio.wait_for(self.peer.call(method, params), timeout or 30)
+        if not isinstance(result, dict):
+            raise TransferError("设备没有回应")
+        if "error" in result:
+            reason = result.get("code") or ""
+            raise TransferError(str(result["error"]), 422, "locked" if reason == "workspace_copy_denied" else reason)
+        return result
+
+
 class FileCopyService:
     def __init__(self, hub, devices):
         self.hub = hub
         self.devices = devices
         self.pumps: dict[str, CopyJob] = {}
+        self.scoped_owners: dict[str, tuple[str, str]] = {}
+        self.scoped_pulls = {}
         self.tasks: set[asyncio.Task] = set()
         self.start_timeout = START_TIMEOUT_S
         self.status_grace = STATUS_GRACE_S
@@ -179,31 +219,174 @@ class FileCopyService:
             raise RoutingError(f"无法直连复制（route=p2p 不经网关中转）：{reason}")
         return self._pump(spec, src_peer, dst_peer, refusals)
 
+    async def start_scoped(self, src, src_path, dst, dst_path, *, grant, validate, overwrite=False,
+                           route="auto", concurrency=None):
+        if route not in ("auto", "p2p"):
+            raise RoutingError("route must be auto or p2p")
+        if not all(isinstance(path, str) and path.strip() for path in (src_path, dst_path)):
+            raise RoutingError("需要源和目标路径")
+        if concurrency is not None and not 1 <= int(concurrency) <= 8:
+            raise RoutingError("concurrency must be 1-8")
+        src_id, src_peer = self._online(src)
+        dst_id, dst_peer = self._online(dst)
+        if dst_peer is not grant.peer or WORKSPACE_COPY not in dst_peer.features:
+            raise RoutingError("目标设备不支持受限工作区复制或与所选工作区不匹配")
+        if getattr(dst_peer, "locked", False):
+            raise RoutingError("请先解锁目标设备")
+        validate()
+        spec = {"src_device": src_id, "src_path": src_path.strip(), "dst_device": dst_id, "dst_path": dst_path.strip(),
+                "overwrite": bool(overwrite), "route": route, "concurrency": concurrency}
+        if (src_peer is not dst_peer and FILES2 in src_peer.features and REMOTE_HUB in src_peer.features
+                and WORKSPACE_COPY_PULL in dst_peer.features):
+            offered = await self._start_pull(spec, src_peer, dst_peer, grant, validate)
+            if offered is not None:
+                return offered
+        if route == "p2p":
+            raise RoutingError("没有可用的受限 P2P 数据通道；未转为网关中转")
+        # Only a definite pre-job refusal or missing capability permits this
+        # fallback. Never create a second writer after a lost START response.
+        source = ScopedCopyTransport(self.hub, src_peer, grant, validate, target=False)
+        target = ScopedCopyTransport(self.hub, dst_peer, grant, validate, target=True)
+        from .file_transfer import TransferError
+        try:
+            await target.rpc("fx_stat_many", {"base": dst_path.strip(), "rels": [], "keys": []})
+        except TransferError as exc:
+            raise RoutingError(exc.message) from exc
+        validate()
+        return self._pump(spec, src_peer, dst_peer, [], scoped=(source, target, grant))
+
+    async def _start_pull(self, spec, source, dest, grant, validate):
+        # Preserve only bounded in-memory control records; completed entries
+        # are pruned before allocation and never revived as another runner.
+        for job_id, row in tuple(self.scoped_pulls.items()):
+            if len(self.scoped_pulls) < 50:
+                break
+            if row["terminal"] or self.hub.peers.get(row["dest"].agent_id) is not row["dest"]:
+                self.scoped_pulls.pop(job_id, None)
+                self.scoped_owners.pop(job_id, None)
+        if len(self.scoped_pulls) >= 50:
+            return None
+        job_id = f"{dest.agent_id}:sc-{secrets.token_urlsafe(12)}"
+        row = {"source": source, "dest": dest, "scope": grant.handle, "validate": validate,
+               "terminal": False, "snapshot": None}
+        self.scoped_pulls[job_id] = row
+        self.scoped_owners[job_id] = (grant.actor, grant.handle)
+        try:
+            answer = await self._ask(dest, "workspace_copy_pull_start", {"job_id": job_id, "spec": spec,
+                "scope": grant.handle, "lease_id": grant.lease_id, "source_features": sorted(source.features)}, 30)
+            if not isinstance(answer, dict):
+                raise RoutingError("没有收到目标的直连复制确认")
+            if "error" in answer:
+                if answer.get("code") == "pull_unavailable":
+                    self.scoped_pulls.pop(job_id, None)
+                    self.scoped_owners.pop(job_id, None)
+                    return None
+                raise RoutingError(str(answer["error"]))
+            if answer.get("job_id") != job_id:
+                raise RoutingError("目标没有确认本次直连复制任务")
+            row["snapshot"] = self._names({**answer,
+                "src": {"device": source.agent_id, "path": spec["src_path"]},
+                "dst": {"device": dest.agent_id, "path": spec["dst_path"]},
+                "note": "目标从来源 P2P 读取，网关只确认写权限；实际传输线路见任务状态"})
+            validate()
+            return row["snapshot"]
+        except (Exception, asyncio.CancelledError):
+            # On a missing/late reply remove authorization first; any target
+            # that did start will fail its next destructive checkpoint.
+            self.scoped_pulls.pop(job_id, None)
+            self.scoped_owners.pop(job_id, None)
+            self._background(self._cancel_pull_quietly(dest, job_id, grant.handle))
+            raise
+
+    async def _cancel_pull_quietly(self, peer, job_id, scope):
+        if self.hub.peers.get(peer.agent_id) is peer:
+            with contextlib.suppress(Exception):
+                await self._ask(peer, "workspace_copy_pull_cancel", {"job_id": job_id, "scope": scope}, 10)
+
+    def check_pull(self, peer, args):
+        job_id, scope = args.get("job_id"), args.get("scope")
+        row = self.scoped_pulls.get(job_id) if isinstance(job_id, str) else None
+        if (args.get("stage") not in ("ready", "stat_many", "mkdirs", "begin", "write", "end")
+                or row is None or row["terminal"] or row["dest"] is not peer or scope != row["scope"]
+                or self.hub.peers.get(peer.agent_id) is not peer
+                or self.hub.peers.get(row["source"].agent_id) is not row["source"]):
+            raise RoutingError("当前直连复制的工作区授权无效")
+        row["validate"]()
+        return {"ok": True}
+
+    async def _poll_pull(self, job_id, wait=0, *, cancel=False):
+        row = self.scoped_pulls[job_id]
+        peer = row["dest"]
+        if row["terminal"] and row["snapshot"] is not None:
+            return row["snapshot"]
+        if self.hub.peers.get(peer.agent_id) is not peer:
+            return {"job_id": job_id, "state": "unknown", "runner_device": peer.agent_id,
+                    "message": "目标设备已重新连接，旧连接的任务不能继续写入"}
+        method = "workspace_copy_pull_cancel" if cancel else "workspace_copy_pull_status"
+        if cancel:
+            # Disable fresh write permission before waiting on the target.
+            row["validate"] = self._pull_cancelled
+        snap = await self._ask(peer, method, {"job_id": job_id, "scope": row["scope"], "wait_ms": wait},
+                               self.cancel_timeout if cancel else wait / 1000 + self.status_grace)
+        if not isinstance(snap, dict) or snap.get("job_id") != job_id:
+            error = snap.get("error") if isinstance(snap, dict) else None
+            raise RoutingError(str(error or "无法确认直连复制任务"))
+        row["snapshot"] = self._names(snap)
+        row["terminal"] = snap.get("state") in TERMINAL
+        return row["snapshot"]
+
+    @staticmethod
+    def _pull_cancelled():
+        raise RoutingError("直连复制任务已取消")
+
+    def scoped_owner(self, job_id, actor, handle):
+        if not actor or not handle or self.scoped_owners.get(job_id) != (actor, handle):
+            raise RoutingError("复制任务不属于当前已认证工作区")
+
+    def scoped_list(self, actor, handle):
+        if not actor or not handle:
+            return {"jobs": []}
+        jobs = []
+        for job_id, owner in reversed(tuple(self.scoped_owners.items())):
+            if owner != (actor, handle):
+                continue
+            if job_id in self.pumps:
+                jobs.append(self._names(self.pumps[job_id].snapshot()))
+            elif job_id in self.scoped_pulls and self.scoped_pulls[job_id]["snapshot"] is not None:
+                jobs.append(self.scoped_pulls[job_id]["snapshot"])
+        return {"jobs": jobs}
+
     async def _cancel_quietly(self, runner, job_id: str) -> None:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(runner.call("fxjob_cancel", {"job_id": job_id}), self.cancel_timeout)
 
-    def _pump(self, spec: dict, src_peer, dst_peer, refusals: list) -> dict:
+    def _pump(self, spec: dict, src_peer, dst_peer, refusals: list, *, scoped=None) -> dict:
         running = sum(1 for job in self.pumps.values() if not job.done)
         if running >= MAX_PUMPS:
             raise RoutingError(f"网关上经中转的复制任务已有 {MAX_PUMPS} 个在运行，请稍后再试或升级设备客户端")
         job_id = f"gateway:{secrets.token_urlsafe(9)}"
-        src = RelayEndpoint(PeerTransport(self.hub, spec["src_device"]), v2=FILES2 in src_peer.features)
-        dst = RelayEndpoint(PeerTransport(self.hub, spec["dst_device"]), v2=FILES2 in dst_peer.features)
+        source, target, grant = scoped or (PeerTransport(self.hub, spec["src_device"]),
+                                            PeerTransport(self.hub, spec["dst_device"]), None)
+        src = RelayEndpoint(source, v2=FILES2 in src_peer.features)
+        dst = RelayEndpoint(target, v2=bool(scoped) or FILES2 in dst_peer.features)
         same = spec["src_device"] == spec["dst_device"]
         job = CopyJob({**spec, "id": job_id, "same_device": same, "max_concurrency": PUMP_CONCURRENCY,
                        "concurrency": min(int(spec.get("concurrency") or PUMP_CONCURRENCY), PUMP_CONCURRENCY)},
                       src, dst, info={"mode": "gateway", "runner": "gateway", "runner_device": None})
-        job.warn(PUMP_NOTE)
+        note = ("受限网关中转：目标持续复核所选工作区；切换、撤销或断线后未完成文件不续传"
+                if scoped else PUMP_NOTE)
+        job.warn(note)
         self.pumps[job_id] = job
+        if grant is not None:
+            self.scoped_owners[job_id] = (grant.actor, grant.handle)
         task = job.start()
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         self._prune()
         result = {"job_id": job_id, "state": job.state, "mode": "gateway", "runner": "gateway", "runner_device": None,
                   "src": {"device": spec["src_device"], "path": spec["src_path"]},
-                  "dst": {"device": spec["dst_device"], "path": spec["dst_path"]}, "note": PUMP_NOTE,
-                  "warning": "经网关中转：慢；大量数据请先升级两端客户端"}
+                  "dst": {"device": spec["dst_device"], "path": spec["dst_path"]}, "note": note,
+                  "warning": "当前受限 MCP 复制只经网关中转" if scoped else "经网关中转：慢；大量数据请先升级两端客户端"}
         if refusals:
             result["refused"] = refusals
         return self._names(result)
@@ -212,6 +395,7 @@ class FileCopyService:
         done = [job_id for job_id, job in self.pumps.items() if job.done]
         for job_id in done[:-50]:
             self.pumps.pop(job_id, None)
+            self.scoped_owners.pop(job_id, None)
 
     # -- status / cancel / list
     def _runner(self, job_id: str):
@@ -227,6 +411,10 @@ class FileCopyService:
         wait_ms = max(0, min(int(wait_ms or 0), cap))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_ms / 1000.0
+        if job_id in self.scoped_pulls:
+            return await self._poll_pull(job_id, min(wait_ms, DEVICE_WAIT_MAX_MS))
+        if job_id.split(":", 1)[1].startswith("sc-"):
+            return {"job_id": job_id, "state": "unknown", "message": "原网关连接的直连复制任务不可恢复"}
         if runner == "gateway":
             job = self.pumps.get(job_id)
             if job is None:
@@ -262,6 +450,10 @@ class FileCopyService:
 
     async def cancel(self, job_id: str) -> dict:
         runner = self._runner(job_id)
+        if job_id in self.scoped_pulls:
+            return await self._poll_pull(job_id, cancel=True)
+        if job_id.split(":", 1)[1].startswith("sc-"):
+            raise RoutingError("原网关连接的直连复制任务不再可控")
         if runner == "gateway":
             job = self.pumps.get(job_id)
             if job is None:
@@ -300,6 +492,7 @@ class FileCopyService:
         return {"jobs": summary}
 
     async def close(self) -> None:
+        self.scoped_pulls.clear()
         for task in list(self.tasks):
             task.cancel()
         if self.tasks:

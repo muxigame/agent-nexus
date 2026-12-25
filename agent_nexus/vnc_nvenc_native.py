@@ -1,5 +1,7 @@
 """Opt-in Windows NVENC backend. All entrypoints run on the DXGI owner."""
 import ctypes as C
+import os
+import logging
 from functools import lru_cache
 from pathlib import Path
 from threading import get_ident
@@ -11,6 +13,32 @@ U, L, P = C.c_uint32, C.c_uint64, C.c_void_p
 ABI, OK, AGAIN, GPU_BGRA8, H264_420 = 1, 0, 1, 1, 1
 MAX_CODED_BYTES = 16 * 1024 * 1024
 OUTPUT_WAIT_S = 0.120
+log = logging.getLogger(__name__)
+
+
+def live_rate_enabled():
+    return os.environ.get("ANX_DESKTOP_GPU_LIVE_RATE", "").strip() == "1"
+
+
+def _has_random_access_au(data):
+    # A decoder reset requires real Annex-B SPS, PPS and IDR, not just driver
+    # keyframe metadata. Emulation prevention makes this start-code walk safe.
+    if not data.startswith((b"\0\0\1", b"\0\0\0\1")):
+        return False
+    kinds, at = set(), 0
+    while True:
+        at = data.find(b"\0\0\1", at)
+        if at < 0 or at + 3 >= len(data):
+            return False
+        at += 3
+        header = data[at]
+        if header & 0x80:
+            return False
+        kind = header & 31
+        if 1 <= kind <= 5:
+            # SPS/PPS must precede the first VCL NAL of this access unit.
+            return kind == 5 and {7, 8} <= kinds
+        kinds.add(kind)
 
 
 class Config(C.Structure):
@@ -45,6 +73,12 @@ def bindings():
             fn = getattr(library, "anx_media_" + name + "_v1")
             fn.argtypes, fn.restype = args, C.c_char_p if name == "error" else C.c_int32
             output[name] = fn
+        # Additive v1 symbol, absent on older DLLs. Existing mandatory ABI is
+        # unchanged, so old installations keep the ordinary reopen path.
+        fn = getattr(library, "anx_media_reconfigure_bitrate_v1", None)
+        if fn is not None:
+            fn.argtypes, fn.restype = (P, U), C.c_int32
+            output["reconfigure_bitrate"] = fn
         return output
     except (OSError, AttributeError) as exc:
         raise GpuRejected("optional built DXGI/NVENC module cannot load") from exc
@@ -65,6 +99,8 @@ class NativeEncoder:
         if not self.session:
             raise GpuRejected("native module returned an empty session")
         self.has_image = False
+        self._live_rate = live_rate_enabled()
+        self._retune_failed = False
 
     def _owner(self):
         if self.owner != get_ident() or not self.session:
@@ -75,11 +111,39 @@ class NativeEncoder:
             detail = (self.api["error"]() or b"").decode("ascii", errors="replace")
             raise GpuRejected(f"native NVENC {stage}: {status} {detail}".strip())
 
+    def reconfigure_bitrate(self, bitrate):
+        """False requests the existing reopen; never update bitrate on failure."""
+        self._owner()
+        if self.pending is not None:
+            raise GpuRejected("previous native picture still pending")
+        if not self._live_rate or self._retune_failed or not 0 < bitrate <= 100_000_000:
+            return False
+        fn = self.api.get("reconfigure_bitrate")
+        if fn is None:
+            return False
+        if bitrate == self.bitrate:
+            return True
+        status = fn(self.session, bitrate)
+        if status == OK:
+            self.bitrate = bitrate
+            return True
+        if status == -2:  # INCOMPATIBLE: no supported live bitrate capability
+            return False
+        if status == -3:  # RESOURCE: uncertain driver state; close before reuse
+            self._retune_failed = True
+            detail = (self.api["error"]() or b"").decode("ascii", errors="replace")
+            log.info("remote desktop: native bitrate reconfigure failed; reopening (%s)", detail)
+            return False
+        self._check("reconfigure_bitrate", status)  # BUSY/INVALID is a contract failure
+        return False
+
     def queue(self, native, *, keyframe, started):
         """Put work in the GPU ring while the source is held; release it before finish()."""
         self._owner()
         if self.pending is not None:
             raise GpuRejected("previous native picture still pending")
+        if self._retune_failed:
+            raise GpuRejected("native rate failure requires reopen")
         self.serial += 1
         pts = max(self.last_pts + 1, int(started * 1_000_000))
         self.last_pts = pts
@@ -116,7 +180,10 @@ class NativeEncoder:
             if (au.id != frame_id or au.pts != pts or not au.payload or
                     not 0 < au.n <= MAX_CODED_BYTES or (forced_idr and not au.flags & 1)):
                 raise GpuRejected("native H.264 AU did not match the submitted picture")
-            output = C.string_at(au.payload, au.n), bool(au.flags & 1)
+            data = C.string_at(au.payload, au.n)
+            if self._live_rate and forced_idr and not _has_random_access_au(data):
+                raise GpuRejected("native reset AU lacks Annex-B SPS/PPS/IDR")
+            output = data, bool(au.flags & 1)
         finally:
             self._check("release", self.api["release"](self.session, au.lease))
         self.pending = None

@@ -21,7 +21,7 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from mcpkit.tools import SchemaTool, ToolFailure
 from jsonschema import Draft202012Validator
 
-from . import device_contract
+from . import device_contract, display_intent, gateway_workspace
 from .tool_language import english_metadata
 from .devices import Devices, device_block
 from .federation import DeviceToolReply, Hub, MCP_ALIASES, Peer, RESERVED_TOOLS, RoutingError
@@ -142,7 +142,7 @@ WAIT_MAX_CEILING_S = 86400
 #: Tools whose wait the gateway can split into device calls (exec_wait for the rest of the wait).
 SEGMENTED_TOOLS = frozenset({"exec_command", "write_stdin", "exec_wait", "sleep"})
 PROGRESS_INTERVAL_S = 10.0
-WORKSPACE_ID_SCHEMA = {"type": "string", "description": "Device handle from use_device; default: current device."}
+WORKSPACE_ID_SCHEMA = {"type": "string", "description": "Handle from use_device (read) or use_workspace (workspace/cache writes)."}
 EXEC_WAIT_DESCRIPTION = ("Wait for a command exec_command left running: returns its new output, and exit_code "
                          "once it exits. timeout_ms default 30000, max 50000; still running after it: call "
                          "exec_wait again with the same session_id.")
@@ -501,6 +501,7 @@ class Gateway:
         from .agents.api.model_gateway import ModelGateway
         self.models = ModelGateway(self.store.path.parent if getattr(self.store, "path", None) else None)
         from .agents.prompt_library import Book
+        self.prompt_library_trusted_devices = False
         self.prompt_book = Book("gateway", self.store.path.parent / "prompt-library.json"
                                 if getattr(self.store, "path", None) else None)
         self.devices = Devices(hub, self.store)
@@ -508,6 +509,7 @@ class Gateway:
         self._exec_observer = None
         self._owner_workspace_exec = None
         self._mcp_activity = None
+        self._workspace_writes = gateway_workspace.WorkspaceWrites(self)
         self.private_ports = None
         # Hub's routing errors name devices the way the owner sees them.
         hub.display = self.devices.display_name
@@ -586,10 +588,14 @@ class Gateway:
         if via and (peer is None or getattr(peer, "locked", False)):
             raise RoutingError("locked: 这台设备已锁定，解锁后才能操作其他设备")
 
-    async def selection(self, workspace_id: str | None = None) -> dict | None:
+    async def selection(self, workspace_id: str | None = None, *, command: str | None = None) -> dict | None:
         """Where a call without mcp_id goes: its workspace_id, else the session's use_device choice,
         else (a call through a device's 本机 MCP) that device itself."""
         if workspace_id:
+            if isinstance(workspace_id, str) and command in gateway_workspace.RETIRED_COMMAND_TOOLS:
+                retired = self._workspace_writes.observe(workspace_id, self._workspace_actor(), command)
+                if retired:
+                    return retired
             record = self.store.touch_handle(workspace_id) if isinstance(workspace_id, str) else None
             if record is None:
                 raise RoutingError("workspace_id is unknown or expired; call use_device (or set_workspace) again")
@@ -912,6 +918,21 @@ class Gateway:
         return self._exec_observer.action(_client_id(), action, device=device, workspace=workspace,
                                           task_kind=task_kind, session=session, grant_ref=grant_ref)
 
+    @staticmethod
+    def _workspace_actor() -> str | None:
+        try:
+            token = get_access_token()
+        except (RuntimeError, LookupError):
+            return None
+        # Only the SDK's negotiated connection is trusted. For stateless MCP
+        # this is absent, and the explicit opaque handle is the continuity key.
+        connection = None
+        with contextlib.suppress(RuntimeError, AttributeError):
+            identifier = get_context().request_context.session._connection.session_id
+            if isinstance(identifier, str) and identifier:
+                connection = identifier
+        return gateway_workspace.actor_key(token, caller_device(), connection)
+
     async def call(self, mcp_id: str, tool: str, arguments: dict, workspace_id: str | None = None) -> ToolResult:
         if self.hub.connectors is not None and isinstance(mcp_id, str) and mcp_id.startswith("hub/") and mcp_id.count("/") == 1:
             # Gateway-hosted connector (design §7.5): called in-process; a
@@ -927,18 +948,9 @@ class Gateway:
         is_device = self.is_device_mcp(peer, name)
         descriptor = next((entry for entry in mcp.get("tools", []) if entry["name"] == tool), None)
         upstream_tool, arguments = tool, dict(arguments or {})
-        if descriptor is None and is_device and tool == "exec_wait":
-            # A device older than exec_wait (0.8.34): the same wait through write_stdin(chars='').
-            fallback = next((entry for entry in mcp.get("tools", []) if entry["name"] == "write_stdin"), None)
-            if fallback is not None:
-                problems = list(Draft202012Validator(exec_wait_descriptor()["inputSchema"]).iter_errors(arguments))
-                if problems:
-                    raise RoutingError("invalid tool arguments: " + "; ".join(e.message for e in problems[:3]))
-                timeout_ms = arguments.get("timeout_ms", 30000)
-                arguments = {"session_id": arguments["session_id"], "chars": "", "yield_time_ms": timeout_ms,
-                             **({"max_output_tokens": arguments["max_output_tokens"]}
-                                if arguments.get("max_output_tokens") is not None else {})}
-                descriptor, upstream_tool = fallback, "write_stdin"
+        command = is_device and tool in gateway_workspace.COMMAND_DEVICE_TOOLS
+        if command and gateway_workspace.COMMAND_FEATURE not in peer.features:
+            raise RoutingError("设备不支持外部 shell 的防误写协议；use_workspace 仍可授权文件工具")
         if descriptor is None:
             missing = self.missing_capability(peer, tool) if is_device else None
             raise missing or RoutingError(f"unknown tool {mcp_id}/{tool}")
@@ -949,7 +961,7 @@ class Gateway:
             self.check_old_device_shell(peer, descriptor, arguments)
         cap = self.client_wait_max_s()
         clamped = self.clamp_waits(upstream_tool, arguments, cap) if is_device else {}
-        selection = await self.selection(workspace_id)
+        selection = await self.selection(workspace_id, command=tool if command else None)
         if workspace_id and selection and selection["agent_id"] != peer.agent_id:
             raise RoutingError("workspace_id belongs to a different manager than mcp_id")
         if selection is None:
@@ -957,6 +969,38 @@ class Gateway:
                 default_peer, default_ws, default_name = self.hub.workspace(None)
                 if default_peer is peer and default_ws["mcp"] == name:
                     selection = {"agent_id": peer.agent_id, "workspace": default_name}
+        grant = None
+        if is_device:
+            from .workspace_native import SCOPED_TOOLS, screenshot_is_memory_only, session_tool
+
+            if tool == "screenshot" and not (session_tool(tool, arguments)
+                    and screenshot_is_memory_only(descriptor["inputSchema"].get("properties", {}))):
+                raise RoutingError("Screenshot returns an in-memory image only; use an authorized file_write to save it")
+            if {"storage_lease", "storage_scope"} & arguments.keys():
+                raise RoutingError("工作区授权是服务端凭据，不接受工具参数里的授权")
+            actor = self._workspace_actor()
+            command_scope = (selection or {}).get("scope") if command else None
+            retired = bool(command and (selection or {}).get("retired_command_scope"))
+            if command and not retired:
+                source = self.store.handle_record(command_scope) if command_scope else None
+                if (not actor or not source or source["agent_id"] != peer.agent_id
+                        or source["expires_at"] <= self.store.clock() or source["meta"].get("workspace_actor") != actor):
+                    raise RoutingError("请先用 use_device 选择设备，并传入本连接的 workspace_id；无需先选工作目录")
+            if not retired:
+                grant = self._workspace_writes.checked(peer, command_scope if command else workspace_id, actor)
+            if tool not in gateway_workspace.READ_DEVICE_TOOLS and not session_tool(tool, arguments):
+                if grant is None and not retired:
+                    handle = command_scope if command else workspace_id
+                    record = self.store.handle_record(handle) if handle else None
+                    if record and record["meta"].get("workspace_access") == "workspace_write":
+                        raise RoutingError("原工作区授权已失效，请重新使用 use_device 和 use_workspace")
+                    existing_edit = tool == "edit_file" and gateway_workspace.EDIT_EXISTING_FEATURE in peer.features
+                    if not (existing_edit or command):
+                        raise RoutingError("未选择工作区。请选择工作区（use_workspace）并传入它返回的 workspace_id")
+                elif grant is not None and not command and tool not in gateway_workspace.WRITE_DEVICE_TOOLS | SCOPED_TOOLS:
+                    raise RoutingError("当前工作区不支持这个内建设备工具")
+            if grant and "workdir" in descriptor["inputSchema"].get("properties", {}) and not arguments.get("workdir"):
+                arguments["workdir"] = grant.workdir
         workspace_name = None
         if selection and selection["agent_id"] == peer.agent_id:
             workspace_name = selection["workspace"]
@@ -1012,11 +1056,14 @@ class Gateway:
             async with progress_heartbeat(f"{tool} ({self.devices.display_name(peer.agent_id)})"):
                 if segmented:
                     result = await self._segmented(peer, name, mcp, upstream_tool, arguments, workspace_name, scope,
+                                                   grant=grant,
                                                    sent=observed_sent if marker or mcp_attempt else None,
                                                    receipt=(lambda value: observed_result(value, final=False)) if marker or mcp_attempt else None)
                 else:
                     params = {"mcp": name, "tool": upstream_tool, "arguments": arguments,
                               "workspace": workspace_name, "scope": scope}
+                    if grant is not None:
+                        params["storage_lease"] = grant.lease_id
                     observer = self._exec_observer
                     if observer is not None and is_device and upstream_tool == "exec_command" and workspace_id:
                         result = await observer.dispatch(_client_id(), peer, workspace_id, params)
@@ -1092,7 +1139,7 @@ class Gateway:
         return None
 
     async def _segmented(self, peer: Peer, name: str, mcp: dict, tool: str, arguments: dict,
-                         workspace: str | None, scope: str, *, sent=None, receipt=None) -> dict:
+                         workspace: str | None, scope: str, *, grant=None, sent=None, receipt=None) -> dict:
         """One long wait as device calls of at most ``tool_wait_max_s`` each (each within Peer.call's
         budget and the device's own call cap); the outputs are joined into one result.
 
@@ -1104,6 +1151,11 @@ class Gateway:
 
         async def device(tool_name: str, args: dict) -> dict:
             params = {"mcp": name, "tool": tool_name, "arguments": args, "workspace": workspace, "scope": scope}
+            if grant is not None:
+                current = self._workspace_writes.checked(peer, grant.handle, grant.actor)
+                if current is not grant:
+                    raise RoutingError("工作区写入授权已撤回")
+                params["storage_lease"] = grant.lease_id
             reply = await (peer.call("tool_call", params, after_send=sent) if sent else peer.call("tool_call", params))
             if receipt:
                 from .live_exec_audit_gateway import reply_status
@@ -1288,7 +1340,7 @@ class Gateway:
         return (previous, record) if details else previous
 
     async def select(self, device: str, workspace: str | None, ctx: Context, meta: dict,
-                     previous: str | None = None) -> dict:
+                     previous: str | None = None, *, write=None, chain: str | None = None) -> dict:
         """The one implementation behind use_device and set_workspace."""
         agent_id = self.devices.resolve(device)
         peer = self.hub.peer(agent_id)
@@ -1305,7 +1357,9 @@ class Gateway:
                                f"available: {names}") from None
         if self.store.live_handle_count() >= MAX_HANDLES:
             raise RoutingError("workspace context limit reached")
-        handle = uuid4().hex
+        handle = write.handle if write else uuid4().hex
+        actor = self._workspace_actor()
+        supplied_previous = previous
         client_id = _client_id()
         via = caller_device()
         if via:  # selected through a device's 本机 MCP: who asked, for the gateway's own records
@@ -1316,36 +1370,105 @@ class Gateway:
         if self._mcp_activity is not None:
             from .live_mcp_activity import selected_meta
             meta = selected_meta(meta, client_id, explicit, prior_record)
-        self.store.put_handle(handle, agent_id, workspace, client_id=client_id, meta=meta or None)
-        # Identity (design §8.2): every handle gets a mailbox address.
-        kind_hint = client_name = None
-        with contextlib.suppress(Exception):
-            kind_hint = self.client_kind(client_id)
-        with contextlib.suppress(Exception):
-            client_name = self.client_name(client_id)
-        try:
-            bound = self.mailbox.bind(handle, agent_id, workdir=descriptor.get("path"), meta=meta,
-                                      client_id=client_id, kind_hint=kind_hint, client_name=client_name,
-                                      previous=previous)
-        except RoutingError:
-            self.store.drop_handle(handle)
-            raise
-        selection["scope"] = handle
-        if self._mcp_activity is not None:
-            from .live_mcp_activity import note_route
-            note_route(peer, "use_device", {}, handle)
-        await ctx.set_state("mcpm_workspace", selection)
-        # Older stateful transports support notifications; modern clients
-        # rediscover per request and use the explicit workspace handle.
-        with contextlib.suppress(RuntimeError, AttributeError):
-            await ctx.session.send_tool_list_changed()
-        result = {"workspace_id": handle, "agent_id": agent_id, "workspace": workspace, **descriptor,
-                  "display_name": self.devices.display_name(agent_id),
-                  "device_display": self.devices.label(agent_id),
-                  "address": bound["address"], "address_display": bound["address_display"],
-                  "name_source": bound["name_source"], "mail": {"unread": bound["unread"]}}
-        if bound.get("renamed_from"):
-            result["renamed_from"] = bound["renamed_from_display"]
+        explicit_prior = (prior_record or {}).get("meta", {})
+        prior_chain = explicit_prior.get("workspace_chain")
+        if actor:
+            if (chain is None and supplied_previous and previous == supplied_previous
+                    and explicit_prior.get("workspace_actor") == actor and isinstance(prior_chain, str)):
+                chain = prior_chain
+            chain = chain or handle
+            meta = {**(meta or {}), "workspace_actor": actor, "workspace_chain": chain,
+                    "workspace_access": "workspace_write" if write else "device_read"}
+        lease = self._workspace_writes.changing(chain) if chain and not write else contextlib.nullcontext()
+        with lease:
+            chosen_path = write.workdir if write else descriptor.get("path")
+            self.store.put_handle(handle, agent_id, workspace, client_id=client_id, meta=meta or None)
+            # Identity (design §8.2): every handle gets a mailbox address.
+            kind_hint = client_name = None
+            with contextlib.suppress(Exception):
+                kind_hint = self.client_kind(client_id)
+            with contextlib.suppress(Exception):
+                client_name = self.client_name(client_id)
+            try:
+                bound = self.mailbox.bind(handle, agent_id, workdir=chosen_path, meta=meta,
+                                          client_id=client_id, kind_hint=kind_hint, client_name=client_name,
+                                          previous=previous)
+            except RoutingError:
+                self.store.drop_handle(handle)
+                raise
+            selection["scope"] = handle
+            if self._mcp_activity is not None:
+                from .live_mcp_activity import note_route
+                note_route(peer, "use_workspace" if write else "use_device", {}, handle)
+            await ctx.set_state("mcpm_workspace", selection)
+            # Older stateful transports support notifications; modern clients
+            # rediscover per request and use the explicit workspace handle.
+            with contextlib.suppress(RuntimeError, AttributeError):
+                await ctx.session.send_tool_list_changed()
+            result = {"workspace_id": handle, "agent_id": agent_id, "workspace": workspace, **descriptor,
+                      "display_name": self.devices.display_name(agent_id),
+                      "device_display": self.devices.label(agent_id),
+                      "address": bound["address"], "address_display": bound["address_display"],
+                      "name_source": bound["name_source"], "mail": {"unread": bound["unread"]}}
+            if bound.get("renamed_from"):
+                result["renamed_from"] = bound["renamed_from_display"]
+            result["access"] = "workspace_write" if write else "device_read"
+            if not write:
+                result["existing_file_edit"] = gateway_workspace.EDIT_EXISTING_FEATURE in peer.features
+            result["shell_execution"] = gateway_workspace.COMMAND_FEATURE in peer.features
+            if result["shell_execution"]:
+                result["shell_policy"] = "soft_guard_before_workspace_not_sandbox"
+            if write:
+                result.update(path=write.workdir, workdir=write.workdir, cache_dir=write.cache_dir)
+                if write.broad or gateway_workspace.broad_root(write.workdir):
+                    result["warning"] = "这是磁盘或系统目录。写入范围很大，请核对每个拟修改的路径。"
+            elif actor and chain and supplied_previous:
+                await self._workspace_writes.retire(chain)
+                if prior_record and explicit_prior.get("workspace_actor") == actor and prior_chain == chain:
+                    old_peer = self.hub.peers.get(prior_record["agent_id"])
+                    self._workspace_writes.park(supplied_previous, old_peer, actor)
+                    self.store.expire_handle(supplied_previous)
+            return result
+
+    async def select_write_workspace(self, workspace_id: str, workdir: str, ctx: Context) -> dict:
+        self.check_caller_lock()
+        state = self._workspace_writes
+        actor = self._workspace_actor()
+        row, chain = state.source(workspace_id, actor)
+        if len(state.grants) >= MAX_HANDLES:
+            state.prune()
+            if len(state.grants) >= MAX_HANDLES:
+                raise RoutingError("可写工作区数量达到上限")
+        with state.changing(chain):
+            peer = self.hub.peer(row["agent_id"])
+            grant = await state.open(peer, actor, uuid4().hex, workdir)
+            try:
+                state.source(workspace_id, actor)
+                meta = row["meta"]
+                copy_meta = {key: meta[key] for key in ("session_name", "kind", "resume_id", "companion_route", "wake")
+                             if key in meta}
+                result = await self.select(row["agent_id"], row["workspace"], ctx, copy_meta,
+                                           previous=workspace_id, write=grant, chain=chain)
+                if self.hub.peers.get(peer.agent_id) is not peer or peer.locked:
+                    raise RoutingError("设备已重新连接或锁定，请重新选择工作区")
+                await state.retire(chain)
+                # An old shell can still be observed/cancelled, but cannot start
+                # a new command or regain a revoked file write grant.
+                if row["meta"].get("workspace_access") == "device_read":
+                    state.park(workspace_id, peer, actor)
+                self.store.expire_handle(workspace_id)
+                state.grants[grant.handle] = grant
+                state.active[chain] = grant.handle
+            except (Exception, asyncio.CancelledError):
+                state.grants.pop(grant.handle, None)
+                self.store.drop_handle(grant.handle)
+                await state.close(grant)
+                raise
+        result["device_id"] = peer.agent_id
+        result["hint"] = ("传回本次 workspace_id。file_write/edit_file 可写 workdir 与 cache_dir。"
+                          + ("外部 shell 按设备原执行账户运行，不是写入沙箱。" if result["shell_execution"]
+                             else "目标设备不支持外部指令防误写协议。"))
+        result["write_tools"] = sorted(gateway_workspace.WRITE_DEVICE_TOOLS)
         return result
 
     def agent_handle(self, args: Any, *, caller: str | None = None) -> dict:
@@ -1554,6 +1677,33 @@ class Gateway:
         row = self.store.device(peer.agent_id)
         return bool(row and not row.get("revoked_at") and row.get("enrolled_via") == peer.enrolled_via)
 
+    def _prompt_device_writer(self, peer) -> bool:
+        return bool(self.prompt_library_trusted_devices and peer is not None and peer.lock_reported
+                    and self._activity_reader(peer))
+
+    async def _manage_device_prompts(self, peer, args: dict) -> dict:
+        from .agents import prompt_library as library
+        error = {"error": "此设备没有发布网关提示词的权限", "code": "forbidden"}
+        if set(args) != {"action", "data"} or not self._prompt_device_writer(peer):
+            return error
+        action, data = args["action"], args["data"]
+        if not isinstance(data, dict) or action not in ("save", "preview"):
+            return {"error": "不支持的提示词操作", "code": "unknown_op"}
+
+        def operation():
+            if not self._prompt_device_writer(peer):
+                return error
+            if action == "preview":
+                return library.preview(data)
+            return self.prompt_book.save(data, allowed=lambda: self._prompt_device_writer(peer))
+        try:
+            reply = await asyncio.to_thread(operation)
+        except library.LibraryError as e:
+            return {"error": str(e), "code": e.code}
+        if not self._prompt_device_writer(peer):
+            return {"error": "网关权限或连接已改变，请重新读取并确认结果", "code": "forbidden"}
+        return reply
+
     async def _device_activity(self, peer, args: dict) -> dict:
         denied = {"status": 403, "code": "active_exec_denied"}
         if set(args) - {"device"} or not self._activity_reader(peer):
@@ -1603,6 +1753,8 @@ class Gateway:
             if self.p2p is None:
                 raise RoutingError("p2p is not available on this gateway")
             return await self.p2p.ticket(peer, args)
+        if op == "workspace_copy_check":
+            return self.file_copy.check_pull(peer, args)
         if op == "relay_udp_alloc":
             # relay-udp/1: the lane's allocation on a cloud relay's UDP forwarder, over the relay's live link
             if self.p2p is None:
@@ -1689,6 +1841,8 @@ class Gateway:
         if op == "agent_scratch":
             # That run's session folder on the device it works on (made, or removed with the session).
             return await self.agent_scratch(args, caller=peer.agent_id)
+        if op == "prompt_library_manage":
+            return await self._manage_device_prompts(peer, args)
         if op == "prompt_library_get":
             from .agents.prompt_library import LibraryError
             if peer is None or self.hub.peers.get(peer.agent_id) is not peer or getattr(peer, "locked", False):
@@ -1699,7 +1853,7 @@ class Gateway:
                 return {"error": str(exc), "code": exc.code}
             if self.hub.peers.get(peer.agent_id) is not peer or getattr(peer, "locked", False):
                 return {"error": "网关连接已改变", "code": "forbidden"}
-            return result
+            return {**result, "writable": self._prompt_device_writer(peer)}
         if op == "api_config_get":
             result = self.api_config_get()
             if args.get("managed") and peer is not None and self.hub.peers.get(peer.agent_id) is peer \
@@ -1919,7 +2073,7 @@ class Gateway:
         if not candidates:
             raise RoutingError(f"unknown tool {reference!r}; find it with toolsearch")
         if len(candidates) > 1:
-            current = await self.selection(workspace_id) if workspace_id else None
+            current = await self.selection(workspace_id, command=candidates[0][1]) if workspace_id else None
             if current is None:
                 with contextlib.suppress(RoutingError):
                     current = await self.selection()
@@ -1958,14 +2112,19 @@ class Gateway:
             await self._touch(workspace_id)
             return {"devices": self.devices.list(include_offline=include_offline, capability=capability)}
 
-        @server.tool(title="Choose a device", annotations=ROUTING_READ_ONLY)
+        @server.tool(title="Choose a device", annotations=ROUTING_READ_ONLY, meta={display_intent.MARKER:True})
         async def use_device(device_id: str, ctx: Context, workdir: str = "default",
                              session_name: str | None = None, kind: str | None = None,
                              resume_id: str | None = None, companion_route: str | None = None,
-                             wake: str = "auto", workspace_id: str | None = None) -> dict:
+                             wake: str = "auto", workspace_id: str | None = None, intent: str | None = None) -> dict:
             """Choose a device (device_id or display name) and workdir; returns the workspace_id to pass
-            on later calls for it, its shells (default first) and your mailbox address. Pass the
+            on later calls for it, its shells (default first) and your mailbox address. Before use_workspace,
+            reads follow device policy; a supported target permits small edits to existing text files only.
+            File tools need use_workspace to create. On command-capable targets, pre-selection shell blocks
+            common creation patterns only; this is not a sandbox. Third-party MCPs are unchanged. Pass the
             workspace_id you hold to keep (or, with session_name, rename) that address."""
+            from .live_mcp_activity import note_intent
+            note_intent(intent)
             meta = _session_meta(session_name, kind, resume_id, companion_route, wake)
             selected = await self.select(device_id, workdir, ctx, meta, previous=workspace_id)
             selected["device_id"] = selected["agent_id"]
@@ -1983,6 +2142,32 @@ class Gateway:
                                 f"included; calls without it go to {fallback}"
                                 + (f". Shells: {', '.join(shells)} (default {shells[0]})" if shells else "") + ".")
             return selected
+
+        @server.tool(title="Select a writable workspace",
+                     annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+        async def use_workspace(workspace_id: str, workdir: str, ctx: Context) -> dict:
+            """Select an absolute project directory on the chosen device. A configured work-directory limit
+            applies to the selection; when unset, device policy applies across the drive. The device rejects
+            a drive root or the execution account's home itself. It can create a permitted subdirectory.
+            Returns a new workspace_id, canonical project workdir and cache_dir. Pass the new handle on later
+            calls. Native file tools write only inside those two directories. A command-capable target runs
+            shell under the existing execution account, with this project directory as the default cwd.
+            It is not a sandbox. Switching replaces this connection's previous write authorization;
+            previously started commands may finish naturally or be cancelled by their holder."""
+            return await self.select_write_workspace(workspace_id, workdir, ctx)
+
+        @server.tool(title="Release a writable workspace",
+                     annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+        async def release_workspace(workspace_id: str) -> dict:
+            """Revoke this connection's writable workspace without deleting data."""
+            self.check_caller_lock()
+            state = self._workspace_writes
+            _, chain = state.source(workspace_id, self._workspace_actor())
+            if state.active.get(chain) != workspace_id:
+                raise RoutingError("这个句柄没有有效的可写工作区")
+            with state.changing(chain):
+                await state.retire(chain)
+            return {"released": True}
 
         if legacy:
             @server.tool(title="List computers and workspaces", annotations=ROUTING_READ_ONLY)
@@ -2090,11 +2275,13 @@ class Gateway:
                 result["connectors_needing_login"] = waiting
             return result
 
-        @server.tool(title="Run an internal MCP tool")
+        @server.tool(title="Run an internal MCP tool", meta={display_intent.MARKER:True})
         async def tooluse(tool: str, arguments: dict[str, Any] | None = None, mcp_id: str | None = None,
-                          workspace_id: str | None = None) -> ToolResult:
+                          workspace_id: str | None = None, intent: str | None = None) -> ToolResult:
             """Run a tool found by toolsearch: tool is its name, or "server.tool" (e.g. "unity.get_scene");
-            mcp_id is only needed when a name is ambiguous."""
+            mcp_id is only needed when a name is ambiguous. intent is a short Chinese display label; omit private data."""
+            from .live_mcp_activity import note_intent
+            note_intent(intent)
             arguments = dict(arguments or {})
             if not isinstance(tool, str) or not tool:
                 raise RoutingError("tool is required")
@@ -2111,6 +2298,14 @@ class Gateway:
                                               arguments, workspace_id)
             target, name = await self.resolve_tool(tool, workspace_id)
             return await self.call(target, name, arguments, workspace_id)
+
+        @server.tool(title="Report progress", annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
+        async def report_progress(description: str, workspace_id: str | None = None) -> dict:
+            """Share a short Chinese progress update in the private active connection. Do not include secrets,
+            file paths or personal information. Use your current workspace_id if available. Runs no command."""
+            from .live_mcp_activity import gateway_report
+            return await gateway_report(self, description, workspace_id)
 
         from . import file_copy_tools
         file_copy_tools.register(server, self)
@@ -2169,9 +2364,9 @@ class WorkspaceProvider(Provider):
                 for entry in candidate.catalog["workspaces"].values():
                     for descriptor in self._tools_of(candidate, entry["mcp"]):
                         if self.listed(candidate, descriptor):
-                            tools.setdefault(descriptor["name"], self.make_tool(descriptor))
+                            tools.setdefault(descriptor["name"], self.make_tool(descriptor, device=self.gateway.is_device_mcp(candidate, entry["mcp"])))
             return list(tools.values())
-        return [self.make_tool(tool, peer) for tool in self._tools_of(peer, workspace["mcp"])
+        return [self.make_tool(tool, peer, device=self.gateway.is_device_mcp(peer, workspace["mcp"])) for tool in self._tools_of(peer, workspace["mcp"])
                 if self.listed(peer, tool) and "workspace_id" not in tool["inputSchema"].get("properties", {})]
 
     async def _get_tool(self, name, version=None):
@@ -2193,15 +2388,15 @@ class WorkspaceProvider(Provider):
             peer, workspace, _ = selected
             for tool in self._tools_of(peer, workspace["mcp"]):
                 if tool["name"] == name and self.exposed(peer, tool):
-                    return self.make_tool(tool, peer)
+                    return self.make_tool(tool, peer, device=self.gateway.is_device_mcp(peer, workspace["mcp"]))
         for peer in self.gateway.hub.peers.values():
             for workspace in peer.catalog["workspaces"].values():
                 for tool in self._tools_of(peer, workspace["mcp"]):
                     if tool["name"] == name and self.exposed(peer, tool):
-                        return self.make_tool(tool)
+                        return self.make_tool(tool, device=self.gateway.is_device_mcp(peer, workspace["mcp"]))
         return None
 
-    def make_tool(self, descriptor: dict, peer: Peer | None = None) -> SchemaTool:
+    def make_tool(self, descriptor: dict, peer: Peer | None = None, *, device=False) -> SchemaTool:
         """``peer``: the device the descriptor came from; only a 本机 MCP caller's own device keeps
         exec_command's "default here" clause (elsewhere the list is shared by several devices)."""
         descriptor = english_metadata(descriptor)
@@ -2217,12 +2412,18 @@ class WorkspaceProvider(Provider):
         # listing only (NexusServer.lean_meta), so a nested explicit null stays valid.
         schema = copy.deepcopy(descriptor["inputSchema"])
         schema.setdefault("properties", {})["workspace_id"] = dict(WORKSPACE_ID_SCHEMA)
+        carries_intent = (device and descriptor["name"] == "exec_command" and "intent" not in schema["properties"])
+        if carries_intent:
+            schema["properties"]["intent"] = dict(display_intent.SCHEMA)
 
         async def run(arguments: dict) -> ToolResult:
             arguments = dict(arguments)
             try:
                 handle = arguments.pop("workspace_id", None)
-                selection = await self.gateway.selection(handle)
+                if carries_intent:
+                    from .live_mcp_activity import note_intent
+                    note_intent(arguments.pop("intent", None))
+                selection = await self.gateway.selection(handle, command=descriptor["name"] if device else None)
                 peer, workspace, workspace_name = self.gateway.hub.workspace(selection)
                 return await self.gateway.call(f'{peer.agent_id}/{workspace["mcp"]}', descriptor["name"],
                                                arguments, handle)
@@ -2232,6 +2433,8 @@ class WorkspaceProvider(Provider):
         # Keep the upstream label; without it clients show the name title-cased.
         title = descriptor.get("title") or (descriptor.get("annotations") or {}).get("title")
         meta = device_contract.tool_meta(descriptor) or None
+        if carries_intent:
+            meta = {**(meta or {}), display_intent.MARKER: True}
         output_schema = descriptor.get("outputSchema")
         if descriptor["name"] in EXEC_TEXT_TOOLS:
             output_schema = None  # their results are plain text (Gateway.present)

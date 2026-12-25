@@ -305,7 +305,7 @@ class DesktopSession:
     REDIAL_S = 14.0
 
     def __init__(self, path, ticket: str, *, screen: int | None = None, fresh_ticket=None, redial=None,
-                 on_route=None, lane_mode: str = "off", lane_reflectors=(), lane_options: dict | None = None,
+                 on_route=None, on_ready=None, lane_mode: str = "off", lane_reflectors=(), lane_options: dict | None = None,
                  telemetry=None, measure: bool = False, passive: bool = False):
         self.passive = passive
         if passive and (fresh_ticket is not None or redial is not None or lane_mode != "off" or measure):
@@ -327,9 +327,20 @@ class DesktopSession:
         self.fresh_ticket = fresh_ticket
         self.redial = redial
         self.on_route = on_route
+        self.on_ready = on_ready
+        self._service_ready = False
+        self._direct_upgrade: asyncio.Task | None = None
         self.stream = None
         self.moving: asyncio.Lock | None = None
         self.redialing: asyncio.Task | None = None
+        self._bridge_timing = None
+        if not passive and os.environ.get("ANX_DESKTOP_BRIDGE_TIMING", "").strip() == "1":
+            from .vnc_bridge_timing import BridgeTiming
+            self._bridge_timing = BridgeTiming(wire_enabled=os.environ.get("ANX_DESKTOP_WIRE_TIMING") == "1")
+        self._return_timing = None
+        if not passive and os.environ.get("ANX_DESKTOP_FRAME_WIRE_TIMING") == "1":
+            from .vnc_return_timing import ReturnTiming
+            self._return_timing = ReturnTiming()
 
     @property
     def resumable(self) -> bool:
@@ -386,34 +397,93 @@ class DesktopSession:
             sending = asyncio.Lock()
 
             async def down():
+                timing = self._return_timing
                 while True:
+                    ready = timing.now() if timing is not None else None
                     data = await reader.read(256 * 1024)
                     if not data:
                         return
-                    if splice is None:
-                        await local.send_bytes(data)
+                    if timing is None:
+                        if splice is None:
+                            await local.send_bytes(data)
+                            continue
+                        async with sending:  # lane frames go in between whole messages only
+                            for chunk in splice.down(data):
+                                await local.send_bytes(chunk)
                         continue
-                    async with sending:  # lane frames go in between whole messages only
-                        for chunk in splice.down(data):
-                            await local.send_bytes(chunk)
+                    row = timing.begin(ready, reader, len(data), splice is None)
+                    try:
+                        if splice is None:
+                            timing.ws_begin(row)
+                            await local.send_bytes(data)
+                            timing.ws_done(row,len(data))
+                        else:
+                            async with sending:
+                                for chunk in splice.down(data):
+                                    timing.ws_begin(row)
+                                    await local.send_bytes(chunk)
+                                    timing.ws_done(row,len(chunk))
+                    finally:
+                        timing.finish(row,len(data))
 
             async def up():
+                timing = self._bridge_timing
                 while True:
+                    ready = timing.now() if timing is not None else None
                     message = await local.receive()
                     if message.get("type") == "websocket.disconnect":
                         return
                     if message.get("bytes") is not None:
-                        data = message["bytes"] if splice is None else splice.up(message["bytes"])
-                        if data:
-                            writer.write(data)
-                            await writer.drain()
+                        raw = message["bytes"]
+                        if timing is None:
+                            data = raw if splice is None else splice.up(raw)
+                            if data:
+                                writer.write(data)
+                                await writer.drain()
+                            continue
+                        row = timing.begin(ready, raw)
+                        try:
+                            data = raw if splice is None else splice.up(raw)
+                            timing.mark(row, "splice_done")
+                            if data:
+                                # Equality is used only to label unmodified candidate messages.
+                                row["unchanged"] = data == raw
+                                timing.snapshot(row, "before", stream, writer)
+                                wire_before = timing.wire_begin(row, stream)
+                                timing.mark(row, "write_begin")
+                                writer.write(data)
+                                timing.mark(row, "write_end")
+                                timing.wire_written(row, stream, wire_before)
+                                timing.snapshot(row, "written", stream, writer)
+                                if stream is not None:
+                                    await writer.drain_timed(timing, row)
+                                else:
+                                    started = timing.now()
+                                    try:
+                                        await writer.drain()
+                                    finally:
+                                        timing.accumulate(row, "transport_drain", started)
+                                timing.mark(row, "drain_end")
+                                timing.snapshot(row, "after", stream, writer)
+                                timing.wire_confirm(row, stream, wire_before)
+                        finally:
+                            timing.finish(row)
 
             tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
             frames = [asyncio.create_task(self._lane_frames(local, splice, sending))] \
                 if splice is not None and self.lane_mode != "off" else []
             try:
+                self._service_ready = True
+                if self.on_ready is not None:
+                    with contextlib.suppress(Exception):
+                        self.on_ready(self)
                 await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             finally:
+                self._service_ready = False
+                if self._direct_upgrade is not None:
+                    self._direct_upgrade.cancel()
+                    with contextlib.suppress(BaseException):
+                        await self._direct_upgrade
                 tasks += frames
                 for task in tasks:
                     task.cancel()
@@ -423,6 +493,15 @@ class DesktopSession:
         except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
+            if self._bridge_timing is not None:
+                with contextlib.suppress(Exception):
+                    log.info("remote desktop input bridge timing: %s",
+                             json.dumps(self._bridge_timing.summary(), separators=(",", ":")))
+            if self._return_timing is not None:
+                with contextlib.suppress(Exception):
+                    log.info("remote desktop return timing: %s",
+                             json.dumps(self._return_timing.summary(), separators=(",", ":")))
+            self._service_ready = False
             if self.redialing is not None:
                 self.redialing.cancel()
             if self.video is not None:
@@ -537,7 +616,40 @@ class DesktopSession:
                 if data is not None:
                     await local.send_bytes(data)
 
-    async def migrate(self, path) -> bool:
+    def request_connected_direct_upgrade(self, connector, note_route) -> bool:
+        """Check the current cached direct link at READY, even if its punch settled earlier."""
+        from .remote_hub import Path
+
+        if not self._service_ready or not self.path.relayed or not self.resumable:
+            return False
+        target = self.path.target or self.device_id
+        link = connector.links.get(target) if connector is not None else None
+        if link is None or not link.alive:
+            return False
+        with contextlib.suppress(Exception):
+            self.lane_recheck()
+        return self.request_direct_upgrade(
+            Path(link.port, resume=True),
+            lambda: note_route(self.device_id, "direct", link.route),
+        )
+
+    def request_direct_upgrade(self, path, moved) -> bool:
+        """One upgrade per ready relayed session; the direct path may settle before READY."""
+        if (not self._service_ready or not self.resumable or not self.path.relayed
+                or path.relayed or not getattr(path, "resume", False)):
+            return False
+        if self._direct_upgrade is not None and not self._direct_upgrade.done():
+            return False
+
+        async def upgrade():
+            if await self.migrate(path, from_relay_only=True):
+                moved()
+
+        task = self._direct_upgrade = asyncio.create_task(upgrade())
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        return True
+
+    async def migrate(self, path, *, from_relay_only: bool = False) -> bool:
         """Move the session onto ``path`` (resume.py): a fresh ticket, the resume handshake, the replay.
         False -- the session stays where it is -- when it is not resumable, the target refuses or the
         path does not answer."""
@@ -548,7 +660,7 @@ class DesktopSession:
         if stream is None or self.fresh_ticket is None or self.moving is None or not getattr(path, "resume", False):
             return False
         async with self.moving:
-            if not stream.can_migrate():
+            if (from_relay_only and not self.path.relayed) or not stream.can_migrate():
                 return False
             try:
                 ticket = await self.fresh_ticket()

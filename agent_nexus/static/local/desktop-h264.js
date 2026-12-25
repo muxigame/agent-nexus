@@ -124,6 +124,7 @@ class Context {
     pending.blank = !frame;  // drawn as nothing: never chosen over a real picture (pruneRenderQueue)
     pending.frame = frame || blankPicture();
     pending.ready = true;
+    pending.anxMediaWire?.probe.output(pending.anxMediaWire.row, !pending.blank);
     pending.resolve();
   }
 
@@ -155,7 +156,7 @@ class Context {
   /** One update is one access unit (agent_nexus/vnc.py sends a whole picture per rect): it goes to the
    *  decoder as one chunk. noVNC split it at every slice, and encoders that cut a picture into slices
    *  (x264's zero-latency threads, some hardware encoders) then decoded as torn, green pictures. */
-  decode(payload) {
+  decode(payload, mediaWire = null) {
     const parser = new this.owner.api.Parser(payload);
     let key = false;
     let slices = 0;
@@ -209,8 +210,10 @@ class Context {
       queued: this.owner.now() };
     pending.promise = new Promise((resolve) => { pending.resolve = resolve; });
     this.pending.set(timestamp, pending);
+    if (mediaWire) pending.anxMediaWire = mediaWire;
     this.owner.queued();
     try {
+      mediaWire?.probe.submit(mediaWire.row);
       this.decoder.decode(new this.owner.api.EncodedVideoChunk({ timestamp, type: key ? "key" : "delta", data: payload }));
     } catch (error) {
       this.fail(this.decoder, error);
@@ -250,6 +253,7 @@ export function pruneRenderQueue(queue) {
     if (newest.get(key(a)) === i) { kept.push(a); continue; }
     removed++;
     if (a.frame.blank) continue;  // nothing to draw, nothing skipped
+    a.frame.anxMediaWire?.probe.skip(a.frame.anxMediaWire.row);
     try { a.frame.frame?.close?.(); } catch { /* closed */ }
     dropped++;
   }
@@ -477,6 +481,8 @@ export class SteadyH264Decoder {
 
   /** noVNC's decoder interface. */
   decodeRect(x, y, width, height, sock, display) {
+    const probe = sock._anxMediaWire;
+    const wireStart = probe?.position(sock);
     if (sock.rQwait("h264 header", 8)) return false;
     const length = sock.rQshift32();
     const flags = sock.rQshift32();
@@ -498,7 +504,10 @@ export class SteadyH264Decoder {
       this.received++;
       display._anxCommitObserver?.input();
       this.bytes += length;
-      const picture = context.decode(payload);
+      const row = probe?.admit(wireStart, probe.position(sock));
+      const mediaWire = row ? {probe, row} : null;
+      const picture = context.decode(payload, mediaWire);
+      if (!picture && row) probe.notSubmitted(row);
       if (picture !== null) {
         picture.inlineH264 = true;
         picture.anxCommitEpoch = display._anxCommitObserver?.token();

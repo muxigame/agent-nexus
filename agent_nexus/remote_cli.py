@@ -1116,15 +1116,16 @@ def progress_text(snap: dict) -> str:
 
 
 #: a job that may still run: a second one now would write the same files alongside it
-CP_LATER = "等它结束后再重新运行同一条命令即可续传（别同时再开一个）"
+CP_LATER = "等它结束后再重试；已复制的相同文件可跳过，未完成的文件从头重传"
 
 
 def cmd_cp(argv: list[str], root: str | None, io: "Io") -> int:
     parser = argparse.ArgumentParser(prog=f"{PROG} cp", description=(
-        "在设备之间复制文件或文件夹（后台任务，数据在两台设备之间直接传）：anx cp <设备>:<路径> <设备>:<路径>。"
-        "目标以分隔符结尾时复制到那个文件夹里；中断后重新运行同一条命令即可续传。"))
+        "通过网关将文件复制到明确选择的工作区：anx cp <设备>:<路径> <设备>:<路径> --workspace <目标工作目录>。"
+        "目标以分隔符结尾时复制到那个文件夹里。"))
     parser.add_argument("source", help="<设备>:<路径>，本机用 .:<路径>")
     parser.add_argument("dest", help="<设备>:<路径>")
+    parser.add_argument("--workspace", help="目标设备上用于授权的目录；与目标路径是两个独立参数")
     parser.add_argument("--overwrite", action="store_true", help="覆盖目标上内容不同的同名文件")
     parser.add_argument("--console", help="本机客户端地址（默认 $ANX_CONSOLE_URL 或配置的端口）")
     args = parser.parse_args(argv)
@@ -1133,6 +1134,9 @@ def cmd_cp(argv: list[str], root: str | None, io: "Io") -> int:
         dst = parse_place(args.dest)
     except Usage as exc:
         io.err.line(f"{PROG} cp: {exc}")
+        return EXIT_USAGE
+    if not args.workspace or not args.workspace.strip():
+        io.err.line(f"{PROG} cp: 请用 --workspace <目标设备工作目录> 明确授权复制位置")
         return EXIT_USAGE
     ctx = Ctx(console_base(args.console, root, io.env), io.out, io.err)
     state: dict = {}
@@ -1151,14 +1155,36 @@ def cmd_cp(argv: list[str], root: str | None, io: "Io") -> int:
         gateway = ctx.mcp(GATEWAY_PATH)
         source, dest = device_id(src[0]), device_id(dst[0])
         try:
+            selected = data_of(gateway.call("use_device", {"device_id": dest}))
+            device_handle = selected.get("workspace_id") if isinstance(selected, dict) else None
+            if not device_handle:
+                raise CliError(EXIT_PROTOCOL, "网关没有返回目标设备会话；请更新网关后再复制")
+            granted = data_of(gateway.call("use_workspace", {"workspace_id": device_handle,
+                                                             "workdir": args.workspace.strip()}))
+        except ToolFailure as exc:
+            message = str(exc)
+            if re.search(r"unknown tool|tool .*not found|unsupported tool|未知工具", message, re.I):
+                raise CliError(EXIT_UNAVAILABLE, "此网关不支持目标工作区授权；请更新网关，没有使用旧复制路径") from None
+            raise CliError(EXIT_TOOL, f"目标工作区没有授权：{message}") from None
+        handle = granted.get("workspace_id") if isinstance(granted, dict) else None
+        if not handle:
+            raise CliError(EXIT_PROTOCOL, "网关没有返回可写工作区会话")
+        state["workspace"] = handle
+        if job.cancel.is_set():
+            state["release"] = True
+            return job.cancel_code
+        try:
             started = data_of(gateway.call("file_copy", {"src_device": source, "src_path": src[1],
                                                          "dst_device": dest, "dst_path": dst[1],
-                                                         "overwrite": bool(args.overwrite)}, 90.0))
+                                                         "overwrite": bool(args.overwrite), "workspace_id": handle}, 90.0))
         except ToolFailure as exc:
+            state["release"] = True
             raise CliError(EXIT_TOOL, f"复制没有开始：{exc}") from None
         if not isinstance(started, dict) or not started.get("job_id"):
             raise CliError(EXIT_PROTOCOL, "file_copy 没有返回任务号")
         state["job"] = job_id = str(started["job_id"])
+        if job.cancel.is_set():
+            on_cancel(job)
         job.abandon_hint = f"复制任务仍在后台运行（{job_id}）；{CP_LATER}"
         if started.get("warning"):
             io.err.line(f"{PROG}: {started['warning']}")
@@ -1191,10 +1217,11 @@ def cmd_cp(argv: list[str], root: str | None, io: "Io") -> int:
                 if state.get("cancel_error"):
                     io.err.line(f"{PROG}: 取消失败（{state['cancel_error']}），任务仍在后台运行（{job_id}）")
                 else:
+                    state["release"] = True
                     io.err.line(f"{PROG}: 已取消复制（已复制的文件保留）")
                 return job.cancel_code
             try:
-                snap = data_of(gateway.call("file_copy_status", {"job_id": job_id, "wait_ms": CP_WAIT_MS}, 40.0))
+                snap = data_of(gateway.call("file_copy_status", {"job_id": job_id, "wait_ms": CP_WAIT_MS, "workspace_id": handle}, 40.0))
             except CliError as exc:
                 if not exc.transient:
                     raise
@@ -1227,18 +1254,26 @@ def cmd_cp(argv: list[str], root: str | None, io: "Io") -> int:
                 continue
             if io.err.tty:
                 io.err.write("\r\033[K")
+            state["release"] = current in ("completed", "completed_with_errors", "failed", "cancelled", "interrupted")
             return cp_summary(snap, io)
 
     def on_cancel(_job: Job) -> None:
         job_id = state.get("job")
         if not job_id:
             return
-        stopped = state["stopped"] = threading.Event()
+        candidate = threading.Event()
+        stopped = state.setdefault("stopped", candidate)
+        if stopped is not candidate:
+            return
 
         def cancel() -> None:
+            gateway = ctx.mcp(GATEWAY_PATH)
             mcp = ctx.mcp(GATEWAY_PATH, fresh=True)
+            mcp.session, mcp.ready, mcp.version = gateway.session, gateway.ready, gateway.version
+            mcp._next = 1_000_000
             try:
-                data_of(mcp.call("file_copy_cancel", {"job_id": job_id}, KILL_TIMEOUT_S))
+                data_of(mcp.call("file_copy_cancel", {"job_id": job_id,
+                                                       "workspace_id": state["workspace"]}, KILL_TIMEOUT_S))
             except ToolFailure as exc:
                 state["cancel_error"] = str(exc)
             except CliError as exc:
@@ -1251,6 +1286,11 @@ def cmd_cp(argv: list[str], root: str | None, io: "Io") -> int:
     try:
         return run_job(work, on_cancel, io.err)
     finally:
+        if state.get("release") and state.get("workspace"):
+            try:
+                ctx.mcp(GATEWAY_PATH).call("release_workspace", {"workspace_id": state["workspace"]}, 5.0)
+            except CliError:
+                pass
         ctx.close()
 
 
@@ -1272,7 +1312,7 @@ def cp_summary(snap: dict, io: "Io") -> int:
     if state == "unknown" and snap.get("runner_device"):
         io.err.line(f"{PROG}: 任务可能仍在后台运行（{snap.get('job_id')}）；{CP_LATER}")
     elif state in ("interrupted", "unknown"):
-        io.err.line(f"{PROG}: 重新运行同一条命令即可续传")
+        io.err.line(f"{PROG}: 重新运行后可跳过已经完成的相同文件，未完成的文件从头重传")
     return CP_EXIT.get(state, 6)
 
 

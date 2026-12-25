@@ -158,7 +158,7 @@ BUSY_COPY = "文件复制进行中"
 BUSY_MCP = "本机 MCP 调用进行中"
 
 
-def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, share=None,
+def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, pulls=None, share=None,
                  transfers: Callable[[], int] | None = None, mcp_local=None, mcp_gateway=None,
                  now: float | None = None, strict: bool = False) -> list[str]:
     """What keeps this device busy right now, as short labels for the console; [] when idle.
@@ -170,7 +170,7 @@ def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, share
       (``active``; streams this device only relays for others do not count);
     * ``terminals`` (terminal.Terminals): a terminal someone read from in the last
       :data:`TERMINAL_VIEWER_S` (the console's own terminal page, or one through the gateway);
-    * ``copies`` (file_copy_device.CopyJobs): a running copy job;
+    * ``copies`` / ``pulls``: running device-side copy jobs, including scoped direct pulls;
     * ``share`` (file_share.FileShare): another device reading or uploading a file here, through
       the gateway relay or P2P -- a chunk within :data:`TRANSFER_RECENT_S`;
     * ``transfers``: how many downloads / uploads this console has running to another device
@@ -227,7 +227,7 @@ def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, share
         if strict:
             raise
     try:
-        if copies is not None and copies.running():
+        if any(jobs is not None and jobs.running() for jobs in (copies, pulls)):
             add(BUSY_COPY)
     except Exception:
         if strict:
@@ -482,11 +482,15 @@ async def loop(root: Path, busy: Callable[[], object] | None = None,
             if now >= state.next_check:
                 state.next_check = now + INTERVAL_S
                 found = await check_once(root)
+                # A local session or copy can start while the version check is in flight.
+                # Recheck both the user's mode and live activity before the install decision.
+                state.sample(_sample(busy))
+                if mode(root) != "auto":
+                    state.clear()
+                    continue
+                if state.manual:
+                    continue
                 if found["result"] == "available":
-                    if linux_update.ANDROID:
-                        # The system installer asks the user anyway, and nothing restarts before that.
-                        _log_outcome(await apply_once(root, found["via"]))
-                        continue
                     state.hold(found.get("version"), found["via"])
                 else:
                     _log_outcome(found)
@@ -496,7 +500,9 @@ async def loop(root: Path, busy: Callable[[], object] | None = None,
                 continue
             action = decide(clock(), busy=bool(state.reasons), waited=state.waited(),
                             idle_since=state.idle_since)
-            if action == "wait":
+            # Android can offer the system prompt on the first idle sample. Busy
+            # devices stay silent even though the system would ask before installing.
+            if action == "wait" and (not linux_update.ANDROID or state.reasons):
                 if state.reasons:
                     log.info("auto update: %s postponed (%s)", state.version, ", ".join(state.reasons))
                 continue

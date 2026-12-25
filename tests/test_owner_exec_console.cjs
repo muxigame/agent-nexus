@@ -81,10 +81,16 @@ test("owner projection copies the displayed text and discards a response racing 
     Object.defineProperty(globalThis, name, {value, configurable: true, writable: true});
     t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name]);
   }
-  // Load the unmodified production bytes as ESM, independent of Node's .js
-  // package-type defaults; this module has no relative imports.
-  const source = fs.readFileSync(path.join(__dirname, "../agent_nexus/static/ui/owner-exec.js"));
-  const {mountOwnerExecution} = await import("data:text/javascript;base64," + source.toString("base64"));
+  // Load production ESM and its real relative dependencies without package-type defaults.
+  const toModuleURL = (filename, cache = new Map()) => {
+    if (!cache.has(filename)) {
+      const source = fs.readFileSync(filename, "utf8").replace(/from "(\.\/[^"]+)"/g, (_, dep) =>
+        'from "' + toModuleURL(path.resolve(path.dirname(filename), dep), cache) + '"');
+      cache.set(filename, "data:text/javascript;base64," + Buffer.from(source).toString("base64"));
+    }
+    return cache.get(filename);
+  };
+  const {mountOwnerExecution} = await import(toModuleURL(path.join(__dirname, "../agent_nexus/static/ui/owner-exec.js")));
   const dispose = mountOwnerExecution(target);
   try {
     await new Promise(setImmediate);

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from mcpkit.config import ConfigError, ServiceConfig, protect, write_secret
 
-from . import paths
+from . import network_mode, paths
 from .federation import valid_id
 from .registry import RegistryError, read_json
 
@@ -51,9 +51,19 @@ def enroll_if_needed(root: Path) -> bool:
     if not profile_path.is_file():
         return False
     try:
+        with network_mode.change(root):
+            return _enroll_locked(root, profile_path)
+    except network_mode.NetworkModeError as exc:
+        raise RegistryError("cannot verify private enrollment network mode") from exc
+
+
+def _enroll_locked(root: Path, profile_path: Path) -> bool:
+    try:
         data = read_json(paths.config_path(root))
         if data.get("cloud", {}).get("enabled"):
             return False  # Never replace an existing machine's identity or credentials.
+        if network_mode.peer_bound(root):
+            return False
         profile = read_json(profile_path)
         token = profile["token"]
         if not isinstance(token, str) or not 32 <= len(token) <= 4096 or not token.isascii() or any(c.isspace() for c in token):

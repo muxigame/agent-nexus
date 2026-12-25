@@ -709,3 +709,174 @@ def test_a_service_that_stops_reading_holds_the_sender_back_not_its_memory():
         target.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("settled_before_registration", [True, False])
+def test_relay_ready_rechecks_direct_link_that_settled_before_registration_or_service_ready(nonces, settled_before_registration):
+    """One-shot native callback before service READY must not permanently strand the RFB relay."""
+    from types import SimpleNamespace
+
+    size = 1024 * 1024
+    class GatedDesktop(Desktop):
+        async def serve(self, request, reader, writer):
+            self.entered.set()
+            await self.ready_gate.wait()
+            await super().serve(request, reader, writer)
+
+    async def run():
+        desktop = GatedDesktop(size, hold_at=128 * 1024)
+        desktop.entered, desktop.ready_gate = asyncio.Event(), asyncio.Event()
+        target, target_port, relay, via_relay, fresh, _ = await _relayed_setup(desktop)
+        try:
+            local = Local()
+            direct = Path(target_port, resume=True)
+            connector = SimpleNamespace(links={"T": SimpleNamespace(alive=True, port=target_port, route="QUIC")})
+            tickets = []
+            routes = []
+            readiness = []
+
+            async def fresh_upgrade():
+                tickets.append("upgrade")
+                return await fresh()
+
+            def note(device, kind, route):
+                routes.append((device, kind, route))
+
+            def ready(session):
+                readiness.append(session.request_connected_direct_upgrade(connector, note))
+                # Direct settled callback adjacent to READY; must not spend another ticket/swap.
+                readiness.append(session.request_direct_upgrade(direct, lambda: note("T", "direct", "duplicate")))
+
+            session = DesktopSession(await via_relay(), await fresh(), fresh_ticket=fresh_upgrade, on_ready=ready)
+            session.device_id = "T"
+            if settled_before_registration:
+                # Native punch settled before run/registration.
+                assert not session.request_direct_upgrade(direct, lambda: note("T", "direct", "too early"))
+                assert not session.request_connected_direct_upgrade(connector, note)
+            running = asyncio.create_task(session.run(local))
+            await asyncio.wait_for(desktop.entered.wait(), 5)
+            await _until(lambda: session.stream is not None)
+            if not settled_before_registration:
+                # Resumable envelope exists, but the real desktop READY frame is still blocked.
+                assert session.resumable
+                assert not session.request_direct_upgrade(direct, lambda: note("T", "direct", "too early"))
+                assert not session.request_connected_direct_upgrade(connector, note)
+            assert tickets == [] and routes == []
+            desktop.ready_gate.set()
+            await _until(lambda: bool(routes))
+            assert routes == [("T", "direct", "QUIC")]
+            assert readiness == [True, False]
+            assert tickets == ["upgrade"]
+            assert not session.path.relayed
+            assert not session.request_connected_direct_upgrade(connector, note)
+            assert not session.request_direct_upgrade(direct, lambda: note("T", "direct", "duplicate"))
+            await local.inbox.put({"type": "websocket.receive", "bytes": b"single-live-input"})
+            desktop.release.set()
+            await _until(lambda: len(local.got) >= size and bytes(desktop.up) == b"single-live-input")
+            assert bytes(local.got) == _pattern(size)
+            assert local.closed is None and desktop.sessions == 1
+            assert target.sessions and next(iter(target.sessions.values())).stream.swaps == 1
+            await local.inbox.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(running, 5)
+            await asyncio.wait_for(desktop.ended.wait(), 5)
+            assert target.sessions == {}
+        finally:
+            await relay.close()
+            await target.close()
+
+    asyncio.run(run())
+
+
+def test_legacy_one_shot_direct_callback_before_registration_leaves_live_relay(nonces):
+    """Negative control for the old behavior: settle once, do not recheck on READY."""
+    desktop = Desktop(128 * 1024)
+
+    async def run():
+        target, target_port, relay, via_relay, fresh, _ = await _relayed_setup(desktop)
+        try:
+            local = Local()
+            session = DesktopSession(await via_relay(), await fresh(), fresh_ticket=fresh)
+            assert not await session.migrate(Path(target_port, resume=True))
+            running = asyncio.create_task(session.run(local))
+            await _until(lambda: len(local.got) >= desktop.size)
+            assert session.path.relayed and session.resumable
+            assert next(iter(target.sessions.values())).stream.swaps == 0
+            await local.inbox.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(running, 5)
+            await asyncio.wait_for(desktop.ended.wait(), 5)
+        finally:
+            await relay.close()
+            await target.close()
+
+    asyncio.run(run())
+
+
+def test_pending_direct_upgrade_is_cancelled_when_browser_leaves(nonces):
+    desktop = Desktop(128 * 1024)
+
+    async def run():
+        target, target_port, relay, via_relay, fresh, _ = await _relayed_setup(desktop)
+        try:
+            local = Local()
+            ticket_entered, ticket_cancelled = asyncio.Event(), asyncio.Event()
+            routes = []
+
+            async def slow_ticket():
+                ticket_entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    ticket_cancelled.set()
+
+            direct = Path(target_port, resume=True)
+            session = DesktopSession(await via_relay(), await fresh(), fresh_ticket=slow_ticket,
+                                     on_ready=lambda s: s.request_direct_upgrade(direct, lambda: routes.append("moved")))
+            running = asyncio.create_task(session.run(local))
+            await asyncio.wait_for(ticket_entered.wait(), 5)
+            assert not session.request_direct_upgrade(direct, lambda: routes.append("duplicate"))
+            await local.inbox.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(running, 5)
+            assert ticket_cancelled.is_set()
+            assert session._direct_upgrade.cancelled() and not session.request_direct_upgrade(direct, lambda: None)
+            assert routes == []
+            await asyncio.wait_for(desktop.ended.wait(), 5)
+        finally:
+            await relay.close()
+            await target.close()
+
+    asyncio.run(run())
+
+
+def test_direct_upgrade_with_rejected_ticket_preserves_relay_and_no_automatic_retry(nonces):
+    desktop = Desktop(256 * 1024)
+
+    async def run():
+        target, target_port, relay, via_relay, fresh, _ = await _relayed_setup(desktop)
+        try:
+            local = Local()
+            attempts, routes = [], []
+            direct = Path(target_port, resume=True)
+
+            async def invalid_ticket():
+                attempts.append("one")
+                return "expired-or-unknown-ticket"
+
+            session = DesktopSession(await via_relay(), await fresh(), fresh_ticket=invalid_ticket,
+                                     on_ready=lambda s: s.request_direct_upgrade(direct, lambda: routes.append("moved")))
+            running = asyncio.create_task(session.run(local))
+            await _until(lambda: session._direct_upgrade is not None and session._direct_upgrade.done())
+            await _until(lambda: len(local.got) >= desktop.size)
+            assert session.path.relayed and session.stream.state == resume.ATTACHED
+            assert attempts == ["one"] and routes == []
+            assert bytes(local.got) == _pattern(desktop.size)
+            await local.inbox.put({"type": "websocket.receive", "bytes": b"after-rejected-upgrade"})
+            await _until(lambda: bytes(desktop.up) == b"after-rejected-upgrade")
+            assert attempts == ["one"] and local.closed is None
+            await local.inbox.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(running, 5)
+            await asyncio.wait_for(desktop.ended.wait(), 5)
+        finally:
+            await relay.close()
+            await target.close()
+
+    asyncio.run(run())

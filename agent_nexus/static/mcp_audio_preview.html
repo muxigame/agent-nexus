@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Audio preview</title>
+<style>
+body{margin:0;font:14px system-ui;color:CanvasText;background:Canvas;color-scheme:light dark}
+main{padding:12px;display:flex;align-items:center;gap:12px}
+button{font:inherit;padding:6px 12px}p{margin:0}
+</style></head><body><main aria-label="Audio preview">
+<button id="play" type="button" disabled>Play</button>
+<p id="status" role="status">Waiting for audio preview...</p>
+</main><script>
+(() => {
+  const id = "agent-nexus-audio-init-v1";
+  const protocolVersion = "2026-01-26";
+  const btn = document.getElementById("play");
+  const status = document.getElementById("status");
+  const Host = window.parent;
+  let ready = false, origin = null, payload = null, context = null, source = null, generation = 0;
+  const post = (message) => Host.postMessage({jsonrpc:"2.0", ...message}, origin && origin !== "null" ? origin : "*");
+  const stop = () => { if (source) { const old = source; source = null; old.stop(); old.disconnect(); } };
+  const clear = (message) => {
+    generation++; stop(); payload = null;
+    btn.disabled = true; btn.textContent = "Play"; status.textContent = message;
+  };
+  window.addEventListener("message", (event) => {
+    if (event.source !== Host || Host === window || !event.data || event.data.jsonrpc !== "2.0") return;
+    const message = event.data;
+    if (!ready) {
+      if (message.id !== id || message.result?.protocolVersion !== protocolVersion) return;
+      origin = event.origin; ready = true;
+      post({method:"ui/notifications/initialized", params:{}});
+      return;
+    }
+    if (event.origin !== origin) return;
+    if (message.method === "ui/resource-teardown") {
+      clear("Audio preview closed.");
+      if (context) context.close().catch(() => {});
+      post({id:message.id,result:{}});
+      return;
+    }
+    if (message.method === "ui/notifications/tool-cancelled") {
+      clear("Audio preview cancelled."); return;
+    }
+    if (message.method !== "ui/notifications/tool-result") return;
+    clear("This host did not deliver playable audio.");
+    if (message.params?.isError) { status.textContent = "Audio preview unavailable."; return; }
+    const content = message.params?.content;
+    if (!Array.isArray(content)) return;
+    const clip = content.find((block) => block?.type === "audio" && block.mimeType === "audio/wav");
+    if (!clip || typeof clip.data !== "string" || clip.data.length > 349528
+        || !/^[A-Za-z0-9+/]+={0,2}$/.test(clip.data)) return;
+    payload = clip.data; btn.disabled = false; status.textContent = "Audio ready. Press Play to listen.";
+  });
+  btn.addEventListener("click", async () => {
+    if (!payload) return;
+    if (source) { stop(); btn.textContent = "Play"; status.textContent = "Audio stopped."; return; }
+    const started = generation;
+    btn.disabled = true;
+    try {
+      context ||= new AudioContext();
+      await context.resume();
+      const data = Uint8Array.from(atob(payload), (char) => char.charCodeAt(0));
+      if (data.length > 262144 || data.length < 44
+          || String.fromCharCode(...data.slice(0,4)) !== "RIFF"
+          || String.fromCharCode(...data.slice(8,12)) !== "WAVE") throw Error("Invalid WAV");
+      const buffer = await context.decodeAudioData(data.buffer);
+      if (started !== generation) return;
+      if (buffer.duration > 8.05 || buffer.numberOfChannels > 2) throw Error("Oversized WAV");
+      const current = context.createBufferSource();
+      source = current;
+      current.buffer = buffer;
+      current.connect(context.destination);
+      current.onended = () => {
+        if (source === current) { source = null; current.disconnect(); btn.textContent = "Play"; status.textContent = "Audio finished."; }
+      };
+      current.start();
+      btn.textContent = "Stop"; status.textContent = "Playing audio.";
+    } catch {
+      if (started === generation) status.textContent = "Audio playback is unavailable in this host.";
+    } finally {
+      if (started === generation) btn.disabled = false;
+    }
+  });
+  if (Host !== window) post({id,method:"ui/initialize",params:{protocolVersion,appCapabilities:{},
+    appInfo:{name:"Agent Nexus audio preview",version:"1.0.0"}}});
+})();
+</script></body></html>

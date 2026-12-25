@@ -78,7 +78,7 @@ def _platform(monkeypatch, name):
 # --------------------------------------------------------------------------- NVENC and BGRA input
 
 def test_nvenc_gets_nv12_by_default(monkeypatch, fake_av):
-    """bgr0 input measured slower on roc-desktop (13.7 ms vs 1.8 + 6.8 ms a 1440p frame): opt-in only."""
+    """bgr0 input measured slower on a Windows test machine (13.7 ms vs 1.8 + 6.8 ms a 1440p frame): opt-in only."""
     from agent_nexus import vnc_h264
     _platform(monkeypatch, "win32")
     monkeypatch.delenv("ANX_DESKTOP_RGB_INPUT", raising=False)

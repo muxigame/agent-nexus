@@ -206,51 +206,11 @@ def test_repeated_transient_failure_is_bounded(monkeypatch):
     assert len(bucket.calls) == 3 and delays == [1, 2]
 
 
-def test_multipart_publish_updates_stable_pointers_after_all_versioned_verification(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
+def test_standalone_publisher_cannot_bypass_serial_release_job(tmp_path, monkeypatch):
     dist = release(tmp_path)
-    setup = next(dist.glob("*.exe"))
-    sig = next(dist.glob("*.sig"))
-    feed = dist / "latest.json"
-    original = {p.name: p.read_bytes() for p in [setup, sig, feed]}
-    events, sizes = [], {}
-    monkeypatch.setattr(publish, "RESUMABLE_BYTES", setup.stat().st_size - 1)
-    monkeypatch.setattr(publish.time, "sleep", lambda _: None)
-
-    class Bucket(FakeBucket):
-        def put_object_from_file(self, key, path, headers):
-            events.append(("upload", key))
-            sizes[key] = Path(path).stat().st_size
-
-    bucket = Bucket([FakeRequestError(TimeoutError("transient"))])
-
-    def resumable_upload(bucket, key, path, **kwargs):
-        events.append(("upload", key))
-        content = Path(path).read_bytes()
-        if key.endswith(".exe"):
-            assert bucket.upload_part(key, "same-existing", 5, FakeSdkPart(content)) == "etag"
-        sizes[key] = len(content)
-
-    def remote_size(url):
-        key = "agent-nexus/" + url.removeprefix(BASE + "/")
-        events.append(("verify", key))
-        return sizes[key]
-
-    sdk = SimpleNamespace(resumable_upload=resumable_upload,
-                          exceptions=SimpleNamespace(RequestError=FakeRequestError))
-    monkeypatch.setattr(publish, "_bucket", lambda *args: (sdk, bucket))
-    monkeypatch.setattr(publish, "remote_size", remote_size)
-    assert publish.main(["--dist", str(dist), "--version", "0.2.1", "--public-base", BASE]) == 0
-    assert events[-2:] == [("upload", "agent-nexus/downloads.json"), ("upload", "agent-nexus/latest.json")]
-    assert len([ev for ev in events[:-2] if ev[0] == "verify"]) == 4
-    assert {p.name: p.read_bytes() for p in [setup, sig, feed]} == original
-
-    events.clear()
-    forbidden = Bucket([PermissionError("denied at part 5")])
-    monkeypatch.setattr(publish, "_bucket", lambda *args: (sdk, forbidden))
+    monkeypatch.setattr(publish, "_bucket", lambda *args: pytest.fail("standalone script got write credentials"))
     assert publish.main(["--dist", str(dist), "--version", "0.2.1", "--public-base", BASE]) == 1
-    assert not any(key in ("agent-nexus/downloads.json", "agent-nexus/latest.json") for _, key in events)
+
 
 def test_real_oss2_multipart_scheduler_uses_same_session_and_parts_offline(tmp_path, monkeypatch):
     """Exercise the installed SDK's real sized adapters/worker queue against a fake bucket."""
@@ -302,3 +262,20 @@ def test_real_oss2_multipart_scheduler_uses_same_session_and_parts_offline(tmp_p
     assert sorted(completed) == [(n, len(data), n) for n, data in enumerate(chunks, 1)]
     assert sorted(uploaded) == sorted([*enumerate(chunks, 1), (5, chunks[4])])
     assert delays == [1]
+
+
+def test_immutable_multipart_forbid_overwrite_survives_completion(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+    path = tmp_path / "package.bin"
+    path.write_bytes(b"data")
+    monkeypatch.setattr(publish, "RESUMABLE_BYTES", 1)
+    class Bucket:
+        def complete_multipart_upload(self, key, session, parts, headers):
+            assert (key, session, parts) == ("release/package.bin", "upload-id", [])
+            assert headers == {"Content-Type": "application/octet-stream", "x-oss-forbid-overwrite": "true"}
+    def schedule(bucket, key, filename, *, headers, **kwargs):
+        assert headers["x-oss-meta-anx-sha256"] == "digest"
+        bucket.complete_multipart_upload(key, "upload-id", [], headers={"Content-Type": "application/octet-stream"})
+    sdk = NS(resumable_upload=schedule, exceptions=NS(RequestError=FakeRequestError))
+    publish.upload(sdk, Bucket(), path, "release/package.bin", extra_headers={
+        "x-oss-forbid-overwrite": "true", "x-oss-meta-anx-sha256": "digest"})

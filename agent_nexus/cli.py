@@ -1158,10 +1158,16 @@ def _hidden_fileops(rest: list[str]) -> int:
     return fileops_main()
 
 
+def _hidden_workspace_fileops(rest: list[str]) -> int:
+    from .storage_policy import standalone_workspace_worker
+    return standalone_workspace_worker()
+
+
 #: Verbs a frozen build runs instead of ``python -m <module>`` / ``python -I <copied script>`` (paths.self_argv):
 #: not in ``--help``, found before argparse, and none reads a root or sets up logging (their stdout is a protocol).
 HIDDEN_COMMANDS = {"self-check": lambda rest: cmd_self_check(), "session-helper": _hidden_session_helper,
-                   "approve-mcp": _hidden_approve_mcp, "__fileops": _hidden_fileops}
+                   "approve-mcp": _hidden_approve_mcp, "__fileops": _hidden_fileops,
+                   "__workspace-fileops": _hidden_workspace_fileops}
 
 
 def _frozen_windows_startup() -> None:

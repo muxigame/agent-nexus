@@ -6,55 +6,114 @@ from playwright.sync_api import expect
 from test_workbench_smoke import ORIGIN, console
 
 
-def test_publish_shared_template_in_selected_network_and_never_mix_the_private_library(console):
+def test_publish_gateway_template_and_never_mix_the_private_library(console):
     page, data = console
-    one, two = "a" * 64, "b" * 64
-    data["/api/cloud"] = {"state": "not_joined"}
-    data["/api/agents/prompt-libraries"] = {"gateway": False, "gateway_connected": False, "networks": [
-        {"id": one, "name": "网络甲", "owner": True}, {"id": two, "name": "网络乙", "owner": False}]}
-    data[f"/api/agents/prompt-libraries/{one}/read"] = {
-        "scope": one, "revision": 1, "digest": "c" * 64, "writable": True,
-        "fragments": [{"id": "a", "title": "网络甲片段", "text": "fixture a"}],
-        "presets": [{"id": "default", "name": "默认", "order": ["a"], "enabled": {}}]}
-    data[f"/api/agents/prompt-libraries/{two}/read"] = {
-        "scope": two, "revision": 8, "digest": "d" * 64, "writable": False, "stale": True,
-        "fragments": [{"id": "b", "title": "网络乙片段", "text": "fixture b"}],
-        "presets": [{"id": "other", "name": "乙预设", "order": ["b"], "enabled": {}}]}
-    data[f"/api/agents/prompt-libraries/{one}/preview"] = {"text": "fixture preview", "segments": [], "unknown_vars": []}
-    publications, private_reads = [], []
+    prefix = "/api/agents/prompt-library-active/"
+    state = {"mode": "gateway", "binding": "gateway:A"}
+    books = {
+        "gateway": {
+            "revision": 1, "digest": "c" * 64, "authority": "gateway-fixture", "writable": True,
+            "fragments": [{"id": "g", "title": "网关片段", "text": "fixture gateway"}],
+            "presets": [{"id": "default", "name": "默认", "order": ["g"], "enabled": {}}],
+        },
+        "local": {
+            "writable": True,
+            "fragments": [{"id": "l", "title": "本机片段", "text": "fixture private"}],
+            "presets": [{"id": "default", "name": "默认", "order": ["l"], "enabled": {}}],
+        },
+    }
+    reads, writes, bypass = [], [], []
 
-    def private(route):
-        private_reads.append(route.request.url)
-        route.fulfill(json={"presets": [], "fragments": []})
+    def active(route):
+        action = route.request.url.split(prefix)[-1]
+        mode = state["mode"]
+        assert route.request.headers.get("x-anx") == "1"
+        binding = route.request.headers.get("x-anx-prompt-binding")
+        if mode == "unknown":
+            return route.fulfill(status=409, json={"error": "无法确认当前网络模式", "code": "prompt_scope"})
+        if mode == "disconnected":
+            return route.fulfill(status=409, json={"error": "网关未连接，没有改用本机",
+                                                   "code": "prompt_library_unavailable"})
+        if action == "scope":
+            assert route.request.method == "GET" and binding is None
+            return route.fulfill(json={"scope": mode, "binding": state["binding"]})
+        if binding != state["binding"]:
+            return route.fulfill(status=409, json={"error": "网络模式已改变", "code": "prompt_scope"})
+        book = books[mode]
+        if action == "read":
+            assert route.request.method == "GET"
+            reads.append(mode)
+            return route.fulfill(json=book)
+        if action == "save":
+            assert route.request.method == "POST"
+            body = route.request.post_data_json
+            writes.append((mode, body))
+            if mode == "gateway":
+                book.update(body["doc"], revision=2, digest="e" * 64)
+            else:
+                book.update(body)
+            return route.fulfill(json=book)
+        assert action == "preview"
+        return route.fulfill(json={"text": "fixture preview", "segments": [], "unknown_vars": []})
 
-    def publish(route):
-        body = route.request.post_data_json
-        publications.append(body)
-        route.fulfill(json={**data[f"/api/agents/prompt-libraries/{one}/read"], **body["doc"], "revision": 2, "digest": "e" * 64})
+    def legacy(route):
+        bypass.append(route.request.url)
+        return route.fulfill(status=404, json={})
 
-    page.route("**/api/agents/local/agent_prompts", private)
-    page.route(f"**/api/agents/prompt-libraries/{one}/save", publish)
-    page.goto(ORIGIN + f"/#/agent?tab=prompts&scope={one}")
-    expect(page.get_by_label("提示词库范围")).to_have_value(one)
+    page.route("**" + prefix + "*", active)
+    page.route("**/api/agents/local/agent_prompts", legacy)
+    page.route("**/api/agents/prompt-libraries/*/read", legacy)
+
+    # Legacy scope selection cannot divert the configured gateway into the private library.
+    data["/api/peer-network"]["network_mode"] = "gateway"
+    page.goto(ORIGIN + "/#/agent?tab=prompts&scope=local")
+    expect(page.get_by_label("提示词库范围")).to_have_count(0)
+    expect(page.get_by_text("网关片段", exact=True).first).to_be_visible()
+    expect(page.get_by_text("本机片段", exact=True)).to_have_count(0)
     page.get_by_role("button", name="新建预设").click()
     dialog = page.get_by_role("dialog")
     dialog.get_by_label("预设名称").fill("助手提示词")
     dialog.get_by_role("button", name="创建", exact=True).click()
-    button = page.get_by_role("button", name="发布模板")
-    expect(button).to_be_visible()
-    assert not publications and not private_reads
-    button.click()
-    expect(page.get_by_text("网络甲 · 独立网络 · 第 2 版 · 已发布", exact=True)).to_be_visible()
-    payload, = publications
+    publish = page.get_by_role("button", name="发布模板")
+    expect(publish).to_be_visible()
+    assert not writes and reads == ["gateway"]
+    publish.click()
+    expect(page.get_by_text("中心化网关 · 第 2 版", exact=False)).to_contain_text("已发布")
+    (mode, payload), = writes
+    assert mode == "gateway"
     assert payload["revision"] == 1 and payload["digest"] == "c" * 64
-    assert [entry["id"] for entry in payload["doc"]["fragments"]] == ["a"]
+    assert payload["authority"] == "gateway-fixture"
+    assert [entry["id"] for entry in payload["doc"]["fragments"]] == ["g"]
     assert any(entry["name"] == "助手提示词" for entry in payload["doc"]["presets"])
-    page.get_by_label("提示词库范围").select_option(two)
-    expect(page.get_by_text("乙预设", exact=True)).to_be_visible()
-    expect(page.get_by_text("网络乙片段", exact=True)).to_be_visible()
-    expect(page.get_by_text("网络甲片段", exact=True)).to_have_count(0)
-    expect(page.get_by_role("button", name="发布模板")).to_have_count(0)
-    assert not private_reads
+
+    # Configured gateway outage and unknown mode must not read or save another library.
+    for unavailable, message in (("disconnected", "网关未连接"), ("unknown", "无法确认当前网络模式")):
+        state.update(mode=unavailable)
+        page.reload()
+        expect(page.get_by_text(message, exact=False)).to_contain_text("不会改用其他提示词库")
+        expect(publish).to_have_count(0)
+        expect(page.get_by_text("本机片段", exact=True)).to_have_count(0)
+        assert reads == ["gateway"] and len(writes) == 1
+
+    # Independent and standalone modes both edit the same private library, not a peer/shared scope.
+    data["/api/cloud"] = {"state": "not_joined"}
+    for mode in ("peer", "none"):
+        data["/api/peer-network"]["network_mode"] = mode
+        state.update(mode="local", binding=f"local:{mode}")
+        page.goto(ORIGIN + "/#/agent?tab=prompts&scope=gateway")
+        page.reload()
+        expect(page.get_by_text("本机片段", exact=True).first).to_be_visible()
+        expect(page.get_by_text("网关片段", exact=True)).to_have_count(0)
+        expect(publish).to_have_count(0)
+        if mode == "peer":
+            page.get_by_role("button", name="编辑", exact=True).first.click()
+            page.get_by_role("textbox", name="片段内容").fill("只保存到本机")
+            with page.expect_response("**" + prefix + "save"):
+                page.get_by_role("button", name="保存", exact=True).click()
+    assert [mode for mode, _ in writes] == ["gateway", "local"]
+    assert books["local"]["fragments"][0]["text"] == "只保存到本机"
+    assert books["gateway"]["fragments"][0]["text"] == "fixture gateway"
+    assert not bypass
 
 
 def test_local_runner_can_use_a_joined_network_preset_without_opening_gateway(console):

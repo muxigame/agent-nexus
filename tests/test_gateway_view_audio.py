@@ -82,12 +82,13 @@ async def test_gateway_device_view_audio(tmp_path, monkeypatch):
                 video.mux(packet)
             for packet in stream.encode():
                 video.mux(packet)
-    cfg=oauth_config(tmp_path,monkeypatch,stateless=True)
+    cfg=oauth_config(tmp_path,monkeypatch,stateless=True,gateway={"mcp_audio_player":True})
     monkeypatch.setenv("TOKEN_A",TOKEN_A)
     cfg["agents"]={"pc-a":"TOKEN_A"}
     app=build_cloud_app(cfg,tmp_path)
     provider=InboxWeb(app.state.gateway,app.state.mcp,cfg).provider
     credentials=provider.issue("audio-fixture",["tools"]).access_token
+    other=provider.issue("audio-other-fixture",["tools"]).access_token
     gateway=await serve(app)
     cloud={"enabled":True,"agent_id":"pc-a","url":f"ws://127.0.0.1:{gateway.port}","token_env":"TOKEN_A",
            "workspaces":{"default":{"path":str(home),"mcp":"device"}}}
@@ -122,6 +123,21 @@ async def test_gateway_device_view_audio(tmp_path, monkeypatch):
             async def preview(path,**kwargs):
                 return await rpc("tools/call",{"name":"tooluse","arguments":{
                    "mcp_id":"pc-a/device","tool":"view_audio","workspace_id":work,"arguments":{"path":path,**kwargs}}})
+            from agent_nexus.mcp_audio_player import MIME, URI
+            player = next(tool for tool in listed["tools"] if tool["name"]=="play_audio_preview")
+            assert player["_meta"]["ui"]["resourceUri"] == URI
+            assert "ui" not in next(tool for tool in listed["tools"] if tool["name"]=="tooluse").get("_meta",{})
+            await rpc("resources/read",{"uri":URI},auth=False)
+            html = (await rpc("resources/read",{"uri":URI}))["contents"][0]
+            assert html["mimeType"] == MIME and "AudioContext" in html["text"]
+            assert "standalone-private-output" not in html["text"] and "/media/" not in html["text"]
+            widget = {"name":"play_audio_preview","arguments":{"path":"short.wav","workspace_id":work}}
+            wrapped = await rpc("tools/call",widget)
+            assert wrapped["content"][0]["type"] == "audio"
+            denied = await client.post("/mcp",json={"jsonrpc":"2.0","id":21,"method":"tools/call","params":widget},
+                                       headers={"Authorization":"Bearer "+other})
+            assert denied.status_code == 200 and ('"isError":true' in denied.text or '"error":' in denied.text)
+            assert '"type":"audio"' not in denied.text
             short=await preview("short.wav")
             assert not short.get("isError"), short
             audio=next(x for x in short["content"] if x["type"]=="audio")

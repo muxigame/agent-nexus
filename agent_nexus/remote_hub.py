@@ -63,9 +63,11 @@ moves a live session onto the new stream (:meth:`RemoteHub.resume`).
 from __future__ import annotations
 
 import asyncio
+import os
 import base64
 import contextlib
 import json
+import os
 import logging
 import secrets
 import struct
@@ -176,7 +178,19 @@ class Path:
             writer.close()
             raise
         secure_reader, secure_writer = e2e.wrap(reader, writer, ticket, e2e.CALLER)
-        writer.write(hello2(service, ticket, **extra))  # plain line, then everything is sealed
+        preface = hello2(service, ticket, **extra)
+        writer.write(preface)  # plain line, then everything is sealed
+        if (not self.relayed and service in ("desktop", "resume")
+                and os.environ.get("ANX_DESKTOP_WIRE_TIMING") == "1"):
+            secure_writer.enable_wire_cursor(len(preface))
+        if (not self.relayed and service in ("desktop", "resume")
+                and os.environ.get("ANX_DESKTOP_FRAME_WIRE_TIMING") == "1"):
+            # Reverse stream has no plaintext prefix: target's first READY is sealed.
+            source_port = None
+            sock = writer.get_extra_info("sockname")
+            if sock and sock[0] in ("127.0.0.1", "::1") and type(sock[1]) is int and 1 <= sock[1] <= 65535:
+                source_port = sock[1]
+            secure_reader.enable_rx_wire_timing(0, source_port)
         await writer.drain()
         return secure_reader, secure_writer
 
@@ -313,7 +327,7 @@ class RemoteHub:
                 return
             service = str(request.get("service") or "")
             if service == "resume" and secure:
-                await self._resume(request, reader, writer)
+                await self._resume(request, reader, writer, prefix_len=len(line))
                 return
             ticket = self._find(str(request.get("tid") or "")) if secure else str(request.get("ticket") or "")
             caller = self._redeem(ticket or "", service)
@@ -328,7 +342,17 @@ class RemoteHub:
             if service == "desktop" and "passive_desktop" in request:
                 return
             if secure:
+                wire_enabled = service == "desktop" and os.environ.get("ANX_DESKTOP_WIRE_TIMING") == "1"
+                frame_enabled = service == "desktop" and os.environ.get("ANX_DESKTOP_FRAME_WIRE_TIMING") == "1"
+                if wire_enabled or frame_enabled:
+                    from .host_wire_timing import loopback_source_port
+                    source_port = loopback_source_port(writer)
                 reader, writer = e2e.wrap(reader, writer, ticket, e2e.TARGET)
+                if wire_enabled:
+                    reader.enable_rx_wire_timing(len(line), source_port)
+                if frame_enabled:
+                    writer.enable_wire_cursor(0)
+                    writer.wire_loopback_source_port=source_port
             log.info("remote %s session from %s%s", service, caller or "?", " (end-to-end)" if secure else "")
             if service == "relay" and self.relay is not None and not secure:
                 await self._relay(request, caller, reader, writer)
@@ -393,7 +417,7 @@ class RemoteHub:
             return None, "cannot resume from there"
         return live, ""
 
-    async def _resume(self, request: dict, reader, writer) -> None:
+    async def _resume(self, request: dict, reader, writer, *, prefix_len=0) -> None:
         """``{"service": "resume", "tid", "sid", "rx", "proof"}``: move a live session onto this stream."""
         sid = request.get("sid")
         live = self.sessions.get(sid) if resume_mod.valid_sid(sid) else None
@@ -404,6 +428,13 @@ class RemoteHub:
             await writer.drain()
             return
         secure_reader, secure_writer = e2e.wrap(reader, writer, ticket, e2e.TARGET)
+        if prefix_len and os.environ.get("ANX_DESKTOP_WIRE_TIMING") == "1":
+            from .host_wire_timing import loopback_source_port
+            secure_reader.enable_rx_wire_timing(prefix_len, loopback_source_port(writer))
+        if prefix_len and os.environ.get("ANX_DESKTOP_FRAME_WIRE_TIMING") == "1":
+            from .host_wire_timing import loopback_source_port
+            secure_writer.enable_wire_cursor(0)
+            secure_writer.wire_loopback_source_port=loopback_source_port(writer)
         try:
             live, why = self.resume(sid, request.get("proof"), request.get("rx"), caller)
             if live is None:

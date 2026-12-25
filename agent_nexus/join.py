@@ -23,7 +23,7 @@ from typing import Any
 
 from mcpkit.config import ConfigError, ServiceConfig, protect, secret_path, write_secret
 
-from . import paths
+from . import network_mode, paths
 from .invites import EnrollError, decode_invite
 
 TOKEN_SECRET = "cloud/device-token"
@@ -120,6 +120,18 @@ def join(root: Path, invite: Any, *, agent_id: str | None = None, hostname: str 
         raise JoinError(409, "managed", "这台设备由私有入网配置管理，不能用邀请码更换网关")
     if joined(root) and not replace:
         raise JoinError(409, "already_joined", "这台设备已经加入了网关；先退出再用新的邀请码加入")
+    try:
+        with network_mode.change(root):
+            if network_mode.peer_bound(root):
+                raise JoinError(409, "peer_mode_active", "请先断开设备网络，再加入网关")
+            if joined(root) and not replace:
+                raise JoinError(409, "already_joined", "这台设备已经加入了网关；请先退出")
+            return _join_locked(root, decoded, agent_id=agent_id, hostname=hostname, http=http, timeout=timeout)
+    except network_mode.NetworkModeError as exc:
+        raise JoinError(409, "network_mode_unavailable", str(exc)) from exc
+
+
+def _join_locked(root, decoded, *, agent_id, hostname, http, timeout):
     # Check that this root can keep the token *before* the invite is used up: a failure after
     # /enroll leaves the device registered on the gateway and the invite spent.
     config = ServiceConfig(name="manager", root=root, dir=root)
@@ -207,6 +219,14 @@ def _describe(exc: Exception) -> str:
 
 
 def leave(root: Path) -> dict:
+    try:
+        with network_mode.change(root):
+            return _leave_locked(root)
+    except network_mode.NetworkModeError as exc:
+        raise JoinError(409, "network_mode_unavailable", str(exc)) from exc
+
+
+def _leave_locked(root: Path) -> dict:
     """Forget the gateway: remove the device token and disable the ``cloud`` section."""
     root = Path(root)
     if managed(root):

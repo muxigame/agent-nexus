@@ -17,7 +17,7 @@ from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
 from test_compat_matrix import (AGENT_ID, AGENT_TOKEN, DEVICE_TOOLS, SERVER_TOKEN, Recorder, _start_gateway,
-                                device_server, extra_server, package)
+                                current_read_aliases, device_server, extra_server, package)
 
 CASES = [("current", "legacy", "device"), ("legacy", "current", "workspace"), ("current", "current", "device")]
 
@@ -40,8 +40,13 @@ async def test_device_plugin_name_is_interchangeable(tmp_path, monkeypatch, agen
     # resolves that to whichever of the two names it actually runs.
     cloud = {"agent_id": AGENT_ID, "url": f"ws://127.0.0.1:{port}", "token_env": "AGENT_TOKEN",
              "workspaces": {"project": {"path": str(workdir), "mcp": "workspace"}}, "refresh_interval_s": 60}
+    current_gateway = gateway_kind == "current"
+    device = device_server(AGENT_ID)
+    if current_gateway:
+        current_read_aliases(device, AGENT_ID)
+    read_tool = "file_read" if current_gateway else "execute"
     agent = asyncio.create_task(agent_module.run_agent(tmp_path, cloud, transports={
-        plugin: device_server(AGENT_ID), "extra": extra_server()}, ready=ready))
+        plugin: device, "extra": extra_server()}, ready=ready))
     try:
         await asyncio.wait_for(ready.wait(), 20)
         async with Client(StreamableHttpTransport(f"http://127.0.0.1:{port}/mcp", auth=SERVER_TOKEN)) as client:
@@ -50,12 +55,13 @@ async def test_device_plugin_name_is_interchangeable(tmp_path, monkeypatch, agen
             from agent_nexus.gateway import HIDDEN_GATEWAY_TOOLS, LEGACY_TOOL_NAMES
             listed_gateway = federation.RESERVED_TOOLS - ((LEGACY_TOOL_NAMES | HIDDEN_GATEWAY_TOOLS)
                                                           if gateway_kind == "current" else set())
-            assert len(listed) == len(set(listed)) and set(listed) == listed_gateway | DEVICE_TOOLS
+            additive = {"file_read", "view_image", "report_progress"} if current_gateway else set()
+            assert len(listed) == len(set(listed)) and set(listed) == listed_gateway | DEVICE_TOOLS | additive
 
             selected = (await client.call_tool("set_workspace", {"agent_id": AGENT_ID, "workspace": "project"})).data
             assert selected["mcp"] == plugin
             handle = selected["workspace_id"]
-            direct = await client.call_tool("execute", {"value": "x", "workspace_id": handle})
+            direct = await client.call_tool(read_tool, {"value": "x", "workspace_id": handle})
             assert direct.data == {"machine": AGENT_ID, "value": "x", "workdir": str(workdir)}
 
             ids = [item["mcp_id"] for item in (await client.call_tool("mcplist")).data["mcps"]]
@@ -63,7 +69,7 @@ async def test_device_plugin_name_is_interchangeable(tmp_path, monkeypatch, agen
 
             spellings = ["device", "workspace"] if gateway_kind == "current" else [plugin]
             for name in spellings:
-                routed = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/{name}", "tool": "execute",
+                routed = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/{name}", "tool": read_tool,
                                                             "arguments": {"value": name}, "workspace_id": handle})
                 assert routed.data["value"] == name
     finally:

@@ -205,6 +205,17 @@ def put_config(sup: Any, name: str, body: dict[str, Any]) -> dict[str, Any]:
     if isinstance(body.get("settings"), dict) and not props:  # v1 plugin without a schema: the raw object
         kept_refs = {k: v for k, v in settings.items() if sections.is_secret_ref(v)}
         settings = {**body["settings"], **kept_refs}
+    if name == "device":
+        # The builtin's raw settings editor has no schema form. Reject an
+        # invalid concurrency value before writing config or restarting it.
+        limits = {**(manifest.get("settings") or {}), **settings}.get("limits", {})
+        if not isinstance(limits, dict):
+            raise PluginError("limits 必须是 JSON 对象", 422, field="limits")
+        if "max_sessions" in limits:
+            maximum = limits["max_sessions"]
+            if type(maximum) is not int or maximum < 1:
+                raise PluginError("limits.max_sessions 必须是大于 0 的整数", 422,
+                                  field="limits.max_sessions")
     for key, value in secret_values.items():
         spec_secret = known_secrets[key]
         _write_secret(root, name, key, value)

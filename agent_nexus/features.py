@@ -118,11 +118,16 @@ AGENT_PROJECT = "agent_project/1"
 PORTS_AUTO_GRANT = "ports-auto-grant/1"
 PASSIVE_DESKTOP = "desktop-passive/1"
 PASSIVE_SERVICE = "desktop-passive"
+WORKSPACE_WRITE = "workspace-write/1"
+WORKSPACE_EDIT_EXISTING = "workspace-edit-existing/1"
+WORKSPACE_COMMAND = "workspace-command/1"
+WORKSPACE_COPY = "workspace-copy/1"
+WORKSPACE_COPY_PULL = "workspace-copy-pull/1"
 
 AGENT_OPTIONAL_FEATURES: tuple[str, ...] = (PLUGIN_REPO, TERM, TERM_PIPELINED, "remote-hub/1", "desktop/1", "desktop/2",
                                                 "desktop/3", FILES, RELAY, AGENTS, FILES2, FXJOB, RELAY2, AGENT_MAIL,
                                                 AGENT_PROJECT, "resume/1", "desktop/4", "lane/1", RELAY_UDP, "ports/1",
-                                                PORTS_AUTO_GRANT, PASSIVE_DESKTOP, PROMPT_LIBRARY, UPDATE_NOTICE)
+                                                PORTS_AUTO_GRANT, PASSIVE_DESKTOP, PROMPT_LIBRARY, UPDATE_NOTICE, WORKSPACE_WRITE, WORKSPACE_EDIT_EXISTING, WORKSPACE_COMMAND, WORKSPACE_COPY, WORKSPACE_COPY_PULL)
 ASK = "ask/1"
 INBOX = "inbox/1"
 WAKE = "wake/1"

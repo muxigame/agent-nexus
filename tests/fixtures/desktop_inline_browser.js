@@ -24,7 +24,7 @@ function update(au, width, height, flags, encoding = 50) {
   return bytes;
 }
 
-function createViewer(ahead, mode) {
+function createViewer(ahead, mode, options = {}) {
   const realCodec = window.VideoDecoder, realChunk = window.EncodedVideoChunk;
   const canvas = document.createElement("canvas");
   document.body.replaceChildren(canvas);
@@ -87,16 +87,33 @@ function createViewer(ahead, mode) {
     }
   }
 
-  if (mode !== "real") {
+  if (options.delayOutput) {
+    window.VideoDecoder = class {
+      constructor({output,error}) {
+        let count=0;
+        this.inner=new realCodec({output:frame=>{
+          if(++count===3)setTimeout(()=>this.inner.state==="closed"?frame.close():output(frame),120);
+          else output(frame);
+        },error});
+      }
+      configure(config){this.inner.configure(config);}
+      decode(chunk){this.inner.decode(chunk);}
+      close(){this.inner.close();}
+      get state(){return this.inner.state;}
+      get decodeQueueSize(){return this.inner.decodeQueueSize;}
+    };
+  } else if (mode !== "real") {
     window.VideoDecoder = DelayCodec;
     window.EncodedVideoChunk = class { constructor(options) { Object.assign(this, options); } };
   }
   let viewer;
+  if(options.wire)sessionStorage.setItem("anx.qa.mediaWire","1");
   try {
     viewer = new (withH264(LocalRFB, H264Parser))();
   } finally {
     window.VideoDecoder = realCodec;
     window.EncodedVideoChunk = realChunk;
+    if(options.wire)sessionStorage.removeItem("anx.qa.mediaWire");
   }
   if (!ahead) viewer._framebufferReadAhead = undefined;
   viewer.anxDecoder.now = time;
@@ -105,7 +122,7 @@ function createViewer(ahead, mode) {
   const failed = viewer.anxDecoder.failed.bind(viewer.anxDecoder);
   viewer.anxDecoder.failed = (error, kind) => { faults.push({ ms: time(), kind }); failed(error, kind); };
   return {
-    viewer, state, paints, faults, holds, display, canvas,
+    viewer, state, paints, faults, holds, display, canvas, sock,
     feed(...updates) {
       const tail = sock._rQ.subarray(sock._rQi, sock._rQlen);
       const bytes = new Uint8Array(tail.length + updates.reduce((size, part) => size + part.length, 0));
@@ -183,4 +200,29 @@ export async function native(segments) {
     h.paints.filter(p => p.width === width && p.height === height).length);
   return { supported: true, sent: count, segmentPaints, finalPixel,
     distinctColors: new Set(h.paints.map(p => p.color.join(","))).size, ...summary(h) };
+}
+
+// Actual local WebSocket transport into the same product parser/decoder/Canvas.
+// Synthetic test data only; controls can deliberately defer a real decoder output.
+export async function wireSocket(url,codec,width,height,count,delayOutput=false) {
+  if (typeof VideoDecoder !== "function") return {supported:false};
+  const support=await VideoDecoder.isConfigSupported({codec,codedWidth:width,codedHeight:height,optimizeForLatency:true});
+  if(!support.supported)return {supported:false};
+  const h=createViewer(true,"real",{wire:true,delayOutput});
+  h.viewer._fbWidth=width;h.viewer._fbHeight=height;h.display.resize(width,height);
+  h.sock.on("message",()=>h.viewer._handleMessage());
+  let closed=false;
+  h.sock.on("close",()=>closed=true);
+  h.sock.open(url,["binary"]);
+  const deadline=performance.now()+5000;
+  while(performance.now()<deadline){
+    const snap=window.__anxMediaWireTrace.snapshot();
+    if(snap.count>=count&&!h.display.pending())break;
+    await new Promise(r=>setTimeout(r,10));
+  }
+  const trace=window.__anxMediaWireTrace.snapshot();
+  const last=window.__anxMediaWireTrace.latestCommit();
+  h.sock.close();
+  return {supported:true,trace,last,decoded:h.viewer.anxDecoder.decoded,faults:h.faults.length,
+          finalCanvas:[h.canvas.width,h.canvas.height],closed};
 }

@@ -288,8 +288,8 @@ def test_global_active_exec_and_no_gateway_hides_entry(fixture_browser, width):
         page.get_by_role("button", name="全网").click()
         pw.expect(global_card.locator(".owner-exec-command")).to_have_text("python -m pytest … 参数隐藏")
         global_card.locator(".owner-exec-toggle").click()
-        pw.expect(global_card.locator(".owner-exec-history").get_by_text("git status")).to_be_visible()
-        pw.expect(global_card.locator(".owner-exec-history").get_by_text("python -m pytest … 参数隐藏")).to_be_visible()
+        pw.expect(global_card.locator(".owner-exec-history pre").get_by_text("git status")).to_be_visible()
+        pw.expect(global_card.locator(".owner-exec-history pre").get_by_text("python -m pytest … 参数隐藏")).to_be_visible()
         assert seen and set(seen) == {"1"}
         page.get_by_role("button", name="本机", exact=True).click()
         pw.expect(global_card).to_have_count(0)

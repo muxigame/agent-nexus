@@ -139,7 +139,7 @@ def make_dirs(home: Path, parts: Iterable[str], owner: tuple[int, int] | None = 
 
 
 def open_dir(path: str | os.PathLike, sub: Iterable[str] = (), owner: tuple[int, int] | None = None, *,
-             create: bool = True) -> int | None:
+             create: bool = True, protect_start: bool = False) -> int | None:
     """A directory descriptor for ``path/<sub...>`` opened without following links (POSIX; None on Windows, where
     callers use plain paths). When ``path`` is a session folder (``<home>/.agent-nexus/chats/<key>``) the walk starts
     at that HOME, so neither ``.agent-nexus``, ``chats`` nor the key may be a link; else at ``path`` itself. Missing
@@ -158,7 +158,7 @@ def open_dir(path: str | os.PathLike, sub: Iterable[str] = (), owner: tuple[int,
     else:
         if create:  # not a session folder (a run's own tmpdir): the start itself is made as before
             os.makedirs(start, exist_ok=True)
-    fd = os.open(str(start), os.O_RDONLY | _O_DIR)
+    fd = os.open(str(start), os.O_RDONLY | _O_DIR | (_O_NOFOLLOW if protect_start else 0))
     try:
         for part in parts:
             made = False
@@ -385,10 +385,11 @@ class TmpDirs:
     def __init__(self, root: Path, *, home: Path | str | Callable[[], Any] | None = None,
                  active: Callable[[], Iterable[str]] | None = None,
                  alive: Callable[[dict], bool] | None = None,
-                 keep_days: float = KEEP_DAYS, cap_bytes: int = CAP_BYTES, wake_log_days: float = WAKE_LOG_DAYS):
+                 keep_days: float = KEEP_DAYS, cap_bytes: int = CAP_BYTES, wake_log_days: float = WAKE_LOG_DAYS,
+                 cache_home: Callable[[], Path] | None = None):
         self.root = Path(root)
         self._home = home
-        self.index_path = self.root / ".anx" / "agents" / "chats.json"
+        self._cache_home = cache_home
         #: the per-run folders of 0.8.34 and before (removed by the sweep)
         self.legacy = self.root / ".anx" / "agents" / "tmp"
         self.active = active
@@ -399,8 +400,19 @@ class TmpDirs:
 
     # -- where
     def home(self) -> Path:
+        if self._cache_home is not None:
+            return self._cache_home()
         value = self._home() if callable(self._home) else self._home
         return Path(value) if value else self.root
+
+    @property
+    def index_path(self) -> Path:
+        filename = "chats.json"
+        if self._cache_home is not None:
+            from hashlib import sha256
+            loc = os.path.normcase(str(self.home())).encode()
+            filename = "chats-" + sha256(loc).hexdigest()[:24] + ".json"
+        return self.root / ".anx" / "agents" / filename
 
     @property
     def base(self) -> Path:
@@ -424,14 +436,22 @@ class TmpDirs:
         if not _FD_REMOVE:
             return None
         try:
-            return open_dir(self.home(), [HOME_DIR, CHATS], create=False)
+            return open_dir(self.home(), [HOME_DIR, CHATS], create=False, protect_start=self._cache_home is not None)
         except OSError:
             return None
 
     def _base_safe(self) -> bool:
         """Neither ``~/.agent-nexus`` nor its ``chats`` is a link (removal never reaches through one)."""
         home = self.home()
-        return not any(os.path.islink(p) for p in (home / HOME_DIR, home / HOME_DIR / CHATS))
+        def linked(p):
+            try:
+                info = p.lstat()
+                return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return True
+        return not any(linked(p) for p in (home, home / HOME_DIR, home / HOME_DIR / CHATS))
 
     # -- index
     def _load(self) -> dict[str, dict]:
@@ -484,7 +504,17 @@ class TmpDirs:
         path = self.path(key)
         parts = [HOME_DIR, CHATS, key] + ([INTERNAL] if internal else [])
         with self.lock:
-            make_dirs(self.home(), parts, account_owner(account))
+            cache_home = self.home()
+            if self._cache_home is not None:
+                if not self._base_safe():
+                    raise OSError("自定义缓存包含链接或联接点")
+                make_dirs(cache_home.parent, [cache_home.name], account_owner(account))
+                if not self._base_safe() or any(
+                    os.path.islink(p) or bool(getattr(p.lstat(), "st_file_attributes", 0) & 0x400)
+                    for p in (path, path / INTERNAL) if os.path.lexists(p)
+                ):
+                    raise OSError("自定义缓存包含链接或联接点")
+            make_dirs(cache_home, parts, account_owner(account))
             if account is not None and getattr(account, "session", None) is not None:
                 from .. import accounts
                 accounts.hand_over(account, path)

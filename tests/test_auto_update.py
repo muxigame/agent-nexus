@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from agent_nexus import auto_update, desktop, linux_update
 
 
@@ -477,7 +479,8 @@ def test_update_locality_is_bound_by_the_manager_transport(tmp_path, monkeypatch
     from agent_nexus import agent, local_device
 
     managed = {
-        name: SimpleNamespace(description="", endpoint=endpoint)
+        name: SimpleNamespace(description="", endpoint=endpoint, dir=tmp_path / name,
+                              kind="process", source="config", runnable=True)
         for name, endpoint in [("owned", "http://127.0.0.1:4321/mcp"),
                                ("foreign", "http://192.0.2.8:4321/mcp"),
                                ("replaced", "http://127.0.0.1:4322/mcp")]
@@ -538,8 +541,9 @@ def test_remote_hub_counts_connected_sessions():
     assert auto_update.busy_reasons(remote=type("R", (), {"active": during})()) == ["远程桌面已连接"]
 
 
-def test_android_installs_without_waiting(tmp_path, monkeypatch):
-    """The Android installer asks the user anyway: an automatic round offers it at once."""
+@pytest.mark.parametrize("busy_for_ticks", [0, 5])
+def test_android_prompts_at_first_idle_sample(tmp_path, monkeypatch, busy_for_ticks):
+    """Android offers its system installer promptly, but stays silent while busy."""
     monkeypatch.setattr(auto_update.linux_update, "ANDROID", True)
     clock = Clock()
     applied = []
@@ -554,16 +558,20 @@ def test_android_installs_without_waiting(tmp_path, monkeypatch):
     monkeypatch.setattr(auto_update, "check_once", check_once)
     monkeypatch.setattr(auto_update, "apply_once", apply_once)
 
+    monkeypatch.setattr(desktop, "read_update", lambda root: {"available": True})
+    idle_at = 1000 + auto_update.FIRST_CHECK_S + busy_for_ticks * auto_update.TICK_S
+
     async def sleep(seconds):
         clock.now += seconds
-        if applied:
+        if applied or clock.now > idle_at + auto_update.TICK_S:
             raise asyncio.CancelledError
     monkeypatch.setattr(auto_update.asyncio, "sleep", sleep)
     try:
-        asyncio.run(auto_update.loop(tmp_path, busy=lambda: [auto_update.BUSY_AGENT], clock=clock))
+        asyncio.run(auto_update.loop(tmp_path, busy=lambda: [
+            auto_update.BUSY_AGENT] if clock.now < idle_at else [], clock=clock))
     except asyncio.CancelledError:
         pass
-    assert applied == [1000.0 + auto_update.FIRST_CHECK_S]
+    assert applied == [idle_at]
 
 
 def test_the_windows_installer_task_runs_once_and_starts_the_service(tmp_path, monkeypatch):

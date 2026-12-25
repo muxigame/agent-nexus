@@ -2,9 +2,8 @@
 copies a file or a folder between two devices (or within one); ``file_copy_status`` /
 ``file_copy_cancel`` / ``file_copy_list`` follow it.
 
-They reach nothing the caller could not reach before: the MCP caller authenticates as the owner,
-who can already read and write every ``files/1`` device through the gateway's files relay, and a
-device running a job acts with its own credential under the same lock rules as its 文件 page.
+The external MCP requires an authorized destination workspace. The separately
+authenticated human Files interface keeps its existing copy operations.
 """
 from __future__ import annotations
 
@@ -51,20 +50,38 @@ def register(server: "FastMCP", gateway: "Gateway") -> None:
     async def file_copy(src_device: str, src_path: str, dst_device: str, dst_path: str, overwrite: bool = False,
                         route: Literal["auto", "p2p"] = "auto", concurrency: int | None = None,
                         workspace_id: str | None = None) -> dict:
-        """Copy a file or folder (recursively, any size) between devices or within one, as a background
-        job; returns job_id: poll file_copy_status(job_id, wait_ms=30000). Paths are absolute on each device
-        (~ = its home); a dst_path ending in a separator copies into that folder. Calling it again with the
-        same arguments resumes or syncs (nothing is deleted). Details: docs/design.md §18."""
+        """Copy into a selected destination workspace or its cache.
+
+        Supply the destination's use_workspace handle. Auto prefers a scoped
+        destination-side P2P pull; it uses Gateway relay only if no P2P job
+        started. Use p2p to require the direct data path.
+        """
+        from .federation import RoutingError
+        from .gateway import progress_heartbeat
+
+        gateway.check_caller_lock()
+        _, peer = service._online(dst_device)
+        actor = gateway._workspace_actor()
+        state = gateway._workspace_writes
+        grant = state.checked(peer, workspace_id, actor)
+        if grant is None:
+            raise RoutingError("请先用 use_workspace 选择目标设备的工作区，并传入该 workspace_id")
+        def validate():
+            if state.checked(peer, workspace_id, actor) is not grant:
+                raise RoutingError("目标工作区已切换、撤销或过期，复制停止")
         await gateway._touch(workspace_id)
-        return with_wait_url(gateway, await service.start(src_device, src_path, dst_device, dst_path, overwrite=overwrite,
-                                                 route=route, concurrency=concurrency))
+        async with progress_heartbeat("file_copy"):
+            return with_wait_url(gateway, await service.start_scoped(
+                src_device, src_path, dst_device, dst_path, grant=grant, validate=validate,
+                overwrite=overwrite, route=route, concurrency=concurrency))
 
     @server.tool(title="Check a file copy", annotations=COPY_READ_ONLY)
     async def file_copy_status(job_id: str, wait_ms: int = 0, workspace_id: str | None = None) -> dict:
         """Progress of a file_copy job (state, files, bytes, errors); wait_ms (max 50000 unless this client
         allows longer waits) waits for it to end; a running job also returns wait_hint (run it in your shell to wait).
-        After interrupted, failed or unknown: run the same file_copy again to resume."""
-        await gateway._touch(workspace_id)
+        After interruption, start a new copy with an active destination workspace. Files already finished can be skipped."""
+        gateway.check_caller_lock()
+        service.scoped_owner(job_id, gateway._workspace_actor(), workspace_id)
         from .gateway import progress_heartbeat
         async with progress_heartbeat("file_copy_status"):
             cap_ms = int(gateway.client_wait_max_s() * 1000) if gateway.client_wait_max_s() > 50 else None
@@ -73,11 +90,12 @@ def register(server: "FastMCP", gateway: "Gateway") -> None:
     @server.tool(title="Cancel a file copy", annotations=COPY_CANCEL)
     async def file_copy_cancel(job_id: str, workspace_id: str | None = None) -> dict:
         """Cancel a running file_copy job. Files already copied stay; the file in progress is discarded."""
-        await gateway._touch(workspace_id)
+        gateway.check_caller_lock()
+        service.scoped_owner(job_id, gateway._workspace_actor(), workspace_id)
         return await service.cancel(job_id)
 
     @server.tool(title="List file copies", annotations=COPY_READ_ONLY)
     async def file_copy_list(workspace_id: str | None = None) -> dict:
-        """List recent file_copy jobs (running and finished in the last 24 hours) on all online devices."""
-        await gateway._touch(workspace_id)
-        return await service.list()
+        """List this authenticated destination handle’s recent scoped copy jobs."""
+        gateway.check_caller_lock()
+        return service.scoped_list(gateway._workspace_actor(), workspace_id)

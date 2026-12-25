@@ -35,6 +35,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+from ...display_intent import MARKER, visible_intent
 from .. import sessions as cli_sessions
 from ..adapters import DIFF_MAX, Adapter, AdapterOptions, _small, tool_title, trunc
 from ..registry import AgentDef
@@ -76,6 +77,8 @@ class ApiAdapter(Adapter):
         self._client_factory: Callable[[], Any] = spec.get("client") or protocols.client
         self.retry_cap_s: float = float(spec.get("retry_cap_s") or RETRY_AFTER_MAX_S)
         self.max_steps: int = int(spec.get("max_steps") or MAX_STEPS)
+        self.storage_roots = tuple(spec.get("storage_roots") or ())
+        self.storage_deny = tuple(spec.get("storage_deny") or ())
         self.deny: list[str] = list(spec.get("deny") or [])
         #: the run's gateway handle (its mailbox address) and ``hub_call``: ask_user / mail_send
         self.handle: str = str(spec.get("handle") or "")
@@ -106,7 +109,8 @@ class ApiAdapter(Adapter):
     def attach(self, runs: Any, run: Any) -> None:
         self._runs, self._run = runs, run
         if not self.restricted:
-            self._toolbox = tools.Toolbox(run.workdir, run.tmpdir, env=run.env, run_as=run.run_as, deny=self.deny)
+            self._toolbox = tools.Toolbox(run.workdir, run.tmpdir, env=run.env, run_as=run.run_as, deny=self.deny,
+                                          storage_roots=self.storage_roots, storage_deny=self.storage_deny)
 
     def argv(self, prompt: str | None = None) -> list[str]:  # never spawned
         return []
@@ -174,6 +178,9 @@ class ApiAdapter(Adapter):
         if self.model.get("tools") is False:
             return []
         mcp = self._mcp_specs or []
+        if self.storage_roots:
+            return [tool for tool in tools.specs(self.opts.permission, gateway=self._gateway is not None)
+                    if tool.get("name") in {"read_file", "list_dir", "write_file", "edit_file"}]
         if self.restricted:
             return list(mcp)
         if mcp:
@@ -260,7 +267,10 @@ class ApiAdapter(Adapter):
             if self.opts.permission == "readonly" and not read_only and name != "ask_user":
                 continue
             offered = f"nx_{name}" if name in local else name
-            self._mcp_tools[offered] = {"name": name, "read_only": read_only, "workspace": workspace}
+            meta = getattr(tool, "meta", None)
+            self._mcp_tools[offered] = {"name": name, "read_only": read_only, "workspace": workspace,
+                                        "display_intent": isinstance(meta,dict) and meta.get(MARKER) is True
+                                                          and "intent" in props}
             specs.append({"name": offered, "description": str(getattr(tool, "description", "") or "")[:2000],
                           "parameters": schema})
         self._mcp_specs = specs
@@ -369,6 +379,7 @@ class ApiAdapter(Adapter):
                         if not call.id or call.id in seen:
                             call.id = protocols.call_id()
                         seen.add(call.id)
+                        call.args = self._safe_display_args(call.name, call.args)
                     usage = result.usage or {}
                     for name in totals:
                         totals[name] += int(usage.get(name) or 0)
@@ -460,11 +471,29 @@ class ApiAdapter(Adapter):
         self._save(events=[*events, {"type": "status", "state": "stopped", "session_id": self.session_id}],
                    messages=messages)
 
+    def _accepts_display_intent(self, name):
+        entry = self._mcp_tools.get(name)
+        return name == "run_command" if entry is None else bool(entry.get("display_intent"))
+
+    def _safe_display_args(self, name, args):
+        if not self._accepts_display_intent(name) or "intent" not in args:
+            return args
+        clean = dict(args)
+        display = visible_intent(clean.pop("intent"))
+        if display is not None:
+            clean["intent"] = display
+        return clean
+
     async def _call_tool(self, call: dict) -> dict:
         name, args, call_id = call["name"], call.get("args") or {}, call["id"]
-        title = tool_title(name, args)
-        running = {"type": "tool", "id": call_id, "name": name, "title": title, "input": _small(args),
+        args = self._safe_display_args(name, args)
+        displayed = dict(args)
+        intent = displayed.pop("intent", None) if self._accepts_display_intent(name) else None
+        title = tool_title(name, displayed)
+        running = {"type": "tool", "id": call_id, "name": name, "title": title, "input": _small(displayed),
                    "status": "running"}
+        if intent is not None:
+            running["intent"] = intent
         self._emit([running])
         permission = self.opts.permission
         entry = self._mcp_tools.get(name)
@@ -486,10 +515,12 @@ class ApiAdapter(Adapter):
             elif name in tools.GATEWAY_TOOLS:
                 outcome = await self._gateway_tool(name, args)
             else:
-                outcome = await self._toolbox.run(name, args) if self._toolbox else \
+                outcome = await self._toolbox.run(name, displayed) if self._toolbox else \
                     tools.Outcome("工具不可用", error=True)
         done = {"type": "tool", "id": call_id, "name": name, "title": title, "status": "error" if outcome.error else "ok",
                 "output": trunc(outcome.output, TOOL_OUTPUT_MAX)}
+        if intent is not None:
+            done["intent"] = intent
         if outcome.images:
             done["images"] = outcome.images
         self._emit([done, *outcome.events])

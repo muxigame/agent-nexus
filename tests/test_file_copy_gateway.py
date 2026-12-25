@@ -7,6 +7,7 @@ import os
 import types
 
 from fastmcp import Client
+import pytest
 
 from agent_nexus.federation import RESERVED_TOOLS, Hub, RoutingError
 from agent_nexus.file_copy_device import CopyJobs, Links
@@ -77,9 +78,9 @@ def digests(root):
             for p in sorted(root.rglob("*")) if not p.name.endswith(".anxpart")}
 
 
-async def finish(client, job_id):
+async def finish(service, job_id):
     for _ in range(100):
-        status = (await client.call_tool("file_copy_status", {"job_id": job_id, "wait_ms": 5000})).data
+        status = await service.status(job_id, 5000)
         if status["state"] in ("completed", "completed_with_errors", "failed", "cancelled", "interrupted"):
             return status
     raise AssertionError(status)
@@ -115,17 +116,16 @@ def test_push_by_the_source_and_a_rerun_skips(tmp_path):
         a = FakePeer(hub, "pc-a", tmp_path)
         b = FakePeer(hub, "pc-b", tmp_path)
         src = tree(a.home)
-        started = (await client.call_tool("file_copy", {"src_device": "host-pc-a", "src_path": str(src),
-                                                         "dst_device": "pc-b", "dst_path": str(b.home / "copy")})).data
+        started = await gateway.file_copy.start(**{"src": "host-pc-a", "src_path": str(src),
+                                                         "dst": "pc-b", "dst_path": str(b.home / "copy")})
         assert started["mode"] == "push" and started["runner_device"] == "pc-a" and started["job_id"].startswith("pc-a:")
-        status = await finish(client, started["job_id"])
-        again = (await client.call_tool("file_copy", {"src_device": "pc-a", "src_path": str(src),
-                                                       "dst_device": "pc-b", "dst_path": str(b.home / "copy")})).data
-        second = await finish(client, again["job_id"])
-        listed = (await client.call_tool("file_copy_list", {})).data["jobs"]
+        status = await finish(gateway.file_copy, started["job_id"])
+        again = await gateway.file_copy.start(**{"src": "pc-a", "src_path": str(src),
+                                                       "dst": "pc-b", "dst_path": str(b.home / "copy")})
+        second = await finish(gateway.file_copy, again["job_id"])
+        listed = (await gateway.file_copy.list())["jobs"]
         # a new gateway (restarted) still finds the device's job: the id names its runner
-        async with Client(Gateway(hub).build()) as other:
-            later = (await other.call_tool("file_copy_status", {"job_id": started["job_id"]})).data
+        later = await Gateway(hub).file_copy.status(started["job_id"])
         return src, b, status, second, listed, later, started
 
     src, b, status, second, listed, later, started = run(body)
@@ -143,9 +143,9 @@ def test_a_locked_source_makes_the_destination_pull(tmp_path):
         b = FakePeer(hub, "pc-b", tmp_path)
         a.locked = True  # may be operated on, may not operate on others
         src = tree(a.home)
-        started = (await client.call_tool("file_copy", {"src_device": "pc-a", "src_path": str(src),
-                                                         "dst_device": "pc-b", "dst_path": str(b.home) + "/"})).data
-        status = await finish(client, started["job_id"])
+        started = await gateway.file_copy.start(**{"src": "pc-a", "src_path": str(src),
+                                                         "dst": "pc-b", "dst_path": str(b.home) + "/"})
+        status = await finish(gateway.file_copy, started["job_id"])
         return src, b, started, status
 
     src, b, started, status = run(body)
@@ -158,19 +158,17 @@ def test_the_gateway_pumps_when_no_side_runs_jobs(tmp_path):
         a = FakePeer(hub, "pc-a", tmp_path, features=("files/1", "files/2"))
         b = FakePeer(hub, "pc-b", tmp_path, features=("files/1", "files/2"))
         src = tree(a.home)
-        started = (await client.call_tool("file_copy", {"src_device": "pc-a", "src_path": str(src),
-                                                         "dst_device": "pc-b", "dst_path": str(b.home / "copy")})).data
-        status = await finish(client, started["job_id"])
-        refused = await client.call_tool_mcp("file_copy", {"src_device": "pc-a", "src_path": str(src),
-                                                            "dst_device": "pc-b", "dst_path": str(b.home / "x"),
-                                                            "route": "p2p"})
-        return src, b, started, status, refused
+        started = await gateway.file_copy.start(**{"src": "pc-a", "src_path": str(src),
+                                                         "dst": "pc-b", "dst_path": str(b.home / "copy")})
+        status = await finish(gateway.file_copy, started["job_id"])
+        with pytest.raises(RoutingError, match="route=p2p"):
+            await gateway.file_copy.start("pc-a", str(src), "pc-b", str(b.home / "x"), route="p2p")
+        return src, b, started, status
 
-    src, b, started, status, refused = run(body)
+    src, b, started, status = run(body)
     assert started["mode"] == "gateway" and started["job_id"].startswith("gateway:") and "较慢" in started["note"]
     assert status["state"] == "completed" and status["verified"] == "sha256", status
     assert digests(b.home / "copy") == digests(src)
-    assert refused.is_error and "route=p2p" in refused.content[0].text
 
 
 def test_a_files1_destination_cannot_overwrite_and_checks_sizes(tmp_path):
@@ -180,10 +178,10 @@ def test_a_files1_destination_cannot_overwrite_and_checks_sizes(tmp_path):
         src = tree(a.home)
         (b.home / "copy" / "2021").mkdir(parents=True)
         (b.home / "copy" / "2021" / "00.csv").write_bytes(b"other content")
-        started = (await client.call_tool("file_copy", {"src_device": "pc-a", "src_path": str(src),
-                                                         "dst_device": "pc-b", "dst_path": str(b.home / "copy"),
-                                                         "overwrite": True})).data
-        return src, b, await finish(client, started["job_id"])
+        started = await gateway.file_copy.start(**{"src": "pc-a", "src_path": str(src),
+                                                         "dst": "pc-b", "dst_path": str(b.home / "copy"),
+                                                         "overwrite": True})
+        return src, b, await finish(gateway.file_copy, started["job_id"])
 
     src, b, status = run(body)
     assert status["state"] == "completed_with_errors" and status["verified"] == "size"
@@ -196,14 +194,11 @@ def test_same_device_runs_a_local_job(tmp_path):
     async def body(hub, gateway, client):
         a = FakePeer(hub, "pc-a", tmp_path)
         src = tree(a.home)
-        started = (await client.call_tool("file_copy", {"src_device": "pc-a", "src_path": str(src),
-                                                         "dst_device": "pc-a", "dst_path": str(a.home / "backup")})).data
-        inside = await client.call_tool_mcp("file_copy", {"src_device": "pc-a", "src_path": str(src),
-                                                           "dst_device": "pc-a", "dst_path": str(src / "again")})
-        status = await finish(client, started["job_id"])
-        bad = None
-        if not inside.is_error:
-            bad = await finish(client, inside.structured_content["job_id"])
+        started = await gateway.file_copy.start(**{"src": "pc-a", "src_path": str(src),
+                                                         "dst": "pc-a", "dst_path": str(a.home / "backup")})
+        inside = await gateway.file_copy.start("pc-a", str(src), "pc-a", str(src / "again"))
+        status = await finish(gateway.file_copy, started["job_id"])
+        bad = await finish(gateway.file_copy, inside["job_id"])
         return src, a, started, status, bad
 
     src, a, started, status, bad = run(body)
@@ -217,10 +212,10 @@ def test_offline_missing_feature_and_cancel(tmp_path):
         a = FakePeer(hub, "pc-a", tmp_path)
         FakePeer(hub, "pc-old", tmp_path, features=())
         b = FakePeer(hub, "pc-b", tmp_path)
-        offline = await client.call_tool_mcp("file_copy", {"src_device": "nowhere", "src_path": "/x",
-                                                            "dst_device": "pc-b", "dst_path": "/y"})
-        old = await client.call_tool_mcp("file_copy", {"src_device": "pc-old", "src_path": "/x",
-                                                        "dst_device": "pc-b", "dst_path": "/y"})
+        with pytest.raises(RoutingError, match="不在线"):
+            await gateway.file_copy.start("nowhere", "/x", "pc-b", "/y")
+        with pytest.raises(RoutingError, match="不支持文件传输"):
+            await gateway.file_copy.start("pc-old", "/x", "pc-b", "/y")
         (a.home / "huge").mkdir()
         for index in range(80):
             (a.home / "huge" / f"{index}.bin").write_bytes(os.urandom(CHUNK))
@@ -231,20 +226,17 @@ def test_offline_missing_feature_and_cancel(tmp_path):
             time.sleep(0.05)
             return original(params, data)
         b.share.write_bytes = slow
-        started = (await client.call_tool("file_copy", {"src_device": "pc-a", "src_path": str(a.home / "huge"),
-                                                         "dst_device": "pc-b", "dst_path": str(b.home / "huge")})).data
+        started = await gateway.file_copy.start(**{"src": "pc-a", "src_path": str(a.home / "huge"),
+                                                         "dst": "pc-b", "dst_path": str(b.home / "huge")})
         await asyncio.sleep(0.3)
-        cancelled = (await client.call_tool("file_copy_cancel", {"job_id": started["job_id"]})).data
-        missing = await client.call_tool_mcp("file_copy", {"src_device": "pc-a", "src_path": str(a.home / "nope"),
-                                                            "dst_device": "pc-b", "dst_path": "/y"})
-        return offline, old, cancelled, missing, b
+        cancelled = await gateway.file_copy.cancel(started["job_id"])
+        with pytest.raises(RoutingError, match="不存在"):
+            await gateway.file_copy.start("pc-a", str(a.home / "nope"), "pc-b", "/y")
+        return cancelled, b
 
-    offline, old, cancelled, missing, b = run(body)
-    assert offline.is_error and "不在线" in offline.content[0].text
-    assert old.is_error and "不支持文件传输" in old.content[0].text
+    cancelled, b = run(body)
     assert cancelled["state"] == "cancelled"
     assert not list((b.home / "huge").rglob("*.anxpart")) if (b.home / "huge").exists() else True
-    assert missing.is_error and "不存在" in missing.content[0].text
 
 
 def test_device_list_shows_copy_capabilities(tmp_path):
@@ -260,8 +252,8 @@ def test_device_list_shows_copy_capabilities(tmp_path):
 def test_status_of_an_unknown_job_is_an_error():
     async def body(hub, gateway, client):
         bad = await client.call_tool_mcp("file_copy_status", {"job_id": "nonsense"})
-        gone = (await client.call_tool("file_copy_status", {"job_id": "gateway:abc"})).data
-        offline = (await client.call_tool("file_copy_status", {"job_id": "pc-x:abc"})).data
+        gone = await gateway.file_copy.status("gateway:abc")
+        offline = await gateway.file_copy.status("pc-x:abc")
         return bad, gone, offline
     bad, gone, offline = run(body)
     assert bad.is_error and gone["state"] == "unknown" and offline["state"] == "unknown"
@@ -306,13 +298,13 @@ def test_jobs_use_p2p_streams_both_ways_and_fall_back_when_a_tunnel_breaks(tmp_p
             await hubs[peer.agent_id].start()
         try:
             src = tree(a.home)
-            pushed = (await client.call_tool("file_copy", {"src_device": "pc-a", "src_path": str(src),
-                                                            "dst_device": "pc-b", "dst_path": str(b.home / "p")})).data
-            push = await finish(client, pushed["job_id"])
+            pushed = await gateway.file_copy.start(**{"src": "pc-a", "src_path": str(src),
+                                                            "dst": "pc-b", "dst_path": str(b.home / "p")})
+            push = await finish(gateway.file_copy, pushed["job_id"])
             a.locked = True
-            pulled = (await client.call_tool("file_copy", {"src_device": "pc-a", "src_path": str(src),
-                                                            "dst_device": "pc-b", "dst_path": str(b.home / "q")})).data
-            pull = await finish(client, pulled["job_id"])
+            pulled = await gateway.file_copy.start(**{"src": "pc-a", "src_path": str(src),
+                                                            "dst": "pc-b", "dst_path": str(b.home / "q")})
+            pull = await finish(gateway.file_copy, pulled["job_id"])
             return src, b, pushed, push, pulled, pull, drops, opened
         finally:
             for remote in hubs.values():
@@ -353,16 +345,16 @@ def test_a_silent_runner_does_not_hang_the_tools(tmp_path):
         Stall(b, {"fxjob_start"})
         loop = asyncio.get_running_loop()
         began = loop.time()
-        started = (await client.call_tool("file_copy", {"src_device": "pc-a", "src_path": str(src),
-                                                         "dst_device": "pc-b", "dst_path": str(b.home / "copy")})).data
+        started = await gateway.file_copy.start(**{"src": "pc-a", "src_path": str(src),
+                                                         "dst": "pc-b", "dst_path": str(b.home / "copy")})
         took = loop.time() - began
-        status = await finish(client, started["job_id"])
+        status = await finish(gateway.file_copy, started["job_id"])
         a2 = FakePeer(hub, "pc-c", tmp_path)
-        pushed = (await client.call_tool("file_copy", {"src_device": "pc-c", "src_path": str(tree(a2.home)),
-                                                        "dst_device": "pc-b", "dst_path": str(b.home / "c")})).data
+        pushed = await gateway.file_copy.start(**{"src": "pc-c", "src_path": str(tree(a2.home)),
+                                                        "dst": "pc-b", "dst_path": str(b.home / "c")})
         Stall(a2, {"fxjob_status"})
         began = loop.time()
-        silent = (await client.call_tool("file_copy_status", {"job_id": pushed["job_id"], "wait_ms": 500})).data
+        silent = await gateway.file_copy.status(pushed["job_id"], 500)
         silent_took = loop.time() - began
         return started, took, status, silent, silent_took
 
@@ -386,14 +378,65 @@ def test_a_pump_status_long_poll_waits_for_the_end(tmp_path):
             time.sleep(0.05)
             return original(params, data)
         b.share.write_bytes = slow
-        started = (await client.call_tool("file_copy", {"src_device": "pc-a", "src_path": str(a.home / "many"),
-                                                         "dst_device": "pc-b", "dst_path": str(b.home / "many")})).data
+        started = await gateway.file_copy.start(**{"src": "pc-a", "src_path": str(a.home / "many"),
+                                                         "dst": "pc-b", "dst_path": str(b.home / "many")})
         loop = asyncio.get_running_loop()
         began = loop.time()
-        first = (await client.call_tool("file_copy_status", {"job_id": started["job_id"], "wait_ms": 1000})).data
+        first = await gateway.file_copy.status(started["job_id"], 1000)
         took = loop.time() - began
-        return first, took, await finish(client, started["job_id"])
+        return first, took, await finish(gateway.file_copy, started["job_id"])
 
     first, took, last = run(body)
     assert first["state"] not in ("completed", "failed") and took >= 0.9, (first["state"], took)
     assert last["state"] == "completed"
+
+
+def test_scoped_pull_lost_start_reply_closes_actor_gate_and_never_pumps(tmp_path):
+    from agent_nexus.features import WORKSPACE_COPY, WORKSPACE_COPY_PULL
+
+    async def body(hub, gateway, client):
+        source = FakePeer(hub, "pc-a", tmp_path)
+        target = FakePeer(hub, "pc-b", tmp_path, features=(*NEW, WORKSPACE_COPY, WORKSPACE_COPY_PULL))
+        source_path = tree(source.home)
+        grant = types.SimpleNamespace(peer=target, handle="fixture-scope-id", actor="fixture-owner",
+                                      lease_id="dummy-receiver-token")
+        captured = {}
+        methods = []
+        ordinary = target.call
+        service = gateway.file_copy
+        service.start_timeout = 0.04
+
+        async def lose_start_reply(method, params):
+            methods.append(method)
+            if method == "workspace_copy_pull_start":
+                captured.update(job_id=params["job_id"], scope=params["scope"], stage="write")
+                assert service.check_pull(target, captured) == {"ok": True}
+                with pytest.raises(RoutingError):
+                    service.check_pull(source, captured)
+                replacement = FakePeer(hub, "pc-b", tmp_path, features=(*NEW, WORKSPACE_COPY, WORKSPACE_COPY_PULL))
+                with pytest.raises(RoutingError):
+                    service.check_pull(target, captured)
+                with pytest.raises(RoutingError):
+                    service.check_pull(replacement, captured)
+                hub.peers["pc-b"] = target
+                # The target might have started before the reply was lost.
+                raise RoutingError("start acknowledgement lost")
+            if method == "workspace_copy_pull_cancel":
+                return {"state": "cancelled"}
+            return await ordinary(method, params)
+
+        target.call = lose_start_reply
+        with pytest.raises(RoutingError, match="acknowledgement lost"):
+            await service.start_scoped("pc-a", str(source_path), "pc-b", str(target.home / "out"),
+                                       grant=grant, validate=lambda: True, route="auto")
+        await asyncio.sleep(.02)
+        assert set(methods) == {"workspace_copy_pull_start", "workspace_copy_pull_cancel"}
+        assert not service.pumps and not service.scoped_pulls
+        with pytest.raises(RoutingError):
+            service.check_pull(target, captured)
+        replacement = FakePeer(hub, "pc-b", tmp_path, features=(*NEW, WORKSPACE_COPY, WORKSPACE_COPY_PULL))
+        with pytest.raises(RoutingError):
+            service.check_pull(replacement, captured)
+        assert not (target.home / "out").exists()
+
+    run(body)

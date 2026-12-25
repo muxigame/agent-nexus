@@ -120,15 +120,14 @@ def test_owner_row_latest_command_ring_result_and_idle_expiry(fixture_browser, w
         pw.expect(history).to_be_visible()
         pw.expect(history.get_by_role("heading", name="执行历史")).to_be_visible()
         assert history.locator("pre").all_text_contents() == ["Workspace 命令", "<img src=fixture-not-a-node>"]
-        pw.expect(history.get_by_text("设备已退出 · 退出码 5 · 42 ms")).to_be_visible()
+        pw.expect(history.get_by_text("设备已退出 · 退出码 5", exact=True)).to_be_visible()
         assert "fixture must not render" not in history.inner_text()
         assert history.locator("img").count() == 0
         if directory := os.environ.get("ANX_OWNER_EXEC_TEST_SCREENSHOTS"):
             dest = Path(directory)
             dest.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=dest / f"owner-execution-{width}.png")
-        history.get_by_role("button", name="复制").last.click()
-        assert page.evaluate("window.copied") == "<img src=fixture-not-a-node>"
+        pw.expect(history.get_by_role("button", name="复制")).to_have_count(0)
         row.get_by_role("button", name="Workspace fixture").click()
         pw.expect(history).to_be_hidden()
         assert history.locator("pre").count() == 0
@@ -280,7 +279,7 @@ def test_mcp_connections_show_real_targets_and_separate_same_actor_connections(f
         rows = main.locator(".owner-exec-row")
         pw.expect(rows).to_have_count(4)
         assert rows.locator(".owner-exec-command").all_text_contents() == [
-            "edit_file", "device_info", "device_list", "git status --short"]
+            "编辑", "设备信息", "设备列表", "git status --short"]
         assert rows.locator(".owner-exec-destination-text").all_text_contents() == [
             "Fixture B", "Fixture B", "网关", "Fixture A"]
         assert "same supplied actor fixture" not in main.inner_text()
@@ -294,9 +293,9 @@ def test_mcp_connections_show_real_targets_and_separate_same_actor_connections(f
 
         rows.first.locator(".owner-exec-command").click()
         history = rows.first.locator(".owner-exec-history")
-        assert history.locator("pre").all_text_contents() == ["edit_file", "git status --short"]
-        pw.expect(history.get_by_text("Fixture B · 工具成功 · 32 ms")).to_be_visible()
-        pw.expect(history.get_by_text("Fixture A · 设备已退出 · 退出码 0 · 190 ms")).to_be_visible()
+        assert history.locator("pre").all_text_contents() == ["git status --short"]
+        pw.expect(history.get_by_text("工具成功", exact=True)).to_be_visible()
+        pw.expect(history.get_by_text("设备已退出 · 退出码 0", exact=True)).to_be_visible()
         assert "退出码 77" not in history.inner_text()
         assert "fixture-must-not-render" not in main.inner_text()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -309,3 +308,111 @@ def test_mcp_connections_show_real_targets_and_separate_same_actor_connections(f
         pane.locator(".owner-exec-command").click()
         assert pane.locator(".owner-exec-history pre").all_text_contents() == ["git status --short"]
         assert set(calls) == {"all", "a"}
+
+
+@pytest.mark.parametrize("width", [1360, 390])
+def test_workspace_activity_uses_chat_tool_cards_with_chinese_intents(fixture_browser, width):
+    browser, origin = fixture_browser
+    with browser.new_context(viewport={"width":width, "height":820}) as context:
+        context.route("**/*", lambda r: r.continue_() if r.request.url.startswith(origin + "/") else r.abort())
+        context.route(origin + "/styled-activity", lambda r: r.fulfill(content_type="text/html",
+            body='<meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">'
+            '<link rel=stylesheet href=/ui/ui.css><link rel=stylesheet href=/console/owner-exec.css>'
+            '<main><h1>活跃连接</h1><p>设备执行与工具调用</p>'
+            '<div id=owner-exec data-scope=gateway data-route=/fixture-execution></div></main>'
+            '<script type=module src=/console/owner-exec.js></script>'))
+        def event(seq, tool, kind, state, **other):
+            return dict(id=str(seq), seq=seq, tool_name=tool, kind=kind, state=state,
+                        target_device_id="工作电脑", duration_ms=83, **other)
+        choose=event(4,"use_device","tool","tool_succeeded",intent="选择测试设备",completed_age_ms=0)
+        execute=event(3,"exec_command","exec","device_exit",summary="git status --short",exit_code=0)
+        error=event(2,"exec_command","exec","device_exit",summary="python -B -m pytest … 参数隐藏",exit_code=3)
+        running=event(1,"file_read","file","gateway_sent",output="fixture-private-raw")
+        reply={"sessions":[{"source":"mcp-session","state":"active","id":"fixture",
+                            "commands":[choose],"history":[choose,execute,error,running]}]}
+        context.route(origin + "/fixture-execution", lambda r: r.fulfill(json=reply))
+        page=context.new_page()
+        page.goto(origin + "/styled-activity")
+        row=page.locator(".owner-exec-row")
+        pw.expect(row.locator(".owner-exec-command")).to_have_text("选择测试设备")
+        pw.expect(row.locator(".owner-exec-result")).to_have_text("✓")
+        assert row.locator(".owner-exec-ring").evaluate("(e)=>getComputedStyle(e).borderTopColor")=="rgb(255, 255, 255)"
+        row.locator(".owner-exec-toggle").click()
+        history=row.locator(".owner-exec-history")
+        pw.expect(history.locator("details.chat-tool")).to_have_count(4)
+        pw.expect(history.locator(".chat-tool-ok")).to_have_count(2)
+        pw.expect(history.locator(".chat-tool-bad")).to_have_count(1)
+        pw.expect(history.locator(".chat-tool-spin")).to_have_count(1)
+        pw.expect(history.get_by_text("选择设备",exact=True)).to_be_visible()
+        pw.expect(history.get_by_text("选择测试设备 · 工作电脑",exact=True)).to_be_visible()
+        pw.expect(history.get_by_text("工作电脑",exact=True)).to_have_count(0)
+        pw.expect(row.locator(".owner-exec-destination")).to_be_hidden()
+        pw.expect(row.get_by_role("button", name="复制")).to_have_count(0)
+        assert "fixture-private-raw" not in history.inner_text()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        if destination:=os.environ.get("ANX_CHAT_ACTIVITY_SCREENSHOTS"):
+            target=Path(destination)
+            target.mkdir(parents=True,exist_ok=True)
+            page.screenshot(path=target/f"activity-chat-card-{width}.png")
+        reply["sessions"][0]["commands"]=[event(5,"file_read","file","device_running")]
+        pw.expect(row.locator(".owner-exec-command")).to_have_text("读取")
+        pw.expect(row.locator(".owner-exec-result")).to_have_text("")
+
+
+@pytest.mark.parametrize("width", [1360,390])
+def test_progress_is_pinned_in_collapsed_row_and_in_ordered_history(fixture_browser, width):
+    browser, origin = fixture_browser
+    with browser.new_context(viewport={"width":width,"height":820}) as context:
+        context.route("**/*", lambda r: r.continue_() if r.request.url.startswith(origin + "/") else r.abort())
+        context.route(origin + "/progress-view", lambda r: r.fulfill(content_type="text/html", body=
+            '<meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">'
+            '<link rel=stylesheet href=/ui/ui.css><link rel=stylesheet href=/console/owner-exec.css>'
+            '<main><h1>活跃连接</h1><div id=owner-exec data-device=fixture data-route=/reports></div></main>'
+            '<script type=module src=/console/owner-exec.js></script>'))
+        def progress(seq,text,device="fixture"):
+            return dict(id="report-"+str(seq),seq=seq,kind="report",state="reported",tool_name="report_progress",
+                        target_device_id=device,intent=text,summary=text,exit_code=0,output="hidden")
+        def command(seq,state="device_running"):
+            return dict(id="exec-"+str(seq),seq=seq,kind="exec",state=state,tool_name="exec_command",
+                        target_device_id="fixture",summary="git status",exit_code=3,completed_age_ms=200)
+        first=progress(1,"正在检查测试配置")
+        second=progress(3,"已读取必要配置，接下来运行定向测试")
+        foreign=progress(99,"外部设备不应显示",device="another")
+        session=dict(id="progress", source="mcp-session",state="active",device_ids=["fixture"],
+                     commands=[first],history=[first],report=first)
+        result={"sessions":[session]}
+        context.route(origin + "/reports", lambda r: r.fulfill(json=result))
+        page=context.new_page()
+        page.goto(origin+"/progress-view")
+        row=page.locator(".owner-exec-row")
+        preview=row.locator(".owner-exec-report")
+        history=row.locator(".owner-exec-history")
+        mark=row.locator(".owner-exec-result")
+        pw.expect(preview).to_have_text("汇报正在检查测试配置")
+        pw.expect(mark).to_be_hidden()
+        pw.expect(history).to_be_hidden()
+        preview.click()
+        pw.expect(history.locator('[data-status="reported"]')).to_have_count(1)
+        pw.expect(history.locator(".chat-tool-ok, .chat-tool-bad")).to_have_count(0)
+
+        session.update(commands=[command(4,"device_exit")],history=[first,command(2),foreign,second,command(4,"device_exit")],
+                       report=second)
+        pw.expect(preview).to_have_text("汇报已读取必要配置，接下来运行定向测试")
+        pw.expect(mark).to_have_text("×")
+        assert history.locator("details").evaluate_all("(rows)=>rows.map(r=>r.dataset.status)")==[
+            "error","reported","running","reported"]
+        pw.expect(history.get_by_text("外部设备不应显示")).to_have_count(0)
+        pw.expect(history.get_by_role("button",name="复制")).to_have_count(0)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+        # Once bounded history has rolled over, the separate current report is still
+        # visible on both sides, without reviving old or other-device records.
+        long="新汇报"+"测试内容"*150+"不要渲染尾部"
+        session.update(commands=[command(48)], report=progress(5,long), history=[command(i) for i in range(6,49)])
+        pw.expect(preview.locator(".owner-exec-report-text")).to_have_text(long[:319]+"…")
+        pw.expect(mark).to_have_text("")
+        assert history.locator("details").count()==40
+        pw.expect(history.locator(".owner-exec-report-full")).to_have_text(long[:319]+"…")
+        assert "不要渲染尾部" not in row.inner_text()
+        result["sessions"]=[]
+        pw.expect(row).to_have_count(0)

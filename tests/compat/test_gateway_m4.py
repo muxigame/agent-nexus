@@ -69,7 +69,13 @@ async def start_agent(tmp_path, port, agents, *, kind="current", agent_id=AGENT_
     if kind == "current":
         cloud["hostname"] = hostname if hostname is not None else ""
     ready = asyncio.Event()
-    kwargs = {"transports": {"workspace": device_server(agent_id), "extra": extra_server()}, "ready": ready}
+    workspace_server = device_server(agent_id)
+
+    @workspace_server.tool
+    async def file_read(value: str, workdir: str | None = None) -> dict:
+        return {"machine": agent_id, "value": value, "workdir": workdir}
+
+    kwargs = {"transports": {"workspace": workspace_server, "extra": extra_server()}, "ready": ready}
     if kind == "current":
         kwargs.update(status=status if status is not None else {}, hub=hub)
     agents.append(asyncio.create_task(agent_module.run_agent(tmp_path, cloud, **kwargs)))
@@ -113,7 +119,9 @@ async def test_legacy_agent_gets_no_features_and_no_new_methods(tmp_path, monkey
             assert [(d["device_id"], d["display_name"], d["features"]) for d in devices] == [(AGENT_ID, AGENT_ID, [])]
             selected = (await client.call_tool("use_device", {"device_id": AGENT_ID})).data
             assert selected["mcp"] == "workspace" and selected["workspace"] == "project"
-            assert (await client.call_tool("execute", {"value": "x", "workspace_id": selected["workspace_id"]})).data["value"] == "x"
+            assert (await client.call_tool("file_read", {"value": "x", "workspace_id": selected["workspace_id"]})).data["value"] == "x"
+            blocked = await client.call_tool_mcp("execute", {"value": "x", "workspace_id": selected["workspace_id"]})
+            assert blocked.is_error and "use_workspace" in blocked.content[0].text
     sent = {message.get("method") for message in recorder.to_agent}
     assert sent <= {"ready", "tool_call", "media_get", "cancel"}, sent
 
@@ -184,7 +192,7 @@ async def test_display_names_aliases_and_device_resolution(tmp_path, monkeypatch
             assert selected["agent_id"] == selected["device_id"] == SECOND_ID
             assert selected["display_name"] == "Lab box" and selected["device_display"] == f"Lab box ({SECOND_ID})"
             assert selected["workspace_id"] in selected["hint"]
-            direct = await client.call_tool("execute", {"value": "v", "workspace_id": selected["workspace_id"]})
+            direct = await client.call_tool("file_read", {"value": "v", "workspace_id": selected["workspace_id"]})
             assert direct.data["machine"] == SECOND_ID
             by_legacy = (await client.call_tool("set_workspace", {"agent_id": "Office", "workspace": "project"})).data
             assert by_legacy["agent_id"] == AGENT_ID and by_legacy["display_name"] == "Office"
@@ -239,7 +247,7 @@ class FakePeer:
 
 
 def fake_catalog(tmp_path):
-    tool = {"name": "execute", "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}}
+    tool = {"name": "file_read", "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}}
     return {"workspaces": {"project": {"path": str(tmp_path), "mcp": "device"}},
             "mcps": {"device": {"description": "", "tools": [tool]}},
             "device": {"contract": "anx.device/1", "hostname": HOST_A}}
@@ -269,12 +277,12 @@ async def test_workspace_id_survives_a_gateway_restart(tmp_path, monkeypatch):
     assert second.state.store.live_handle_count() == 3
     async with Client(second.state.mcp) as client:
         for handle in (legacy["workspace_id"], modern["workspace_id"]):
-            result = await client.call_tool("execute", {"value": "after-restart", "workspace_id": handle})
+            result = await client.call_tool("file_read", {"value": "after-restart", "workspace_id": handle})
             assert result.structured_content == {"workspace": "project", "scope": handle}
-            routed = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/workspace", "tool": "execute",
+            routed = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/workspace", "tool": "file_read",
                                                         "arguments": {"value": "y"}, "workspace_id": handle})
             assert routed.structured_content["scope"] == handle
-        unknown = await client.call_tool_mcp("execute", {"value": "x", "workspace_id": "0" * 32})
+        unknown = await client.call_tool_mcp("file_read", {"value": "x", "workspace_id": "0" * 32})
         assert unknown.is_error and "unknown or expired" in unknown.content[0].text
     second.state.store.close()
 

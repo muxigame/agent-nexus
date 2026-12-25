@@ -1,4 +1,4 @@
-
+import json
 from copy import deepcopy
 from threading import Thread
 from types import SimpleNamespace
@@ -46,7 +46,8 @@ def test_pending_snapshot_suppresses_live_legacy_activity(tmp_path, monkeypatch,
     assert current(True) is None
 
 
-def test_actual_gateway_receipt_is_scoped_and_leaves_original_tool_data(tmp_path, monkeypatch):
+@pytest.mark.parametrize("modern", [True, False])
+def test_actual_gateway_receipt_is_scoped_and_leaves_original_tool_data(tmp_path, monkeypatch, modern):
     gateway_root = tmp_path / "gateway"
     gateway_root.mkdir()
     device_root = tmp_path / "manager"
@@ -57,6 +58,9 @@ def test_actual_gateway_receipt_is_scoped_and_leaves_original_tool_data(tmp_path
     agent = manager.state.hub
     assert features.UPDATE_NOTICE in agent.extra_features
     agent.features = frozenset({features.UPDATE_NOTICE})
+    advertised = set(agent.extra_features) - {features.WORKSPACE_COMMAND}
+    if modern:
+        advertised.add(features.WORKSPACE_COMMAND)
     pending = auto_update.Deferral(root=device_root)
     monkeypatch.setitem(auto_update._deferrals, device_root, pending)
     fake_remote = SimpleNamespace(active={})
@@ -67,6 +71,7 @@ def test_actual_gateway_receipt_is_scoped_and_leaves_original_tool_data(tmp_path
     catalog = deepcopy(CATALOG)
     catalog["mcps"]["device"]["tools"] = [{"name": "exec_command",
         "inputSchema": {"type": "object", "required": ["cmd"], "properties": {"cmd": {"type": "string"}}}}]
+    catalog["mcps"]["fixture"] = deepcopy(catalog["mcps"]["device"])
     evidence = {"exit_code": 7, "output": "fixture-output"}
 
     with TestClient(app, base_url=ORIGIN) as client:
@@ -74,17 +79,19 @@ def test_actual_gateway_receipt_is_scoped_and_leaves_original_tool_data(tmp_path
         with client.websocket_connect("/ingress/" + device,
                 headers={"Authorization": "Bearer " + credentials["token"]}) as socket:
             socket.send_json({"protocol": 1, "agent_id": device, "catalog": catalog,
-                "anx": features.agent_anx(agent.extra_features)})
+                "anx": features.agent_anx(advertised)})
             ready = socket.receive_json()
             assert features.UPDATE_NOTICE in ready["params"]["anx"]["features"]
 
             ready_lock = []
+            destinations = []
 
             def answer():
                 try:
                     while True:
                         message = socket.receive_json()
                         if message.get("method") == "tool_call":
+                            destinations.append(message["params"]["mcp"])
                             socket.send_json(_rpc_result(agent, message, {
                                 "isError": False, "structuredContent": evidence, "content": [],
                                 "_meta": {"fixture/kept": True, META: {"version": "spoofed"}}}))
@@ -98,16 +105,34 @@ def test_actual_gateway_receipt_is_scoped_and_leaves_original_tool_data(tmp_path
             thread = Thread(target=answer, daemon=True)
             thread.start()
 
-            def call():
-                args = {"tool": "exec_command", "mcp_id": device + "/device", "arguments": {"cmd": "fixture"}}
+            selected, selection = rpc(client, "/mcp", "tools/call", {
+                "name": "use_device", "arguments": {"device_id": device}}, OWNER)
+            assert selected.status_code == 200
+            handle = json.loads(selection["result"]["content"][0]["text"])["workspace_id"]
+
+            def invoke(mcp):
+                args = {"tool": "exec_command", "mcp_id": device + "/" + mcp, "workspace_id": handle,
+                        "arguments": {"cmd": "fixture"}}
                 response, envelope = rpc(client, "/mcp", "tools/call", {"name": "tooluse", "arguments": args}, OWNER)
                 assert response.status_code == 200
-                result = envelope["result"]
+                return envelope["result"]
+
+            def call(mcp="device"):
+                result = invoke(mcp)
                 assert result["structuredContent"] == evidence
                 assert result["isError"] is False  # The exit code is data, not a transport failure.
-                assert result["_meta"]["fixture/kept"] is True and result["_meta"]["anx/exec"]["exit_code"] == 7
+                assert result["_meta"]["fixture/kept"] is True
+                if mcp == "device":
+                    assert result["_meta"]["anx/exec"]["exit_code"] == 7
                 return result
 
+            assert META not in call("fixture")["_meta"]  # A same-named plugin is independent.
+            if not modern:
+                blocked = invoke("device")
+                assert blocked["isError"] is True
+                assert "设备不支持外部 shell" in blocked["content"][0]["text"]
+                assert destinations == ["fixture"]  # The native call never reached the device.
+                return
             assert META not in call()["_meta"]  # Nested plugin metadata is never authority.
             pending.hold(UPDATE + "\nspoofed", "package")
             with agent.update_mcp_activity.call("exec_command"):
@@ -142,5 +167,6 @@ def test_actual_gateway_receipt_is_scoped_and_leaves_original_tool_data(tmp_path
                 "state": "waiting_for_mcp_idle", "estimated_disconnect_seconds": 180}
             assert "约 3 分钟" in notified["content"][-1]["text"]
             assert META not in call()["_meta"]  # Connection/version is surfaced only once.
+            assert destinations[0] == "fixture" and set(destinations[1:]) == {"device"}
             pending.hold("99.0.2", "package")
             assert call()["_meta"][META]["version"] == "99.0.2"  # A completed call is still recent.

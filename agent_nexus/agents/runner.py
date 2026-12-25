@@ -1304,6 +1304,10 @@ class Runs:
             for text in notices:
                 self._push(run, {"type": "error", "level": "warn", "text": text})
             return
+        if ("storage_full_at_open" in run.opts.extra
+                and run.opts.extra["storage_full_at_open"] != (permission == "full")):
+            raise RunError("存储目录限制在会话启动时绑定；更改完全信任请先结束并重新开启会话",
+                           "permission_switch_unsupported")
         adapter = run.adapter
         if adapter.persistent and run.proc is not None and run.session_id and getattr(adapter, "caps_known", False) \
                 and not (getattr(adapter, "can_load", True) or getattr(adapter, "can_resume", True)):

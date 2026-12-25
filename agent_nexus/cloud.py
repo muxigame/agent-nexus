@@ -55,7 +55,7 @@ KNOWN_CONFIG_KEYS = frozenset({
     "default_workspace", "rpc_timeout_s", "auth", "media_cache_dir", "state_dir", "gateway", "mailbox", "p2p",
     "migrated_from", "downloads", "invites", "plugin_repo"})
 KNOWN_INVITE_KEYS = frozenset({"default_ttl_s", "max_ttl_s"})
-KNOWN_GATEWAY_KEYS = frozenset({"legacy_tools", "tool_listing", "tool_wait_max_s", "model_endpoints"})
+KNOWN_GATEWAY_KEYS = frozenset({"legacy_tools", "tool_listing", "tool_wait_max_s", "model_endpoints", "mcp_audio_player", "mcp_intent_free_text"})
 STATE_DB_NAME = "gateway.sqlite3"
 
 
@@ -171,6 +171,10 @@ def build_cloud_app(config: dict, root: Path):
     store = GatewayStore(state_db_path(config, root))
     facade = Gateway(hub, store, legacy_tools=legacy_tools, mailbox=config.get("mailbox"),
                      tool_listing=tool_listing, tool_wait_max_s=tool_wait_max_s)
+    trusted_prompt_edit = section.get("prompt_library_trusted_devices", False)
+    if type(trusted_prompt_edit) is not bool:
+        raise ConfigError("gateway.prompt_library_trusted_devices must be a boolean")
+    facade.prompt_library_trusted_devices = trusted_prompt_edit
     from .agents.api.model_gateway import endpoints
     try:
         facade.models.endpoints = endpoints(section.get("model_endpoints", []))
@@ -220,6 +224,12 @@ def build_cloud_app(config: dict, root: Path):
     except OSError as exc:
         log.warning("plugin repo: cannot create %s: %s", repo_dir, exc)
     server = facade.build()
+    audio_player = section.get("mcp_audio_player", False)
+    if type(audio_player) is not bool:
+        raise ConfigError("gateway.mcp_audio_player must be a boolean")
+    if audio_player:
+        from .mcp_audio_player import register
+        register(server, facade)
     if "auth" in config:
         service_config = ServiceConfig(name="workspace", root=root, dir=root,
                                        path=config.get("path", "/mcp"), public_url=config.get("public_url"), auth=config["auth"])
@@ -230,6 +240,9 @@ def build_cloud_app(config: dict, root: Path):
         server.auth = StaticBearer([env_secret(anx_env.resolve_token_env(config.get("token_env"), "SERVER_TOKEN"))],
                                    ["tools"], required_scopes=["tools"])
 
+    display_intent_enabled = section.get("mcp_intent_free_text", False)
+    if type(display_intent_enabled) is not bool:
+        raise ConfigError("gateway.mcp_intent_free_text must be a boolean")
     mcp_activity_enabled = section.get("active_mcp_connections", False)
     if type(mcp_activity_enabled) is not bool:
         raise ConfigError("gateway.active_mcp_connections must be a boolean")
@@ -386,7 +399,7 @@ def build_cloud_app(config: dict, root: Path):
                 return (actor, ref) if token.subject == "device" and isinstance(ref, str) else (None, None)
             return (actor, digest(token.token)) if isinstance(token.token, str) else (None, None)
 
-        facade._mcp_activity = MCPActivity(facade, mcp_grant)
+        facade._mcp_activity = MCPActivity(facade, mcp_grant, allow_display_intent=display_intent_enabled)
         server.add_middleware(MCPActivityMiddleware(facade._mcp_activity, mcp_auth, not config.get("stateless", True)))
 
     async def ingress(socket: WebSocket):

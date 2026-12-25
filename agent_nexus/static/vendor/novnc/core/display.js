@@ -284,6 +284,8 @@ export default class Display {
 
             const inlineEpoch = this._anxInlineEpoch;
             this._anxInlineEpoch = null;
+            const mediaWire = this._anxMediaWireDrawn;
+            if (mediaWire) this._anxMediaWireDrawn = null;
             if ((w > 0) && (h > 0)) {
                 // FIXME: We may need to disable image smoothing here
                 //        as well (see copyImage()), but we haven't
@@ -292,6 +294,7 @@ export default class Display {
                                           x, y, w, h,
                                           vx, vy, w, h);
                 if (inlineEpoch) this._anxCommitObserver?.commit(inlineEpoch);
+                if (mediaWire) mediaWire.probe.commit(mediaWire.row);
             }
 
             this._damageBounds.left = this._damageBounds.top = 65535;
@@ -557,6 +560,10 @@ export default class Display {
                         this.drawImage(frame, sx, sy, sw, sh, dx, dy, dw, dh);
                         if (this._anxCommitObserver)
                             this._anxInlineEpoch = a.frame.inlineH264 && !a.frame.blank ? a.frame.anxCommitEpoch : null;
+                        if (a.frame.anxMediaWire && a.frame.inlineH264 && !a.frame.blank) {
+                            this._anxMediaWireDrawn = a.frame.anxMediaWire;
+                            a.frame.anxMediaWire.probe.draw(a.frame.anxMediaWire.row);
+                        } else if (this._anxMediaWireDrawn) this._anxMediaWireDrawn = null;
                         frame.close();
                     } else {
                         let display = this;

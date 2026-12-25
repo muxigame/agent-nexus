@@ -824,6 +824,11 @@ class LaneReceiver:
         above = next((self.pseq_frame[p] for p in range(pseq + 1, pseq + 9) if p in self.pseq_frame), None)
         if below is None or above is None:
             return False
+        # Complete neighbors do not settle a wholly missing AU between them.
+        # Let existing NACK/RTX timing decide whether this pending gap is still recoverable.
+        if (self.next is not None and below < self.next < above
+                and self.next in self.meta and self.next not in self.ready):
+            return False
         return all(f in self.ready or (self.next is not None and f < self.next) for f in {below, above})
 
     def next_wake(self, now: float) -> float:

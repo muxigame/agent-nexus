@@ -405,8 +405,9 @@ class AgentHub:
                  gateway: Callable[[str, dict], Awaitable[dict | None]] | None = None,
                  device: Callable[[], dict] | None = None, workspaces: Callable[[], list[dict]] | None = None,
                  config: Callable[[], dict] | None = None, runs: Runs | None = None, mcp_link: Any = None,
-                 allow_full_remote: Callable[[], bool] | bool | None = None):
+                 allow_full_remote: Callable[[], bool] | bool | None = None, storage=None):
         self.root = Path(root)
+        self.storage = storage
         if allow_full_remote is None or isinstance(allow_full_remote, bool):
             fixed = allow_full_remote is not False
             allow_full_remote = lambda: fixed
@@ -441,7 +442,8 @@ class AgentHub:
         #: rid -> the key of the session folder the run uses (~/.agent-nexus/chats/<key>, §8)
         self._keys: dict[str, str] = {}
         self.tmp = TmpDirs(self.root, home=lambda: self._home(self._account()), active=self._active_keys,
-                           alive=self._folder_alive)
+                           alive=self._folder_alive,
+                           cache_home=self._storage_cache_home if storage and storage.active.cache_directory else None)
         # paths named in chat messages: stat / preview / image / download (§17); the per-run folders of 0.8.34 (their
         # attachments named in older transcripts) until the sweep removes them, 7 days after their run closed
         self.files = FileView(lambda: self._home(self._account()), self._state_dirs,
@@ -527,6 +529,10 @@ class AgentHub:
     def _popen(account: Any) -> dict | None:
         return account.popen_args() if account is not None else None
 
+    def _storage_cache_home(self) -> Path:
+        account = self._account()
+        return self.storage.cache_home(self._home(account), account)
+
     def _home(self, account: Any = None, env: dict | None = None) -> Path:
         if account is not None and getattr(account, "home", None):
             return Path(account.home)
@@ -594,7 +600,7 @@ class AgentHub:
         why = await asyncio.to_thread(workdirs.cwd_refused, workdir, [self.root, home], [home])
         if why:
             return _error(f"不能把{why}当作工作目录：{workdir}（请选它下面的具体项目目录）", "workdir_not_allowed")
-        base = tmpdirs.chats_base(home)
+        base = self.tmp.base
         if workdirs.allowed(workdir, [base.parent]):  # ~/.agent-nexus and below
             if tmpdirs.key_of(workdir, base) and not os.path.islink(workdir):
                 return None  # a session's own folder (§8): made by us, in the run-as HOME
@@ -1801,7 +1807,7 @@ class AgentHub:
             found.sort(key=lambda s: (not s["pinned"], -(s["updated_at"] or 0)))
         running = {(run.kind, run.session_id): run for run in self.runs.runs.values() if run.session_id}
         cwd_ok: dict[str, bool] = {}
-        chats = tmpdirs.chats_base(home)
+        chats = self.tmp.base
         items = []
         for session in found:
             item = sessions.public(session)
@@ -1905,7 +1911,7 @@ class AgentHub:
             self.meta.apply([detail])  # includes a legitimately relocated folder
             context = entry.get("context")
             cwd = detail.get("cwd")
-            scratch = bool(tmpdirs.key_of(cwd, tmpdirs.chats_base(self._home(account, env))))
+            scratch = bool(tmpdirs.key_of(cwd, self.tmp.base))
             result["resume_binding"] = {"context": {"mode": "gateway", **context}
                 if isinstance(context, dict) and context.get("device") and context.get("workdir") else None,
                 "cwd": cwd, "scratch": scratch, "cwd_missing": bool(cwd and not scratch and
@@ -2099,6 +2105,13 @@ class AgentHub:
         mode = "gateway" if context.get("mode") == "gateway" else "direct"
         if mode == "gateway" and not (context.get("device") and context.get("workdir")):
             return _error("经网关操作其他设备时，要选好目标设备和目录", "bad_context")
+        storage = self.storage
+        scoped_storage = bool(storage and storage.active.restricted)
+        # author is resolved by the Manager-local UI or an authenticated
+        # Gateway actor. A caller-supplied project/snapshot is never proof.
+        trusted_chat = given.get("author") is not None
+        if scoped_storage and storage.active.invalid:
+            return _error("存储配置无效，请重新保存并重启", "storage_invalid")
         account = self._account()
         workdir_raw = params.get("workdir")
         chosen = os.path.abspath(os.path.expanduser(workdir_raw.strip())) if isinstance(workdir_raw, str) and \
@@ -2111,6 +2124,8 @@ class AgentHub:
         # the session's own folder (§8): the CLI's cwd when no project folder was chosen, or the project is on another
         # device (gateway); else only its scratch folder. A path that is such a folder (the cwd a session list shows
         # for one) means "that session's folder", never a project.
+        if scoped_storage and not trusted_chat:
+            chosen = ""  # a caller's own workdir/context is not a grant to a second local directory
         chosen_key = self.tmp.key_of(chosen) if chosen else None
         scratch = mode == "gateway" or not chosen or chosen_key is not None
         if not scratch and not os.path.isdir(chosen):
@@ -2124,6 +2139,8 @@ class AgentHub:
                 self.meta.get(kind, resume_id).get("peer_owner") or (live and (live.context or {}).get("peer_owner"))):
             return _error("独立模型会话只能由原组网设备继续", "peer_model_scope")
         if live is not None:
+            if scoped_storage and live.permission == "full" and not trusted_chat:
+                return _error("只能通过已验证的内部会话接续完全信任运行", "storage_trust_required")
             if given.get("peer_bound") or peer_api:
                 return _error("这个独立组网会话已在运行，请继续现有运行", "busy")
             if given.get("project"):  # a project turn never rides on a console's open: it is told again
@@ -2146,6 +2163,12 @@ class AgentHub:
                 # that window (`permission_explicit: false`: possibly stale, another device chose since): the session
                 # goes on in the owner's stored choice (§5), as a live run's attach does
                 params = {**params, "permission": "ask" if gated else stored, "permission_wanted": stored, **inherited}
+        if scoped_storage and not trusted_chat and params.get("permission") == "full":
+            params = {**params, "permission": "ask", "permission_wanted": "ask"}
+        managed_full = params.get("permission") == "full" and trusted_chat
+        if scoped_storage and d.adapter != "api" and not managed_full:
+            return _error("当前没有可验证的 CLI 目录隔离。可使用本机 API 会话的受限文件工具。",
+                          "storage_cli_unavailable")
         # the owner's full trust, lowered by the device's gate: the chat says so, never silently (§5)
         gate_note = not member and params.get("permission_wanted") == "full" and params.get("permission") != "full" \
             and not self._allow_full()
@@ -2369,7 +2392,19 @@ class AgentHub:
             api_spec.update(handle=handle, gateway=self._gateway_call, mode=mode)
             if nx is not None and nx.get("ready"):
                 api_spec.update(mcp_url=nx["url"])  # the 本机 MCP's tools, the handle filled in
+        if scoped_storage and api_spec is not None and not peer_api and not managed_full:
+            # Only the local Hub constructs this trusted set. The CLI/API
+            # request cannot submit storage roots, cache keys or a trust bit.
+            roots = [storage.active.work_directory, str(chat_dir)]
+            if trusted_chat and chosen and not scratch:
+                roots.append(workdir)
+            api_spec["storage_roots"] = roots
+            api_spec.pop("mcp_url", None)  # no unbound gateway MCP escape for a scoped internal session
+            api_spec["storage_deny"] = [*self._state_dirs(), str(self.root / "plugin-data"),
+                                        str(self.root / "agent-nexus.json")]
         extra: dict = {"api": api_spec} if api_spec is not None else {}
+        if scoped_storage:
+            extra["storage_full_at_open"] = managed_full
         # what follows from the permission mode, derived again when the console switches a run's mode (§5)
         derived: dict[str, Any] = {}
         if nx is not None and api_spec is None:
@@ -3194,6 +3229,9 @@ class AgentHub:
             async def handler(params: Any = None) -> dict:
                 params = params if isinstance(params, dict) else {}
                 try:
+                    if self.storage and self.storage.active.restricted and name in ("agent_file_stat", "agent_file_read"):
+                        return _error("此文件入口没有可验证的会话目录绑定，请使用受限会话的文件工具",
+                                      "storage_file_scope")
                     if not peer_only and name.startswith(("agent_session", "agent_run")) and scoped(
                             params.get("kind"), params.get("session_id") or params.get("id"), params.get("rid")):
                         return _error("独立模型会话只能由原组网设备操作", "peer_model_scope")

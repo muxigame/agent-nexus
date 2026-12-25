@@ -234,6 +234,26 @@ class ProductMediaTrace(MediaTrace):
                     "prior_frame_changed": moving, "au": au, "encode": encode,
                     "capture": capture, "pace": pace, "events": kept}
 
+    def frame_wire_receipt(self, au, encode, capture, pace, changed):
+        """One AU, capture/encode *invocation* association, no picture identity claim."""
+        wanted = {
+            (capture, "screen_grab_begin"), (capture, "screen_grab_end"), (capture, "capture_selected"),
+            (encode, "encode_queued"), (encode, "encode_worker_begin"), (encode, "encode_worker_end"),
+            (encode, "codec_api_begin"), (encode, "codec_api_end"), (encode, "encode_resume"),
+            (au, "message_assembly_begin"), (au, "message_body_ready"), (au, "writer_enter"),
+            (au, "writer_return"), (au, "drain_return"), (pace, "flow_wait_begin"), (pace, "flow_wait_end")
+        }
+        with self._lock:
+            row={"au":au,"encode":encode,"capture":capture,"pace":pace,
+                 "changed":bool(changed),"clock_zero_ns":self._zero}
+            for event in reversed(self._events):
+                key=event.job,event.kind
+                if key in wanted:
+                    row[event.kind]=event.ns
+                    wanted.remove(key)
+                    if not wanted:break
+            return row
+
     def summary(self):
         """Read-only; a live ending interval is a lower bound, never a completed frame gap."""
         with self._lock:

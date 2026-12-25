@@ -8,7 +8,25 @@ import pytest
 
 from src.exec_runtime import UnifiedExecManager
 from src.policy import Policy
-from src.settings import Config
+from src.settings import Config, DeviceSettings, LimitsSettings, from_service, public_config
+from pydantic import ValidationError
+from conftest import local_service
+
+
+def test_exec_capacity_default_and_explicit_service_configuration(tmp_path):
+    assert Config().limits.max_sessions == LimitsSettings().max_sessions == 100
+    for settings, expected in [({}, 100), ({"limits": {}}, 100),
+                               ({"limits": {"max_sessions": 6}}, 6),
+                               ({"limits": {"max_sessions": 200}}, 200)]:
+        config = from_service(local_service(tmp_path, settings=settings))
+        assert config.limits.max_sessions == expected
+        assert public_config(config)["limits"]["max_sessions"] == expected
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "100", None])
+def test_exec_capacity_invalid_configuration(value):
+    with pytest.raises(ValidationError):
+        DeviceSettings.model_validate({"limits": {"max_sessions": value}})
 
 
 def manager(root: Path, **limits) -> UnifiedExecManager:
@@ -78,6 +96,11 @@ async def test_exec_tail_reads_without_consuming_and_keeps_the_job_alive(tmp_pat
             shell=sys.executable, yield_time_ms=250)
         sid, job = started["session_id"], started["job"]
         assert isinstance(job, str) and len(job) == 16
+        exec_manager.require_job(sid, job)
+        assert [row["session_id"] for row in exec_manager.list_sessions({str(sid): job})] == [sid]
+        assert exec_manager.list_sessions({str(sid): "different-job"}) == []
+        with pytest.raises(KeyError, match="expired"):
+            exec_manager.require_job(sid, "different-job")
         exec_manager._handles[sid].last_used = 0.0
         seen, since, final = "", 0, None
         for _ in range(20):
@@ -138,4 +161,153 @@ async def test_output_buffer_is_bounded(tmp_path: Path) -> None:
         polled = await exec_manager.exec_wait(sid, 10)
         assert "dropped" in started.get("note", "") + polled.get("note", "")
     finally:
+        await exec_manager.close()
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_starts_compete_for_one_remaining_slot(tmp_path, monkeypatch):
+    exec_manager = manager(tmp_path, max_sessions=2)
+    original_shells = exec_manager.shells_async
+    try:
+        first = await start(exec_manager, "import time; time.sleep(20)")
+        assert first.get("session_id")
+
+        async def delayed_shells():
+            # Both callers pass the original early count, then yield before spawn.
+            await asyncio.sleep(0.15)
+            return await original_shells()
+
+        monkeypatch.setattr(exec_manager, "shells_async", delayed_shells)
+        results = await asyncio.gather(
+            start(exec_manager, "import time; time.sleep(20)"),
+            start(exec_manager, "import time; time.sleep(20)"),
+            return_exceptions=True,
+        )
+        admitted = [r for r in results if isinstance(r, dict) and r.get("session_id")]
+        rejected = [r for r in results if isinstance(r, RuntimeError) and "limit reached" in str(r)]
+        assert len(admitted) == len(rejected) == 1
+        assert sum(h.proc.returncode is None for h in exec_manager._handles.values()) == 2
+        assert not exec_manager._starting
+
+        # A completed-but-uncollected actual process does not consume capacity.
+        handle = exec_manager._handles[admitted[0]["session_id"]]
+        exec_manager._kill_tree(handle.proc)
+        await asyncio.wait_for(handle.proc.wait(), 10)
+        assert exec_manager.session_status(handle.session_id)["completed"]
+        assert handle.session_id in exec_manager._handles
+        later = await exec_manager.exec_command("print('later')", shell=sys.executable, yield_time_ms=5000)
+        assert later["exit_code"] == 0 and "later" in later["output"]
+        assert exec_manager.session_status(handle.session_id)["completed"]
+    finally:
+        await exec_manager.close()
+        assert not exec_manager._handles and not exec_manager._starting
+
+
+@pytest.mark.asyncio
+async def test_spawn_failure_releases_only_its_reservation(tmp_path, monkeypatch):
+    exec_manager = manager(tmp_path, max_sessions=1)
+    original = asyncio.create_subprocess_exec
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def fail(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        raise OSError("fixture spawn rejected")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail)
+    attempt = asyncio.create_task(start(exec_manager, "pass"))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        with pytest.raises(RuntimeError, match="limit reached"):
+            await start(exec_manager, "pass")
+        release.set()
+        result = await asyncio.wait_for(attempt, 10)
+        assert result["exit_code"] is None and "fixture spawn rejected" in result["error"]
+        assert not exec_manager._starting and not exec_manager._handles
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", original)
+        later = await exec_manager.exec_command("print('later')", shell=sys.executable, yield_time_ms=5000)
+        assert later["exit_code"] == 0
+    finally:
+        release.set()
+        await asyncio.gather(attempt, return_exceptions=True)
+        await exec_manager.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_spawn_keeps_reservation_until_actual_child_reaped(tmp_path, monkeypatch):
+    exec_manager = manager(tmp_path, max_sessions=1)
+    original = asyncio.create_subprocess_exec
+    entered, release = asyncio.Event(), asyncio.Event()
+    spawned = []
+
+    async def held_spawn(*args, **kwargs):
+        proc = await original(*args, **kwargs)
+        spawned.append(proc)
+        entered.set()
+        # The OS child exists, but its handle has not returned to the caller yet.
+        await release.wait()
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", held_spawn)
+    attempt = asyncio.create_task(start(exec_manager, "import time; time.sleep(20)"))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        assert spawned[0].returncode is None and not exec_manager._handles
+        attempt.cancel()
+        await asyncio.sleep(0)
+        # Even after cancellation, an unresolved spawn owns the only slot.
+        with pytest.raises(RuntimeError, match="limit reached"):
+            await start(exec_manager, "pass")
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
+        assert exec_manager._starting and spawned[0].returncode is None
+        cleanup_task = next(iter(exec_manager._starting.values()))
+        release.set()
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", original)
+        # Cancellation itself resolves ownership; do not rely on close to rescue it.
+        await asyncio.wait_for(asyncio.shield(cleanup_task), 20)
+        assert not exec_manager._starting and not exec_manager._handles
+        assert spawned[0].returncode is not None
+        later = await exec_manager.exec_command("print('later')", shell=sys.executable, yield_time_ms=5000)
+        assert later["exit_code"] == 0
+    finally:
+        release.set()
+        await asyncio.gather(attempt, return_exceptions=True)
+        await exec_manager.close()
+        for proc in spawned:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+
+@pytest.mark.asyncio
+async def test_distinct_available_launch_slots_are_not_serialized(tmp_path, monkeypatch):
+    exec_manager = manager(tmp_path, max_sessions=2)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def held_failure(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            entered.set()
+        await release.wait()
+        raise OSError("controlled spawn failure")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", held_failure)
+    attempts = [asyncio.create_task(start(exec_manager, "pass")) for _ in range(2)]
+    try:
+        # Both independent starts reach spawn while neither is allowed to return.
+        await asyncio.wait_for(entered.wait(), 10)
+        assert calls == 2 and len(exec_manager._starting) == 2
+        with pytest.raises(RuntimeError, match="limit reached"):
+            await start(exec_manager, "pass")
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*attempts), 10)
+        assert all("controlled spawn failure" in r["error"] for r in results)
+        assert not exec_manager._starting and not exec_manager._handles
+    finally:
+        release.set()
+        await asyncio.gather(*attempts, return_exceptions=True)
         await exec_manager.close()

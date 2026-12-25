@@ -195,6 +195,9 @@ class UnifiedExecManager:
         self._next_session_id = 1000
         self.default_shell = resolve_default_shell(config.bash_path)
         self._lock = asyncio.Lock()
+        # All admissions and registrations run on this manager's event loop.
+        # Reserve before yielding to CreateProcess, not just after it returns.
+        self._starting: dict[asyncio.Event, asyncio.Task[_ExecHandle | None] | None] = {}
 
     @property
     def pty_available(self) -> bool:
@@ -216,14 +219,7 @@ class UnifiedExecManager:
         *, audit: ExecAuditBinding | None = None,
     ) -> dict[str, Any]:
         await self._reap_idle()
-        # Only live processes count. A finished session waiting for its final
-        # read (often one whose caller was disconnected) must not block work.
-        running = sum(1 for h in self._handles.values() if h.proc.returncode is None)
-        if running >= self.config.limits.max_sessions:
-            raise RuntimeError(
-                f"exec session limit reached ({self.config.limits.max_sessions} running); "
-                "finish or terminate a running session first"
-            )
+        self._check_admission()
         self.policy.check_command(cmd)
         cwd = self.policy.resolve_cwd(workdir)
         info = self.resolve_shell(shell, await self.shells_async())
@@ -248,23 +244,93 @@ class UnifiedExecManager:
             # Its own process group, so exec_kill and \x03 reach grandchildren too.
             kwargs["start_new_session"] = True
 
+        # Recheck after shell discovery, which can await a thread. No await
+        # separates this check, reservation, and scheduling the owned launch.
+        self._check_admission()
+        cancelled = asyncio.Event()
+        self._starting[cancelled] = None
+
+        async def start_reserved() -> _ExecHandle | None:
+            try:
+                if launch.get("cmdline") is not None:
+                    # cmd.exe: the exact command line, '/d /s /c' as in 0.8.34 but
+                    # without list2cmdline's backslash escaping of the quotes.
+                    proc = await _spawn_command_line(launch["cmdline"], executable=info.path, cwd=str(cwd),
+                                                     env=env, creationflags=creationflags)
+                else:
+                    proc = await asyncio.create_subprocess_exec(
+                        *launch["argv"],
+                        cwd=str(cwd),
+                        env=env,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        creationflags=creationflags,
+                        **kwargs,
+                    )
+                audit_started = time.monotonic() if audit is not None else None
+                sid = await self._allocate_session_id()
+                now = time.time()
+                handle = _ExecHandle(sid, proc, cmd, cwd, now, now, shell=info.name)
+                handle.reader_tasks = [
+                    asyncio.create_task(self._read_stream(handle, proc.stdout)),
+                    asyncio.create_task(self._read_stream(handle, proc.stderr)),
+                ]
+                if audit is not None and audit.events.maxsize > 0 and audit.emit(
+                    "started", handle.uid, summary=cmd if cmd in _AUDIT_COMMANDS else None
+                ):
+                    handle.audit = audit
+                    handle.audit_started = audit_started
+                handle.completion_task = asyncio.create_task(self._track_completion(handle))
+                # Registered at once: a call cancelled while it waits (the client gave
+                # up) leaves a session that exec_list, exec_wait and exec_kill still see.
+                self._handles[sid] = handle
+
+                if cancelled.is_set():
+                    # A cancelled launch never leaves an untracked child.
+                    # Keep the reservation until the child has really exited.
+                    self._kill_tree(proc)
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        if proc.returncode is None:
+                            try:
+                                proc.kill()
+                            except ProcessLookupError:
+                                pass
+                        await proc.wait()
+                    await self._finish_readers(handle)
+                    self._release(handle)
+                    self._close_pipes(proc)
+                    return None
+                if stdin is not None and proc.stdin is not None:
+                    # Fed in the background: a command that does not read its input
+                    # must not hold this call past the wait window (drain would block).
+                    handle.stdin_task = asyncio.create_task(self._feed_stdin(proc, stdin))
+
+                return handle
+            finally:
+                self._starting.pop(cancelled, None)
+
         try:
-            if launch.get("cmdline") is not None:
-                # cmd.exe: the exact command line, '/d /s /c' as in 0.8.34 but
-                # without list2cmdline's backslash escaping of the quotes.
-                proc = await _spawn_command_line(launch["cmdline"], executable=info.path, cwd=str(cwd),
-                                                 env=env, creationflags=creationflags)
-            else:
-                proc = await asyncio.create_subprocess_exec(
-                    *launch["argv"],
-                    cwd=str(cwd),
-                    env=env,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    creationflags=creationflags,
-                    **kwargs,
-                )
+            pending = asyncio.create_task(start_reserved())
+            if cancelled in self._starting:
+                self._starting[cancelled] = pending
+        except BaseException:
+            self._starting.pop(cancelled, None)
+            raise
+        # Even a second cancellation of the caller must not abandon ownership
+        # of a spawn already in progress or leave an unobserved exception.
+        pending.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        try:
+            handle = await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            cancelled.set()
+            try:
+                await asyncio.shield(pending)
+            except (Exception, asyncio.CancelledError):
+                pass
+            raise
         except OSError as exc:
             return {
                 "wall_time_seconds": 0.0,
@@ -273,29 +339,9 @@ class UnifiedExecManager:
                 "error": str(exc),
                 "shell": info.name,
             }
-
-        audit_started = time.monotonic() if audit is not None else None
-        sid = await self._allocate_session_id()
-        now = time.time()
-        handle = _ExecHandle(sid, proc, cmd, cwd, now, now, shell=info.name)
-        handle.reader_tasks = [
-            asyncio.create_task(self._read_stream(handle, proc.stdout)),
-            asyncio.create_task(self._read_stream(handle, proc.stderr)),
-        ]
-        if audit is not None and audit.events.maxsize > 0 and audit.emit(
-            "started", handle.uid, summary=cmd if cmd in _AUDIT_COMMANDS else None
-        ):
-            handle.audit = audit
-            handle.audit_started = audit_started
-        handle.completion_task = asyncio.create_task(self._track_completion(handle))
-        # Registered at once: a call cancelled while it waits (the client gave
-        # up) leaves a session that exec_list, exec_wait and exec_kill still see.
-        self._handles[sid] = handle
-
-        if stdin is not None and proc.stdin is not None:
-            # Fed in the background: a command that does not read its input
-            # must not hold this call past the wait window (drain would block).
-            handle.stdin_task = asyncio.create_task(self._feed_stdin(proc, stdin))
+        if handle is None:
+            raise asyncio.CancelledError
+        proc, sid = handle.proc, handle.session_id
 
         wait_ms = DEFAULT_EXEC_WAIT_MS if yield_time_ms is None else float(yield_time_ms)
         # A command that finishes earlier returns at once; the window only
@@ -320,6 +366,15 @@ class UnifiedExecManager:
         self._release(handle)
         self._close_pipes(proc)
         return result
+
+    def _check_admission(self) -> None:
+        # Finished-but-unread receipts remain visible without consuming slots.
+        running = sum(1 for h in self._handles.values() if h.proc.returncode is None)
+        if running + len(self._starting) >= self.config.limits.max_sessions:
+            raise RuntimeError(
+                f"exec session limit reached ({self.config.limits.max_sessions} running); "
+                "finish or terminate a running session first"
+            )
 
     @property
     def max_wait_ms(self) -> float:
@@ -593,7 +648,13 @@ class UnifiedExecManager:
             return None
         return {key: value for key, value in completed.items() if not key.startswith("_")}
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def require_job(self, session_id: int, job: str) -> None:
+        handle = self._handles.get(session_id)
+        completed = self._completed.get(session_id, {})
+        if job != (handle.uid if handle is not None else completed.get("_job")):
+            raise KeyError("command session has expired")
+
+    def list_sessions(self, session_jobs: dict[str, str] | None = None) -> list[dict[str, Any]]:
         now = time.time()
         return [
             {
@@ -605,9 +666,17 @@ class UnifiedExecManager:
                 "wall_time_seconds": round(now - h.started, 3),
             }
             for h in self._handles.values()
+            if session_jobs is None or session_jobs.get(str(h.session_id)) == h.uid
         ]
 
     async def close(self) -> None:
+        # Resolve our in-flight launch reservations before closing live sessions.
+        starting = list(self._starting.items())
+        for cancelled, _ in starting:
+            cancelled.set()
+        if starting:
+            await asyncio.gather(*(asyncio.shield(task) for _, task in starting if task is not None),
+                                 return_exceptions=True)
         for sid in list(self._handles):
             try:
                 await self.kill(sid)

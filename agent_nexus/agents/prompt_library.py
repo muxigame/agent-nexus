@@ -168,13 +168,15 @@ class Book:
             raise LibraryError("尚未收到该网络的提示词库；请连接网络所有者或邀请设备", "prompt_library_unavailable")
         return public_view(self._record(stored), writable=writable, stale=stale)
 
-    def save(self, body):
+    def save(self, body, *, allowed=None):
         if self.verify and not self.sign:
             raise LibraryError("只有网络所有者可编辑此库", "forbidden")
         fields = {"revision", "digest", "doc", *(("authority",) if self.scope == "gateway" else ())}
         if not isinstance(body, dict) or set(body) != fields:
             raise LibraryError("保存必须包含打开时的范围、版本和完整模板")
         with self.lock:
+            if allowed is not None and not allowed():
+                raise LibraryError("网关连接或权限已改变", "forbidden")
             current = self._record(self.exact(initialize=True))
             resolve(public_view(current), body)
             doc = safe_document(body["doc"])
@@ -182,6 +184,8 @@ class Book:
                 return public_view(current, writable=True)
             record, encoded = self._new(doc, current["revision"] + 1, current.get("authority"))
             self._record(encoded)
+            if allowed is not None and not allowed():
+                raise LibraryError("网关连接或权限已改变", "forbidden")
             self._write(encoded)
             return public_view(record, writable=True)
 

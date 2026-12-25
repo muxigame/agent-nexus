@@ -8,7 +8,7 @@ import os
 import types
 from pathlib import Path
 
-from test_file_copy_gateway import FakePeer, digests, finish, run, tree
+from test_file_copy_gateway import FakePeer, digests, run, tree
 
 FROZEN = Path(__file__).resolve().parent / "compat" / "fixtures" / "legacy_file_share_0_8_30.py"
 FROZEN_SHA256 = "312da23ab8a1d3dcca436e7732b69ed424ae908884417934e7f2b21607abed7c"
@@ -53,11 +53,10 @@ def test_push_to_pull_from_and_pump_between_old_devices_and_reruns_skip(tmp_path
             "pull": ("pc-old", str(src_old), "pc-new", str(new.home / "pulled")),
             "pump": ("pc-old", str(src_old), "pc-old2", str(old2.home / "pumped")),
         }.items():
-            arguments = dict(zip(("src_device", "src_path", "dst_device", "dst_path"), args))
-            started = (await client.call_tool("file_copy", arguments)).data
-            first = await finish(client, started["job_id"])
-            again = (await client.call_tool("file_copy", arguments)).data
-            second = await finish(client, again["job_id"])
+            started = await gateway.file_copy.start(*args)
+            first = await gateway.file_copy.status(started["job_id"], 50000)
+            again = await gateway.file_copy.start(*args)
+            second = await gateway.file_copy.status(again["job_id"], 50000)
             results[name] = (started, first, second)
         return new, old, old2, src_new, src_old, results
 

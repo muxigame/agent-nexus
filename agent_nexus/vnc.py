@@ -987,6 +987,7 @@ class Flow:
         self.route_at = 0.0
         self.replayed = 0
         self.cadence = FenceCadence()
+        self._wait_reason = None
 
     def new_path(self) -> None:
         """A resumed stream still owes all outstanding fences. Their round trips include
@@ -999,6 +1000,8 @@ class Flow:
         self.sent.clear()
         self.blocked = 0.0
         self.event.set()
+        if self._wait_reason is not None:
+            self._wait_reason.row["flow_wait_path_swaps"] += 1
 
     def fence(self, size: int) -> bytes:
         self.seq = (self.seq + 1) % 0xFFFFFFFF
@@ -1020,6 +1023,9 @@ class Flow:
         if not any(entry[0] == seq for entry in self.inflight):
             return
         now = time.monotonic()
+        reason = self._wait_reason
+        if reason is not None:
+            before_count, before_bytes = len(self.inflight), self.bytes
         while self.inflight:
             done, size, sent = self.inflight.popleft()
             self.bytes -= size
@@ -1037,6 +1043,8 @@ class Flow:
                 break
         self.last_ack = now
         self._prune(now)
+        if reason is not None:
+            reason.ack(seq, before_count-len(self.inflight), before_bytes-self.bytes)
         self.event.set()
 
     def _prune(self, now: float | None = None) -> None:
@@ -1089,29 +1097,52 @@ class Flow:
             return INITIAL_WINDOW
         return int(max(MIN_WINDOW, rate * max(self.rtt_min(), 0.03) * 2.5))
 
-    async def wait(self) -> None:
+    async def wait(self, reason=None) -> None:
         """Until another update may go out; raises when the viewer stopped answering."""
         if not self.enabled:
+            if reason is not None:
+                reason.finish(self)
             return
+        if reason is not None:
+            self._wait_reason = reason
         try:
-            while self.inflight and (len(self.inflight) >= MAX_INFLIGHT or self.bytes >= self.budget()):
+            while self.inflight:
+                count_full = len(self.inflight) >= MAX_INFLIGHT
+                # Keep the original short-circuit and separate pressure sample: the
+                # delivered-rate window may expire between consecutive evaluations.
+                gate_budget = None if count_full else self.budget()
+                if not count_full and self.bytes < gate_budget:
+                    break
                 now = time.monotonic()
                 if now - self.last_ack > STALL_TIMEOUT:
                     raise ConnectionError("the viewer stopped answering")
                 # only a full byte window says the link is the limit (a full frame count: just a long round trip)
-                by_bytes = self.bytes >= self.budget()
+                budget = self.budget()
+                by_bytes = self.bytes >= budget
+                if reason is not None:
+                    reason.pressure(self, (1 if count_full else 0) |
+                                    (2 if not count_full or by_bytes else 0),
+                                    budget if gate_budget is None else gate_budget)
                 if self.cadence.open_at is None:
                     self.cadence.open_at = now
                 self.event.clear()
-                with contextlib.suppress(asyncio.TimeoutError):
+                timed_out = False
+                try:
                     await asyncio.wait_for(self.event.wait(), 1.0)
+                except asyncio.TimeoutError:
+                    timed_out = True
                 duration = time.monotonic() - max(now, self.route_at)
+                if reason is not None:
+                    reason.woke(timed_out, by_bytes, duration)
                 self.cadence.pressure(by_bytes, duration)
                 if by_bytes:
                     self.blocked += duration
         finally:
             if self.cadence.open_at is not None:
                 self.cadence.close_wait(time.monotonic() - max(self.cadence.open_at, self.route_at))
+            if reason is not None:
+                reason.finish(self)
+                self._wait_reason = None
 
 
 class _Stuck(ConnectionError):
@@ -1385,8 +1416,15 @@ class Session:
         #: a capture / encode did not come back (WORK_TIMEOUT): the session ends without waiting for it
         self.stuck = False
         self.stats = SessionStats()
+        if not self.passive and os.environ.get("ANX_DESKTOP_INPUT_TIMING", "").strip() == "1":
+            from .vnc_input_timing import InputTiming
+            self._input_timing = InputTiming()
         # Private diagnostics are process opt-in, and never start a session of their own.
-        if os.environ.get("ANX_DESKTOP_MEDIA_GAPS", "").strip() == "1":
+        frame_trace_enabled = os.environ.get("ANX_DESKTOP_FRAME_WIRE_TIMING", "").strip() == "1"
+        if frame_trace_enabled:
+            from .vnc_frame_wire_timing import FrameWireTiming
+            self._frame_wire_timing = FrameWireTiming()
+        if frame_trace_enabled or os.environ.get("ANX_DESKTOP_MEDIA_GAPS", "").strip() == "1":
             from .vnc_product_media_trace import ProductMediaTrace
             self._product_media_trace = self._media_trace = ProductMediaTrace()
         #: the monitor the viewer chose (the hello's ``screen``, ``{"t":"screen"}``; a position in
@@ -1460,6 +1498,14 @@ class Session:
                         await task
         finally:
             timers.__exit__(None, None, None)
+            input_timing = getattr(self, "_input_timing", None)
+            if input_timing is not None:
+                with contextlib.suppress(Exception):
+                    log.info("remote desktop input timing: %s", json.dumps(input_timing.summary(), separators=(",", ":")))
+            frame_wire = getattr(self, "_frame_wire_timing", None)
+            if frame_wire is not None:
+                with contextlib.suppress(Exception):
+                    log.info("remote desktop frame wire timing: %s", json.dumps(frame_wire.summary(), separators=(",", ":")))
             product_trace = getattr(self, "_product_media_trace", None)
             if product_trace is not None:
                 with contextlib.suppress(Exception):  # diagnostics do not own shutdown or writes
@@ -1621,13 +1667,25 @@ class Session:
                     self.full = True  # also how a viewer whose decoder failed asks for a key frame
                 self.pending.set()
             elif kind == 4:  # KeyEvent
+                timing = getattr(self, "_input_timing", None)
+                header = timing.now() if timing is not None else None
                 down, _, keysym = struct.unpack(">BHI", await r.readexactly(7))
                 if self.input is not None:
-                    self._queue_input("key", bool(down), keysym)
+                    wire = None
+                    if timing is not None and getattr(r, "_wire_ranges", None) is not None:
+                        from .host_wire_timing import receipt
+                        wire = receipt(r, 8, timing.zero)
+                    self._queue_input("key", bool(down), keysym, _header=header, _wire=wire)
             elif kind == 5:  # PointerEvent
+                timing = getattr(self, "_input_timing", None)
+                header = timing.now() if timing is not None else None
                 mask, x, y = struct.unpack(">BHH", await r.readexactly(5))
                 if self.input is not None:
-                    self._queue_input("pointer", mask, *self._screen_point(x, y))
+                    wire = None
+                    if timing is not None and getattr(r, "_wire_ranges", None) is not None:
+                        from .host_wire_timing import receipt
+                        wire = receipt(r, 6, timing.zero)
+                    self._queue_input("pointer", mask, *self._screen_point(x, y), _header=header, _wire=wire)
             elif kind == 150:  # EnableContinuousUpdates
                 enable, *_ = struct.unpack(">BHHHH", await r.readexactly(9))
                 self.continuous = bool(enable)
@@ -1963,7 +2021,7 @@ class Session:
     async def _clip_apply(self, message: dict) -> None:
         await self._ext_send(await self._clipboard().apply(message))
 
-    def _queue_input(self, kind: str, *args) -> None:
+    def _queue_input(self, kind: str, *args, _header=None, _wire=None) -> None:
         """An input event for the input thread (:meth:`_inject`), in order. A pointer move behind another
         one with the same buttons takes its place (only the newest position matters); a click, a release
         and keys always keep theirs. Full (INPUT_QUEUE_MAX, injection blocked): a move or an autorepeat
@@ -1972,6 +2030,8 @@ class Session:
         if trace is not None and trace is not getattr(self, "_product_media_trace", None):
             self._trace_input_id = trace.next_id()
             trace.stamp("input_received", self._trace_input_id)
+        timing = getattr(self, "_input_timing", None)
+        row = timing.begin(_header, _wire) if timing is not None else None
         queue = self.inputs
         release = False
         if kind == "pointer":
@@ -1984,12 +2044,17 @@ class Session:
             droppable = down and keysym in self.keys_down  # autorepeat: the key is down already
             release = not down
             (self.keys_down.add if down else self.keys_down.discard)(keysym)
+        entry = (kind, args, droppable)
         if kind == "pointer" and droppable and queue and queue[-1][0] == "pointer" and queue[-1][2]:
-            queue[-1] = (kind, args, True)
+            if timing is not None:
+                timing.remove(queue[-1], "merged")
+            queue[-1] = entry
             self.stats.merged += 1
         elif len(queue) >= INPUT_QUEUE_MAX:
             room = None if droppable else next((i for i, entry in enumerate(queue) if entry[2]), None)
             if room is not None:
+                if timing is not None:
+                    timing.remove(queue[room], "evicted")
                 del queue[room]  # the oldest move / autorepeat waiting: the press or release keeps its place
             elif not release or len(queue) >= INPUT_QUEUE_HARD:
                 self.stats.dropped += 1
@@ -1997,12 +2062,16 @@ class Session:
                     self.announced.add("input_full")
                     log.warning("remote desktop: %d input events wait for injection (it is stuck?); dropping "
                                 "moves, autorepeats and presses (never a release)", len(queue))
+                if timing is not None:
+                    timing.mark(row, "dropped")
                 return
             if room is not None:
                 self.stats.dropped += 1
-            queue.append((kind, args, droppable))
+            queue.append(entry)
         else:
-            queue.append((kind, args, droppable))
+            queue.append(entry)
+        if timing is not None:
+            timing.admit(entry, row)
         self.stats.input_queue_max = max(self.stats.input_queue_max, len(queue))
         self.input_ready.set()
 
@@ -2041,16 +2110,25 @@ class Session:
             await self.input_ready.wait()
             self.input_ready.clear()
             while self.inputs:
-                kind, args, _droppable = self.inputs.popleft()
+                entry = self.inputs.popleft()
+                kind, args, _droppable = entry
+                timing = getattr(self, "_input_timing", None)
+                row = timing.remove(entry, "dequeued") if timing is not None else None
                 self._held(kind, args)
                 target = self.input.key if kind == "key" else self.input.pointer
                 started = time.monotonic()
                 try:
-                    await loop.run_in_executor(self.injecting, target, *args)
+                    if row is None:
+                        await loop.run_in_executor(self.injecting, target, *args)
+                    else:
+                        timing.mark(row, "submit")
+                        await loop.run_in_executor(self.injecting, timing.invoke, row, target, *args)
                 except Exception as exc:
                     if "input_error" not in self.announced:
                         self.announced.add("input_error")
                         log.warning("remote desktop: input injection failed (%s)", exc)
+                if row is not None:
+                    timing.mark(row, "loop_resume")
                 took = time.monotonic() - started
                 self.stats.inputs.append(took)
                 if took > INPUT_SLOW and time.monotonic() - self.input_slow_at > 10.0:
@@ -2079,6 +2157,9 @@ class Session:
             await asyncio.sleep(tick)
             now = time.monotonic()
             self.stats.loop_lag = max(self.stats.loop_lag, now - last - tick)
+            timing = getattr(self, "_input_timing", None)
+            if timing is not None:
+                timing.tick(now - last - tick)
             last = now
             self.stats.flow(self.flow)
             if now - self.stats.window_at >= STATS_INTERVAL:
@@ -2196,10 +2277,18 @@ class Session:
         if trace is not None:
             fence = self.flow.seq if self.flow.enabled else -1
             trace.stamp("writer_enter", _trace_au, fence, len(body))
+        frame_wire = getattr(self, "_frame_wire_timing", None) if _trace_au else None
+        if frame_wire is not None:
+            row, before = frame_wire.before(self.writer,len(body))
         self.writer.write(body)
+        if frame_wire is not None:
+            frame_wire.written(row,before)
         if trace is not None:
             trace.stamp("writer_return", _trace_au, fence)
         await self._drain()
+        if frame_wire is not None:
+            frame_wire.confirm(row,before)
+            self._trace_wire_row = row
         if trace is not None:
             trace.stamp("drain_return", _trace_au, fence)
         self.last_sent = time.monotonic()
@@ -2212,7 +2301,13 @@ class Session:
             pace = trace.next_id()
             self._trace_pace_id = pace
             trace.stamp("flow_wait_begin", pace)
-        await self.flow.wait()
+        reason = None
+        if trace is not None and getattr(self, "_frame_wire_timing", None) is not None:
+            from .vnc_frame_wire_timing import FlowWaitReason
+            reason = FlowWaitReason()
+            await self.flow.wait(reason)
+        else:
+            await self.flow.wait()
         if trace is not None:
             trace.stamp("flow_wait_end", pace)
         if getattr(self, "kf_deferred", False):
@@ -2223,7 +2318,14 @@ class Session:
             self._apply_rate()
         # The interval counts from the last capture: a capture (~25 ms with GDI) and the encode are part
         # of it, not added to it.
-        wait = self._interval() - (time.monotonic() - self.last_capture)
+        interval = self._interval()
+        wait = interval - (time.monotonic() - self.last_capture)
+        if getattr(self, "_frame_wire_timing", None) is not None:
+            from .vnc_frame_wire_timing import pace_state
+            state = pace_state(self,interval,wait)
+            if reason is not None:
+                state.update(reason.row)
+            self._trace_frame_pace_state = (pace,state)
         if wait > 0:
             await asyncio.sleep(wait)
         # the lane's pre-encode skip: no capture while its pacer still holds more than a frame interval
@@ -3002,10 +3104,13 @@ class Session:
             trace.stamp("cursor_wait_end", encode_id, value=int(bool(cursor)))
         if settling and data:
             self.settle_outputs += 1
-        if self.settle > 0 and data and len(data) < SETTLE_SMALL and not repeat \
+        # Preserve the old quality/settle heuristic even when NVENC transport
+        # padding was removed. Flow credit, stats and the viewer use actual bytes.
+        coded_size = getattr(encoder, "encoded_bytes_before_transport", len(data))
+        if self.settle > 0 and data and coded_size < SETTLE_SMALL and not repeat \
                 and self.settle_outputs >= (SETTLE_OUTPUTS if getattr(encoder, "holds", True) else 0):
             self.settle = 0  # refined (and a held change is out): no more frames of the same picture
-        if repeat and len(data) >= REPEAT_MAX_BYTES:
+        if repeat and coded_size >= REPEAT_MAX_BYTES:
             self.repeat_ok = False  # not a cheap repeat (the encoder still refines): none until the next change
         if not data:  # the encoder kept this frame: the settle frames bring it out
             if cursor:
@@ -3015,12 +3120,12 @@ class Session:
         if trace is None:
             await self._write_h264_au(data, (encoder.width, encoder.height), keyframe, started, cursor)
         else:
-            observation = {"observed_change": changed} if trace is getattr(self, "_product_media_trace", None) else {}
+            observation = {"observed_change": changed, "coded_size_before_transport": coded_size} if trace is getattr(self, "_product_media_trace", None) else {}
             await self._write_h264_au(data, (encoder.width, encoder.height), keyframe, started, cursor,
                                       trace=trace, encode_id=encode_id, **observation)
 
     async def _write_h264_au(self, data, size, keyframe, started, cursor, *, trace=None, encode_id=None,
-                             observed_change=False):
+                             observed_change=False, coded_size_before_transport=None):
         product = trace is not None and trace is getattr(self, "_product_media_trace", None)
         if product and self.on_lane:
             trace.leave_inline()
@@ -3063,6 +3168,20 @@ class Session:
             await self._send(rects, _trace_au=au_id)
         self.stats.frame(len(data), self._interval())
         if product and trace is not None:
+            frame_wire = getattr(self, "_frame_wire_timing", None)
+            if frame_wire is not None:
+                row = getattr(self, "_trace_wire_row", {"wire_mapping":"unavailable"})
+                row.update(trace.frame_wire_receipt(au_id, encode_id, getattr(self, "_trace_last_raw_id", 0),
+                                                    getattr(self, "_trace_pace_id", 0), observed_change))
+                pace_state_row = getattr(self, "_trace_frame_pace_state", None)
+                if pace_state_row is not None and pace_state_row[0] == row["pace"]:
+                    row.update(pace_state_row[1])
+                row["frame_keyframe"] = bool(keyframe)
+                original = len(data) if coded_size_before_transport is None else coded_size_before_transport
+                row["frame_filler_bytes_removed"] = original-len(data)
+                row["frame_encoded_bytes"] = original
+                frame_wire.record(row)
+                self._trace_wire_row = None
             ahead = getattr(self, "_trace_ahead_id", 0) if self.ahead is not None else 0
             pace = getattr(self, "_trace_pace_id", 0)
             report = trace.inline_sent(au_id, encode_id, getattr(self, "_trace_last_raw_id", 0),

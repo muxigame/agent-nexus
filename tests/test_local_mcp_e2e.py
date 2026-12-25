@@ -32,9 +32,9 @@ def device_server() -> FastMCP:
     server = FastMCP("device-pc-a")
 
     @server.tool
-    async def execute(value: str) -> dict:
-        """Echo (test device tool)."""
-        return {"device": "pc-a", "value": value}
+    async def file_read(path: str) -> dict:
+        """Echo the read path through the fixture device."""
+        return {"device": "pc-a", "path": path}
 
     return server
 
@@ -88,7 +88,7 @@ async def test_a_cli_reaches_the_gateway_tools_through_the_local_mcp_without_a_c
     status: dict = {}
     hub = HubLink()
     ready = asyncio.Event()
-    agent = asyncio.create_task(run_agent(root, cloud, status=status, transports={"device": device_server()},
+    agent = asyncio.create_task(run_agent(root, cloud, status=status, transports={"device": device_server(), "fixture": device_server()},
                                           ready=ready, hub=hub))
     local = None
     try:
@@ -123,8 +123,11 @@ async def test_a_cli_reaches_the_gateway_tools_through_the_local_mcp_without_a_c
             assert "pc-a" in json.dumps(listed, ensure_ascii=False)
             used = (await cli.call_tool("use_device", {"device_id": "pc-a", "workdir": "projects"})).data
             handle = used["workspace_id"]
-            device_tool = next(name for name in local_tools if name == "execute" or name.endswith("execute"))
-            echoed = await cli.call_tool(device_tool, {"value": "hi", "workspace_id": handle})
+            echoed = await cli.call_tool("tooluse", {"tool": "file_read", "mcp_id": "pc-a/device",
+                                                   "workspace_id": handle, "arguments": {"path": "hi"}})
+            independent = await cli.call_tool("tooluse", {"tool": "file_read", "mcp_id": "pc-a/fixture",
+                                                        "workspace_id": handle, "arguments": {"path": "addon"}})
+            assert independent.data == {"device": "pc-a", "path": "addon"}
             assert not echoed.is_error and "pc-a" in json.dumps(echoed.data if echoed.data is not None
                                                                  else [c.text for c in echoed.content])
 

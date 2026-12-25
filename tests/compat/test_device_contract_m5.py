@@ -5,7 +5,7 @@
 * the gateway names the missing capability (with platform and reason) when a
   device lacks a tool, hides internal tools from tools/list and toolsearch, and
   exposes only tools of declared capabilities;
-* ``tooluse("x/workspace", "exec_command")`` routes through the alias, and
+* scoped commands route through the alias on capable devices, and legacy alias reads still work;
   ``media_get`` with the legacy ``mcp: "workspace"`` still fetches the file
   (legacy gateway and new gateway);
 * ``notify(actions=[...], dry_run=true)`` passes the gateway's schema check on a
@@ -109,7 +109,7 @@ def contract_device(machine: str, platform: str = "windows", *, info_fails: bool
     if platform == "windows":
         for name in ("list_screens", "screenshot", "vision"):
             @tool(name, "screen")
-            async def screen(scale: float = 1.0) -> dict:
+            async def screen(max_edge: int | None = None) -> dict:
                 return {"machine": machine, "screen": True}
 
     @tool("session_identity", "info", **{"anx/internal": True})
@@ -129,8 +129,19 @@ async def start_contract_agent(tmp_path, port, agents, *, agent_id=AGENT_ID, tok
     if kind == "current" and hostname is not None:
         cloud["hostname"] = hostname
     ready = asyncio.Event()
+    extra = extra_server()
+
+    @extra.tool(meta={"anx/internal": True})
+    async def session_identity() -> dict:
+        return {"machine": agent_id, "internal": True}
+
+    @extra.tool(annotations=WRITE)
+    async def notify(title: str, actions: list[Action] | None = None, dry_run: bool = False,
+                     level: Literal["info", "warn", "urgent"] = "info") -> dict:
+        return {"status": "ok", "dry_run": dry_run, "shown": not dry_run, "actions": len(actions or [])}
+
     agents.append(asyncio.create_task(agent_module.run_agent(tmp_path, cloud, ready=ready, transports={
-        plugin: contract_device(agent_id, platform, **device), "extra": extra_server()})))
+        plugin: contract_device(agent_id, platform, **device), "extra": extra})))
     await asyncio.wait_for(ready.wait(), 20)
     return workdir
 
@@ -216,7 +227,10 @@ async def test_internal_tools_are_not_listed_or_searchable_but_callable(tmp_path
             assert listed["exec_command"].meta["anx/capability"] == "exec"
             found = (await client.call_tool("toolsearch", {"query": "session identity"})).data["tools"]
             assert all(item["name"] != "session_identity" for item in found)
-            routed = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/device", "tool": "session_identity",
+            refused = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/device", "tool": "session_identity",
+                                                         "arguments": {}}, raise_on_error=False)
+            assert refused.is_error
+            routed = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/extra", "tool": "session_identity",
                                                         "arguments": {}})
             assert routed.data == {"machine": AGENT_ID, "internal": True}
 
@@ -240,11 +254,17 @@ async def test_tooluse_exec_command_through_the_alias(tmp_path, monkeypatch, age
     async with running_gateway(tmp_path, monkeypatch) as (app, port, agents, _):
         workdir = await start_contract_agent(tmp_path, port, agents, kind=agent_kind, plugin=plugin)
         async with mcp_client(port) as client:
-            handle = (await client.call_tool("set_workspace", {"agent_id": AGENT_ID, "workspace": "project"})).data
-            routed = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/{spelling}", "tool": "exec_command",
-                                                        "arguments": {"cmd": "echo hi"},
-                                                        "workspace_id": handle["workspace_id"]})
-            assert routed.data == {"machine": AGENT_ID, "cmd": "echo hi", "workdir": str(workdir)}
+            handle = (await client.call_tool("use_device", {"device_id": AGENT_ID, "workdir": "project"})).data
+            call = {"mcp_id": f"{AGENT_ID}/{spelling}", "workspace_id": handle["workspace_id"]}
+            routed = await client.call_tool("tooluse", {**call, "tool": "exec_command",
+                                                        "arguments": {"cmd": "echo hi"}}, raise_on_error=False)
+            if agent_kind == "legacy":
+                assert routed.is_error and "不支持外部 shell" in routed.content[0].text
+                read = await client.call_tool("tooluse", {**call, "tool": "file_read",
+                                                           "arguments": {"path": "fixture"}})
+                assert read.data == {"status": "ok", "path": "fixture"}
+            else:
+                assert routed.data == {"machine": AGENT_ID, "cmd": "echo hi", "workdir": str(workdir)}
 
 
 @contextlib.asynccontextmanager
@@ -288,10 +308,10 @@ async def test_media_get_with_the_legacy_workspace_name_reaches_the_device(tmp_p
         asked = []
         dispatch = agent_module.LocalGateway._dispatch
 
-        async def recording(self, method, params):
+        async def recording(self, method, params, **kwargs):
             if method == "media_get":
                 asked.append(params.get("mcp"))
-            return await dispatch(self, method, params)
+            return await dispatch(self, method, params, **kwargs)
 
         monkeypatch.setattr(agent_module.LocalGateway, "_dispatch", recording)
         async with running_gateway(tmp_path, monkeypatch, kind=gateway_kind) as (app, port, agents, _):
@@ -316,7 +336,10 @@ async def test_notify_with_actions_passes_the_gateway_schema_check(tmp_path, mon
             arguments = {"title": "Deploy?", "level": "urgent", "dry_run": True,
                          "actions": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No",
                                                                       "link": "agentnexus://inbox"}]}
-            routed = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/device", "tool": "notify",
+            refused = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/device", "tool": "notify",
+                                                         "arguments": arguments}, raise_on_error=False)
+            assert refused.is_error and "use_workspace" in refused.content[0].text
+            routed = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/extra", "tool": "notify",
                                                         "arguments": arguments})
             assert routed.data == {"status": "ok", "dry_run": True, "shown": False, "actions": 2}
             bad = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/device", "tool": "notify",

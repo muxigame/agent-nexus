@@ -2,6 +2,7 @@
 import asyncio
 from copy import deepcopy
 from threading import Event,Thread
+from agent_nexus.features import WORKSPACE_COMMAND
 from agent_nexus.cloud import build_cloud_app
 from agent_nexus.inbox_web import COOKIE,InboxWeb
 from test_agents_gateway import CATALOG
@@ -36,7 +37,7 @@ def test_owner_workspace_no_share_real_gateway(tmp_path,monkeypatch):
         with client.websocket_connect("/ingress/"+device,
                                       headers={"Authorization":"Bearer "+creds["token"]}) as socket:
             socket.send_json({"protocol":1,"agent_id":device,"catalog":catalog,
-                              "anx":{"features":["exec-audit/1"],"version":"0.8.62"}})
+                              "anx":{"features":["exec-audit/1", WORKSPACE_COMMAND],"version":"0.8.67"}})
             assert socket.receive_json()["method"]=="ready"
             calls=[]
             seq=100
@@ -76,18 +77,20 @@ def test_owner_workspace_no_share_real_gateway(tmp_path,monkeypatch):
             thread=Thread(target=answer,daemon=True)
             thread.start()
 
-            def call(actor_id,name,args):
+            def call(actor_id,name,args,*,error=False):
                 res,env=rpc(client,"/mcp","tools/call",{"name":name,"arguments":args},auth[actor_id])
                 assert res.status_code==200
                 result=env["result"]
-                assert not result.get("isError"),result
+                assert bool(result.get("isError")) == error,result
+                if error:
+                    return result
                 return result.get("structuredContent") or {}
 
             handles={n:call(n,"use_device",{"device_id":device,"session_name":"fixture-private-label"})["workspace_id"]
                      for n in auth}
-            def tool(actor_id,name,args,handle=None):
+            def tool(actor_id,name,args,handle=None,*,error=False):
                 return call(actor_id,"tooluse",{"tool":name,"mcp_id":device+"/device",
-                            "workspace_id":handle or handles[actor_id],"arguments":args})
+                            "workspace_id":handle or handles[actor_id],"arguments":args},error=error)
             audit=gateway._owner_workspace_exec
             resolve_grant=audit.valid_grant
             grant_entered,grant_released,grant_timed_out=Event(),Event(),Event()
@@ -139,7 +142,8 @@ def test_owner_workspace_no_share_real_gateway(tmp_path,monkeypatch):
             assert item["summary"]=="exec_command \u2026 \u53c2\u6570\u9690\u85cf"
             for secret in ("synthetic_private_cmd","synthetic private stdout","fixture-private-label",*handles.values()):
                 assert secret not in repr(rows)
-            tool(other,"exec_wait",{"session_id":token},handle=handles[actor])
+            denied=tool(other,"exec_wait",{"session_id":token},handle=handles[actor],error=True)
+            assert denied["isError"] and "exec_wait" not in calls
             assert live()[0]["commands"][0]["state"]=="device_running"
             tool(unlisted,"exec_command",{"cmd":"git status"})
             assert len(live())==1
@@ -176,6 +180,6 @@ def test_owner_workspace_no_share_real_gateway(tmp_path,monkeypatch):
             assert live() and type(actual) is int
             gateway.store.expire_handle(handles[other])
             assert live()==[]
-            assert calls.count("exec_command")==7 and calls.count("exec_wait")==2 and calls.count("exec_kill")==1
+            assert calls.count("exec_command")==7 and calls.count("exec_wait")==1 and calls.count("exec_kill")==1
         thread.join(timeout=2)
         assert not thread.is_alive()

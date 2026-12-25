@@ -317,7 +317,8 @@ export default class Websock {
         // if we're using less than 1/8th of the buffer even with the incoming bytes, compact in place
         // instead of resizing
         const requiredBufferSize =  (this._rQlen - this._rQi + minFit) * 8;
-        const resizeNeeded = this._rQbufferSize < requiredBufferSize;
+        const previousBufferSize = this._rQbufferSize;
+        const resizeNeeded = previousBufferSize < requiredBufferSize;
 
         if (resizeNeeded) {
             // Make sure we always *at least* double the buffer size, and have at least space for 8x
@@ -333,7 +334,10 @@ export default class Websock {
             }
         }
 
-        if (resizeNeeded) {
+        // At the cap, a desired 8x growth may clamp to the current size.
+        // Reuse the buffer in that case: allocating another 40 MiB per compaction
+        // preserves no extra capacity and adds avoidable allocation/GC pressure.
+        if (this._rQbufferSize !== previousBufferSize) {
             const oldRQbuffer = this._rQ.buffer;
             this._rQ = new Uint8Array(this._rQbufferSize);
             this._rQ.set(new Uint8Array(oldRQbuffer, this._rQi, this._rQlen - this._rQi));
@@ -360,6 +364,7 @@ export default class Websock {
         this._rQ.set(u8, this._rQlen);
         this._rQlen += u8.length;
         this._anxFenceProbe?.receive(u8.length);
+        this._anxMediaWire?.receive(u8.length);
 
         if (this._rQlen - this._rQi > 0) {
             this._eventHandlers.message();

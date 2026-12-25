@@ -260,6 +260,10 @@ class LocalGateway:
         self.catalog: dict = {"workspaces": {}, "mcps": {}}
         self.targets: dict[str, Any] = {}
         self.target_signatures: dict[str, str] = {}
+        self.storage_device_names: set[str] = set()
+        self.workspace_authority = None
+        self.workspace_copy_unlocked = None
+        self.workspace_copy_pull = None
         self.descriptions: dict[str, str] = {}
         self.media_endpoints: dict[str, str] = {}
         self.sessions: dict[tuple[str, str], tuple[Client, float]] = {}
@@ -451,7 +455,11 @@ class LocalGateway:
             services = sections.plugin_entries(paths.read_config(self.root))
             settings = {**services.get("workspace", {}).get("settings", {}),
                         **services.get("device", {}).get("settings", {})}
-            path = settings.get("default_workdir") or str(Path.home())
+            if self.workspace_authority is not None:
+                recommendation = self.workspace_authority.storage.active.work_directory
+            else:
+                recommendation = ""
+            path = recommendation or settings.get("default_workdir") or str(Path.home())
             entries = {"default": {"path": path, "mcp": "device"}}
         if not isinstance(entries, dict):
             raise ConfigError("cloud.workspaces must be an object")
@@ -472,7 +480,7 @@ class LocalGateway:
             return dict(self.transports)
         cfg = load_manager_config(self.root)
         targets = {}
-        from .local_device import Unsupported, plugin_endpoint
+        from .local_device import Unsupported, bundled_device, plugin_endpoint
         for name, spec in discover(cfg).items():
             try:
                 found = plugin_endpoint(spec, self.root)
@@ -484,6 +492,7 @@ class LocalGateway:
             target = lambda endpoint=endpoint, token=token: StreamableHttpTransport(endpoint, auth=token)
             target._anx_update_local = urlsplit(endpoint).hostname in ("127.0.0.1", "::1")
             targets[name] = target
+            target._anx_workspace_native = target._anx_update_local and bundled_device(spec)
             self.media_endpoints[name] = base
             self.descriptions[name] = spec.description
 
@@ -603,6 +612,8 @@ class LocalGateway:
                     self.pending.pop(key, None)
 
     def _retire(self, client: Client) -> asyncio.Task:
+        if self.workspace_authority is not None:
+            self.workspace_authority.command_client_retired(client)
         owner = self.client_owners.pop(id(client), None)
 
         async def finish():
@@ -684,6 +695,15 @@ class LocalGateway:
         info = None
         if any(tool.get("name") == "device_info" for tool in results.get(device_mcp, {}).get("tools", [])):
             info = await self.device_info(device_mcp)
+        if self.workspace_authority is not None:
+            from .workspace_native import SCOPED_TOOLS, session_tool
+            from .workspace_storage import COMMAND_TOOLS, READ_TOOLS, WRITE_TOOLS
+            for name in (n for n in self.targets if self._workspace_native(n)):
+                descriptor = results.get(name)
+                if descriptor is not None:
+                    descriptor["tools"] = [tool for tool in descriptor.get("tools", [])
+                                           if tool.get("name") in READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | SCOPED_TOOLS
+                                           or session_tool(tool.get("name"), tool.get("inputSchema", {}).get("properties", {}))]
         async with self.lock:
             if self.closed or self.generation != generation:
                 raise RoutingError("local MCP configuration changed during catalog refresh")
@@ -700,7 +720,86 @@ class LocalGateway:
         # Client's per-request timeout alone does not cover the whole route.
         return await asyncio.wait_for(self._dispatch(method, params), self.rpc_timeout)
 
-    async def _dispatch(self, method: str, params: dict) -> Any:
+    async def dispatch_from_connection(self, method: str, params: dict, epoch: str | None) -> Any:
+        return await asyncio.wait_for(self._dispatch(method, params, epoch=epoch), self.rpc_timeout)
+
+    def _workspace_native(self, name: str) -> bool:
+        target = self.targets.get(name)
+        # Classification belongs to the exact factory snapshot that issued
+        # this route. Registry refresh must never open a transient bypass.
+        return bool(getattr(target, "_anx_workspace_native", False) or
+                    self.transports is not None and target is not None and name in self.storage_device_names)
+
+    def _workspace_binding(self, device):
+        if not self._workspace_native(device):
+            return None
+        return device, self.target_signatures.get(device) or id(self.targets.get(device))
+
+    async def _storage_path_proof(self, device, path, *, require_dir, binding):
+        from .storage_policy import StorageError
+        if binding is None or self._workspace_binding(device) != binding:
+            raise StorageError("未验证设备内建插件，工作区写入未启用")
+        client = await self.client(device, "workspace-storage-proof")
+        result = await client.call_tool_mcp("file_stat", {"path": path})
+        body = getattr(result, "structured_content", None)
+        if body is None:
+            blocks = getattr(result, "content", ())
+            if len(blocks) == 1 and getattr(blocks[0], "type", "") == "text":
+                try:
+                    body = json.loads(blocks[0].text)
+                except (ValueError, TypeError):
+                    pass
+        if (self._workspace_binding(device) != binding or getattr(result, "is_error", True)
+                or not isinstance(body, dict) or body.get("status") != "ok"
+                or not isinstance(body.get("path"), str)
+                or os.path.normcase(os.path.normpath(path)) != os.path.normcase(os.path.normpath(body["path"]))
+                or (require_dir and (body.get("exists") is not True or body.get("type") != "dir"))):
+            raise StorageError("设备既有文件权限未批准此路径")
+
+    async def _dispatch(self, method: str, params: dict, *, epoch: str | None = None) -> Any:
+        authority = self.workspace_authority
+        if method in ("workspace_copy", "workspace_copy_pull_start", "workspace_copy_pull_status", "workspace_copy_pull_cancel"):
+            from .storage_policy import StorageError
+            try:
+                if authority is None or self.workspace_copy_unlocked is None or not isinstance(params, dict):
+                    raise StorageError("目标未启用受限工作区复制")
+                pull = self.workspace_copy_pull
+                if method != "workspace_copy" and pull is None:
+                    return {"error": "目标未启用直连拉取", "code": "pull_unavailable"}
+                if method in ("workspace_copy_pull_status", "workspace_copy_pull_cancel"):
+                    return await pull.status(params, epoch, cancel=method.endswith("_cancel"))
+
+                async def local(args):
+                    device = self.resolve_mcp("device")
+                    binding = self._workspace_binding(device)
+                    async def prove(path, *, require_dir):
+                        await self._storage_path_proof(device, path, require_dir=require_dir, binding=binding)
+                    return await authority.copy_rpc(args, epoch, prove, service=binding,
+                                                    unlocked=self.workspace_copy_unlocked)
+                if method == "workspace_copy_pull_start":
+                    return await pull.start(params, epoch, local)
+                return await local(params)
+            except (StorageError, ValueError, TypeError) as exc:
+                return {"error": str(exc), "code": "workspace_copy_denied"}
+            except Exception as exc:
+                from .file_transfer import TransferError
+                if isinstance(exc, TransferError):
+                    return {"error": exc.message, "code": "workspace_copy_denied"}
+                raise
+        if method in ("workspace_write_open", "workspace_write_close"):
+            from .storage_policy import StorageError
+            if authority is None or not isinstance(params, dict):
+                return {"error": "设备工作区写入未启用", "code": "workspace_write_unavailable"}
+            try:
+                if method == "workspace_write_close":
+                    return await authority.close(params, epoch)
+                device = self.resolve_mcp("device")
+                binding = self._workspace_binding(device)
+                async def prove(path, *, require_dir):
+                    await self._storage_path_proof(device, path, require_dir=require_dir, binding=binding)
+                return await authority.open(params, epoch, prove, service=binding)
+            except StorageError as exc:
+                return {"error": str(exc), "code": "workspace_write_denied"}
         if method == "media_get":
             name = self.resolve_mcp(valid_id(params.get("mcp", "device")))
             token = valid_media_token(params.get("token"))
@@ -740,6 +839,33 @@ class LocalGateway:
         workspace_name = params.get("workspace")
         scope = str(params.get("scope") or "default")
         arguments = dict(params.get("arguments") or {})
+        native_command = False
+        if authority is not None:
+            from .storage_policy import StorageError, mcp_result
+            from .workspace_native import SCOPED_TOOLS, screenshot_is_memory_only, session_tool
+            from .workspace_storage import COMMAND_TOOLS, READ_TOOLS, UNSUPPORTED, WRITE_TOOLS
+            binding = self._workspace_binding(name)
+            if binding is None and params.get("storage_lease") is not None:
+                return mcp_result(error="工作区租约只绑定原来的内建设备文件服务")
+            if binding is not None:
+                if tool in WRITE_TOOLS:
+                    async def prove(path, *, require_dir):
+                        await self._storage_path_proof(name, path, require_dir=require_dir, binding=binding)
+                    if tool == "edit_file" and "storage_lease" not in params:
+                        return await authority.edit_existing(arguments, scope=scope, actual=epoch, prove=prove)
+                    return await authority.write(tool, arguments, requested=params.get("storage_lease"),
+                                                 scope=scope, actual=epoch, prove=prove, service=binding)
+                native_command = tool in COMMAND_TOOLS
+                if tool in SCOPED_TOOLS:
+                    try:
+                        await authority.native_interaction(params.get("storage_lease"), scope=scope,
+                                                           actual=epoch, service=binding)
+                        if self._workspace_binding(name) != binding:
+                            raise StorageError("内建设备服务已改变，请重新选择设备")
+                    except StorageError as exc:
+                        return mcp_result(error=str(exc))
+                elif not native_command and tool not in READ_TOOLS and not session_tool(tool, arguments):
+                    return mcp_result(error=UNSUPPORTED)
         key = (name, scope)
         async with self.lock:
             self.active[key] = self.active.get(key, 0) + 1
@@ -750,7 +876,27 @@ class LocalGateway:
             descriptor = next((entry for entry in tools if entry.name == tool), None)
             if descriptor is None:
                 raise RoutingError(f"unknown local tool {name}/{tool}")
-            if workspace_name:
+            if authority is not None and binding is not None and tool == "screenshot" and not screenshot_is_memory_only(
+                    descriptor.input_schema.get("properties", {})):
+                return mcp_result(error=UNSUPPORTED)
+            if native_command:
+                try:
+                    schemas = {entry.name: entry.input_schema.get("properties", {}) for entry in tools}
+                    if ("session_jobs" not in schemas.get("exec_list", {}) or any(
+                            "job" not in schemas.get(entry, {}) for entry in COMMAND_TOOLS - {"exec_command", "exec_list"})):
+                        raise StorageError("内建设备尚不支持安全的远程命令会话，请更新设备插件")
+                    if tool == "exec_command":
+                        arguments = await authority.native_command(arguments, token_present="storage_lease" in params,
+                                                                   requested=params.get("storage_lease"), scope=scope,
+                                                                   actual=epoch, service=binding)
+                    else:
+                        arguments = authority.command_session(tool, arguments, actual=epoch,
+                                                              scope=scope, service=binding, client=client)
+                    if self._workspace_binding(name) != binding:
+                        raise StorageError("内建设备服务已改变，请重新选择设备")
+                except StorageError as exc:
+                    return mcp_result(error=str(exc))
+            if workspace_name and not (native_command and (tool != "exec_command" or "storage_lease" in params)):
                 workspace = self.catalog["workspaces"].get(workspace_name)
                 if workspace is None:
                     raise RoutingError("workspace no longer exists")
@@ -763,6 +909,14 @@ class LocalGateway:
             activity = getattr(self, "update_mcp_activity", None) if owner and owner.local_runtime else None
             with activity.call(tool) if activity is not None else contextlib.nullcontext():
                 result = await client.call_tool_mcp(tool, arguments)
+                if native_command and tool == "exec_command" and not result.is_error and self._workspace_binding(name) == binding:
+                    body = result.structured_content
+                    if body is None and len(result.content) == 1 and getattr(result.content[0], "type", "") == "text":
+                        try:
+                            body = json.loads(result.content[0].text)
+                        except (TypeError, ValueError):
+                            pass
+                    authority.command_started(body, actual=epoch, scope=scope, service=binding, client=client)
                 return result.model_dump(mode="json", by_alias=True, exclude_none=True)
         except RoutingError:
             raise
@@ -790,6 +944,8 @@ class LocalGateway:
                     self.sessions[key] = (client, time.monotonic())
 
     async def reap(self) -> None:
+        if self.workspace_authority is not None and self.workspace_copy_unlocked is not None:
+            await self.workspace_authority.copy_reap(unlocked=self.workspace_copy_unlocked())
         deadline = time.monotonic() - float(self.cloud.get("session_idle_ttl_s", 3600))
         async with self.lock:
             retired = []
@@ -803,6 +959,10 @@ class LocalGateway:
             await asyncio.shield(asyncio.gather(*closing))
 
     async def close(self):
+        if self.workspace_copy_pull is not None:
+            await self.workspace_copy_pull.stop()
+        if self.workspace_authority is not None and self.workspace_copy_unlocked is not None:
+            await self.workspace_authority.copy_reap(close=True)
         async with self.lock:
             self.closed = True
             clients = [client for client, _ in self.sessions.values()]
@@ -836,6 +996,23 @@ async def run_agent(root: Path, cloud: dict, *, status: dict | None = None, tran
     gateway = LocalGateway(root, cloud, transports=transports, toaster=toaster)
     hub = hub or HubLink()
     gateway.handlers = hub.handlers
+    from .storage_policy import Storage
+    from .workspace_storage import Authority
+    gateway.workspace_authority = Authority(getattr(hub, "storage_policy", None) or Storage(root),
+                                            lambda: getattr(hub, "connection_id", None), device_id=agent_id)
+    hub.extra_features = tuple(dict.fromkeys((*getattr(hub, "extra_features", ()), anx_features.WORKSPACE_WRITE,
+                                               anx_features.WORKSPACE_EDIT_EXISTING,
+                                               anx_features.WORKSPACE_COMMAND)))
+    gateway.workspace_copy_unlocked = getattr(hub, "workspace_copy_unlocked", None)
+    if gateway.workspace_copy_unlocked is not None:
+        hub.extra_features = tuple(dict.fromkeys((*hub.extra_features, anx_features.WORKSPACE_COPY)))
+    routes = getattr(hub, "workspace_copy_routes", None)
+    if gateway.workspace_copy_unlocked is not None and routes is not None:
+        from .workspace_copy_pull import PullJobs
+        gateway.workspace_copy_pull = PullJobs(routes, hub, agent_id)
+        hub.extra_features = tuple(dict.fromkeys((*hub.extra_features, anx_features.WORKSPACE_COPY_PULL)))
+    active_pull = getattr(gateway, "workspace_copy_pull", None)
+    hub.local_copy_pull = active_pull
     gateway.update_mcp_activity = getattr(hub, "update_mcp_activity", None)
     from .link.wake import WakeRunner
 
@@ -858,7 +1035,11 @@ async def run_agent(root: Path, cloud: dict, *, status: dict | None = None, tran
     finally:
         if waker is not None:
             await waker.close()
-        await gateway.close()
+        try:
+            await gateway.close()
+        finally:
+            if getattr(hub, "local_copy_pull", None) is active_pull:
+                hub.local_copy_pull = None
 
 
 def _rpc_result(hub: HubLink, message: dict, result: Any) -> dict:
@@ -916,10 +1097,14 @@ async def _run_connections(agent_id: str, url: str, token: str, cloud: dict, gat
                 if ready:
                     ready.set()
 
-                async def execute(message, gateway=gateway, send=send, tasks=tasks):
+                async def execute(message, gateway=gateway, send=send, tasks=tasks, epoch=getattr(hub, "connection_id", None)):
                     try:
                         try:
-                            result = await gateway.dispatch(message["method"], message.get("params", {}))
+                            bound = getattr(gateway, "dispatch_from_connection", None)
+                            if bound is None:
+                                result = await gateway.dispatch(message["method"], message.get("params", {}))
+                            else:
+                                result = await bound(message["method"], message.get("params", {}), epoch)
                             response = _rpc_result(hub, message, result)
                         except asyncio.CancelledError:
                             raise
@@ -984,6 +1169,14 @@ async def _run_connections(agent_id: str, url: str, token: str, cloud: dict, gat
                     _task_result(task)
                 if unfinished:
                     log.warning("old cloud request cleanup still pending (%d tasks); continuing reconnect", len(unfinished))
+            pull = getattr(gateway, "workspace_copy_pull", None)
+            if pull is not None:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(pull.stop(), 2)
+            authority = getattr(gateway, "workspace_authority", None)
+            if authority is not None and getattr(gateway, "workspace_copy_unlocked", None) is not None:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(authority.copy_reap(close=True), 2)
         await asyncio.sleep(delay)
         delay = min(delay * 2, 30)
 

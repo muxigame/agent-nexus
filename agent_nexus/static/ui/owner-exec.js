@@ -1,8 +1,12 @@
+import { el } from "./ui.js";
+import { chatToolCard } from "./chat-tool-card.js";
+import { toolLabel, splitToolName } from "./tool-format.js";
+
 const states = {
   request_pending: "等待发送", gateway_sent: "已发送",
   device_running: "设备确认仍在运行",
   device_exit: "设备已退出", device_terminated: "设备已终止", unconfirmed: "状态未确认",
-  tool_succeeded: "工具成功", tool_failed: "工具失败",
+  tool_succeeded: "工具成功", tool_failed: "工具失败", reported: "汇报",
 };
 const availabilityMessage = {
   not_allowed: "当前设备未开启执行记录。",
@@ -20,7 +24,7 @@ const connectionSources = {
   "workspace-context": "Workspace 关联连接",
   "unlinked-mcp-call": "未关联 MCP 调用",
 };
-const eventKinds = new Set(["exec", "tool", "file"]);
+const eventKinds = new Set(["exec", "tool", "file", "report"]);
 
 export function mountOwnerExecution(target, { deviceName = id => id, localDevice = false, localSelf = false } = {}) {
   const { route, device, scope } = target.dataset;
@@ -85,9 +89,17 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
     history.hidden = true;
     name.setAttribute("aria-controls", history.id);
     strip.append(heading, line, destination, copy, activity);
-    root.append(strip, history);
+    const reportText = document.createElement("span");
+    reportText.className = "owner-exec-report-text";
+    const reportPreview = document.createElement("div");
+    reportPreview.className = "owner-exec-report";
+    reportPreview.hidden = true;
+    const reportLabel = document.createElement("strong");
+    reportLabel.textContent = "汇报";
+    reportPreview.append(reportLabel, reportText);
+    root.append(strip, reportPreview, history);
     const card = {root, strip, name, line, destinationText, copy, symbol, status, history,
-      seq: -1, historyItems: [], serial};
+      seq: -1, historyItems: [], reportPreview, reportText, serial};
     function toggle() {
       history.hidden = !history.hidden;
       name.setAttribute("aria-expanded", String(!history.hidden));
@@ -100,16 +112,44 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
     strip.addEventListener("click", event => {
       if (!event.target.closest("button")) toggle();
     });
+    reportPreview.addEventListener("click", toggle);
     return card;
+  }
+  function reportContent(item) {
+    const text = item.intent || item.summary;
+    if (typeof text !== "string") return "";
+    const chars = Array.from(text.trim().slice(0, 640));
+    return chars.length > 320 ? chars.slice(0, 319).join("") + "…" : chars.join("");
   }
   function valid(item) {
     if (!item || !Object.hasOwn(states, item.state)) return false;
+    if (item.kind === "report" || item.state === "reported") {
+      return item.kind === "report" && item.state === "reported" && !!reportContent(item)
+        && typeof item.id === "string" && Number.isSafeInteger(item.seq) && item.seq >= 0;
+    }
     if (!eventKinds.has(item.kind)) return typeof item.summary === "string"; // legacy owner shares
     return item.kind === "exec" ? typeof item.summary === "string"
       : typeof item.tool_name === "string" && item.tool_name.length > 0 && item.tool_name.length <= 180;
   }
+  function translated(item) {
+    if (item.kind === "report") return "汇报";
+    const key = splitToolName(item.tool_name).tool;
+    const known = toolLabel(key);
+    return known && (known !== key || /^[\p{Script=Han}· ]+$/u.test(known)) ? known : item.kind === "exec" ? "执行命令"
+      : item.kind === "file" ? "文件操作" : "调用工具";
+  }
+  function intentFor(item) {
+    return typeof item.intent === "string" ? item.intent.trim().slice(0, 180) : "";
+  }
+  function safeSummary(item) {
+    if (item.kind === "exec" || !item.kind) return item.summary || "";
+    // File/tool payloads historically displayed only a safe tool identifier.
+    // Do not promote an arbitrary summary to a visible or copyable argument.
+    return "";
+  }
   function visibleCommand(item) {
-    return item.kind === "file" || item.kind === "tool" ? item.tool_name : item.summary;
+    if (item.kind === "report") return reportContent(item);
+    return intentFor(item) || safeSummary(item) || translated(item);
   }
   function destinationFor(item) {
     if (!eventKinds.has(item.kind)) return "";
@@ -124,7 +164,7 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
   function renderHistory(card) {
     if (card.history.hidden) return;
     const fingerprint = JSON.stringify(card.historyItems.map(item =>
-      [item.seq, item.id, visibleCommand(item), destinationFor(item), item.kind, item.state, item.exit_code, item.duration_ms]));
+      [item.seq, item.id, visibleCommand(item), safeSummary(item), translated(item), destinationFor(item), item.kind, item.state, item.exit_code, item.duration_ms]));
     if (card.historyStamp === fingerprint) return;
     card.historyStamp = fingerprint;
     const title = document.createElement("h3");
@@ -133,25 +173,31 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
     out.append(title);
     if (!card.historyItems.length) out.append("当前会话暂无执行记录。");
     for (const item of card.historyItems) {
-      const block = document.createElement("article");
-      block.className = "owner-exec-history-entry";
-      const top = document.createElement("div");
-      top.className = "owner-exec-history-meta";
-      const detail = document.createElement("span");
-      const duration = Number.isSafeInteger(item.duration_ms) && item.duration_ms >= 0
-        ? " · " + (item.duration_ms >= 1000 ? (item.duration_ms / 1000).toFixed(1) + " s" : item.duration_ms + " ms") : "";
-      const destination = destinationFor(item);
-      detail.textContent = (destination ? destination + " · " : "") + describe(item) + duration;
-      const code = document.createElement("pre");
-      code.textContent = visibleCommand(item);
-      const copy = document.createElement("button");
-      copy.type = "button";
-      copy.className = "btn btn-sm";
-      copy.textContent = "复制";
-      copy.onclick = () => navigator.clipboard?.writeText(code.textContent)?.catch(() => {});
-      top.append(detail, copy);
-      block.append(top, code);
-      out.append(block);
+      if (item.kind === "report") {
+        const text = reportContent(item);
+        out.append(chatToolCard({status:"reported", label:"汇报", open:true,
+          titleNode: el("span", {class:"chat-tool-title truncate", title:text}, text),
+          body: () => el("div", {class:"chat-tool-body"},
+            el("p", {class:"owner-exec-report-full"}, text)) }));
+        continue;
+      }
+      const hasExit = item.state === "device_exit" && (!item.kind || item.kind === "exec") && Number.isInteger(item.exit_code);
+      const failed = (hasExit && item.exit_code !== 0) || item.state === "tool_failed";
+      const status = failed ? "error" : hasExit || item.state === "tool_succeeded" ? "ok"
+        : ["device_running", "gateway_sent", "request_pending"].includes(item.state) ? "running" : "unknown";
+      const elapsed = Number.isSafeInteger(item.duration_ms) && item.duration_ms >= 0
+        ? (item.duration_ms >= 1000 ? (item.duration_ms / 1000).toFixed(1) + " s" : item.duration_ms + " ms") : "";
+      const summary = safeSummary(item);
+      const visible = visibleCommand(item);
+      const destination = splitToolName(item.tool_name).tool === "use_device"
+        && typeof item.target_device_id === "string" ? destinationFor(item) : "";
+      const text = [visible === translated(item) ? "" : visible, destination].filter(Boolean).join(" · ");
+      out.append(chatToolCard({status, label: translated(item), open: true,
+        titleNode: el("span", {class:"chat-tool-title truncate", title: text}, text),
+        body: () => el("div", {class:"chat-tool-body"},
+          el("div", {class:"chat-tool-meta"}, el("span", {class:`chat-tool-chip ${failed ? "bad" : ""}`}, describe(item)),
+            elapsed ? el("span", {class:"chat-tool-chip"}, elapsed) : null),
+          summary ? el("pre", {class:"chat-tool-input"}, summary) : null) }));
     }
     card.history.replaceChildren(out);
   }
@@ -170,7 +216,7 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
       const pre = document.createElement("pre");
       pre.className = "owner-exec-command";
       pre.textContent = visibleCommand(item);
-      pre.title = pre.textContent;
+      pre.title = item.kind ? translated(item) + " · " + pre.textContent : pre.textContent;
       card.line.replaceChildren(pre);
       card.copy.onclick = () => navigator.clipboard?.writeText(pre.textContent)?.catch(() => {});
     }
@@ -226,8 +272,11 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
       const matching = items => Array.isArray(items) ? items.filter(item => valid(item) &&
         (!source || (eventKinds.has(item.kind) && (globalView || item.target_device_id === requested)))) : [];
       const history = matching(Array.isArray(row.history) ? row.history : row.commands);
-      const item = latest(matching(row.commands)) || (source ? latest(history) : null);
-      if (!item) continue;
+      const current = matching(row.commands);
+      const report = source ? latest([...history, ...current, ...matching([row.report])]
+        .filter(entry => entry.kind === "report")) : null;
+      const item = latest([...(source ? history : []), ...current].filter(entry => entry.kind !== "report"));
+      if (!item && !report) continue;
       const id = typeof row.id === "string" && row.id ? "session:" + row.id : "legacy:" + index;
       if (seen.has(id)) continue;
       seen.add(id);
@@ -243,13 +292,33 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
         card.name.textContent = name;
         card.name.title = name;
       }
-      paint(card, item);
-      // An older snapshot may update neither the list nor its history.
-      if (card.seq < 0 || (Number.isSafeInteger(item.seq) && item.seq >= card.seq)) {
+      card.reportPreview.hidden = !report;
+      card.reportText.textContent = report ? reportContent(report) : "";
+      card.reportText.title = card.reportText.textContent;
+      card.strip.dataset.reportOnly = String(!item);
+      if (item) paint(card, item);
+      else {
+        clearTimeout(card.timer);
+        card.line.replaceChildren();
+        card.status.textContent = "汇报";
+        card.symbol.textContent = "";
+        delete card.symbol.dataset.result;
+        delete card.root.dataset.state;
+        card.stamp = null;
+        card.seq = -1;
+      }
+      // An older command snapshot may update neither the list nor history.
+      if (!item || card.seq < 0 || (Number.isSafeInteger(item.seq) && item.seq >= card.seq)) {
         card.historyItems = history;
+        if (report && !history.some(entry => entry.kind === "report" && entry.id === report.id)) {
+          card.historyItems = [...history, report];
+        }
         if (card.historyItems.every(entry => Number.isSafeInteger(entry.seq))) {
           card.historyItems.sort((a, b) => b.seq - a.seq);
           card.historyItems = card.historyItems.slice(0, MAX_HISTORY);
+          if (report && !card.historyItems.some(entry => entry.kind === "report" && entry.id === report.id)) {
+            card.historyItems[MAX_HISTORY - 1] = report;
+          }
         } else {
           card.historyItems = card.historyItems.slice(-MAX_HISTORY).reverse();
         }

@@ -607,8 +607,11 @@ class DeviceServer:
             chars: str = "",
             yield_time_ms: float | None = None,
             max_output_tokens: float | None = None,
+            job: str | None = None,
         ) -> dict[str, Any]:
             try:
+                if job is not None:
+                    self.exec_manager.require_job(session_id, job)
                 result = await self.exec_manager.write_stdin(
                     session_id=session_id,
                     chars=chars,
@@ -634,8 +637,11 @@ class DeviceServer:
             session_id: int,
             timeout_ms: float | None = None,
             max_output_tokens: float | None = None,
+            job: str | None = None,
         ) -> dict[str, Any]:
             try:
+                if job is not None:
+                    self.exec_manager.require_job(session_id, job)
                 result = await self.exec_manager.exec_wait(session_id, timeout_ms, max_output_tokens)
             except (KeyError, RuntimeError, ValueError) as exc:
                 self._record("exec_wait", None, ok=False, session_id=session_id, error=str(exc))
@@ -672,8 +678,10 @@ class DeviceServer:
                 "Stop a running exec_command session and everything it started."
             ),
         )
-        async def exec_kill(session_id: int) -> dict[str, Any]:
+        async def exec_kill(session_id: int, job: str | None = None) -> dict[str, Any]:
             try:
+                if job is not None:
+                    self.exec_manager.require_job(session_id, job)
                 result = await self.exec_manager.kill(session_id)
             except (KeyError, RuntimeError) as exc:
                 return self._err(str(exc))
@@ -687,8 +695,8 @@ class DeviceServer:
                 "List the exec_command sessions still held (running or with unread output)."
             ),
         )
-        async def exec_list() -> dict[str, Any]:
-            sessions = self.exec_manager.list_sessions()
+        async def exec_list(session_jobs: dict[str, str] | None = None) -> dict[str, Any]:
+            sessions = self.exec_manager.list_sessions(session_jobs)
             return {"status": "ok", "count": len(sessions), "sessions": sessions}
 
         @tool(

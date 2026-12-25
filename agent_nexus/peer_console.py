@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import __version__, peer_trust as trust
+from . import __version__, network_mode, peer_trust as trust
 from .local_mcp import BODY_MAX, _headers, is_loopback
 from .peer_relay import Relay, RelayClient
 from .peer_transport import LocalTools, PeerService
@@ -42,12 +42,14 @@ def transport_config(raw: dict, prior: dict) -> dict:
         if url.scheme != "wss" or url.path != "/peer/relay":
             raise trust.PeerError("中转地址必须使用 wss 和 /peer/relay")
         tokens[endpoint] = Relay._token(token or prior["relays"].get(endpoint))
-    return {"enabled": enabled, "bind": host, "port": port, "contacts": direct, "relays": tokens}
+    return {"enabled": enabled, "bind": host, "port": port, "contacts": direct, "relays": tokens,
+            **({"detached": True} if not enabled and raw.get("detached") is True else {})}
 
 
 class PeerRuntime:
     def __init__(self, root: Path, local_mcp, lock):
-        self.file = Path(root) / ".anx" / "peer-transport.json"
+        self.root = Path(root)
+        self.file = self.root / ".anx" / "peer-transport.json"
         self.store = trust.PeerStore(root)
         self.local_mcp, self.lock = local_mcp, lock
         from .peer_prompts import PeerPrompts
@@ -161,7 +163,7 @@ class PeerRuntime:
     async def save(self, body):
         async with self.edit:
             self.lock.require_unlocked()
-            cfg = transport_config(body, self.config)
+            cfg = transport_config({**body, "detached": body.get("enabled") is False}, self.config)
             await self._save_config(cfg)
 
     async def ensure_private_transport(self):
@@ -172,7 +174,8 @@ class PeerRuntime:
                 return
             if self.error or not ipaddress.ip_address(self.config["bind"]).is_loopback:
                 raise trust.PeerError("现有设备网络监听不可用，请联系管理员检查")
-            await self._save_config({**self.config, "enabled": True})
+            active = {k: v for k, v in self.config.items() if k != "detached"}
+            await self._save_config({**active, "enabled": True})
 
     async def _save_config(self, cfg):
         previous = self.config
@@ -210,7 +213,8 @@ class PeerRuntime:
                 cfg["relays"] = sorted(self.config["relays"])
                 status = await asyncio.to_thread(self.store.status)
                 models = await asyncio.to_thread(self.agents.models.all_local) if self.agents and hasattr(self.agents, "models") and not self.lock.locked else []
-                return self.response({**status, "local_models": models, "transport": cfg, "listener": self.listener,
+                mode = await asyncio.to_thread(network_mode.mode, self.root, networks=status["networks"])
+                return self.response({**status, "network_mode": mode, "local_models": models, "transport": cfg, "listener": self.listener,
                                       "locked": self.lock.locked, "error": self.error, "port_scope": self.epoch if self.ports else None})
             op = request.path_params["op"]
             if op != "inspect":
@@ -221,15 +225,9 @@ class PeerRuntime:
                 if len(raw) > 32768:
                     return self.response({"error": "请求过大"}, 413)
             body = trust.load_json(raw)
-            if op == "settings":
-                await self.save(body)
-                return self.response({"ok": True})
-            if op == "create":
-                name = body.get("name")
-                if body.get("start_transport") is True:
-                    trust._name(name)
-                    await self.ensure_private_transport()
-                return self.response({"network": await asyncio.to_thread(self.store.create, name)})
+            if op in ("settings", "create", "join", "leave"):
+                with network_mode.change(self.root):
+                    return self.response(await self.change_membership(op, body))
             if op == "inspect":
                 return self.response(trust.inspect_invite(body.get("invite")))
             if op == "invite":
@@ -239,13 +237,6 @@ class PeerRuntime:
                                                can_invite=body.get("can_invite", False), preview=True,
                                                device_name=body.get("device_name", ""), share_devices=body.get("share_devices", False))
                 return self.response({"invite": code})
-            if op == "join":
-                invite = body.get("invite")
-                if self.service is None and body.get("start_transport") is True:
-                    # Validate before starting a listener; join() still validates and authenticates.
-                    trust.inspect_invite(invite, now=int(self.store.clock()))
-                    await self.ensure_private_transport()
-                return self.response({"network": await self.require_service().join(invite)})
             if op in ("models-share", "models-grant") and self.agents:
                 peer = body.get("peer") if op == "models-grant" else None
                 if op == "models-grant" and not isinstance(peer, str):
@@ -274,10 +265,41 @@ class PeerRuntime:
             return self.response({"error": "未知操作"}, 404)
         except LockError:
             return self.response({"error": "请先解锁本机"}, 423)
-        except trust.PeerError as exc:
+        except (network_mode.NetworkModeError, trust.PeerError) as exc:
             return self.response({"error": str(exc)}, 409)
         except (ValueError, OSError):
             return self.response({"error": "独立组网操作未完成，检查端口和地址配置"}, 400)
+
+    async def change_membership(self, op, body):
+        disabling = op == "leave" or (op == "settings" and body.get("enabled") is False)
+        if not disabling:
+            from .join import joined
+
+            if joined(self.root):
+                raise trust.PeerError("请先退出网关，再创建或加入设备网络")
+        if op == "settings":
+            await self.save(body)
+            return {"ok": True}
+        if op == "leave":
+            async with self.edit:
+                self.lock.require_unlocked()
+                if self.config.get("detached") is not True or self.service is not None:
+                    await self._save_config({**self.config, "enabled": False, "detached": True})
+            return {"ok": True}
+        if op == "create":
+            name = body.get("name")
+            if body.get("start_transport") is True:
+                trust._name(name)
+                await self.ensure_private_transport()
+            elif self.config.get("detached") is True:
+                raise trust.PeerError("设备网络已断开，请先启用设备网络")
+            return {"network": await asyncio.to_thread(self.store.create, name)}
+        invite = body.get("invite")
+        if self.service is None and body.get("start_transport") is True:
+            # Validate before starting a listener; join() still validates and authenticates.
+            trust.inspect_invite(invite, now=int(self.store.clock()))
+            await self.ensure_private_transport()
+        return {"network": await self.require_service().join(invite)}
 
     def require_service(self):
         if self.service is None:

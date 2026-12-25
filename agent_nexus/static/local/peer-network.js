@@ -20,30 +20,44 @@ const field = (label, control, hint) => el("label", { class: "field" }, el("span
 export function networkPage(ctx, route) {
   const content = el("div", { class: "stack lg" });
   const flow = el("div");
-  const gateway = gatewayMembership(ctx);
+  const actions = el("div", { class: "row wrap" });
+  const gateway = gatewayMembership(ctx, () => load());
   const heading = el("div", { class: "page-head" },
     el("div", { class: "titles" }, el("h1", {}, "组网"),
       el("p", {}, "创建自己的设备网络，或用邀请码加入现有网络。")));
   const createButton = el("button", { class: "btn btn-primary", type: "button", onclick: () => open("create") }, icon("plus"), "创建");
   const joinButton = el("button", { class: "btn", type: "button", onclick: () => open("join") }, icon("link"), "加入");
-  mount(ctx.page, heading, el("div", { class: "row wrap" }, createButton, joinButton), flow, gateway.holder, content);
+  mount(ctx.page, heading, actions, flow, gateway.holder, content);
   let disposed = false, state = null, draft = route.query.get("invite") || "", mode = draft ? "join" : null;
+  let readSequence = 0;
   ctx.onLeave(() => { disposed = true; });
   function open(next) {
     mode = next;
+    if (state?.network_mode !== "none") { mount(flow); return; }
     createButton.setAttribute("aria-expanded", String(mode === "create"));
     joinButton.setAttribute("aria-expanded", String(mode === "join"));
     mount(flow, mode === "create" ? createNetwork() : mode === "join" ? join() : null);
   }
-  async function load() {
+  async function load(modeOnly = false) {
+    const sequence = ++readSequence;
     try {
       const latest = await fetchJSON(API, { quiet: true });
-      if (disposed) return;
+      if (disposed || sequence !== readSequence) return;
+      if (!["none", "gateway", "peer", "conflict"].includes(latest.network_mode)) {
+        throw new Error("暂时无法确认本机的组网状态");
+      }
+      const changed = state?.network_mode !== latest.network_mode;
+      if (modeOnly && !changed && state?.locked === latest.locked) return;
       state = { networks: [], ...latest };
+      mount(actions, state.network_mode === "none" ? [createButton, joinButton] : null);
+      if (changed || state.network_mode !== "none") open(mode);
       mount(content, ...render());
-      if (mode === "create") open(mode);
     } catch (err) {
-      if (!disposed) mount(content, errorState(err, load));
+      if (disposed || sequence !== readSequence) return;
+      mount(actions);
+      mount(flow);
+      state = null;
+      mount(content, errorState(err, () => load()));
     }
   }
 
@@ -93,11 +107,11 @@ export function networkPage(ctx, route) {
         try {
           if (target.type === "gateway") {
             const result = await fetchJSON("/api/cloud/join", { method: "POST", quiet: true, body: { invite: target.invite } });
-            if (!disposed) await gateway.load();
             if (stillCurrent()) {
               finish();
               toast(`已加入 ${hubHost(result.hub)}`);
             }
+            if (!disposed) await Promise.all([gateway.load(), load()]);
             return;
           }
           const preview = await fetchJSON(API + "/inspect", { method: "POST", quiet: true, body: { invite: target.invite }, keepCache: true });
@@ -132,6 +146,7 @@ export function networkPage(ctx, route) {
           const errors = { expired: "邀请已过期，请重新生成", used: "这个邀请已经使用过了", revoked: "这个邀请已被作废",
             hub_unreachable: "无法连接网关，请检查邀请中的地址是否可达", invalid_invite: "邀请码无效", already_joined: "这台设备已经加入了网关" };
           if (stillCurrent()) fail(errors[err.data?.code] || err.message);
+          if (err.status === 409) await load(true);
         } finally { button.disabled = false; }
       } }, field("邀请码", code), error, hint, button)));
   }
@@ -266,27 +281,40 @@ export function networkPage(ctx, route) {
     const name = input({ maxlength: 64, required: true, placeholder: "例如：我的设备网络",
       value: owned?.name || "", disabled: !state || state.locked });
     const submit = el("button", { class: "btn btn-primary", type: "submit", disabled: !state || state.locked },
-      owned ? "保存名称" : "创建网络");
+      owned ? "重新启用设备网络" : "创建网络");
     const form = el("form", { class: "form", onsubmit: async (e) => {
       e.preventDefault();
       submit.disabled = true;
       try { await post("create", { name: name.value.trim(), start_transport: true }); if (!disposed) open(null); await load(); }
       catch { /* toasted */ } finally { submit.disabled = state.locked; }
     } }, field("网络名称", name, "网络名称由创建者签名，会随新邀请码公开。"), submit);
-    return el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", {}, owned ? "本机创建的网络" : "创建设备网络")),
+    return el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", {}, owned ? "重新启用本机网络" : "创建设备网络")),
       el("div", { class: "card-body stack" }, el("p", { class: "hint" }, "这里创建的是设备网络。中心化网关由管理员独立部署。"), form));
   }
 
   function render() {
-    return [state.locked ? el("div", { class: "banner warn" }, "本机已锁定。解锁后才能变更设备网络。") : null,
-      state.error ? el("div", { class: "banner warn" }, state.error) : null,
-      ...state.networks.map(network),
-      state.networks.length ? el("details", { class: "card-body stack" },
+    const peerActive = state.network_mode === "peer" || state.network_mode === "conflict";
+    const detach = action("断开设备网络", async () => {
+      if (!await confirmDialog({ title: "断开设备网络？", danger: true, confirmLabel: "断开",
+        message: "这台设备会停止所有设备网络连接。配对成员和权限保留，之后重新启用设备网络时会恢复。" })) return;
+      await post("leave", {});
+      toast("已断开设备网络");
+      await load();
+    });
+    return [
+      state.network_mode === "conflict" ? el("div", { class: "banner warn", role: "status" },
+        "本机保留了两种组网登记。请选择保留一种：退出网关，或断开设备网络。现有数据不会自动删除。") : null,
+      state.locked && state.network_mode !== "gateway" ? el("div", { class: "banner warn" }, "本机已锁定。解锁后才能变更设备网络。") : null,
+      peerActive ? el("section", { class: "card" }, el("div", { class: "card-head" },
+        el("h2", {}, "设备网络"), el("span", { class: "pill neutral" }, state.listener ? "已启用" : "已登记，未连接")),
+        el("div", { class: "card-body stack" }, state.error ? el("p", { class: "hint" }, state.error) : null, detach)) : null,
+      ...(peerActive ? state.networks.map(network) : []),
+      peerActive && state.networks.length ? el("details", { class: "card-body stack" },
         el("summary", {}, "接入本机 MCP"),
-        el("code", { class: "mono" }, `${location.origin}/mcp/peers`),
+        el("code", { class: "mono" }, location.origin + "/mcp/peers"),
         el("p", { class: "hint" }, "设备入网不会自动授予权限。桌面、终端、文件与跨设备对话仍使用各自的权限。")) : null];
   }
 
-  open(mode);
   load();
+  ctx.every(4000, () => load(true));
 }

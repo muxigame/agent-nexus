@@ -410,6 +410,12 @@ uv run pytest
 | `settings` | 这个服务**做什么**：`bash_path`、`default_workdir`、`allowed_roots`、`env`、`command_deny`、`allow_dangerous`、`limits`、companion 与 watcher 的地址和数据库 |
 | `mcp/secrets/workspace/`（迁移后为 `secrets/device/`） | `oauth-password`（授权页密码）、`bearer-token`（静态令牌）、`oauth.sqlite3`（授权状态） |
 
+### 命令并发上限
+
+`limits.max_sessions` 默认是 **100**，只统计当前仍在运行的 `exec_command` 进程；已退出但尚未读取结果的会话不占名额。每台设备独立配置，必须为大于 0 的整数。
+
+本机客户端「连接器 → 本机能力（device）→ 配置」的 settings（JSON）可设置 `"limits": {"max_sessions": 200}`（保留已有的其他配置）。也可以在本机 `agent-nexus.json` 的 `plugins.device.settings.limits.max_sessions`（兼容 `services.device.settings.limits.max_sessions`）直接设置。删除此项即恢复默认值。保存配置后需重启本机 device 插件才生效；请等待正在执行的命令结束再操作。
+
 密钥用 `python -m mcpkit secret new workspace/<名字>` 生成或轮换，值从不打印。
 
 ## 鉴权

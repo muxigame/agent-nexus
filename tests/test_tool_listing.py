@@ -11,9 +11,10 @@ import pytest
 from fastmcp import Client
 
 from agent_nexus import gateway as gateway_mod
+from agent_nexus.features import WORKSPACE_COMMAND
 from agent_nexus.federation import Hub, Peer, RoutingError
 from agent_nexus.gateway import (DEFERRED_CAPABILITIES, HIDDEN_GATEWAY_TOOLS, LEGACY_TOOL_NAMES, Gateway,
-                                 compact_schema, exec_text)
+                                 compact_schema, exec_text, exec_wait_descriptor)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "device_tools_0834_windows.json"
 #: tools/list of the 0.8.34 gateway with this device (60 tools, compact JSON): the size before the cut.
@@ -24,14 +25,19 @@ class FakePeer(Peer):
     """A connected device whose tool calls are answered by ``answer(tool, arguments)``."""
 
     def __init__(self, agent_id: str, tools: list[dict], answer=None, *, hostname: str | None = None,
-                 delay: float = 0.0):
+                 delay: float = 0.0, modern: bool = False, plugin_tools=()):
         catalog = {"workspaces": {"default": {"mcp": "device", "path": f"/home/{agent_id}"}},
-                   "mcps": {"device": {"description": "device", "tools": tools}}}
+                   "mcps": {"device": {"description": "device", "tools": [
+                       tool for tool in tools if tool["name"] not in plugin_tools]}}}
+        if plugin_tools:
+            catalog["mcps"]["fixture"] = {"description": "independent MCP plugin",
+                                          "tools": [tool for tool in tools if tool["name"] in plugin_tools]}
         if hostname:
             capabilities = {(tool.get("_meta") or {}).get("anx/capability") for tool in tools} - {None}
             catalog["device"] = {"contract": "anx.device/1", "hostname": hostname, "platform": "linux",
                                  "capabilities": {name: {"v": 1} for name in capabilities}, "shells": ["bash", "sh"]}
-        super().__init__(agent_id, None, catalog)
+        super().__init__(agent_id, None, catalog,
+                         features=frozenset({WORKSPACE_COMMAND}) if modern else frozenset())
         self.answer = answer or (lambda tool, arguments: {"tool": tool, "machine": agent_id})
         self.calls: list[dict] = []
         self.delay = delay
@@ -76,8 +82,9 @@ async def test_tools_list_is_less_than_half_of_the_0834_size_and_full_mode_keeps
     # full: every tool listed (60, plus the exec_wait the gateway adds for this 0.8.34 device, plus send_file,
     # design §8.5, plus project_send / project_read / project_doc_write, docs/projects.md §4.3); only the shortened
     # descriptions (schemas/tool-metadata.en.json) make it smaller than the baseline.
-    assert len(full) == 65 and size(full) > BASELINE_CHARS * 0.85
-    assert {"project_send", "project_read", "project_doc_write"} <= {tool["name"] for tool in full}
+    assert len(full) == 68 and size(full) > BASELINE_CHARS * 0.85
+    assert {"project_send", "project_read", "project_doc_write", "use_workspace", "release_workspace",
+            "report_progress"} <= {tool["name"] for tool in full}
     lean = await listed(compact(hub_with(FakePeer("pc", device_tools()))))
     assert size(lean) <= BASELINE_CHARS * 0.5, size(lean)
     names = {tool["name"] for tool in lean}
@@ -107,7 +114,7 @@ def test_compact_schema_flattens_nullable_parameters_only():
 
 
 async def test_deferred_tools_are_found_by_toolsearch_with_schema_and_run_in_two_steps():
-    peer = FakePeer("pc", device_tools())
+    peer = FakePeer("pc", device_tools(), plugin_tools={"notify", "mouse"})
     gateway = compact(hub_with(peer))
     async with Client(gateway.build()) as client:
         found = (await client.call_tool("toolsearch", {"query": "screenshot"})).data
@@ -117,9 +124,9 @@ async def test_deferred_tools_are_found_by_toolsearch_with_schema_and_run_in_two
         assert len(found["tools"]) <= 8
         bare = await client.call_tool("tooluse", {"tool": "screenshot", "arguments": {}})
         assert bare.data["tool"] == "screenshot"
-        dotted = await client.call_tool("tooluse", {"tool": "device.notify", "arguments": {"title": "hi"}})
+        dotted = await client.call_tool("tooluse", {"tool": "fixture.notify", "arguments": {"title": "hi"}})
         assert dotted.data["tool"] == "notify"
-        old_style = await client.call_tool("tooluse", {"mcp_id": "pc/device", "tool": "mouse",
+        old_style = await client.call_tool("tooluse", {"mcp_id": "pc/fixture", "tool": "mouse",
                                                        "arguments": {"action": "position"}})
         assert old_style.data["tool"] == "mouse"
         # Still callable directly by name, exactly as before.
@@ -174,25 +181,35 @@ def exec_answer(tool, arguments):
     return {"wall_time_seconds": 61.2, "output": "done\n", "original_token_count": 1, "exit_code": 0}
 
 
-async def test_exec_results_are_plain_text_and_old_devices_get_exec_wait_and_the_wait_cap():
-    peer = FakePeer("pc", device_tools(), exec_answer, hostname="PC-A")
-    gateway = compact(hub_with(peer))
+async def test_modern_exec_preserves_results_and_caps_wait_and_legacy_cannot_execute(monkeypatch):
+    old = FakePeer("legacy", device_tools(), exec_answer, hostname="Old PC")
+    peer = FakePeer("pc", [*device_tools(), exec_wait_descriptor()], exec_answer, hostname="PC-A", modern=True)
+    gateway = compact(hub_with(peer, old))
+    monkeypatch.setattr(gateway, "_workspace_actor", lambda: "authenticated-fixture")
     async with Client(gateway.build()) as client:
         names = {tool.name for tool in await client.list_tools()}
-        assert "exec_wait" in names  # 0.8.34 has no exec_wait: the gateway provides it
-        started = await client.call_tool_mcp("exec_command", {"cmd": "make", "yield_time_ms": 150000})
-        # still structured too: clients that listed the tools from an older gateway hold an outputSchema for it
-        assert started.structuredContent["session_id"] == 1004 and started.structuredContent["output"].startswith("line 1")
+        assert "exec_wait" in names
+        old_handle = (await client.call_tool("use_device", {"device_id": "legacy"})).data["workspace_id"]
+        denied = await client.call_tool_mcp("exec_command", {"cmd": "git status", "workspace_id": old_handle})
+        assert denied.is_error and "不支持外部 shell" in denied.content[0].text and not old.calls
+        handle = (await client.call_tool("use_device", {"device_id": "pc"})).data["workspace_id"]
+        started = await client.call_tool_mcp("exec_command", {"cmd": "git status", "yield_time_ms": 150000,
+                                                             "workspace_id": handle})
+        assert not started.is_error, started
+        assert started.structured_content["session_id"] == 1004
+        assert started.structured_content["output"].startswith("line 1")
         text = started.content[0].text
         assert text.startswith("[running · session 1004 · 50.0s · PC-A · bash] exec_wait(session_id=1004)")
         assert text.endswith("line 1\nline 2\n")
-        assert peer.calls[-1]["arguments"]["yield_time_ms"] == 50000  # capped for the old device
-        waited = await client.call_tool_mcp("exec_wait", {"session_id": 1004, "timeout_ms": 120000})
-        assert peer.calls[-1]["tool"] == "write_stdin"
-        assert peer.calls[-1]["arguments"] == {"session_id": 1004, "chars": "", "yield_time_ms": 50000}
+        assert peer.calls[-1]["arguments"]["yield_time_ms"] == 50000
+        waited = await client.call_tool_mcp("exec_wait", {"session_id": 1004, "timeout_ms": 120000,
+                                                         "workspace_id": handle})
+        assert peer.calls[-1]["tool"] == "exec_wait"
+        assert peer.calls[-1]["arguments"] == {"session_id": 1004, "timeout_ms": 50000}
         assert waited.content[0].text == "[exit 0 · 61.2s · PC-A]\ndone\n"
-        asked = await client.call_tool_mcp("request_user_input", {"question": "ok?"})
-        assert peer.calls[-1]["arguments"]["timeout_s"] == 50  # the device default (240 s) is too long
+        asked = {"question": "ok?"}
+        gateway.clamp_waits("request_user_input", asked)
+        assert asked["timeout_s"] == 50
 
 
 def test_exec_text_formats():
@@ -290,26 +307,29 @@ def _with_description(tools: list[dict], name: str, description: str) -> list[di
 
 
 async def test_direct_call_of_a_deferred_tool_uses_the_selected_devices_schema(monkeypatch):
-    """pc-a's screenshot gained a parameter; pc-b (first in the hub) has not: a call on pc-a is valid."""
+    """pc-a's screenshot gained max_edge, which the first device does not have."""
     newer = [{**tool, "inputSchema": {**tool["inputSchema"], "properties": {
-        **tool["inputSchema"].get("properties", {}), "scale": {"type": "number"}}}}
+        **tool["inputSchema"].get("properties", {}), "max_edge": {"type": "integer"}}}}
              if tool["name"] == "screenshot" else tool for tool in device_tools()]
-    b, a = FakePeer("pc-b", device_tools()), FakePeer("pc-a", newer)
+    older = [{**tool, "inputSchema": {**tool["inputSchema"], "additionalProperties": False,
+               "properties": {k: v for k, v in tool["inputSchema"]["properties"].items() if k != "max_edge"}}}
+             if tool["name"] == "screenshot" else tool for tool in device_tools()]
+    b, a = FakePeer("pc-b", older), FakePeer("pc-a", newer)
     gateway = compact(hub_with(b, a))
     monkeypatch.setattr(gateway_mod, "caller_device", lambda: "pc-a")
     async with Client(gateway.build()) as client:
-        result = await client.call_tool("screenshot", {"scale": 0.5})
+        result = await client.call_tool("screenshot", {"max_edge": 480})
         assert result.data["machine"] == "pc-a"
 
 
-async def test_a_nested_explicit_null_the_device_schema_allows_still_validates():
-    peer = FakePeer("pc", device_tools())
+async def test_a_nested_explicit_null_the_device_plugin_schema_allows_still_validates():
+    peer = FakePeer("pc", device_tools(), plugin_tools={"notify"})
     gateway = compact(hub_with(peer))
     async with Client(gateway.build()) as client:
         listed_tools = {tool.name: tool for tool in await client.list_tools()}
         assert "notify" not in listed_tools  # deferred, but callable by name
         args = {"title": "a", "body": "b", "actions": [{"id": "o", "label": "Open", "link": None}]}
-        result = await client.call_tool("notify", args)
+        result = await client.call_tool("tooluse", {"mcp_id": "pc/fixture", "tool": "notify", "arguments": args})
         assert result.data["tool"] == "notify" and peer.calls[-1]["arguments"]["actions"][0]["link"] is None
         # The listing is still compact.
         exec_command = listed_tools["exec_command"]
@@ -362,7 +382,7 @@ async def test_exec_description_names_no_single_devices_default_at_the_gateway(m
         assert "(default here: powershell;" in text
 
 
-async def test_an_old_windows_device_without_git_bash_refuses_shell_bash():
+async def test_a_command_capable_windows_device_without_git_bash_refuses_shell_bash(monkeypatch):
     old = ("Run a command and return its output and exit_code. cmd is a PowerShell (Git Bash is not installed on "
            "this machine) command line; shell='powershell' or shell='cmd' runs another shell instead. The call waits "
            "up to yield_time_ms (default 10000, max 150000) and returns as soon as the command exits; a command "
@@ -371,13 +391,15 @@ async def test_an_old_windows_device_without_git_bash_refuses_shell_bash():
            "max_output_tokens (about 4 characters each, default 10000) keeps its head and tail. workdir defaults to "
            "the session's workdir. For reading, searching and editing files prefer file_read, file_grep, file_glob "
            "and edit_file: they need no quoting.")
-    peer = FakePeer("pc", _with_description(device_tools(), "exec_command", old), exec_answer)
+    peer = FakePeer("pc", _with_description(device_tools(), "exec_command", old), exec_answer, modern=True)
     gateway = compact(hub_with(peer))
+    monkeypatch.setattr(gateway, "_workspace_actor", lambda: "authenticated-fixture")
     async with Client(gateway.build()) as client:
         text = next(tool for tool in await client.list_tools() if tool.name == "exec_command").description
         assert "bash|" not in text and "powershell|cmd" in text
-        refused = await client.call_tool_mcp("exec_command", {"cmd": "ls", "shell": "bash"})
+        handle = (await client.call_tool("use_device", {"device_id": "pc"})).data["workspace_id"]
+        refused = await client.call_tool_mcp("exec_command", {"cmd": "ls", "shell": "bash", "workspace_id": handle})
         assert refused.isError and "available: powershell, cmd" in refused.content[0].text
         assert not peer.calls
-        await client.call_tool_mcp("exec_command", {"cmd": "dir", "shell": "cmd"})
+        await client.call_tool_mcp("exec_command", {"cmd": "dir", "shell": "cmd", "workspace_id": handle})
         assert peer.calls[-1]["arguments"]["shell"] == "cmd"

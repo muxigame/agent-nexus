@@ -21,7 +21,7 @@ OIDC): ``ALIBABA_CLOUD_ACCESS_KEY_ID``, ``ALIBABA_CLOUD_ACCESS_KEY_SECRET`` and
 
 Usage::
 
-    python scripts/publish_oss.py --dist release --version 0.2.1
+    python scripts/publish_oss.py --dist release --version 0.2.1 --dry-run
 """
 from __future__ import annotations
 
@@ -186,12 +186,18 @@ def _transport_error(exception: BaseException) -> bool:
 class _MultipartPartRetry:
     """Delegate the SDK's state and retry exactly one idempotent part PUT."""
 
-    def __init__(self, bucket, request_error):
+    def __init__(self, bucket, request_error, forbid_overwrite=False):
         self._bucket = bucket
         self._request_error = request_error
+        self._forbid_overwrite = forbid_overwrite
 
     def __getattr__(self, attr):
         return getattr(self._bucket, attr)
+
+    def complete_multipart_upload(self, key, upload_id, parts, **kwargs):
+        if self._forbid_overwrite:
+            kwargs["headers"] = dict(kwargs.get("headers") or {}, **{"x-oss-forbid-overwrite": "true"})
+        return self._bucket.complete_multipart_upload(key, upload_id, parts, **kwargs)
 
     def upload_part(self, key, upload_id, part_number, data, *args, **kwargs):
         # The SDK's sized file adapter is exhausted after a failed request, even if
@@ -216,15 +222,18 @@ class _MultipartPartRetry:
                 time.sleep(delay)
 
 
-def upload(oss2, bucket, path: Path, key: str, cache_control: str | None = None) -> None:
+def upload(oss2, bucket, path: Path, key: str, cache_control: str | None = None,
+           extra_headers: dict | None = None) -> None:
     headers = {"Content-Type": CONTENT_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0]
                or "application/octet-stream"}
     if path.suffix in {".json", ".sig"} or path.name == "SHA256SUMS":
         headers["Content-Type"] = "application/json" if path.suffix == ".json" else "text/plain; charset=utf-8"
     if cache_control:
         headers["Cache-Control"] = cache_control
+    headers.update(extra_headers or {})
     if path.stat().st_size > RESUMABLE_BYTES:
-        retry = _MultipartPartRetry(bucket, oss2.exceptions.RequestError)
+        retry = _MultipartPartRetry(bucket, oss2.exceptions.RequestError,
+                                    forbid_overwrite=headers.get("x-oss-forbid-overwrite") == "true")
         oss2.resumable_upload(retry, key, str(path), headers=headers, multipart_threshold=RESUMABLE_BYTES,
                               part_size=PART_BYTES, num_threads=UPLOAD_THREADS)
     else:
@@ -261,22 +270,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"then {latest_key} <- {FEED} of {version}")
         if args.dry_run:
             return 0
-        oss2, bucket = _bucket(args.bucket, args.endpoint)
-        for path, key in steps:
-            upload(oss2, bucket, path, key, NO_CACHE if path.name == FEED else None)
-        for path, key in steps:
-            url = public_url(args.public_base, key, args.prefix)
-            size = remote_size(url)
-            if size != path.stat().st_size:
-                raise PublishError(f"{url} answers with {size} bytes, expected {path.stat().st_size}; latest.json not moved")
-            print(f"verified {url}")
-        if not prerelease(version):
-            listing = args.dist.parent / f".{MANIFEST}"
-            listing.write_text(json.dumps(downloads, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            upload(oss2, bucket, listing, manifest_key, NO_CACHE)
-            print(f"published {public_url(args.public_base, manifest_key, args.prefix)} -> {version}")
-            upload(oss2, bucket, args.dist / FEED, latest_key, NO_CACHE)
-            print(f"published {public_url(args.public_base, latest_key, args.prefix)} -> {version}")
+        raise PublishError("use the serialized release promotion job for live publication")
     except (PublishError, OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

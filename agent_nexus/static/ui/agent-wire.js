@@ -5,7 +5,7 @@
 //   localAgentApi()  — the local console: 本机 → /api/agents/local/{op} (in process, works with the cloud
 //                      disconnected); other devices → /api/agents/remote/{id}/{op} through the gateway.
 //   loginHandler({local}) → onLogin(kind, device, command, info) for mountChat / mountCliManager.
-//   agentPage(ctx, route, {api, local}) — tabs 提示词 / CLI / 临时目录 (+ agent-admin.js AGENT_PAGE_TABS, e.g. API)
+//   agentPage(ctx, route, {api, local}) — tabs 提示词 / CLI / 存储 (+ agent-admin.js AGENT_PAGE_TABS, e.g. API)
 //                      for one runner device. The chat itself is the 对话 page (ui/chat-page.js, §16.1).
 
 import { el, mount, icon, fetchJSON, modal, copy, emptyState } from "./ui.js";
@@ -89,10 +89,25 @@ async function readPromptLibrary(path) {
   catch (error) { return error.data?.error ? error.data : { error: "提示词库暂时不可用", code: "prompt_library_unavailable" }; }
 }
 
+const ACTIVE_PROMPT = "/api/agents/prompt-library-active/";
+async function activePromptRequest(action, selected, payload) {
+  try {
+    return await fetchJSON(ACTIVE_PROMPT + action, { quiet: true,
+      ...(payload === undefined ? {} : { method: "POST", body: payload, keepCache: true }),
+      headers: { "X-ANX": "1", ...(selected ? { "X-ANX-Prompt-Binding": selected.binding } : {}) },
+      signal: AbortSignal.timeout(10000) });
+  } catch (error) {
+    return error.data?.error ? error.data : { error: "当前提示词库暂不可用，没有改用其他库", code: "prompt_library_unavailable" };
+  }
+}
+
 export function cloudAgentApi() {
   return {
     promptScopes: () => Promise.resolve({ gateway: true, gateway_connected: true, networks: [], gateway_owner: true }),
     promptScope: () => "gateway",
+    activePromptSelection: () => Promise.resolve({ scope: "gateway", binding: "owner-gateway" }),
+    activePromptOperation: (_, action, payload) => action === "read" ? readPromptLibrary("/api/gateway/prompt-library/read")
+      : post(`/api/gateway/prompt-library/${enc(action)}`, payload),
     promptLibrary: (scope, action, params) => action === "read" ? readPromptLibrary("/api/gateway/prompt-library/read")
       : post(`/api/gateway/prompt-library/${enc(action)}`, params),
     call: (op, params, device) => (device
@@ -137,6 +152,8 @@ export function localAgentApi() {
   let note = "", gateway = false;
   return {
     promptScopes: () => readPromptLibrary("/api/agents/prompt-libraries"),
+    activePromptSelection: () => activePromptRequest("scope"),
+    activePromptOperation: (bound, action, payload) => activePromptRequest(action, bound, payload),
     promptScope: (id) => String(id).startsWith("peer.") ? String(id).split(".")[1] : (gateway || id ? "gateway" : "local"),
     promptLibrary: (scope, action, params) => {
       const path = `/api/agents/prompt-libraries/${enc(scope)}/${enc(action)}`;
@@ -275,99 +292,121 @@ export function loginHandler({ local = false } = {}) {
 
 // ---------------------------------------------------------------- the 「Agent」 page
 
-const { mountTmpManager, mountCliManager, kindLabel, xicon } = admin;
+const { mountStorageManager, mountCliManager, kindLabel, xicon } = admin;
 // Tabs other modules add ({id, label, mount(container, api, {device, local})}, e.g. API §16.5); read through the
 // namespace so a build without them still loads.
 const EXTRA_TABS = Array.isArray(admin.AGENT_PAGE_TABS) ? admin.AGENT_PAGE_TABS.filter((t) => t && t.id && typeof t.mount === "function") : [];
-const TABS = [["prompts", "提示词"], ["cli", "CLI"], ["tmp", "临时目录"], ...EXTRA_TABS.map((t) => [t.id, t.label || t.id])];
+const TABS = [["prompts", "提示词"], ["cli", "CLI"], ["storage", "存储"], ...EXTRA_TABS.map((t) => [t.id, t.label || t.id])];
 const PAGE_KEY = "anx.agentpage.";
 
 function remember(key, value) { try { localStorage.setItem(PAGE_KEY + key, JSON.stringify(value)); } catch { /* private mode */ } }
 function recall(key, fallback) { try { const raw = localStorage.getItem(PAGE_KEY + key); return raw ? JSON.parse(raw) : fallback; } catch { return fallback; } }
 
 /**
- * #/agent?tab=prompts|cli|tmp&device=<id>. The device picker sits above the tabs: prompts, CLIs and temp
+ * #/agent?tab=prompts|cli|storage&device=<id>. The device picker sits above the tabs: prompts, CLIs and temp
  * folders all live on the runner device (本机 = this console's device in the local console).
  */
-function mountPromptLibraries(container, api, { local, device, asked }) {
-  const title = el("p", { class: "hint prompt-scope-note", role: "status" });
-  const choose = el("select", { class: "select", "aria-label": "提示词库范围" });
+function mountPromptLibrary(container, api) {
+  const note = el("p", { class: "hint prompt-scope-note", role: "status" });
+  const reload = el("button", { class: "btn btn-sm", type: "button", hidden: true, onclick: open }, "重新读取当前提示词库");
   const stage = el("div", { class: "stack lg" });
-  mount(container, el("div", { class: "prompt-library" },
-    el("div", { class: "prompt-scope card card-body" },
-      el("label", { class: "field" }, el("span", { class: "field-label" }, "提示词库范围"), choose), title),
-    stage));
-  let alive = true, seq = 0, editor = null;
-  let scopes = new Map();
-  async function update() {
-    const token = ++seq, scope = choose.value;
-    editor?.destroy?.(); editor = null;
-    mount(stage, el("p", { class: "hint" }, "正在读取提示词库…"));
-    if (scope === "local") {
-      title.textContent = "只保存在本机，不会上传旧模板、路径或凭据。";
-      editor = mountPromptEditor(stage, { call: (op, params) => api.call(op, params, null) }, {});
-      return;
-    }
-    const result = await api.promptLibrary(scope, "read");
-    if (!alive || token !== seq) return;
-    if (!result || result.error || !result.revision || !result.digest) {
-      title.textContent = scopes.get(scope);
-      mount(stage, el("p", { class: "hint" }, result?.error || "该范围的提示词库不可用。没有改用其他库。"),
-        el("button", { class: "btn btn-sm", type: "button", onclick: update }, "重新读取"));
-      return;
-    }
-    title.textContent = scopes.get(scope) + " · 第 " + result.revision + " 版" + (result.stale ? " · 离线缓存" : "") +
-      (result.writable ? " · 发布前不会同步；不要填写密钥、私有绝对路径或具体会话内容。" :
-        scope === "gateway" ? " · 在网关网页以所有者身份编辑" : " · 成员只读，由网络所有者发布");
-    if (!result.writable) {
-      editor = mountPromptEditor(stage, { call: (op) => {
-        if (op !== "agent_prompts") return { error: "此提示词库只读", code: "prompt_read_only" };
-        return result;
-      } }, { readOnly: true });
-      return;
-    }
-    let base = result;
-    editor = mountPromptEditor(stage, { async call(op, params) {
-      if (op === "agent_prompts") return base = await api.promptLibrary(scope, "read");
-      if (!alive || token !== seq) return { error: "提示词库范围已改变", code: "prompt_scope" };
-      if (op === "agent_prompt_preview") return api.promptLibrary(scope, "preview", {
-        preset: params.preset, context: params.context, doc: { version: 1, ...params.draft },
-      });
-      if (op === "agent_prompt_save") {
-        const saved = await api.promptLibrary(scope, "save", { revision: base.revision, digest: base.digest,
-          ...(base.authority ? { authority: base.authority } : {}),
-          doc: { version: 1, fragments: params.fragments, presets: params.presets } });
-        if (!saved?.error && saved?.revision) {
-          base = saved;
-          title.textContent = scopes.get(scope) + " · 第 " + base.revision + " 版 · 已发布";
-        }
-        return saved;
-      }
-      return { error: "不支持的提示词操作", code: "unknown_op" };
-    } }, { explicitPublish: true });
+  mount(container, el("div", { class: "prompt-library stack" }, el("div", { class: "row wrap" }, note, reload), stage));
+  let alive = true, epoch = 0, editor, selection, blocked = false, checking = false;
+  const error = (message, code = "prompt_scope") => ({ error: message, code });
+  const same = (one, two) => one && two && one.scope === two.scope && one.binding === two.binding;
+  const valid = result => ["gateway", "local"].includes(result?.scope) && typeof result.binding === "string" && !!result.binding;
+  const labelFor = result => result.scope === "gateway" ? "中心化网关" : "本机私有";
+  function blockedNotice(message) {
+    blocked = true;
+    reload.hidden = false;
+    note.textContent = message + "。不会改用其他提示词库。重新读取会替换当前编辑内容。";
   }
-  api.promptScopes().then(result => {
-    if (!alive) return;
-    if (local) scopes.set("local", "本机私有");
-    if (!local || result?.gateway_connected || asked === "gateway" || api.promptScope(device) === "gateway")
-      scopes.set("gateway", "中心化网关");
-    for (const network of result?.networks || []) scopes.set(network.id, (network.name || network.id.slice(0, 10)) + " · 独立网络");
-    const previous = asked || recall("prompt.scope", "");
-    const current = scopes.has(previous) ? previous : scopes.has(api.promptScope(device)) ? api.promptScope(device) : scopes.keys().next().value;
-    mount(choose, [...scopes].map(([id, label]) => el("option", { value: id, selected: id === current }, label)));
-    update();
-  }).catch(() => { if (alive) mount(stage, el("p", { class: "hint" }, "没有读到提示词作用域。请重新打开页面。")); });
-  choose.onchange = () => {
-    remember("prompt.scope", choose.value);
-    history.replaceState(null, "", `#/agent?tab=prompts&scope=${enc(choose.value)}`);
-    update();
-  };
-  return { destroy() { alive = false; editor?.destroy?.(); } };
+  async function open() {
+    const token = ++epoch;
+    editor?.destroy?.();
+    selection = null;
+    blocked = false;
+    reload.hidden = true;
+    note.textContent = "正在读取提示词库…";
+    mount(stage);
+    const selected = await api.activePromptSelection();
+    if (!alive || token !== epoch) return;
+    if (!valid(selected)) {
+      blockedNotice(selected?.error || "无法确认当前网络模式");
+      return;
+    }
+    selection = selected;
+    const result = await api.activePromptOperation(selected, "read");
+    if (!alive || token !== epoch) return;
+    if (!result || result.error || (selected.scope === "gateway" && (!result.revision || !result.digest))) {
+      blockedNotice(result?.error || "当前提示词库不可用");
+      return;
+    }
+    const gateway = selected.scope === "gateway";
+    const writable = result.writable === true;
+    const name = labelFor(selected);
+    const publishNote = doc => name + (gateway ? " · 第 " + doc.revision + " 版"
+      + (writable ? " · 发布前不会同步" : " · 当前设备只读") : " · 只保存在本机");
+    note.textContent = publishNote(result);
+    let base = result;
+    const readOnly = !writable;
+    editor = mountPromptEditor(stage, { async call(op, params) {
+      if (!alive || token !== epoch || blocked) return error("连接或网络模式已改变，请重新读取");
+      if (op === "agent_prompts") return base;
+      if (readOnly) return error("此提示词库只读", "forbidden");
+      let action, payload;
+      if (op === "agent_prompt_preview") {
+        action = "preview";
+        payload = gateway ? { preset: params.preset, context: params.context, doc: { version: 1, ...params.draft } } : params;
+      } else if (op === "agent_prompt_save") {
+        action = "save";
+        payload = gateway ? { revision: base.revision, digest: base.digest,
+          ...(base.authority ? { authority: base.authority } : {}),
+          doc: { version: 1, fragments: params.fragments, presets: params.presets } } : params;
+      } else return error("不支持的提示词操作", "unknown_op");
+      const value = await api.activePromptOperation(selected, action, payload);
+      if (!alive || token !== epoch || blocked) return error("连接或网络模式已改变，请重新读取并确认结果");
+      if (value?.error && ["prompt_scope", "prompt_library_unavailable", "forbidden", "locked"].includes(value.code)) {
+        blockedNotice(value.error);
+      }
+      if (action === "save" && gateway && !value?.error && value?.revision) {
+        base = value;
+        note.textContent = publishNote(value) + " · 已发布";
+      }
+      return value;
+    } }, { readOnly, explicitPublish: gateway && writable });
+  }
+
+  async function watch() {
+    if (!alive || !selection || blocked || checking || document.hidden) return;
+    const token = epoch;
+    checking = true;
+    try {
+      const current = await api.activePromptSelection();
+      if (alive && token === epoch && !same(selection, current)) {
+        blockedNotice("连接或网络模式已改变");
+      }
+    } finally { checking = false; }
+  }
+  const timer = setInterval(watch, 3000);
+  window.addEventListener("anx:lockchange", watch);
+  window.addEventListener("offline", watch);
+  window.addEventListener("online", watch);
+  open();
+  return { destroy() {
+    alive = false;
+    clearInterval(timer);
+    window.removeEventListener("anx:lockchange", watch);
+    window.removeEventListener("offline", watch);
+    window.removeEventListener("online", watch);
+    editor?.destroy?.();
+  } };
 }
 
 export async function agentPage(ctx, { query } = {}, { api, local = false } = {}) {
   const { page } = ctx;
-  let tab = TABS.some(([id]) => id === query?.get?.("tab")) ? query.get("tab") : recall("tab", "prompts");
+  const requestedTab = query?.get?.("tab") || recall("tab", "prompts");
+  let tab = requestedTab === "tmp" ? "storage" : TABS.some(([id]) => id === requestedTab) ? requestedTab : "prompts";
   const asked = query?.get?.("device");
   let device = asked !== null && asked !== undefined ? (asked || null) : recall(local ? "device.local" : "device.cloud", local ? null : undefined);
   let devices = [];
@@ -383,7 +422,7 @@ export async function agentPage(ctx, { query } = {}, { api, local = false } = {}
   mount(page,
     el("div", { class: "page-head" },
       el("div", { class: "titles" }, el("h1", {}, local ? "Agent 配置" : "Agent"),
-        el("p", {}, `系统提示词片段、各设备上的 CLI（安装与登录）、对话的临时目录${EXTRA_TABS.some((t) => t.id === "api") ? "、API 模型" : ""}。对话本身在“对话”页。`), note),
+        el("p", {}, `系统提示词片段、各设备上的 CLI（安装与登录）、工作目录与会话缓存${EXTRA_TABS.some((t) => t.id === "api") ? "、API 模型" : ""}。对话本身在“对话”页。`), note),
       el("div", { class: "actions", style: { alignItems: "center" } },
         el("label", { class: "row", style: { gap: "8px", flexWrap: "nowrap" } }, el("span", { class: "muted small hide-sm", style: { whiteSpace: "nowrap" } }, "运行设备"), select),
         el("a", { class: "btn", href: "#/chat" }, xicon("bot", { size: 16 }), "去对话"))),
@@ -403,8 +442,7 @@ export async function agentPage(ctx, { query } = {}, { api, local = false } = {}
     remember("tab", tab);
     if (device !== undefined) remember(local ? "device.local" : "device.cloud", device);
     const params = new URLSearchParams({ tab });
-    if (tab === "prompts" && query?.get?.("scope")) params.set("scope", query.get("scope"));
-    else if (device) params.set("device", device);
+    if (tab !== "prompts" && device) params.set("device", device);
     history.replaceState(null, "", `#/agent?${params}`);
     renderTabs();
     current?.destroy?.();
@@ -419,13 +457,13 @@ export async function agentPage(ctx, { query } = {}, { api, local = false } = {}
       return;
     }
     if (tab === "prompts") {
-      current = mountPromptLibraries(body, api, { local, device, asked: query?.get?.("scope") });
+      current = mountPromptLibrary(body, api);
     } else if (tab === "cli") {
       current = mountCliManager(inner, api, { device, onLogin: loginHandler({ local }) });
     } else if (EXTRA_TABS.some((t) => t.id === tab)) {
       current = EXTRA_TABS.find((t) => t.id === tab).mount(inner, api, { device, local }) || null;
     } else {
-      current = mountTmpManager(inner, api, { device });
+      current = mountStorageManager(inner, api, { device, local });
     }
   }
 

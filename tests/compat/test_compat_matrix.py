@@ -58,6 +58,20 @@ def device_server(machine: str) -> FastMCP:
     return server
 
 
+def current_read_aliases(server: FastMCP, machine: str) -> FastMCP:
+    """New gateways only permit classified built-in read tools on these legacy fixtures."""
+    @server.tool
+    async def file_read(value: str, workdir: str | None = None) -> dict:
+        return {"machine": machine, "value": value, "workdir": workdir}
+
+    @server.tool
+    async def view_image() -> ToolResult:
+        return ToolResult(content=[ImageContent(type="image", data="YWJj", mime_type="image/png")],
+                          structured_content={"machine": machine}, meta={"origin": machine})
+
+    return server
+
+
 def extra_server() -> FastMCP:
     server = FastMCP("extra")
 
@@ -149,8 +163,14 @@ async def test_agent_gateway_matrix_baseline(tmp_path, monkeypatch, agent_kind, 
     ready = asyncio.Event()
     cloud = {"agent_id": AGENT_ID, "url": f"ws://127.0.0.1:{port}", "token_env": "AGENT_TOKEN",
              "workspaces": {"project": {"path": str(workdir)}}, "refresh_interval_s": 60}
+    current_gateway = gateway_kind == "current"
+    device = device_server(AGENT_ID)
+    if current_gateway:
+        current_read_aliases(device, AGENT_ID)
+    read_tool = "file_read" if current_gateway else "execute"
+    image_tool = "view_image" if current_gateway else "picture"
     agent = asyncio.create_task(agent_module.run_agent(tmp_path, cloud, transports={
-        "workspace": device_server(AGENT_ID), "extra": extra_server()}, ready=ready))
+        "workspace": device, "extra": extra_server()}, ready=ready))
     try:
         await asyncio.wait_for(ready.wait(), 20)
         async with Client(StreamableHttpTransport(f"http://127.0.0.1:{port}/mcp", auth=SERVER_TOKEN)) as client:
@@ -158,7 +178,8 @@ async def test_agent_gateway_matrix_baseline(tmp_path, monkeypatch, agent_kind, 
             assert len(listed) == len(set(listed)), "direct tools must not be duplicated"
             # 0.8.35 defaults: legacy aliases and rare gateway tools are unlisted (still callable).
             hidden = set(getattr(gateway_mod, "LEGACY_TOOL_NAMES", ())) | set(getattr(gateway_mod, "HIDDEN_GATEWAY_TOOLS", ()))
-            assert set(listed) == (federation.RESERVED_TOOLS - hidden) | DEVICE_TOOLS
+            additive = {"file_read", "view_image", "report_progress"} if current_gateway else set()
+            assert set(listed) == (federation.RESERVED_TOOLS - hidden) | DEVICE_TOOLS | additive
 
             workspaces = (await client.call_tool("workspace_list")).data["workspaces"]
             assert [(item["agent_id"], item["workspace"]) for item in workspaces] == [(AGENT_ID, "project")]
@@ -167,12 +188,15 @@ async def test_agent_gateway_matrix_baseline(tmp_path, monkeypatch, agent_kind, 
             assert {"workspace_id", "agent_id", "workspace", "mcp"} <= set(selected)
             assert selected["agent_id"] == AGENT_ID and selected["mcp"] == "workspace"
 
-            direct = await client.call_tool("execute", {"value": "x", "workspace_id": selected["workspace_id"]})
+            direct = await client.call_tool(read_tool, {"value": "x", "workspace_id": selected["workspace_id"]})
             assert direct.data == {"machine": AGENT_ID, "value": "x", "workdir": str(workdir)}
-            image = await client.call_tool_mcp("picture", {"workspace_id": selected["workspace_id"]})
+            image = await client.call_tool_mcp(image_tool, {"workspace_id": selected["workspace_id"]})
             assert image.content[0].type == "image" and image.structured_content == {"machine": AGENT_ID}
             failure = await client.call_tool_mcp("failure", {"workspace_id": selected["workspace_id"]})
             assert failure.is_error
+            if current_gateway:
+                unknown_execute = await client.call_tool_mcp("execute", {"value": "x", "workspace_id": selected["workspace_id"]})
+                assert unknown_execute.is_error and "use_workspace" in unknown_execute.content[0].text
 
             inventory = (await client.call_tool("mcplist")).data["mcps"]
             ids = [item["mcp_id"] for item in inventory]
@@ -182,7 +206,7 @@ async def test_agent_gateway_matrix_baseline(tmp_path, monkeypatch, agent_kind, 
             used = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/extra", "tool": "internal_action",
                                                       "arguments": {"number": 21}})
             assert used.data == {"answer": 42}
-            routed = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/workspace", "tool": "execute",
+            routed = await client.call_tool("tooluse", {"mcp_id": f"{AGENT_ID}/workspace", "tool": read_tool,
                                                         "arguments": {"value": "y"}, "workspace_id": selected["workspace_id"]})
             assert routed.data["value"] == "y"
     finally:

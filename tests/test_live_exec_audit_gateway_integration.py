@@ -7,6 +7,7 @@ import pytest
 
 from starlette.testclient import TestClient
 
+from agent_nexus.features import WORKSPACE_COMMAND
 from agent_nexus.cloud import build_cloud_app
 from agent_nexus.live_exec_audit_gateway import GatewayExecObserver
 from agent_nexus.live_exec_audit_scope import AUDIT_FEATURE
@@ -60,7 +61,7 @@ def test_explicit_gateway_auth_enters_one_workspace_observation(tmp_path, monkey
         with client.websocket_connect(f"/ingress/{device_id}",
                                       headers={"Authorization": f"Bearer {credentials['token']}"}) as socket:
             socket.send_json({"protocol": 1, "agent_id": device_id, "catalog": catalog,
-                              "anx": {"features": [AUDIT_FEATURE], "version": "0.8.61"}})
+                              "anx": {"features": [AUDIT_FEATURE, WORKSPACE_COMMAND], "version": "0.8.67"}})
             assert socket.receive_json()["method"] == "ready"
 
             def answer():
@@ -187,7 +188,7 @@ def test_configured_oauth_share_through_public_tool_and_dashboard(tmp_path, monk
         with client.websocket_connect("/ingress/" + device_id,
                                       headers={"Authorization": "Bearer " + credential["token"]}) as socket:
             socket.send_json({"protocol": 1, "agent_id": device_id, "catalog": catalog,
-                              "anx": {"features": [AUDIT_FEATURE], "version": "0.8.62"}})
+                              "anx": {"features": [AUDIT_FEATURE, WORKSPACE_COMMAND], "version": "0.8.67"}})
             assert socket.receive_json()["method"] == "ready"
 
             def answer():

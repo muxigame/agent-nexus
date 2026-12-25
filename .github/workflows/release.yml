@@ -2,11 +2,10 @@
 # Windows installer, the macOS disk images (Apple silicon and Intel, with their signed updater
 # bundles), the Android APK (only when the release keystore secrets exist), the updater feed,
 # the gateway zip and the public Ubuntu package,
-# checks that none of them carries a private payload, publishes them to Aliyun OSS
-# (publish-oss: the desktop updater's feed <OSS_PUBLIC_BASE>/latest.json moves only
-# after every file is verified), deploys the gateway zip to the hub host (deploy-gateway.yml,
-# rolled back automatically if /healthz fails) and then publishes the GitHub release as latest.
-# A prerelease tag (vX.Y.Z-rc.1) stops at the draft: nothing is deployed or published.
+# checks that none of them carries a private payload, and serializes publication
+# to Aliyun OSS and GitHub. A prerelease keeps its GitHub draft and staged OSS
+# folder without moving public stable pointers. The gateway service deployment
+# has its own workflow, separate from the download and updater pointers here.
 # Both Mac architectures and their pinned signer are mandatory. A missing build, failed signature
 # check or a disabled Mac job must never silently replace the public feed with a Windows-only one.
 # The private (enrollment-embedded) edition is never built here (§11.4, decision D3).
@@ -396,6 +395,8 @@ jobs:
       - name: Ubuntu package starts with no network
         run: bash scripts/ubuntu_offline_smoke.sh dist/agent-nexus_*_amd64.deb
       - name: Ubuntu package on a server without a desktop (join, systemd service)
+        env:
+          ANX_EPHEMERAL_INSTALLER_SMOKE: "1"
         run: bash scripts/ubuntu_headless_smoke.sh dist/agent-nexus_*_amd64.deb
       - name: No private payload
         run: uv run --no-project python scripts/test_no_private_payload.py dist
@@ -405,23 +406,25 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # Upload to OSS, check every file through its public URL, then move
-  # <prefix>/latest.json (never for a prerelease tag). Credentials are short-lived
-  # STS from GitHub OIDC: no access key is stored in this repository. Repository
-  # variables: ALIYUN_ROLE_ARN, ALIYUN_OIDC_PROVIDER_ARN (and optionally
-  # OSS_BUCKET, OSS_ENDPOINT, OSS_PREFIX, OSS_PUBLIC_BASE).
-  publish-oss:
+  # Each platform can finish independently. Only this job holds the shared
+  # production pointer lock, including tail retries across different tags.
+  promote-release:
     needs: [windows, macos, android, linux, feed]
     if: ${{ !cancelled() && needs.windows.result == 'success' && needs.macos.result == 'success' && needs.linux.result == 'success' && needs.android.result == 'success' && needs.feed.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     environment: release
+    concurrency:
+      group: agent-nexus-production-release-promotion
+      queue: max
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -433,7 +436,7 @@ jobs:
         run: python3 scripts/test_no_private_payload.py release
       - name: SHA256SUMS
         working-directory: release
-        run: sha256sum -- $(ls | grep -v '^latest.json$') > SHA256SUMS && cat SHA256SUMS
+        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - name: Aliyun credentials (OIDC)
         id: aliyun
         uses: aliyun/configure-aliyun-credentials-action@v1
@@ -441,64 +444,14 @@ jobs:
           role-to-assume: ${{ vars.ALIYUN_ROLE_ARN }}
           oidc-provider-arn: ${{ vars.ALIYUN_OIDC_PROVIDER_ARN }}
           role-session-name: agent-nexus-release
-          # GitHub's runners reach the Hangzhou bucket slowly; v0.2.2 outlived the default
-          # 30 minutes mid-upload. The role allows up to 3 h (MaxSessionDuration 10800).
           role-session-expiration: 10800
-      - name: Upload, verify, move latest.json
+      - name: Stage, verify and advance stable public pointers
         env:
+          GH_TOKEN: ${{ github.token }}
           ALIBABA_CLOUD_ACCESS_KEY_ID: ${{ steps.aliyun.outputs.aliyun-access-key-id }}
           ALIBABA_CLOUD_ACCESS_KEY_SECRET: ${{ steps.aliyun.outputs.aliyun-access-key-secret }}
           ALIBABA_CLOUD_SECURITY_TOKEN: ${{ steps.aliyun.outputs.aliyun-security-token }}
           OSS_BUCKET: ${{ vars.OSS_BUCKET }}
           OSS_ENDPOINT: ${{ vars.OSS_ENDPOINT }}
           OSS_PREFIX: ${{ vars.OSS_PREFIX }}
-        run: uv run --no-project --with oss2 python scripts/publish_oss.py --dist release --version "${GITHUB_REF_NAME#v}"
-
-  draft-release:
-    needs: [windows, macos, android, linux, feed]
-    if: ${{ !cancelled() && needs.windows.result == 'success' && needs.macos.result == 'success' && needs.linux.result == 'success' && needs.android.result == 'success' && needs.feed.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - uses: actions/download-artifact@v4
-        with:
-          path: release
-          merge-multiple: true
-      - name: No private payload (all assets)
-        run: python3 scripts/test_no_private_payload.py release
-      - name: SHA256SUMS
-        working-directory: release
-        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
-      - name: Create or update the draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          tag="${GITHUB_REF_NAME}"
-          prerelease=""
-          case "$tag" in *-*) prerelease="--prerelease" ;; esac
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" release/* --clobber
-          else
-            gh release create "$tag" release/* --draft $prerelease --verify-tag \
-              --title "Agent Nexus ${tag}" \
-              --notes "Created by release.yml; published automatically once the gateway is deployed."
-          fi
-
-  # Every release tag goes live with no manual step: the gateway first (its download page
-  # reads <OSS_PUBLIC_BASE>/downloads.json), then the GitHub release leaves draft.
-  publish-release:
-    needs: [publish-oss, draft-release]
-    if: ${{ !cancelled() && needs.publish-oss.result == 'success' && needs.draft-release.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Publish the GitHub release as latest
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release edit "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+        run: uv run --no-project --with oss2 python scripts/promote_release.py --dist release --tag "${GITHUB_REF_NAME}"

@@ -93,7 +93,11 @@ async def anx(env: dict, *argv: str, stdin: str = "") -> tuple[int, str, str]:
 
 
 @pytest.fixture
-async def network(tmp_path, monkeypatch):
+async def network(tmp_path, monkeypatch, request):
+    scoped_copy = getattr(request, "param", False)
+    if scoped_copy:
+        from agent_nexus import accounts
+        monkeypatch.setattr(accounts, "switching_supported", lambda: False)
     gateway_app = build_cloud_app(network_config(tmp_path, monkeypatch), tmp_path)
     gateway = await serve(gateway_app)
     agents, links = [], {}
@@ -113,6 +117,13 @@ async def network(tmp_path, monkeypatch):
             share = FileShare(account=lambda account=account: account)
             hub.handlers.update(share.handlers())
             hub.extra_features = ("files/1", "files/2")
+            if scoped_copy:
+                from agent_nexus.storage_policy import Storage
+                cache = home / "fixture-cache"
+                cache.mkdir()
+                Storage(root).save({"work_directory": str(home), "cache_directory": str(cache)})
+                hub.workspace_copy_unlocked = lambda: True
+                plugin.mcp._anx_workspace_native = True
             if name == "pc-a":
                 async def no_tunnel(_device_id):
                     return None, "网关中转（测试里没有直连）"
@@ -286,21 +297,22 @@ async def test_ctrl_c_kills_the_remote_command(network):
     ctx.close()
 
 
+@pytest.mark.parametrize("network", [True], indirect=True)
 async def test_cp_copies_a_folder_between_devices(network):
     a, b = network.links["pc-a"], network.links["pc-b"]
     folder = b.home / "data"
     (folder / "sub").mkdir(parents=True)
     (folder / "one.txt").write_text("1", encoding="utf-8")
     (folder / "sub" / "two.bin").write_bytes(os.urandom(300_000))
-    code, out, err = await anx(network.env, "cp", f"pc-b:{folder}", f".:{a.home}/")
+    code, out, err = await anx(network.env, "cp", f"pc-b:{folder}", f".:{a.home}/", "--workspace", str(a.home))
     assert code == 0, err
     assert out.startswith("完成") and "2 个文件" in out
     assert (a.home / "data" / "sub" / "two.bin").read_bytes() == (folder / "sub" / "two.bin").read_bytes()
     # again: nothing to copy, still a success (resume / sync)
-    code, out, err = await anx(network.env, "cp", f"pc-b:{folder}", f".:{a.home}/")
+    code, out, err = await anx(network.env, "cp", f"pc-b:{folder}", f".:{a.home}/", "--workspace", str(a.home))
     assert code == 0, err
     # a missing source fails with the job's own outcome
-    code, out, err = await anx(network.env, "cp", f"pc-b:{b.home}/missing", f".:{a.home}/x")
+    code, out, err = await anx(network.env, "cp", f"pc-b:{b.home}/missing", f".:{a.home}/x", "--workspace", str(a.home))
     assert code == 4 and out.startswith("失败") and "路径不存在" in err, (out, err)
     code, _, err = await anx(network.env, "cp", "C:\\x", f".:{a.home}/x")
     assert code == 2 and ".:C:" in err

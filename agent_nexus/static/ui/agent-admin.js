@@ -189,6 +189,120 @@ export { shortPath };
 
 // ---------------------------------------------------------------- temp dirs (§8)
 
+/** Keep the existing per-session cache manager; the local storage policy is device-local. */
+export function mountStorageManager(container, api, { device = null, local = false } = {}) {
+  let alive = true, pending = false, state = null;
+  const localDevice = local && device === null;
+  const work = el("section", { class: "stack" }, el("h3", {}, "工作目录"));
+  const cachePath = el("p", { class: "hint mono", style: { overflowWrap: "anywhere" }, hidden: true });
+  const cache = el("section", { class: "stack" }, el("h3", {}, "缓存目录"), cachePath,
+    el("p", { class: "hint" }, "保留现有会话缓存和清理规则。"),
+    el("div"));
+  mount(container, el("div", { class: "stack lg aa-storage" }, work, cache));
+  const cacheManager = mountTmpManager(cache.lastElementChild, api, { device });
+  if (!localDevice) {
+    work.append(el("p", { class: "hint" }, "请在目标设备的本机 Agent 配置中修改目录。"));
+    return { destroy() { cacheManager.destroy(); } };
+  }
+  const input = el("input", { class: "input mono", type: "text", autocomplete: "off", spellcheck: "false",
+    placeholder: "填写工作区范围的绝对路径，或留空", disabled: true, style: { width: "100%" } });
+  const cacheInput = el("input", { class: "input mono", type: "text", autocomplete: "off", spellcheck: "false",
+    placeholder: "留空按执行账户使用默认位置", disabled: true, style: { width: "100%" } });
+  const status = el("p", { class: "hint", role: "status" });
+  const save = el("button", { class: "btn btn-sm", type: "submit", disabled: true }, "保存");
+  const restore = el("button", { class: "btn btn-sm", type: "button", disabled: true, onclick: () => {
+    if (pending || !state) return;
+    input.value = "";
+    cacheInput.value = "";
+    update();
+    input.focus();
+  } }, "恢复默认");
+  const reload = el("button", { class: "btn btn-sm", type: "button", hidden: true, onclick: load }, "重新读取");
+  work.append(el("form", { class: "stack", onsubmit: submit },
+    el("label", { class: "stack" }, el("span", {}, "工作目录路径"), input),
+    el("p", { class: "hint" }, "外部 MCP 连接设备后，文件工具可读取、编辑已有文件；创建新文件前需先用 use_workspace 选择工作区。选择后仍可读取，写入限当前工作区及对应缓存，切换工作区会撤销旧授权。工作目录限制可选范围；留空时可从执行账户有权限的磁盘中选择，不会自动授予工作区写权限。"),
+    el("p", { class: "hint" }, "请选择子文件夹，磁盘根和用户主目录不能直接作为工作区。用 use_workspace 选择尚不存在的合法子路径时，会创建该目录。"),
+    el("p", { class: "hint" }, "未选工作区也能运行指令。识别到常见的新建文件或目录命令时，系统会先拦下并提示选择工作区；它无法拦住所有脚本或写入方式。选定后，指令按执行账户原有权限运行，文件工具仍受上述范围限制。"),
+    el("p", { class: "hint" }, "Agent Nexus 内部受限会话可访问全局工作目录、该会话已选的工作目录及自己的会话缓存。「完全信任」沿用执行账户的访问权限。这些限制用于防误操作，不是系统沙箱，也不适用于 Unity、企业微信等独立 MCP 插件。"),
+    el("label", { class: "stack" }, el("span", {}, "缓存目录路径"), cacheInput),
+    el("p", { class: "hint" }, "同一规范化工作区路径复用对应缓存。更改缓存目录不会移动或删除旧缓存。"),
+    el("div", { class: "row wrap" }, save, restore, reload), status));
+
+  function update() {
+    input.disabled = cacheInput.disabled = pending || !state;
+    save.disabled = pending || !state || (input.value.trim() === state.work_directory &&
+      cacheInput.value.trim() === state.cache_directory);
+    restore.disabled = pending || !state || (!input.value && !cacheInput.value);
+    reload.disabled = pending;
+  }
+  input.addEventListener("input", update);
+  cacheInput.addEventListener("input", update);
+  async function request(method, body) {
+    const response = await fetch("/api/storage", { method, cache: "no-store",
+      headers: { "X-ANX": "1", ...(body ? { "Content-Type": "application/json" } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}) });
+    const result = await response.json().catch(() => null);
+    if (!response.ok) {
+      if ([404, 405, 501].includes(response.status)) throw new Error("当前客户端尚不支持工作目录设置。");
+      const detail = result?.detail?.message ?? result?.detail ?? result?.message ?? result?.error;
+      throw new Error(typeof detail === "string" ? detail : "无法确认存储设置，请重试。");
+    }
+    if (typeof result?.work_directory !== "string" || typeof result?.cache_directory !== "string" ||
+        typeof result?.effective_cache_directory !== "string" ||
+        typeof result?.restricted !== "boolean" || typeof result?.restart_required !== "boolean") {
+      throw new Error("未收到完整的存储配置，请重试。");
+    }
+    return result;
+  }
+  function apply(result, saved) {
+    state = result;
+    input.value = result.work_directory;
+    cacheInput.value = result.cache_directory;
+    cachePath.hidden = !result.effective_cache_directory;
+    cachePath.textContent = "当前缓存位置：" + result.effective_cache_directory;
+    status.textContent = (saved ? "已保存。" : "") + (result.restart_required
+      ? "重启 Agent Nexus 后应用此设置。"
+      : result.work_directory ? "已设置可选工作区范围，尚未因此授予写权限。" : "未设置工作区范围上限。创建新文件仍须先选工作区。");
+  }
+  async function load() {
+    if (pending) return;
+    pending = true;
+    update();
+    status.textContent = "正在读取存储设置…";
+    try {
+      const result = await request("GET");
+      if (!alive) return;
+      apply(result, false);
+      reload.hidden = true;
+    } catch (error) {
+      if (!alive) return;
+      status.textContent = error.message;
+      reload.hidden = false;
+    } finally { pending = false; if (alive) update(); }
+  }
+  async function submit(event) {
+    event.preventDefault();
+    const path = input.value.trim();
+    const cacheDirectory = cacheInput.value.trim();
+    if (pending || !state || (path === state.work_directory && cacheDirectory === state.cache_directory)) return;
+    pending = true;
+    update();
+    status.textContent = "正在保存…";
+    try {
+      const result = await request("PUT", { work_directory: path, cache_directory: cacheDirectory });
+      if (!alive) return;
+      apply(result, true);
+      reload.hidden = true;
+    } catch (error) {
+      if (!alive) return;
+      status.textContent = "保存未确认：" + error.message;
+      reload.hidden = false;
+    } finally { pending = false; if (alive) update(); }
+  }
+  load();
+  return { destroy() { alive = false; cacheManager.destroy(); } };
+}
+
 /**
  * mountTmpManager(container, api, {device}) — every session's folder (~/.agent-nexus/chats/<key>) with its size;
  * clean one, or everything
@@ -240,7 +354,7 @@ export function mountTmpManager(container, api, { device = null } = {}) {
         el("button", { class: "btn btn-ghost btn-sm btn-icon", type: "button", "aria-label": "刷新", title: "刷新", onclick: load }, icon("refresh-cw", { size: 14 })),
         cleanOld));
     if (!items.length) {
-      mount(root, head, emptyState({ icon: "folder-open", title: "没有会话文件夹", text: "每个会话在执行账户的 ~/.agent-nexus/chats 下有一个自己的文件夹（草稿、附件、临时文件），删除会话时一起删除；会话已不在的文件夹闲置 7 天后自动清理。", compact: true }));
+      mount(root, head, emptyState({ icon: "folder-open", title: "没有会话文件夹", text: "每个会话在执行账户的会话缓存目录下有一个自己的文件夹（草稿、附件、临时文件），删除会话时一起删除；会话已不在的文件夹闲置 7 天后自动清理。", compact: true }));
       return;
     }
     const sorted = items.slice().sort((a, b) => toSeconds(b.updated_at) - toSeconds(a.updated_at));

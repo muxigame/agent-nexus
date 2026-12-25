@@ -127,6 +127,9 @@ class _Writer:
     async def drain(self) -> None:
         await self._stream._drain()
 
+    async def drain_timed(self, timing, row) -> None:
+        await self._stream._drain(timing, row)
+
     def close(self) -> None:
         self._stream.close()
 
@@ -159,6 +162,9 @@ class ResumableStream:
         self.detach_wait = detach_wait
         self.on_detach = on_detach
         self.reader = _Reader()
+        if getattr(reader, "_wire_ranges", None) is not None:
+            from .host_wire_timing import WireRanges
+            self.reader._wire_ranges = WireRanges()
         self.writer = _Writer(self)
         #: service bytes written (``tx``) / received (``rx``); the replay buffer holds [base, tx)
         self.tx = self.rx = 0
@@ -214,6 +220,17 @@ class ResumableStream:
                     await self._thaw.wait()
                 if self._reader is not reader or self.state == CLOSED:
                     return
+                mapping = getattr(self.reader, "_wire_ranges", None)
+                if mapping is not None and kind == DATA and body:
+                    from .host_wire_timing import consumed
+                    from time import perf_counter_ns
+                    endpoint = consumed(reader)
+                    matched = reader._wire_ranges.find(endpoint-5-size, endpoint) if endpoint is not None else None
+                    if matched is None:
+                        mapping.append(size, None, None, None, None, self.swaps, False, accepted_ns=perf_counter_ns())
+                    else:
+                        start, end, raw, auth, _, exact, port = matched
+                        mapping.append(size, start, end, raw, auth, self.swaps, exact, port, accepted_ns=perf_counter_ns())
                 self._frame(kind, body)
                 if kind == END:
                     return
@@ -326,14 +343,19 @@ class ResumableStream:
             log.info("remote session %s: replay buffer overflowed while detached; ending it", self.sid[:8])
             self.abort()
 
-    async def _drain(self) -> None:
+    async def _drain(self, timing=None, row=None) -> None:
         while True:
             if self.state == CLOSED:
                 raise ConnectionResetError("the session ended")
             if self.state == ATTACHED:
                 writer = self._writer
                 try:
-                    await writer.drain()
+                    started = timing.now() if timing is not None else None
+                    try:
+                        await writer.drain()
+                    finally:
+                        if timing is not None:
+                            timing.accumulate(row, "transport_drain", started)
                 except (ConnectionError, OSError):
                     if self._writer is writer and self.state == ATTACHED:
                         await asyncio.sleep(0)  # the pump sees the drop and detaches
@@ -348,17 +370,23 @@ class ResumableStream:
                 self._acked.clear()
                 acked = asyncio.ensure_future(self._acked.wait())
                 closed = asyncio.ensure_future(self._closed.wait())
+                started = timing.now() if timing is not None else None
                 try:
                     await asyncio.wait({acked, closed}, timeout=1.0, return_when=asyncio.FIRST_COMPLETED)
                 finally:
+                    if timing is not None:
+                        timing.accumulate(row, "ack_wait", started)
                     acked.cancel()
                     closed.cancel()
                 continue
             attached = asyncio.ensure_future(self._attached.wait())
             closed = asyncio.ensure_future(self._closed.wait())
+            started = timing.now() if timing is not None else None
             try:
                 await asyncio.wait({attached, closed}, return_when=asyncio.FIRST_COMPLETED)
             finally:
+                if timing is not None:
+                    timing.accumulate(row, "attach_wait", started)
                 attached.cancel()
                 closed.cancel()
 
