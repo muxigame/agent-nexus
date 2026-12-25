@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -169,8 +170,14 @@ class GitHub:
             flags = ("--prerelease",) if prerelease else ()
             self._gh("create", tag, "--draft", "--latest=false", "--verify-tag", *flags,
                      "--title", f"Agent Nexus {tag}", "--notes", "Built and verified by release.yml.")
-            release = self._find(tag)
-        if release is None or release["prerelease"] is not prerelease:
+            for attempt in range(6):
+                release = self._find(tag)
+                if release is not None:
+                    break
+                time.sleep(1.0 + attempt)
+        if release is None:
+            raise oss.PublishError("created GitHub draft release did not appear in releases list")
+        if release["prerelease"] is not prerelease:
             raise oss.PublishError("existing GitHub release has the wrong release type")
         seen = self._assets(release, records)
         missing = sorted(set(records) - set(seen))

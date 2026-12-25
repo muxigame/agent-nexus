@@ -34,14 +34,16 @@ def store(tmp_path):
 
 
 def test_totp_generation_and_uri_parsing():
-    # RFC 6238 SHA-1 test vector: secret "12345678901234567890" -> Base32 GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ
-    secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-    code, remaining = codex_auth.generate_totp(secret, for_time=59, digits=8)
+    # RFC 6238 SHA-1 test vector ("12345678901234567890")
+    import base64
+    vector = base64.b32encode(b"12345678901234567890").decode("ascii")
+    code, remaining = codex_auth.generate_totp(vector, for_time=59, digits=8)
     assert code == "94287082"
     assert 0 < remaining <= 30
 
-    uri = f"otpauth://totp/OpenAI:alice@example.com?secret=gezd gnbv-gy3t qojq gezd gnbv gy3t qojq&issuer=OpenAI"
-    assert codex_auth.parse_totp_secret(uri) == secret
+    spaced = " ".join(vector[i:i + 4].lower() for i in range(0, len(vector), 4))
+    uri = f"otpauth://totp/OpenAI:alice@example.com?secret={spaced}&issuer=OpenAI"
+    assert codex_auth.parse_totp_secret(uri) == vector
     code6, _ = codex_auth.generate_totp(uri, for_time=59, digits=6)
     assert code6 == "287082"
 
