@@ -475,6 +475,33 @@ EOF
   远程命令自己用 250–255 退出时与这些码重合；需要区分时看标准错误里 anx 的提示。
 - **哪里有 `anx`**：Agent Nexus 对话里启动的 CLI（Claude Code、Codex……）自动有：每次对话的临时目录里有一个只放 `anx` 的 `.bin`，放在 PATH 最前面，并设置 `ANX_CONSOLE_URL` 指向本机客户端（docs/agent-chat.md §5）。Codex 只有“完全访问”模式能用（其他模式的沙箱不允许连回环地址），只读模式和 API 模型不提示。自己的终端里直接用 `anx`：Windows 安装时把 `<安装目录>\bin`（里面只有 anx 的启动器：`anx.exe`，以及给 Git Bash 用的同名 sh 脚本 `anx`；运行环境缺少 `anx.exe` 时改用 `anx.cmd`；不会遮住 python 等其他命令）加到 PATH 末尾，新开的终端生效（为所有用户安装时，`anx devices/exec/wait/kill/cp` 以外的命令要在管理员终端里运行；安装时运行环境没准备好的话，之后打开 Agent Nexus 时补上）；macOS 在本机控制台“设置 → 终端里的 anx”点“添加”（链接到你自己的 `~/.local/bin/anx`，或已在 PATH 上的 `~/bin`；`~/.local/bin` 不在 PATH 上时在 `~/.zprofile` 或 `~/.bash_profile` 里加一段带标记的 PATH 设置；不写 `/usr/local/bin` 这类所有账户共用的位置）；Ubuntu 装好即有 `/usr/bin/anx`（冻结核心本身；系统服务模式下修改数据的命令用 `sudo anx` 或 `agent-nexus anx`，设备命令不需要 sudo）。Windows 和 Ubuntu 卸载时一并移除；macOS 没有卸载程序，删除应用前先在控制台点“移除”（会连 PATH 设置一起去掉），否则手动删除 `~/.local/bin/anx`（之后运行它也会提示怎么删）。开发检出用 `uv run anx exec …`；Android 不提供。客户端地址默认取 `ANX_CONSOLE_URL`，否则是根目录配置的 `manager.port`（默认 8399），也可以用 `--console http://127.0.0.1:<端口>` 指定。
 
+## 本机模型 API 节点
+
+用一个本机地址接入多个 OpenAI API 项目，或为本机 Codex CLI 登录多个独立账号。在源码检出目录中，将以下命令的 `anx` 换成 `uv run anx`。
+
+```powershell
+anx model-proxy install
+anx model-proxy account-put project-a
+anx model-proxy account-put project-b --oxylabs-port 8001
+anx model-proxy token
+anx model-proxy serve
+```
+
+`account-put` 在终端无回显地读取 OpenAI API Key。配置 Oxylabs 时，用 Dedicated ISP 控制台分配的固定端口，并按提示输入代理用户名和密码。该账号的请求通过 `https://disp.oxylabs.io:<端口>` 发往 OpenAI。`list` 显示账号和出口，`account-remove <名称>` 移除 API 账号。修改会应用到此后的请求。
+
+客户端的 Base URL 填 `http://127.0.0.1:8410/v1`，API Key 填 `token` 命令生成的节点令牌。请保存命令输出，再次运行会让旧令牌失效。节点支持 `GET /models`、`POST /responses` 和 `POST /chat/completions`，包括 SSE。每个请求优先分配给当前并发数最少的账号，同等负载时轮询。单次请求始终使用同一账号，上游状态码（包括 429）会传给客户端。Responses 请求须携带完整上下文。节点使用 `store: false`，客户端不能传送会话 ID、此前的响应 ID，也不能创建后台任务。
+
+CLI 的登录状态按名称保存在独立的 `CODEX_HOME`。可在官方网页完成登录和 MFA，也可在有权限的 ChatGPT 工作区使用 Codex access token 做无人值守登录。
+
+```powershell
+anx model-proxy profile-login work --method device
+anx model-proxy profile-login project-a --method api-key
+anx model-proxy profile-status work
+anx model-proxy profile-open work
+```
+
+`--method browser` 启动官方浏览器登录，`--method access-token` 从终端无回显读取官方 Codex access token，`--method api-key` 使用同名 API 账号的 Key。`profile-logout <名称>` 登出对应配置。模型节点只使用 OpenAI API 项目凭据。默认存储位置为当前操作系统用户的 Agent Nexus 数据目录下的 `.anx/model-proxy`，也可用 `anx model-proxy --state-dir <目录> <子命令>` 指定其他私有目录。API Key 和代理凭据保存在访问权限受限的本机数据库中。
+
 ## 行为约定
 
 - **服务不随管理器退出**：输出写入 `.anx/logs/<name>.log`（按 5MB 滚动），pid 记在 `.anx/run/`。管理器重启后按 pid + 进程创建时间重新接管，不会把复用的 pid 误认成自己的。

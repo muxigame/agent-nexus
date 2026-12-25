@@ -2186,30 +2186,23 @@ export function mountChat(container, api, opts = {}) {
       } }, field("CLI 搜索范围", cliScope), el("div", { class: "row wrap" }, query, go), results);
       return form;
     }
-    const modelIdLabel = m => m.label || m.id;
-    const cliSearch = cliByModel();
+    const readyApiOptions = rows.filter(e => e.enabled);
+    const flatApiSelect = el("select", { class: "select", "aria-label": "快速切换 API 模型" },
+      el("option", { value: "" }, readyApiOptions.length ? "选择 API 模型（一键切换）" : "暂无可用 API 模型"),
+      ...readyApiOptions.map(e => el("option", { value: e.key, selected: active?.key === e.key },
+        [e.row.label || e.row.model, e.row.provider_label, e.row.source === "gateway_model" ? "网关" : e.device.name].filter(Boolean).join(" · "))));
+    flatApiSelect.onchange = () => { if (flatApiSelect.value) applyApiModel(flatApiSelect.value, () => pop.close()); };
+
     const cliByDevice = el("div", { class: "stack" },
       row("CLI 运行设备", deviceName(), jump("切换设备", "monitor", () => deviceMenu(anchor))),
       row("CLI Agent", isApiKind(S.kind) ? "未选 CLI" : kindShort(S.kind, agentInfo()), jump("选择 CLI", "bot", () => agentMenu(anchor, { cliOnly: true }))),
       modelChoosable(agentInfo(), S.kind) ? row("CLI 账号模型", currentModel() || "默认模型", jump("更改模型", "cpu", () => modelMenu(anchor))) : null);
-    const cliFields = el("div", { class: "stack" }, cliSearch, cliByDevice);
-    const apiFields = el("div", { class: "chat-config-models stack" }, rows.length
-      ? [field("模型网络范围", scope), deviceField, field("API 模型", choose), field("模型运行设备", host), modelHint, apply]
-      : el("p", { class: "hint" }, "没有可选 API 模型。请在实际提供设备配置模型，并在去中心化网络中按需共享及授权。"),
-      el("a", { href: "#/agent?tab=api&device=", class: "small" }, "本机模型与 API 设置"));
-    const mode = el("select", { class: "select", "aria-label": "对话类型" },
-      el("option", { value: "cli" }, "CLI Agent"), el("option", { value: "api", selected: isApiKind(S.kind) }, "API 模型"));
-    const switchMode = () => {
-      cliFields.hidden = mode.value !== "cli";
-      apiFields.hidden = mode.value !== "api";
-      cliSearch.hidden = by.value !== "model";
-      cliByDevice.hidden = by.value !== "device";
-      deviceField.hidden = by.value !== "device";
-    };
-    mode.onchange = switchMode;
-    by.onchange = () => { store.write({ lookupView: by.value }); switchMode(); scope.onchange(); pop.reposition(); };
-    switchMode();
-    mount(body, el("div", { class: "chat-config-tabs" }, field("对话类型", mode), field("查找方式", by)), cliFields, apiFields,
+    const apiFields = el("div", { class: "chat-config-models stack" },
+      field("API 模型（含合并反代节点）", flatApiSelect),
+      el("div", { class: "row wrap", style: { gap: "12px" } },
+        el("a", { href: "#/agent?tab=proxy&device=", class: "small" }, "账号池与反代"),
+        el("a", { href: "#/agent?tab=api&device=", class: "small" }, "模型与 API 设置")));
+    mount(body, apiFields, cliByDevice,
       row("工作目录", folder.title, el("div", { class: "row wrap" },
         peerModel() ? jump("选发起端本机目录", "folder-open", () => {
           const target = targets().find(d => d.self);
@@ -2219,8 +2212,7 @@ export function mountChat(container, api, opts = {}) {
       localScopeField, field("提示词预设（下次打开会话生效）", preset), promptHint,
       el("p", { class: "hint" }, "工作目录、提示词预设和临时目录各自独立。"),
       el("div", { class: "row wrap" }, jump("打开提示词库", "sliders-horizontal", () => {
-        if (api.promptLibrary) location.hash = "#/agent?tab=prompts";
-        else editPrompts();
+        location.hash = `#/agent?tab=prompts&device=${encodeURIComponent(S.device ?? "")}`;
       }),
         !independent() ? jump("临时目录", "folder", tmpDrawer) : null));
     const pop = popover(anchor, body, { label: "对话配置", cls: "chat-setup-pop" });
@@ -2334,20 +2326,24 @@ export function mountChat(container, api, opts = {}) {
   async function modelMenu(anchor, folder) {
     const kind = S.kind, device = S.device;
     if (!kind) return;
+    const allApi = apiModelOptions().filter(e => e.enabled);
+    const apiItem = (e, checked) => ({
+      label: e.row.label || e.row.model,
+      hint: [e.row.provider_label, e.row.source === "gateway_model" ? "网关" : ""].filter(Boolean).join(" · "),
+      checked,
+      onClick: () => applyApiModel(e.key),
+    });
     if (isApiKind(kind)) {
       const info = agentInfo(kind);
-      const options = apiModelOptions();
-      const active = options.find(e => e.device.id === device && e.row.kind === kind);
-      const ok = active?.enabled && !S.deviceError;
-      const available = active && !S.deviceError ? options.filter(e => e.device.id === device && apiRealm(e) === apiRealm(active) && e.enabled) : [];
-      const name = e => e.row.label || e.row.model;
-      menu(anchor, [
-        { label: info?.label || apiName(kind), checked: true, disabled: !ok, hint: ok ? "" : "不可用" },
-        ...available.filter(e => e !== active).map(e => ({ label: name(e), checked: false,
-          hint: available.filter(row => name(row) === name(e)).length > 1 ? e.row.provider_label || e.row.kind.slice(4).split("/")[0] : "",
-          onClick: () => applyApiModel(e.key) })),
-        ...(folder ? ["sep", { label: "更多模型…", onClick: () => configurationPanel(anchor, folder) }] : []),
-      ], { label: "模型", cls: "chat-model-pop", align: "end" });
+      const active = allApi.find(e => e.device.id === device && e.row.kind === kind);
+      const ok = Boolean(active && !S.deviceError);
+      const entries = [];
+      if (!active) entries.push({ label: info?.label || apiName(kind), checked: true, disabled: true, hint: "不可用" });
+      for (const e of allApi) entries.push(apiItem(e, e === active && ok));
+      entries.push("sep",
+        { label: "管理账号池与反代…", onClick: () => { location.hash = `#/agent?tab=proxy&device=${encodeURIComponent(S.device ?? "")}`; } },
+        { label: "管理模型与 API…", onClick: () => apiSettings() });
+      menu(anchor, entries, { label: "模型", cls: "chat-model-pop", align: "end" });
       return;
     }
     const list = await loadModels(kind);
@@ -2367,6 +2363,7 @@ export function mountChat(container, api, opts = {}) {
       ...items.map((item) => ({ label: item.label, title: item.id || list.default || item.label,
         hint: !item.id ? list.default : labels.get(item.label) > 1 ? item.id : "",
         checked: item.checked, disabled: unavailable, onClick: () => setModel(kind, item.id) })),
+      ...(allApi.length ? ["sep", { heading: "API 模型（含合并反代节点）" }, ...allApi.map(e => apiItem(e, false))] : []),
       "sep",
       ...(!unavailable && choices.efforts.length ? [{ label: "思考强度", hint: effort ? effortLabel(effort) : "默认",
         onClick: () => effortMenu(anchor) }] : []),
@@ -2861,10 +2858,7 @@ export function mountChat(container, api, opts = {}) {
 
   function editPrompts() {
     if (opts.onEditPrompts) { opts.onEditPrompts(S.device); return; }
-    const body = el("div", { class: "chat-prompts-host" });
-    drawer({ title: "提示词片段", description: `${deviceName()} · 运行时按顺序拼接，$变量 会被替换`, size: "chat-drawer-xl", body,
-      onClose: async () => { try { S.presets = listOf(await call("agent_prompts", {}), "presets"); } catch { /* keep */ } } });
-    mountPromptEditor(body, deviceApi(), { kind: S.kind, mode: S.context.mode, preset: S.preset });
+    location.hash = `#/agent?tab=prompts&device=${encodeURIComponent(S.device ?? "")}`;
   }
 
   function tmpDrawer() {

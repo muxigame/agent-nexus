@@ -2281,13 +2281,20 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     from .plugins import hub_source
 
     async def repo_install_rpc(params: dict) -> dict:
-        """Reverse RPC ``plugin_repo_install`` from the gateway console's "安装到…"."""
+        """Reverse RPC ``plugin_repo_install`` from the gateway console's "安装到…" or Git URL install."""
         try:
-            job_id = jobs.start_hub(str(params.get("name") or ""), str(params.get("version") or ""),
-                                    sha256=str(params.get("sha256") or ""), path=str(params.get("path") or ""),
-                                    enable=params.get("enable", True) is not False, origin="gateway",
-                                    size=params.get("size"))
-        except plugin_manage.PluginError as exc:
+            if params.get("source") == "git" or params.get("url"):
+                git_url = str(params.get("url") or "").strip()
+                if not git_url:
+                    return {"error": "请提供 Git 仓库地址", "code": "invalid_request"}
+                source = plugin_installer.Source("git", url=git_url, ref=str(params.get("ref") or "").strip())
+                job_id = jobs.start(source, enable=params.get("enable", True) is not False)
+            else:
+                job_id = jobs.start_hub(str(params.get("name") or ""), str(params.get("version") or ""),
+                                        sha256=str(params.get("sha256") or ""), path=str(params.get("path") or ""),
+                                        enable=params.get("enable", True) is not False, origin="gateway",
+                                        size=params.get("size"))
+        except (plugin_manage.PluginError, plugin_installer.InstallError) as exc:
             return {"error": str(exc), "code": "invalid_request"}
         return {"job_id": job_id}
 

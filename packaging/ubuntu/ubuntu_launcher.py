@@ -756,12 +756,12 @@ def anx(arguments):
     return subprocess.call([program, "--root", str(ROOT), *arguments], env=env, cwd=str(ROOT))
 
 
-#: anx commands that only talk to the running client on loopback: no sudo, nothing written to the root
-DEVICE_COMMANDS = ("devices", "exec", "wait", "kill", "cp")
+#: These commands use the loopback client or the caller's own data directory.
+USER_COMMANDS = ("devices", "exec", "wait", "kill", "cp", "model-proxy")
 
 
 def device_cli(arguments):
-    """``anx devices|exec|wait|kill|cp ...`` as the calling user, with the installed program."""
+    """Run a caller-owned CLI command with the installed program."""
     program = core()
     env = dict(os.environ)
     env.pop("ANX_ROOT", None)
@@ -805,7 +805,7 @@ def main(argv):
             return 0
         if args.command == "session":
             return session()
-        if args.command == "anx" and args.rest[:1] and args.rest[0] in DEVICE_COMMANDS:
+        if args.command == "anx" and args.rest[:1] and args.rest[0] in USER_COMMANDS:
             return device_cli(args.rest)
         if args.command in ("anx", "join", "term") or (args.command == "service" and (args.rest[:1] or ["status"])[0]
                                                          in ("enable", "restart", "disable")):
