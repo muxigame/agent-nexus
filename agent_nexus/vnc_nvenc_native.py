@@ -17,7 +17,7 @@ log = logging.getLogger(__name__)
 
 
 def live_rate_enabled():
-    return os.environ.get("ANX_DESKTOP_GPU_LIVE_RATE", "").strip() == "1"
+    return os.environ.get("ANX_DESKTOP_GPU_LIVE_RATE", "").strip().lower() not in ("0", "false", "off", "no")
 
 
 def _has_random_access_au(data):
@@ -99,7 +99,7 @@ class NativeEncoder:
         if not self.session:
             raise GpuRejected("native module returned an empty session")
         self.has_image = False
-        self._live_rate = live_rate_enabled()
+        self._live_rate = live_rate_enabled() and "reconfigure_bitrate" in self.api
         self._retune_failed = False
 
     def _owner(self):

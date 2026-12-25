@@ -65,9 +65,8 @@ JPEG_QUALITY = {0: 30, 1: 40, 2: 50, 3: 60, 4: 65, 5: 70, 6: 75, 7: 80, 8: 85, 9
 QUALITY_BASE = -32
 FRAME_INTERVAL = 1 / 60
 IDLE_POLL = 0.016
-#: a screen that has not changed for a while is looked at less often (but at least ~30 times a second:
-#: at 50 ms the first move after a pause waited a whole poll, ~62 ms with Windows' 15.6 ms timer)
-IDLE_POLL_STILL = 0.033
+#: keep idle poll at 16ms so the first pointer/key event after a pause never pays a 33ms stall
+IDLE_POLL_STILL = 0.016
 #: the fast poll lasts this long after the last change, or after the last input
 HOT_SECONDS = 2.0
 #: after an input event, look at the screen again this long after it even when nothing changed yet:
@@ -82,7 +81,7 @@ INPUT_RECHECKS = (0.004, 0.012, 0.025)
 #: small output (under SETTLE_SMALL: the picture is as good as it gets), for a holding encoder only once
 #: SETTLE_OUTPUTS settle frames produced output (by then it has let the change out); a change whose own
 #: frame is already small gets none from an encoder that holds nothing.
-SETTLE_FRAMES = 4
+SETTLE_FRAMES = 2
 SETTLE_OUTPUTS = 2
 SETTLE_SMALL = 2048
 #: keep-warm (the viewer offered ANX_KEEPALIVE): a lone fence this often while the screen is still --
@@ -2907,7 +2906,9 @@ class Session:
             trace.stamp("encode_worker_end", job)
 
     def _gpu_h264_eligible(self):
-        return (sys.platform == "win32" and os.environ.get("ANX_DESKTOP_GPU_DIRECT", "").strip() == "1"
+        env = os.environ.get("ANX_DESKTOP_GPU_DIRECT", "").strip().lower()
+        enabled = env not in ("0", "false", "off", "no")
+        return (sys.platform == "win32" and enabled
                 and self.chroma == "420" and self.fb == (self.screen.width, self.screen.height)
                 and callable(getattr(self.screen, "gpu_h264_step", None))
                 and not getattr(self.screen, "_native_fault", False)

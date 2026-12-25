@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import ctypes
 import json
 import logging
 import math
@@ -51,6 +52,27 @@ from . import lane_punch as lp
 from . import lane_wire as lw
 
 log = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _high_res_timer():
+    """Raise Windows timer resolution from 15.6 ms to 1 ms while a UDP lane pacer is active."""
+    if sys.platform != "win32":
+        yield
+        return
+    winmm = None
+    try:
+        winmm = ctypes.windll.winmm
+        if winmm.timeBeginPeriod(1) != 0:
+            winmm = None
+    except Exception:
+        winmm = None
+    try:
+        yield
+    finally:
+        if winmm is not None:
+            with contextlib.suppress(Exception):
+                winmm.timeEndPeriod(1)
 
 FEATURE = "lane/1"
 MODES = ("off", "lan", "on")
@@ -1259,6 +1281,10 @@ class LaneLink:
         return True
 
     async def _run(self) -> None:
+        with _high_res_timer():
+            await self._run_loop()
+
+    async def _run_loop(self) -> None:
         try:
             while self.state != "closed":
                 now = time.monotonic()

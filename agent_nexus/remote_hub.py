@@ -70,6 +70,7 @@ import json
 import os
 import logging
 import secrets
+import socket
 import struct
 import time
 from dataclasses import dataclass
@@ -132,6 +133,16 @@ class RouteError(ConnectionError):
     """The relay could not reach the target (the target itself was not asked yet)."""
 
 
+def set_tcp_nodelay(writer: Any) -> None:
+    """Disable Nagle's algorithm on loopback/tunnel TCP sockets to prevent 40-200ms stalls."""
+    try:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (AttributeError, OSError):
+        pass
+
+
 @dataclass
 class Path:
     """How to reach a device's hub: straight through a tunnel, or through a relay.
@@ -162,6 +173,7 @@ class Path:
     async def open(self, service: str, ticket: str, **extra: Any):
         """A reader/writer pair with the hello for ``service`` already sent."""
         reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", self.port), 10)
+        set_tcp_nodelay(writer)
         if not self.secure:
             writer.write(hello(service, ticket, **extra))
             await writer.drain()
@@ -309,6 +321,7 @@ class RemoteHub:
                 await self.server.wait_closed()
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        set_tcp_nodelay(writer)
         try:
             line = await asyncio.wait_for(reader.readline(), 15)
             pings = 0
@@ -502,22 +515,37 @@ class RemoteHub:
         await writer.drain()
 
         async def output():
+            read_raw = getattr(self.terminals, "read_raw", None)
             while True:
-                result = await self.terminals.read({"sid": sid, "wait": 20})
-                data = base64.b64decode(result.get("data") or "")
-                if data:
-                    writer.write(frame(DATA, data))
-                    await writer.drain()
-                if result.get("exited"):
-                    writer.write(frame(EXIT, {"code": result.get("code")}))
-                    await writer.drain()
-                    return
+                if read_raw is not None:
+                    data, exited, code = await read_raw(sid, 20.0)
+                    if data:
+                        writer.write(frame(DATA, data))
+                        await writer.drain()
+                    if exited:
+                        writer.write(frame(EXIT, {"code": code}))
+                        await writer.drain()
+                        return
+                else:
+                    result = await self.terminals.read({"sid": sid, "wait": 20})
+                    data = base64.b64decode(result.get("data") or "")
+                    if data:
+                        writer.write(frame(DATA, data))
+                        await writer.drain()
+                    if result.get("exited"):
+                        writer.write(frame(EXIT, {"code": result.get("code")}))
+                        await writer.drain()
+                        return
 
         async def input_():
+            write_raw = getattr(self.terminals, "write_raw", None)
             while True:
                 kind, payload = await read_frame(reader)
                 if kind == DATA:
-                    await self.terminals.write({"sid": sid, "data": base64.b64encode(payload).decode("ascii")})
+                    if write_raw is not None:
+                        await write_raw(sid, payload)
+                    else:
+                        await self.terminals.write({"sid": sid, "data": base64.b64encode(payload).decode("ascii")})
                 elif kind == RESIZE:
                     size = json.loads(payload)
                     await self.terminals.resize({"sid": sid, "cols": size.get("cols"), "rows": size.get("rows")})

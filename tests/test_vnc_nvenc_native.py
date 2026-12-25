@@ -324,7 +324,7 @@ class LiveRateTests(unittest.TestCase):
                         b"\0\0\1\x67x\0\0\1\x68y\0\0\1\x41z"+LiveRateABI.KEY):
             self.assertFalse(_has_random_access_au(invalid))
 
-    def test_old_dll_optional_export_and_default_off(self):
+    def test_old_dll_optional_export_and_opt_out(self):
         from agent_nexus import vnc_nvenc_native as nv
         old = NativeABI()
         with patch.dict(nv.os.environ, {"ANX_DESKTOP_GPU_LIVE_RATE": "1"}):
@@ -332,7 +332,7 @@ class LiveRateTests(unittest.TestCase):
         self.assertFalse(enc.reconfigure_bitrate(9_000_000))
         enc.close()
         abi = LiveRateABI()
-        with patch.dict(nv.os.environ, {"ANX_DESKTOP_GPU_LIVE_RATE": ""}):
+        with patch.dict(nv.os.environ, {"ANX_DESKTOP_GPU_LIVE_RATE": "0"}):
             enc = NativeEncoder(INFO, 60, 6_000_000, bind=abi.bind)
         self.assertFalse(enc.reconfigure_bitrate(9_000_000))
         self.assertEqual(abi.rates, [])
@@ -381,9 +381,9 @@ class LiveRateTests(unittest.TestCase):
                     self.assertEqual(first.events, ["submit", "retune", "submit", "close"])
                     enc2.close()
 
-    def test_fps_change_and_default_off_keep_ordinary_reopen(self):
+    def test_fps_change_and_opt_out_keep_ordinary_reopen(self):
         from agent_nexus import vnc_nvenc_native as nv
-        for enable, fps in (("1", 30), ("", 60)):
+        for enable, fps in (("1", 30), ("0", 60)):
             screen = NativeAdapterTests().make_screen([])
             abi1, abi2 = LiveRateABI(), LiveRateABI()
             enc1, enc2 = self.make(abi1), self.make(abi2)

@@ -96,11 +96,11 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(s.shutdown)
         return s
 
-    async def test_default_off_and_opt_in_capability_gates(self):
+    async def test_default_on_and_opt_out_capability_gates(self):
         s = self.make()
-        with patch.object(vnc.sys, "platform", "win32"), patch.dict(vnc.os.environ, {"ANX_DESKTOP_GPU_DIRECT": ""}):
+        with patch.object(vnc.sys, "platform", "win32"), patch.dict(vnc.os.environ, {"ANX_DESKTOP_GPU_DIRECT": "0"}):
             self.assertFalse(s._gpu_h264_eligible())
-            with patch.dict(vnc.os.environ, {"ANX_DESKTOP_GPU_DIRECT": "1"}):
+            with patch.dict(vnc.os.environ, {"ANX_DESKTOP_GPU_DIRECT": ""}):
                 self.assertTrue(s._gpu_h264_eligible())
                 s.chroma = "444"
                 self.assertFalse(s._gpu_h264_eligible())

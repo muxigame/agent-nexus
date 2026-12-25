@@ -600,7 +600,7 @@ def test_the_hub_gives_the_desktop_the_lane_only_on_end_to_end_streams():
 
 def test_udp_lane_setting_and_features(tmp_path):
     from agent_nexus import features, registry
-    assert registry.load_manager_config(tmp_path).remote_udp_lane == "off"
+    assert registry.load_manager_config(tmp_path).remote_udp_lane == "on"
     (tmp_path / "agent-nexus.json").write_text(json.dumps({"remote": {"udp_lane": "lan"}}), encoding="utf-8")
     assert registry.load_manager_config(tmp_path).remote_udp_lane == "lan"
     (tmp_path / "agent-nexus.json").write_text(json.dumps({"remote": {"udp_lane": "yes"}}), encoding="utf-8")

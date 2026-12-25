@@ -652,6 +652,48 @@ class Terminals:
             await session.pty.write(data)
         return {"ok": True}
 
+    async def write_raw(self, sid: str, data: bytes) -> bool:
+        """Zero-Base64 direct raw byte write for P2P direct terminal streams."""
+        session = self._session({"sid": sid})
+        if session.exited:
+            return False
+        if data:
+            if len(data) > 64 * 1024:
+                raise TermError("input chunk too large")
+            await session.pty.write(data)
+        return True
+
+    async def read_raw(self, sid: str, wait: float = 20.0) -> tuple[bytes, bool, int | None]:
+        """Zero-Base64 direct raw byte read for P2P direct terminal streams."""
+        session = self._session({"sid": sid})
+        wait = max(0.0, min(float(wait), MAX_WAIT_S))
+        deadline = time.monotonic() + wait
+        me = object()
+        session.readers.append(me)
+        try:
+            while not (session.readers[0] is me and (session.buffer or session.exited)):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                session.event.clear()
+                try:
+                    await asyncio.wait_for(session.event.wait(), remaining)
+                except asyncio.TimeoutError:
+                    break
+            if session.readers[0] is not me:
+                return b"", False, None
+        finally:
+            session.readers.remove(me)
+            if session.readers:
+                session.event.set()
+        chunk = bytes(session.buffer[:MAX_READ_BYTES])
+        del session.buffer[:len(chunk)]
+        session.dropped = 0
+        if session.exited and not session.buffer:
+            self.sessions.pop(session.sid, None)
+            return chunk, True, session.exit_code
+        return chunk, False, None
+
     async def read(self, params: dict) -> dict:
         session = self._session(params)
         wait = max(0.0, min(float(params.get("wait") or 0), MAX_WAIT_S))

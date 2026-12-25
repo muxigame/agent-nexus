@@ -43,8 +43,8 @@ FEATURE = "term/1"
 PIPELINED = "term/2"
 READ_WAIT_S = 20
 #: long polls waiting on the device at once, and writes in flight to a term/2 device
-READS_IN_FLIGHT = 2
-WRITES_IN_FLIGHT = 16
+READS_IN_FLIGHT = 4
+WRITES_IN_FLIGHT = 32
 MAX_INPUT_FRAME = 64 * 1024
 MAX_WRITE_CHUNK = 32 * 1024
 CLOSE_UNAUTHORIZED = 4401

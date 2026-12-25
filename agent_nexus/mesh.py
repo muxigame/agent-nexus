@@ -84,6 +84,8 @@ PING_TIMEOUT_S = 15.0
 async def ping(port: int, count: int = 3, timeout: float = PING_TIMEOUT_S, *, still_current=None) -> float:
     """Median round trip in ms of ``ANX-PING`` lines through the tunnel at ``port``."""
     reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout)
+    from .remote_hub import set_tcp_nodelay
+    set_tcp_nodelay(writer)
     samples: list[float] = []
     try:
         for _ in range(count):
