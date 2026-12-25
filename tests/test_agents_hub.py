@@ -132,7 +132,13 @@ async def test_handlers_are_exactly_the_spec_ops_and_never_raise(hub):
         "agent_scratch",
         # §16.4: API providers
         "agent_api_providers", "agent_api_provider_save", "agent_api_provider_delete", "agent_api_key_set",
-        "agent_api_test", "agent_api_models"}
+        "agent_api_test", "agent_api_models",
+        # local multi-account model proxy pool
+        "model_proxy_status", "model_proxy_account_save", "model_proxy_account_import",
+        "model_proxy_account_remove", "model_proxy_account_login", "model_proxy_account_refresh",
+        "model_proxy_account_quota", "model_proxy_totp", "model_proxy_oxylabs_save",
+        "model_proxy_oxylabs_clear", "model_proxy_server_start", "model_proxy_server_stop",
+        "model_proxy_token_rotate"}
     assert hub_mod.FEATURE == "agents/1"
     for op, handler in handlers.items():
         for params in (None, {}, {"rid": "nope", "kind": 5, "id": [], "path": 7, "job_id": None}):

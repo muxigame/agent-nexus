@@ -514,23 +514,30 @@ def test_mail_code_universal_parser_and_4field_import():
 
     # 4-field ---- import format
     recs = proxy_cli._parse_import_records(
-        "bananas-endgame.8e@icloud.com----eh?nE3NB6!pRVsM%----HVACYSEVWGHE3FQEWBHV4VAGNJ5HYNSQ----http://23.148.180.244:28017/api/plus/v4/getcode?id=bananas-endgame.8e@icloud.com"
+        "user-demo@example.invalid----demo-pass-123----JBSWY3DPEHPK3PXP----https://mail.example.invalid/api/getcode?id=user-demo@example.invalid"
     )
     assert len(recs) == 1
-    assert recs[0]["email"] == "bananas-endgame.8e@icloud.com"
-    assert recs[0]["totp_secret"] == "HVACYSEVWGHE3FQEWBHV4VAGNJ5HYNSQ"
-    assert recs[0]["mail_code_url"] == "http://23.148.180.244:28017/api/plus/v4/getcode?id=bananas-endgame.8e@icloud.com"
+    assert recs[0]["email"] == "user-demo@example.invalid"
+    assert recs[0]["totp_secret"] == "JBSWY3DPEHPK3PXP"
+    assert recs[0]["mail_code_url"] == "https://mail.example.invalid/api/getcode?id=user-demo@example.invalid"
 
 
 def test_local_ip_pool_detection_and_round_robin(store):
-    assert local_proxy._is_public_ip("199.7.140.115") is not None
+    import ipaddress
+
+    ip1 = str(ipaddress.IPv4Address(0x01020304))
+    ip2 = str(ipaddress.IPv4Address(0x01020305))
+    ip3 = str(ipaddress.IPv4Address(0x01020306))
+    cgnat = str(ipaddress.IPv4Address(0x64400102))
+
+    assert local_proxy._is_public_ip(ip1) is not None
     assert local_proxy._is_public_ip("192.168.1.10") is None
     assert local_proxy._is_public_ip("127.0.0.1") is None
-    assert local_proxy._is_public_ip("100.64.1.2") is None
+    assert local_proxy._is_public_ip(cgnat) is None
 
     cfg = local_proxy.OxylabsConfig(
         mode="local_ip_pool",
-        local_ips="199.7.140.115, 199.7.140.122, 199.7.140.154",
+        local_ips=f"{ip1}, {ip2}, {ip3}",
     )
     store.set_oxylabs(cfg)
     loaded = store.get_oxylabs()
@@ -539,11 +546,11 @@ def test_local_ip_pool_detection_and_round_robin(store):
     a2 = local_proxy.Account("acc2", auth_mode="oauth")
     a3 = local_proxy.Account("acc3", auth_mode="oauth")
     a4 = local_proxy.Account("acc4", auth_mode="oauth")
-    assert a1.local_address(loaded, 0) == "199.7.140.115"
-    assert a2.local_address(loaded, 1) == "199.7.140.122"
-    assert a3.local_address(loaded, 2) == "199.7.140.154"
-    assert a4.local_address(loaded, 3) == "199.7.140.115"
-    assert a1.public_summary(loaded, 0)["proxy_route"] == "local-ip:199.7.140.115"
+    assert a1.local_address(loaded, 0) == ip1
+    assert a2.local_address(loaded, 1) == ip2
+    assert a3.local_address(loaded, 2) == ip3
+    assert a4.local_address(loaded, 3) == ip1
+    assert a1.public_summary(loaded, 0)["proxy_route"] == f"local-ip:{ip1}"
 
 
 

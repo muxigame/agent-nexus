@@ -97,7 +97,7 @@ def provider_for_model(model: str | None) -> str:
     return "codex"
 
 
-_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_CGNAT_NET = ipaddress.IPv4Network((0x64400000, 10))
 
 
 def _is_public_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:

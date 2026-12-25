@@ -610,7 +610,7 @@ test("composer model choices are compact and exact-provider settings remain gate
   assert.doesNotMatch(chat, /chat-chip-effort/);
   const picker = chat.slice(chat.indexOf("async function modelMenu"), chat.indexOf("function otherModel"));
   assert.ok(picker.includes('label: "思考强度"') && picker.includes("disabled: unavailable"));
-  assert.ok(picker.includes("e.device.id === device && apiRealm(e) === apiRealm(active) && e.enabled"));
+  assert.ok(picker.includes("apiModelOptions().filter(e => e.enabled)"));
   const apply = chat.slice(chat.indexOf("async function applyApiModel"), chat.indexOf("function configurationPanel"));
   assert.ok(apply.includes("e.key === key && e.enabled") && apply.includes("confirmDialog") && apply.includes("所选模型已不可用"));
 });

@@ -2909,7 +2909,8 @@ class Session:
         env = os.environ.get("ANX_DESKTOP_GPU_DIRECT", "").strip().lower()
         enabled = env not in ("0", "false", "off", "no")
         return (sys.platform == "win32" and enabled
-                and self.chroma == "420" and self.fb == (self.screen.width, self.screen.height)
+                and getattr(self, "chroma", None) == "420"
+                and getattr(self, "fb", None) == (self.screen.width, self.screen.height)
                 and callable(getattr(self.screen, "gpu_h264_step", None))
                 and not getattr(self.screen, "_native_fault", False)
                 and not getattr(self, "_gpu_declined", False))
