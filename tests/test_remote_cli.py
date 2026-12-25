@@ -35,8 +35,11 @@ class FakeMcp:
         assert method == "tools/call"
         name, arguments = body["params"]["name"], body["params"]["arguments"]
         if name == "tooluse":
-            name, arguments = arguments["tool"], {**arguments["arguments"], "_mcp_id": arguments["mcp_id"]}
+            name, arguments = arguments["tool"], {**arguments["arguments"], "_mcp_id": arguments["mcp_id"],
+                                                   "_workspace_id": arguments["workspace_id"]}
         self.calls.append((request.url.path, name, arguments))
+        if name == "use_device" and name not in self.tools:
+            return self.answer(body["id"], {"structuredContent": {"workspace_id": SCOPE}})
         return self.answer(body["id"], self.tools[name](arguments))
 
     def answer(self, rid, result) -> httpx.Response:
@@ -58,6 +61,8 @@ def listing(*rows) -> dict:
     return {"content": [{"type": "text", "text": "{}"}], "structuredContent": {"devices": list(rows)},
             "isError": False}
 
+
+SCOPE = "a" * 32
 
 NAS = {"device_id": "nas-1", "display_name": "NAS", "online": True, "shells": ["bash", "sh"], "shell_default": "bash",
        "workdirs": [{"name": "default", "path": "/srv"}]}
@@ -96,7 +101,9 @@ def test_exec_loops_over_waits_streams_output_and_returns_the_exit_code(mock, ss
     assert (code, out) == (3, "part one\npart two\nend\n"), err
     sent = next(args for path, name, args in server.calls if name == "exec_command")
     assert sent["cmd"] == "make test" and sent["stdin"] == "" and sent["workdir"] == "/srv" and sent["shell"] == "bash"
-    assert sent["_mcp_id"] == "nas-1/device"
+    assert sent["_mcp_id"] == "nas-1/device" and sent["_workspace_id"] == SCOPE
+    assert [name for _, name, _ in server.calls].count("use_device") == 1
+    assert all(args["_workspace_id"] == SCOPE for _, name, args in server.calls if name == "exec_wait")
     assert all(args["timeout_ms"] <= R.WAIT_CAP_MS for _, name, args in server.calls if name == "exec_wait")
 
 
@@ -116,7 +123,7 @@ def test_detach_prints_only_the_token(mock):
                   "exec_command": lambda a: gateway_exec("[running · session 9 · 0.2s · nas]\nearly\n", session_id=9,
                                                          original_token_count=1)}))
     code, out, err = run("exec", "NAS", "--detach", "--", "sleep 100")
-    assert (code, out) == (0, "nas-1:9\n") and "early" in err
+    assert (code, out) == (0, f"nas-1:9:w{SCOPE}\n") and "early" in err
 
 
 def test_timeout_leaves_the_command_running(mock, monkeypatch):
@@ -169,7 +176,7 @@ def test_tool_errors_and_an_old_device_without_stdin(mock):
                                                    "isError": True}}))
     assert run("exec", "nas", "--", "true") == (0, "ok\n", "")
     assert [n for _, n, _ in server.calls].count("exec_command") == 2
-    code, _, err = run("wait", "nas:4")
+    code, _, err = run("wait", f"nas:4:w{SCOPE}")
     assert code == R.EXIT_TOOL and "会话不存在或已过期" in err
 
 
@@ -383,7 +390,9 @@ def test_a_failed_kill_or_cancel_is_not_reported_as_done(mock, monkeypatch):
     mock(FakeMcp({"device_list": lambda a: listing(NAS), "exec_kill": lambda a: offline}))
     out, err = io.StringIO(), io.StringIO()
     ctx = R.Ctx("http://127.0.0.1:8399", R.Out(out), R.Out(err))
-    execution = R.ExecRun(ctx.resolve("nas"), R.Out(out), R.Out(err))
+    target = ctx.resolve("nas")
+    target.select()
+    execution = R.ExecRun(target, R.Out(out), R.Out(err))
     execution.session = 3
     execution._kill()
     assert "没能停止远程命令" in err.getvalue() and "anx kill nas-1:3" in err.getvalue()
@@ -393,7 +402,9 @@ def test_a_failed_kill_or_cancel_is_not_reported_as_done(mock, monkeypatch):
         "content": [{"type": "text", "text": "[error · nas] unknown exec session_id 3"}], "isError": True,
         "_meta": {"anx/exec": {"status": "error", "error": "unknown exec session_id 3"}}}}))
     err.truncate(0)
-    again = R.ExecRun(R.Ctx("http://127.0.0.1:8399", R.Out(out), R.Out(err)).resolve("nas"), R.Out(out), R.Out(err))
+    target = R.Ctx("http://127.0.0.1:8399", R.Out(out), R.Out(err)).resolve("nas")
+    target.select()
+    again = R.ExecRun(target, R.Out(out), R.Out(err))
     again.session = 3
     again._kill()
     assert "已经结束" in err.getvalue() and "没能停止" not in err.getvalue()
@@ -426,3 +437,32 @@ def test_mcp_switched_off_is_named_not_an_old_client(mock):
     mock(lambda request: httpx.Response(404, text="not found"))  # a client without the route at all
     code, _, err = run("exec", ".", "--", "true")
     assert code == R.EXIT_UNAVAILABLE and "版本过旧" in err
+
+def test_remote_scope_lifecycle_and_explicit_workspace(mock):
+    selected = "b" * 32
+    server = mock(FakeMcp({
+        "device_list": lambda a: listing(NAS),
+        "use_workspace": lambda a: {"structuredContent": {"workspace_id": selected, "workdir": "/project"}},
+        "exec_command": lambda a: running(9),
+        "exec_wait": lambda a: gateway_exec("[exit 0]\nfinished\n", exit_code=0, original_token_count=1),
+    }))
+    code, out, err = run("exec", "nas", "--workspace", "/project", "--detach", "--", "touch x")
+    assert code == 0 and out.strip() == f"nas-1:9:w{selected}", err
+    calls = {name: args for _, name, args in server.calls}
+    assert calls["use_workspace"] == {"workspace_id": SCOPE, "workdir": "/project"}
+    assert calls["exec_command"]["_workspace_id"] == selected and calls["exec_command"]["workdir"] == "/project"
+    server.calls.clear()
+    assert run("wait", out.strip())[:2] == (0, "finished\n")
+    assert [name for _, name, _ in server.calls] == ["device_list", "exec_wait"]
+    assert server.calls[-1][2]["_workspace_id"] == selected
+    server.calls.clear()
+    code, _, err = run("kill", "nas-1:9")
+    assert code == R.EXIT_TOOL and "缺少原工作区" in err
+    assert [name for _, name, _ in server.calls] == ["device_list"]
+
+    server.calls.clear()
+    code, _, err = run("exec", "nas", "--cwd", "/elsewhere", "--detach", "--", "true")
+    assert code == 0, err
+    calls = {name: args for _, name, args in server.calls}
+    assert "use_workspace" not in calls
+    assert calls["exec_command"]["_workspace_id"] == SCOPE and calls["exec_command"]["workdir"] == "/elsewhere"

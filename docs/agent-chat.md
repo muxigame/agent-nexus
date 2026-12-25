@@ -356,8 +356,8 @@ Agent Nexus MCP 与工作区（`$mcp_hint`）、用命令行操作其他设备�
 `ask_user` / `mail_send` 的工具说明（含 API 模型的 `GATEWAY_SPECS`）是同一口径的英文短版（设计 §8.12）。
 
 **用命令行操作其他设备**（`devices_cli`，紧跟 `nexus_mcp`，默认和精简预设都开着）：`$devices_cli` 由 hub 填（`hub.devices_cli_hint`），
-一段约 350 字的说明：`anx devices`、`anx exec <设备> [--shell S] [--cwd 目录] [--timeout 秒] -- <命令>`（输出和退出码原样返回，长任务
-`--detach` 后 `anx wait` / `anx kill`）、`anx cp <设备>:<路径> <设备>:<路径>`，以及引号提示：命令里有引号、`$`、反斜杠或通配符时用
+一段约 350 字的说明：`anx devices`、`anx exec <设备> [--shell S] [--cwd 目录] [--workspace 绝对目录] [--timeout 秒] -- <命令>`（输出和退出码原样返回，长任务
+`--detach` 后把完整会话号原样传给 `anx wait` / `anx kill`；远程写入先显式指定 `--workspace`，`--cwd` 仅指定起始目录）、`anx cp <设备>:<路径> <设备>:<路径>`，以及引号提示：命令里有引号、`$`、反斜杠或通配符时用
 `--stdin` 传原文，否则本地 shell 会先展开一遍。例子按 CLI 实际用的 shell 选：bash 的 `<<'EOF'`（也包括 Windows 上的 Claude Code，
 它用 Git Bash）；Windows 上的其他 CLI（Codex、Gemini、dsh 用 PowerShell）给多行 here-string，并先设
 `$OutputEncoding=[Text.UTF8Encoding]::new()`——Windows PowerShell 5.1 经管道传给原生程序时按 ASCII 编码，中文会悄悄变成 `?`。

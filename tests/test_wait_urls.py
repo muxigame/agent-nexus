@@ -4,6 +4,7 @@ the stream writer and the log redaction."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import sys
 import time
@@ -20,12 +21,21 @@ from test_remote_cli_e2e import network  # noqa: F401 - the fixture
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
 
 
-def call(base: str, path: str, tool: str, arguments: dict) -> dict:
+@contextlib.asynccontextmanager
+async def selected(base: str, path: str):
+    """Select once, then keep the verified actor and opaque handle for this command."""
     mcp = remote_cli.Mcp(base, path)
     try:
-        return mcp.call("tooluse", {"tool": tool, "mcp_id": "pc-b/device", "arguments": arguments})
+        chosen = remote_cli.data_of(await asyncio.to_thread(mcp.call, "use_device", {"device_id": "pc-b"}))
+        handle = chosen["workspace_id"]
+        assert chosen["shell_execution"] and chosen["access"] == "device_read"
+
+        async def call(tool: str, arguments: dict) -> dict:
+            return await asyncio.to_thread(mcp.call, "tooluse", {"tool": tool, "mcp_id": "pc-b/device",
+                                           "workspace_id": handle, "arguments": arguments})
+        yield call, handle
     finally:
-        mcp.close()
+        await asyncio.to_thread(mcp.close)
 
 
 async def read_all(url: str, headers: dict | None = None, *, limit_s: float = 30.0) -> tuple[int, str]:
@@ -38,28 +48,32 @@ async def read_all(url: str, headers: dict | None = None, *, limit_s: float = 30
 
 
 # -- end to end ---------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("network", [True], indirect=True)
 async def test_wait_max_lifts_the_cap_with_segmented_device_waits(network):
     gateway = network.gateway
     gateway.tool_wait_max_s = 1.0
     base = network.env["ANX_CONSOLE_URL"]
     command = {"cmd": "echo one; sleep 2.5; echo two; exit 3", "yield_time_ms": 20000}
     # without wait_max: one device call of at most tool_wait_max_s, a running session with a wait URL
-    raw = await asyncio.to_thread(call, base, "/mcp", "exec_command", dict(command))
-    fields = raw["_meta"]["anx/exec"]
-    assert fields.get("exit_code") is None and fields["session_id"]
-    assert fields["wait_url"].startswith(base + "/wait/")
-    assert "wait: curl -sN " + fields["wait_url"] in raw["content"][0]["text"]
-    # the same job again: the same URL (idempotent per job and minter)
-    again = await asyncio.to_thread(call, base, "/mcp", "exec_wait", {"session_id": fields["session_id"],
-                                                                     "timeout_ms": 10})
-    assert again["_meta"]["anx/exec"].get("wait_url") in (None, fields["wait_url"])
-    # the wait URL streams the rest and ends with the exit code (through this console's loopback relay)
-    status, body = await read_all(fields["wait_url"])
-    assert status == 200 and "two\n" in body and body.endswith("[anx] exit 3\n")
+    async with selected(base, "/mcp") as (call, scope):
+        raw = await call("exec_command", dict(command))
+        fields = raw["_meta"]["anx/exec"]
+        assert fields.get("exit_code") is None and fields["session_id"]
+        assert fields["wait_url"].startswith(base + "/wait/")
+        assert "wait: curl -sN " + fields["wait_url"] in raw["content"][0]["text"]
+        entry = gateway.wait_urls.lookup(fields["wait_url"].rsplit("/", 1)[1])
+        assert entry.scope == scope and entry.job == fields["job"]
+        # the same job again: the same URL (idempotent per job, minter and scope)
+        again = await call("exec_wait", {"session_id": fields["session_id"], "timeout_ms": 10})
+        assert again["_meta"]["anx/exec"].get("wait_url") in (None, fields["wait_url"])
+        # the wait URL streams the rest and ends with the exit code (through this console's loopback relay)
+        status, body = await read_all(fields["wait_url"])
+        assert status == 200 and "two\n" in body and body.endswith("[anx] exit 3\n")
 
     # with wait_max (the entry 延长 MCP 等待 writes): one MCP call waits through several device calls
     started = time.monotonic()
-    raw = await asyncio.to_thread(call, base, "/mcp?wait_max=30", "exec_command", dict(command))
+    async with selected(base, "/mcp?wait_max=30") as (call, _):
+        raw = await call("exec_command", dict(command))
     fields = raw["_meta"]["anx/exec"]
     assert fields["exit_code"] == 3, raw
     assert raw["content"][0]["text"].endswith("\none\ntwo\n")
@@ -74,61 +88,78 @@ async def test_wait_max_lifts_the_cap_with_segmented_device_waits(network):
     assert "max 30000" in described["exec_command"]
 
 
+@pytest.mark.parametrize("network", [True], indirect=True)
 async def test_wait_url_rules_owner_and_device_tokens(network):
     gateway = network.gateway
     gateway.tool_wait_max_s = 1.0
     origin = f"http://127.0.0.1:{network.gateway_port}"
     base = network.env["ANX_CONSOLE_URL"]
-    raw = await asyncio.to_thread(call, base, "/mcp", "exec_command", {"cmd": "echo hi; sleep 30", "yield_time_ms": 300})
-    fields = raw["_meta"]["anx/exec"]
-    token = fields["wait_url"].rsplit("/", 1)[1]
-    # minted through pc-a's 本机 MCP: on the gateway it needs pc-a's credential
-    status, _ = await read_all(f"{origin}/wait/{token}")
-    assert status == 404
-    status, _ = await read_all(f"{origin}/wait/{'x' * 32}")
-    assert status == 404
-    # pc-a locks: its tokens die, also on the local relay
-    peer = gateway.hub.peers["pc-a"]
-    peer.locked = True
-    gateway.wait_urls.revoke_device("pc-a")
-    status, _ = await read_all(fields["wait_url"])
-    assert status == 404
-    peer.locked = False
+    async with selected(base, "/mcp") as (call, scope):
+        raw = await call("exec_command", {"cmd": "echo hi; sleep 30", "yield_time_ms": 300})
+        fields = raw["_meta"]["anx/exec"]
+        token = fields["wait_url"].rsplit("/", 1)[1]
+        # minted through pc-a's 本机 MCP: on the gateway it needs pc-a's credential
+        status, _ = await read_all(f"{origin}/wait/{token}")
+        assert status == 404
+        status, _ = await read_all(f"{origin}/wait/{'x' * 32}")
+        assert status == 404
+        # pc-a locks: its tokens die, also on the local relay
+        peer = gateway.hub.peers["pc-a"]
+        peer.locked = True
+        gateway.wait_urls.revoke_device("pc-a")
+        status, _ = await read_all(fields["wait_url"])
+        assert status == 404
+        peer.locked = False
 
-    # an owner token (pure capability) streams straight from the gateway; quiet=1 has no keepalives
-    owner = gateway.wait_urls.mint("exec", minter="owner", agent_id="pc-b", mcp="device",
-                                   session_id=fields["session_id"], job=fields["job"], since=0)
-    async with httpx.AsyncClient(timeout=10) as client:
-        async with client.stream("GET", f"{origin}/wait/{owner}") as response:
-            assert response.status_code == 200
-            assert response.headers["content-type"].startswith("text/plain")
-            assert response.headers["cache-control"] == "no-store"
-            first = await anext(response.aiter_bytes())
-            assert b"hi" in first
-        # the client left: the gateway's stream and its device call end
-        for _ in range(100):
-            entry = gateway.wait_urls.lookup(owner)
-            if entry is not None and entry.streams == 0 and not gateway.hub.peers["pc-b"].pending:
-                break
-            await asyncio.sleep(0.05)
-        assert entry.streams == 0 and not gateway.hub.peers["pc-b"].pending
-    # killed: the stream's last line says so
-    await asyncio.to_thread(call, base, "/mcp", "exec_kill", {"session_id": fields["session_id"]})
-    status, body = await read_all(f"{origin}/wait/{owner}?quiet=1")
-    assert status == 200 and body.endswith("[anx] killed (signal 15)\n"), body
+        # an owner token (pure capability) streams straight from the gateway; quiet=1 has no keepalives
+        owner = gateway.wait_urls.mint("exec", minter="owner", agent_id="pc-b", mcp="device",
+                                       session_id=fields["session_id"], job=fields["job"], since=0, scope=scope)
+        async with httpx.AsyncClient(timeout=10) as client:
+            async with client.stream("GET", f"{origin}/wait/{owner}") as response:
+                assert response.status_code == 200
+                assert response.headers["content-type"].startswith("text/plain")
+                assert response.headers["cache-control"] == "no-store"
+                first = await anext(response.aiter_bytes())
+                assert b"hi" in first
+            # the client left: the gateway's stream and its device call end
+            for _ in range(100):
+                entry = gateway.wait_urls.lookup(owner)
+                if entry is not None and entry.streams == 0 and not gateway.hub.peers["pc-b"].pending:
+                    break
+                await asyncio.sleep(0.05)
+            assert entry.streams == 0 and not gateway.hub.peers["pc-b"].pending
+        # killed: the stream's last line says so
+        await call("exec_kill", {"session_id": fields["session_id"]})
+        status, body = await read_all(f"{origin}/wait/{owner}?quiet=1")
+        assert status == 200 and body.endswith("[anx] killed (signal 15)\n"), body
 
 
+@pytest.mark.parametrize("network", [True], indirect=True)
 async def test_the_follow_does_not_consume_and_the_mcp_client_still_gets_the_output(network):
     network.gateway.tool_wait_max_s = 1.0
     base = network.env["ANX_CONSOLE_URL"]
-    raw = await asyncio.to_thread(call, base, "/mcp", "exec_command",
-                                  {"cmd": "sleep 0.5; echo late; exit 0", "yield_time_ms": 250})
-    fields = raw["_meta"]["anx/exec"]
-    status, body = await read_all(fields["wait_url"])
-    assert body == "late\n[anx] exit 0\n"
-    waited = await asyncio.to_thread(call, base, "/mcp", "exec_wait", {"session_id": fields["session_id"],
-                                                                      "timeout_ms": 2000})
-    assert waited["_meta"]["anx/exec"]["exit_code"] == 0 and waited["content"][0]["text"].endswith("\nlate\n")
+    async with selected(base, "/mcp") as (call, scope):
+        raw = await call("exec_command", {"cmd": "sleep 0.5; echo late; exit 0", "yield_time_ms": 250})
+        fields = raw["_meta"]["anx/exec"]
+        # The internal tail is not a public tool; even the right selection cannot invoke it via MCP.
+        args = {"session_id": fields["session_id"], "job": fields["job"], "since": 0, "timeout_ms": 20}
+        denied = await call("exec_tail", args)
+        assert denied.get("isError") and "use_workspace" in remote_cli.first_text(denied), denied
+        async with selected(base, "/mcp") as (other, other_scope):
+            assert other_scope != scope
+            foreign = await other("exec_wait", {"session_id": fields["session_id"], "timeout_ms": 10})
+            assert foreign.get("isError"), foreign
+        # The authenticated reverse route must likewise reject a different scope or job.
+        peer = network.gateway.hub.peers["pc-b"]
+        for wrong_scope, wrong_args, reason in ((other_scope, args, "不属于当前设备连接"),
+                                                (scope, {**args, "job": "other-job"}, "任务标识不匹配")):
+            bad = await peer.call("tool_call", {"mcp": "device", "tool": "exec_tail", "arguments": wrong_args,
+                                               "scope": wrong_scope, "workspace": None})
+            assert bad.get("isError") and reason in remote_cli.first_text(bad), bad
+        status, body = await read_all(fields["wait_url"])
+        assert status == 200 and body == "late\n[anx] exit 0\n"
+        waited = await call("exec_wait", {"session_id": fields["session_id"], "timeout_ms": 2000})
+        assert waited["_meta"]["anx/exec"]["exit_code"] == 0 and waited["content"][0]["text"].endswith("\nlate\n")
 
 
 # -- units ----------------------------------------------------------------------------------------------------------
@@ -137,6 +168,8 @@ def test_tokens_are_idempotent_hashed_and_expire_after_the_end(monkeypatch):
     first = tokens.mint("exec", minter="c1", agent_id="pc", mcp="device", session_id=1000, job="ab")
     assert first == tokens.mint("exec", minter="c1", agent_id="pc", mcp="device", session_id=1000, job="ab")
     assert first != tokens.mint("exec", minter="c2", agent_id="pc", mcp="device", session_id=1000, job="ab")
+    assert first != tokens.mint("exec", minter="c1", agent_id="pc", mcp="device", session_id=1000,
+                                job="ab", scope="another-scope")
     assert len(first) >= 32 and first not in repr(tokens._entries)  # only the digest is kept
     entry = tokens.lookup(first)
     assert entry is not None and tokens.lookup(first[:-1] + ("A" if first[-1] != "A" else "B")) is None
@@ -197,6 +230,15 @@ async def test_old_devices_fall_back_to_exec_wait_and_keepalives_are_written():
     assert entry.ended_at is not None
 
 
+async def test_scoped_wait_refuses_consuming_fallback_without_internal_tail():
+    peer = FakePeer(["exec_command", "exec_wait", "write_stdin"], [])
+    entry = wait_urls.WaitEntry(kind="exec", agent_id="pc-b", minter="owner", mcp="device",
+                                session_id=7, job="j", scope="original-scope")
+    assert await run_stream(fake_gateway(peer), entry) == (
+        "[anx] error: non-consuming command tail unavailable (call exec_wait)\n")
+    assert not peer.calls and entry.ended_at is None
+
+
 async def test_exec_tail_stream_and_a_locked_minter():
     peer = FakePeer(["exec_command", "exec_tail"], [
         {"output": "x", "seq": 2, "running": True}, {"output": "", "seq": 2, "running": False, "exit_code": 5}])
@@ -207,7 +249,7 @@ async def test_exec_tail_stream_and_a_locked_minter():
     entry = wait_urls.WaitEntry(kind="exec", agent_id="pc-b", minter="device:pc-a", mcp="device", session_id=7, job="j")
     assert await run_stream(fake_gateway(peer, minter), entry) == "[anx] revoked\n"
     gone = wait_urls.WaitEntry(kind="exec", agent_id="pc-b", minter="device:pc-c", mcp="device", session_id=7, job="j")
-    assert "device offline" in await run_stream(fake_gateway(peer), gone)
+    assert "device offline" in await run_stream(fake_gateway(peer), gone, grace_s=.05, poll_s=.01)
 
 
 async def test_copy_stream_reports_progress_and_the_outcome():

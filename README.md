@@ -398,10 +398,10 @@ anx join <邀请码> [--agent-id <id>]               用邀请码加入网关（
 anx leave                                       退出网关（删除本机设备凭据）
 anx term [设备] [--shell S] [--list|--shells]     打开网关里另一台设备的远程终端（用本机设备凭据；锁定时拒绝）
 anx devices [--json]                            列出设备：在线状态、系统、shell（默认的标 *）、工作目录
-anx exec <设备> [--shell S] [--cwd 目录] [--timeout 秒] [--detach] [--stdin] -- <命令…>
+anx exec <设备> [--shell S] [--cwd 目录] [--workspace 绝对目录] [--timeout 秒] [--detach] [--stdin] -- <命令…>
                                                 在那台设备上运行命令：输出实时显示，远程退出码就是 anx 的退出码
-anx wait <设备>:<会话> [--timeout 秒]             接着等一个 --detach 或超时的命令
-anx kill <设备>:<会话>                           停止远程命令（连同它启动的所有进程）
+anx wait <完整会话号> [--timeout 秒]             接着等一个 --detach 或超时的命令
+anx kill <完整会话号>                           停止远程命令（连同它启动的所有进程）
 anx cp <设备>:<路径> <设备>:<路径> [--overwrite]   在设备之间复制文件或文件夹（后台任务，显示进度，可续传）
 anx integrate claude|codex [--dry-run] [--remove] [--hooks]
                                                 给 Claude Code / Codex 装会话 hook（anx hook）：上报会话 id 和标题，
@@ -439,16 +439,17 @@ anx-gateway plugin-repo add|list|remove --config <gateway.json> [x.zip | <name> 
 anx devices
 anx exec nas -- df -h /data                         # 退出码就是远程命令的退出码
 anx exec win-pc --shell pwsh --cwd 'D:\work' -- git status
-anx exec nas --timeout 600 -- make test             # 600 秒后还没结束：退出码 124，命令继续在设备上运行
-anx exec nas --detach -- ./long-job.sh              # 只打印会话号，例如 nas-01:1007
-anx wait nas-01:1007                                # 之后接着等（输出和退出码同 anx exec）
-anx kill nas-01:1007
+anx exec nas --workspace /srv/app --timeout 600 -- make test             # 600 秒后还没结束：退出码 124，命令继续在设备上运行
+ticket=$(anx exec nas --detach -- ./long-job.sh)   # 保存完整会话号
+anx wait "$ticket"                                # 之后接着等（输出和退出码同 anx exec）
+# 或用 anx kill "$ticket" 停止命令
 anx cp nas:/srv/logs .:/tmp/logs/                   # 目标以 / 结尾：复制到这个文件夹里
 anx exec nas --stdin <<'EOF'
 for f in *.log; do grep -c "ERROR" "$f"; done
 EOF
 ```
 
+- **工作区与会话号**：远程命令通过本连接的设备选择句柄运行，常见创建或写入命令须显式传 `--workspace <目标设备绝对目录>`，由目标设备验证；`--cwd` 只指定起始目录，不授予写权限。本机命令保持原有权限。远程 `--detach` 和超时提示返回含原路由句柄的完整会话号，请原样传给 `anx wait` / `anx kill`，不能只保留数字或换到另一个设备使用；原连接失效时不能重新取得旧命令权限。
 - **引号和 `$`**：不加 `--stdin` 时，`--` 后面的参数先经本地 shell 展开，再用空格连成一条命令交给远程 shell（同 ssh），所以 `$HOME`、`*`、引号会被解析两遍。命令里有引号、`$`、反斜杠或通配符时用 `--stdin` 从标准输入传命令原文（bash/zsh 用 `<<'EOF'` here-doc；PowerShell 用多行 here-string：`@'` 结束第一行、`'@` 开始最后一行，再 `| anx exec nas --stdin`）。Windows PowerShell 5.1 通过管道传非 ASCII 字符时会悄悄变成 `?`，先执行 `$OutputEncoding = [Text.UTF8Encoding]::new()`（PowerShell 7 不需要）。cmd.exe 没有 here-doc：把命令写进文件，`anx exec nas --stdin < cmd.txt`。
 - **Git Bash（Windows）**：Git Bash 会把传给原生程序的 `/srv/app` 这类参数改写成 `C:/Program Files/Git/srv/app`。对话里启动的 CLI 用的 `anx` 已经关掉了这个转换；在自己的 Git Bash 里用 `MSYS_NO_PATHCONV=1 anx exec …`，或者用 `--stdin`（`--cwd` 等参数仍要加 `MSYS_NO_PATHCONV=1`）。远程命令的标准输入总是空的（读标准输入的命令不会卡住）。
 - **输出**：stdout 和 stderr 合并成一个流，原样写到 anx 的标准输出（不是终端时按 UTF-8 写，不带颜色）；anx 自己的提示和错误写到标准错误。每次取回的输出超过约 60000 个字符时中间会被截掉（会提示一次）；需要完整的大量输出时让命令写进远程文件，再用 `anx cp` 取回。

@@ -289,13 +289,13 @@ def devices_cli_hint(*, kind: str, adapter: str, permission: str, runnable: bool
         example = "`anx exec nas --stdin <<'EOF'`"
     # run_in_background is Claude Code's Bash parameter; the other CLIs' shell calls time out on their own.
     if kind == "claude":
-        long_jobs = "长任务用 run_in_background 作为后台任务运行；或加 --detach，之后 `anx wait <会话>` / `anx kill <会话>`"
+        long_jobs = "长任务用 run_in_background 或 --detach；完整会话号原样传给 `anx wait` / `anx kill`"
     else:
-        long_jobs = "长任务加 --detach，之后 `anx wait <会话>` 接着等，`anx kill <会话>` 结束"
-    return ("操作其他设备也可以在你自己的 shell 里用 anx 命令（经本机客户端）：`anx devices` 列出设备；"
-            "`anx exec <设备> [--shell S] [--cwd 目录] [--timeout 秒] -- <命令>` "
-            f"在那台设备上运行，输出和退出码原样返回（{long_jobs}）；"
-            "`anx cp <设备>:<路径> <设备>:<路径>` 复制文件或文件夹。设备写名称或ID。命令含引号、$、反斜杠或通配符时"
+        long_jobs = "长任务加 --detach；完整会话号原样传给 `anx wait` 接着等或 `anx kill` 结束"
+    return ("经本机客户端操作其他设备：`anx devices` 列出设备；"
+            "`anx exec <设备> [--shell S] [--cwd 目录] [--workspace 绝对目录] [--timeout 秒] -- <命令>` "
+            f"在那台设备上运行，输出和退出码原样返回（{long_jobs}）；远程写入先显式指定 --workspace，--cwd 仅指定起始目录；"
+            "`anx cp <设备>:<路径> <设备>:<路径>` 复制文件或文件夹。设备用名称或ID；含引号、$、反斜杠或通配符时"
             f"用 --stdin 传原文（如 {example}），免得本地 shell 先展开。")
 
 

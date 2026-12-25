@@ -66,6 +66,7 @@ class WaitEntry:
     job: str | None = None  # the device's job uid (exec_tail); None on devices without it
     since: int = 0
     job_id: str | None = None  # file_copy
+    scope: str | None = None  # server-side command owner; never put in the URL
     created: float = field(default_factory=time.time)
     used: float = field(default_factory=time.time)
     ended_at: float | None = None
@@ -96,10 +97,10 @@ class WaitTokens:
     # -- minting ---------------------------------------------------------------------------------------------
     def mint(self, kind: str, *, minter: str, agent_id: str | None = None, mcp: str | None = None,
              session_id: int | None = None, job: str | None = None, since: int = 0,
-             job_id: str | None = None) -> str | None:
+             job_id: str | None = None, scope: str | None = None) -> str | None:
         """The token for this job and minter (the same one again while it lives); None over the limit."""
         self.prune()
-        key = json.dumps([kind, minter, self._generation.get(minter, 0), agent_id, mcp, session_id, job, job_id],
+        key = json.dumps([kind, minter, self._generation.get(minter, 0), agent_id, mcp, session_id, job, job_id, scope],
                          separators=(",", ":"))
         token = hmac.new(self._secret, key.encode(), hashlib.sha256).digest()[:24]
         text = base64.urlsafe_b64encode(token).decode("ascii").rstrip("=")
@@ -111,7 +112,7 @@ class WaitTokens:
         if sum(1 for item in self._entries.values() if item.minter == minter) >= MAX_PER_MINTER:
             return None
         self._entries[digest] = WaitEntry(kind=kind, agent_id=agent_id, minter=minter, mcp=mcp,
-                                          session_id=session_id, job=job, since=int(since or 0), job_id=job_id)
+                                          session_id=session_id, job=job, since=int(since or 0), job_id=job_id, scope=scope)
         return text
 
     def lookup(self, token: str) -> WaitEntry | None:
@@ -311,6 +312,11 @@ class Streamer:
             if tail:
                 tool, arguments = "exec_tail", {"session_id": entry.session_id, "job": entry.job, "since": since,
                                                 "timeout_ms": seg_ms}
+            elif entry.scope is not None:
+                # A scoped command needs its original non-consuming tail. Do not
+                # degrade to a consuming wait (or write_stdin) after a catalog change.
+                await self.final("error: non-consuming command tail unavailable (call exec_wait)")
+                return
             elif self._has_tool(peer, "exec_wait"):
                 # An older device: consuming waits (the MCP client then sees no new output for these).
                 tool, arguments = "exec_wait", {"session_id": entry.session_id, "timeout_ms": seg_ms}
@@ -318,7 +324,7 @@ class Streamer:
                 tool, arguments = "write_stdin", {"session_id": entry.session_id, "chars": "", "yield_time_ms": seg_ms}
             try:
                 raw = await peer.call("tool_call", {"mcp": entry.mcp, "tool": tool, "arguments": arguments,
-                                                    "workspace": None, "scope": "wait"})
+                                                    "workspace": None, "scope": entry.scope or "wait"})
             except asyncio.TimeoutError:
                 await self.keepalive()
                 continue

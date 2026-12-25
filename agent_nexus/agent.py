@@ -703,6 +703,7 @@ class LocalGateway:
                 if descriptor is not None:
                     descriptor["tools"] = [tool for tool in descriptor.get("tools", [])
                                            if tool.get("name") in READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | SCOPED_TOOLS
+                                           or (tool.get("name") == "exec_tail" and device_contract.is_internal(tool))
                                            or session_tool(tool.get("name"), tool.get("inputSchema", {}).get("properties", {}))]
         async with self.lock:
             if self.closed or self.generation != generation:
@@ -855,7 +856,7 @@ class LocalGateway:
                         return await authority.edit_existing(arguments, scope=scope, actual=epoch, prove=prove)
                     return await authority.write(tool, arguments, requested=params.get("storage_lease"),
                                                  scope=scope, actual=epoch, prove=prove, service=binding)
-                native_command = tool in COMMAND_TOOLS
+                native_command = tool in COMMAND_TOOLS or tool == "exec_tail"
                 if tool in SCOPED_TOOLS:
                     try:
                         await authority.native_interaction(params.get("storage_lease"), scope=scope,

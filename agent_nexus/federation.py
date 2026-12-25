@@ -15,7 +15,7 @@ UPDATE_VERSION = re.compile(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:-(?:rc|beta|a
 ID_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 MEDIA_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,128}")
 RESERVED_TOOLS = {"set_workspace", "workspace_list", "device_list", "use_device", "use_workspace", "release_workspace",
-                  "mcplist", "mcpdetail", "toolsearch", "tooluse",
+                  "mcplist", "mcpdetail", "toolsearch", "tooluse", "report_progress",
                   # The mailbox (M6, design §5.5, §8.5) and ask_user (decision D11).
                   "mail_send", "mail_inbox", "mail_read", "mail_wait", "mail_who", "mail_bye",
                   "mail_status", "mail_recall", "ask_user", "send_file",

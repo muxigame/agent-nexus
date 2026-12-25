@@ -1031,10 +1031,10 @@ def build_parser() -> argparse.ArgumentParser:
     from .term_cli import add_parser as add_term_parser
     add_term_parser(sub)
     for name, text in (("devices", "list devices: online state, OS, shells (default *), workdirs [--json]"),
-                       ("exec", "run a command on a device: anx exec <device> [--shell S] [--cwd DIR] [--timeout S] "
+                       ("exec", "run a command on a device: anx exec <device> [--shell S] [--cwd DIR] [--workspace DIR] [--timeout S] "
                                 "[--detach] [--stdin] -- <command...>; its exit code is anx's"),
-                       ("wait", "wait for a detached or timed-out command: anx wait <device>:<session>"),
-                       ("kill", "stop a remote command: anx kill <device>:<session>"),
+                       ("wait", "wait for a detached or timed-out command: anx wait <session-token>"),
+                       ("kill", "stop a remote command: anx kill <session-token>"),
                        ("cp", "copy files or folders between devices: anx cp <dev>:<path> <dev>:<path> [--overwrite]")):
         p = sub.add_parser(name, help=text, add_help=False, prefix_chars="\0")
         p.add_argument("rest", nargs=argparse.REMAINDER)

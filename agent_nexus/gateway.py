@@ -1093,7 +1093,7 @@ class Gateway:
         update = result.pending_update if isinstance(result, DeviceToolReply) else None
         result = ToolResult.from_mcp_result(validated)
         if is_device:
-            result = self.present(peer, tool, result, clamped=clamped, mcp_name=name)
+            result = self.present(peer, tool, result, clamped=clamped, mcp_name=name, scope=scope)
         return self._update_notice(peer, result, update)
 
     @staticmethod
@@ -1276,7 +1276,7 @@ class Gateway:
         return clamped
 
     def present(self, peer: Peer, tool: str, result: ToolResult, *, clamped: dict | None = None,
-                mcp_name: str | None = None) -> ToolResult:
+                mcp_name: str | None = None, scope: str | None = None) -> ToolResult:
         """How a device tool's result reaches the model.
 
         exec tools: one header line (exit code or running session, time, device, shell) and the
@@ -1292,7 +1292,7 @@ class Gateway:
                     and mcp_name is not None and tool != "exec_kill" and isinstance(session, int):
                 url = self.wait_url("exec", agent_id=peer.agent_id, mcp=mcp_name, session_id=session,
                                     job=data.get("job") if isinstance(data.get("job"), str) else None,
-                                    since=data.get("seq") if isinstance(data.get("seq"), int) else 0)
+                                    since=data.get("seq") if isinstance(data.get("seq"), int) else 0, scope=scope)
                 if url:
                     data = {**data, "wait_url": url}
                     fields["wait_url"] = url

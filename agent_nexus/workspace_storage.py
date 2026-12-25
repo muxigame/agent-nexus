@@ -241,6 +241,9 @@ class Authority:
         if key is None or key not in self.commands:
             raise StorageError("命令会话已结束或不属于当前设备连接")
         job, _ = self.commands[key]
+        # Internal wait URL tail must prove the specific job, not just its session id.
+        if tool == "exec_tail" and args.get("job") != job:
+            raise StorageError("命令会话的任务标识不匹配")
         self.commands[key] = (job, self.clock())
         return {**args, "job": job}
 

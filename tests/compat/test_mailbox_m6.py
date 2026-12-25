@@ -17,6 +17,8 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 from fastmcp import Client, FastMCP
+from fastmcp.tools.base import ToolResult
+from mcp_types import TextContent
 from pydantic import BaseModel, ConfigDict
 
 from test_compat_matrix import AGENT_ID, SERVER_TOKEN, device_server, extra_server, package
@@ -34,9 +36,14 @@ def strict_device(machine: str, *, notify_calls: list | None = None) -> FastMCP:
     server = device_server(machine)
 
     @server.tool
-    async def strict() -> Strict:
-        """A tool whose outputSchema forbids extra keys."""
+    async def file_stat() -> Strict:
+        """A classified native read tool whose outputSchema forbids extra keys."""
         return Strict(value=machine)
+
+    @server.tool
+    async def file_read() -> ToolResult:
+        """A classified read returning an upstream failure."""
+        return ToolResult(content=[TextContent(type="text", text="expected failure")], is_error=True)
 
     if notify_calls is not None:
         @server.tool
@@ -121,15 +128,19 @@ async def test_notice_on_every_result_including_both_failure_shapes(tmp_path, mo
             assert raised.is_error and "mcp_id must be instance/service" in raised.content[0].text
             assert last_text(raised).startswith(NOTICE) and raised.meta["agent-nexus/mail"]["unread"] == 1
             # A direct device tool returning an error result (ToolFailure / isError).
-            failed = await b.call_tool_mcp("failure", {"workspace_id": hb})
+            failed = await b.call_tool_mcp("file_read", {"workspace_id": hb})
             assert failed.is_error and failed.content[0].text == "expected failure"
             assert last_text(failed).startswith(NOTICE)
+            # Unclassified legacy fixture tools stay fail-closed even on the notice path.
+            denied = await b.call_tool_mcp("failure", {"workspace_id": hb})
+            assert denied.is_error and "use_workspace" in denied.content[0].text
+            assert last_text(denied).startswith(NOTICE)
             # Unknown tools still answer "Unknown tool", with the notice.
             unknown = await b.call_tool_mcp("no_such_tool", {"workspace_id": hb})
             assert unknown.is_error and "Unknown tool" in unknown.content[0].text and last_text(unknown).startswith(NOTICE)
 
             # A strict outputSchema: the client still validates; only text and _meta carry the notice.
-            strict = await b.call_tool("strict", {"workspace_id": hb})
+            strict = await b.call_tool("file_stat", {"workspace_id": hb})
             assert strict.data.value == AGENT_ID and "_mail" not in (strict.structured_content or {})
             assert last_text(strict).startswith(NOTICE) and strict.meta["agent-nexus/mail"]["unread"] == 1
 
