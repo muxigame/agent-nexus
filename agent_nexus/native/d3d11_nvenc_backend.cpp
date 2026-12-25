@@ -112,10 +112,10 @@ int32_t init(anx_media_session &s,const anx_media_cfg_v1 &cfg) {
                                            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&preset);
     if(status!=NV_ENC_SUCCESS) return error("nvEncGetEncodePresetConfigEx",status);
     auto &ec=preset.presetCfg;
-    ec.profileGUID=NV_ENC_H264_PROFILE_BASELINE_GUID; ec.gopLength=NVENC_INFINITE_GOPLENGTH; ec.frameIntervalP=1;
+    ec.profileGUID=NV_ENC_H264_PROFILE_HIGH_GUID; ec.gopLength=NVENC_INFINITE_GOPLENGTH; ec.frameIntervalP=1;
     ec.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR; ec.rcParams.averageBitRate=ec.rcParams.maxBitRate=cfg.bitrate;
-    const uint64_t per_frame=(static_cast<uint64_t>(cfg.bitrate)*cfg.fps_den)/cfg.fps_num;
-    ec.rcParams.vbvBufferSize=static_cast<uint32_t>(per_frame?per_frame:1);
+    const uint64_t vbv_bits=static_cast<uint64_t>(cfg.bitrate)/2;
+    ec.rcParams.vbvBufferSize=static_cast<uint32_t>(vbv_bits?vbv_bits:1);
     ec.rcParams.vbvInitialDelay=ec.rcParams.vbvBufferSize;
     ec.rcParams.enableLookahead=0; ec.rcParams.zeroReorderDelay=1;
     ec.encodeCodecConfig.h264Config.idrPeriod=NVENC_INFINITE_GOPLENGTH;

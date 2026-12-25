@@ -1680,7 +1680,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             log.info("remote desktop: no UDP lane to %s for now (it failed %d sessions in a row)", lane_target,
                      lane_metrics.BREAKER_FAILS)
             lane_mode = "off"
-        configured = getattr(sup.cfg, "remote_udp_lane", "on")
+        configured = getattr(sup.cfg, "remote_udp_lane", "off")
         # lane-metrics/1: what this session measures, for links_report (not with remote.udp_lane off)
         telemetry = TELEMETRY.open(lane_target, lane_mode) if configured != "off" else None
         config = p2p_state.get("config") or {}
@@ -2837,7 +2837,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     def lane_mode_now() -> str:
         """This device's lane mode now: remote.udp_lane, or for ``auto`` the gateway's stage."""
-        configured = getattr(sup.cfg, "remote_udp_lane", "on")
+        configured = getattr(sup.cfg, "remote_udp_lane", "off")
         if configured == "auto":
             return lane_rollout_state["mode"]
         return configured if configured in lane_metrics_modes else "off"
@@ -2880,7 +2880,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         # lane/1: the desktop's video over a direct UDP lane (lane.py), when remote.udp_lane is lan / on
         # (auto: the stage the gateway names, lane-metrics/1 -- off until it says otherwise)
         remote_hub.lane_mode = lane_mode_now()
-        if getattr(sup.cfg, "remote_udp_lane", "on") in ("lan", "on", "auto"):
+        if getattr(sup.cfg, "remote_udp_lane", "off") in ("lan", "on", "auto"):
             hub.extra_features = (*hub.extra_features, "lane/1")
         from .lifecycle import log_path as sidecar_log_path
         p2p_state["sidecar"] = p2p_mod.AgentSidecar(
@@ -3013,7 +3013,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                               "rtt_ms": link.get("rtt_ms"), "pinned": bool(link.get("pinned"))}
                              for peer, link in (await connection_snapshot()).items()]
                     args: dict[str, Any] = {"links": links, "gateway_rtt_ms": gateway_rtt["ms"]}
-                    if LANE_METRICS in hub.features and getattr(sup.cfg, "remote_udp_lane", "on") != "off":
+                    if LANE_METRICS in hub.features and getattr(sup.cfg, "remote_udp_lane", "off") != "off":
                         args.update(TELEMETRY.report())  # lanes, lane_totals (lane_metrics.py)
                     if p2p_state.get("hub") is not None:
                         with contextlib.suppress(Exception):

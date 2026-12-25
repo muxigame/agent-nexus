@@ -217,10 +217,10 @@ class ManagerConfig:
     #: true: every stream; false: none.
     remote_fast_relay: bool | None = None
     #: ``remote.udp_lane``: the remote desktop's video over a direct UDP lane between the two cores (lane.py):
-    #: ``on`` (the default, including through NATs with the gateway's reflector), ``lan`` (only between
-    #: addresses of the local networks) or ``off``. Both ends must have it on; the narrower setting wins.
-    #: ``auto``: the stage the gateway's rollout names for this device (lane_rollout.py, lane-metrics/1).
-    remote_udp_lane: str = "on"
+    #: ``off`` (the default; stays on the VPN-bypassed muxi-p2p direct tunnel), ``lan`` (only between
+    #: addresses of the local networks) or ``on`` (also through NATs, with the gateway's reflector). Both
+    #: ends must have it on; the narrower setting wins. ``auto``: the stage the gateway's rollout names.
+    remote_udp_lane: str = "off"
     #: ``files.enabled``: other devices (and the owner) may list, fetch and send files here (default on).
     files: bool = True
     #: ``files.jobs``: run file_copy jobs here (``fxjob/1``): the bytes go straight between devices (default on).
