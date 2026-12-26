@@ -78,18 +78,32 @@
 .desktop-status .pill { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .desk-cc-button { width: 32px; padding: 0; justify-content: center; }
 .desk-cc-button[aria-expanded="true"] { background: #2a2e36; border-color: #464b55; }
-.desk-tabs { display: flex; align-items: center; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+/* Monitor tabs: browser / Windows Terminal tab strip flush against the canvas stage */
+.desk-tabs { display: flex; align-items: flex-end; align-self: stretch; gap: 2px; min-width: 0; padding: 5px 4px 0;
+  margin-bottom: -5px; overflow-x: auto; scrollbar-width: none; }
+.desktop-caption .desk-tabs { margin-bottom: 0; padding-top: 6px; }
 .desk-tabs[hidden] { display: none; }
 .desk-tabs.is-dragging { overflow: visible; }
-.desk-tab { position: relative; display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 11px; border-radius: 7px;
-  border: 1px solid transparent; background: transparent; color: var(--desk-dim); font: inherit; font-size: 12.5px; cursor: pointer;
-  white-space: nowrap; touch-action: none; user-select: none; }
-.desk-tab:hover { color: var(--desk-text); background: #20232a; }
-.desk-tab.active { color: var(--desk-text); background: #262a31; border-color: #3a3e46; }
-.desk-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.desk-tab.dragging { z-index: 6; cursor: grabbing; background: #2a2e36; box-shadow: 0 6px 18px rgb(0 0 0 / .45); }
+.desk-tab { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 13px;
+  border-radius: 8px 8px 0 0; border: 1px solid transparent; border-bottom: 0; background: transparent;
+  color: var(--desk-dim); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer;
+  white-space: nowrap; touch-action: none; user-select: none; transition: background .12s ease, color .12s ease; }
+.desk-tab + .desk-tab::before { content: ""; position: absolute; left: -2px; top: 8px; bottom: 8px; width: 1px;
+  background: rgb(255 255 255 / .09); pointer-events: none; }
+.desk-tab.active::before, .desk-tab.active + .desk-tab::before, .desk-tab:hover::before, .desk-tab:hover + .desk-tab::before { opacity: 0; }
+.desk-tab:hover { color: var(--desk-text); background: rgb(255 255 255 / .06); }
+.desk-tab.active { color: var(--desk-text); background: #0e1014; border-color: var(--desk-line);
+  box-shadow: inset 0 2px 0 var(--accent); margin-bottom: -1px; z-index: 1; }
+.desk-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.desk-tab.dragging { z-index: 6; cursor: grabbing; background: #262a33; border-radius: 8px; box-shadow: 0 6px 18px rgb(0 0 0 / .45); }
 .desk-tab.tearing { outline: 2px dashed var(--accent); outline-offset: 2px; }
-.desk-tab-dot { width: 5px; height: 5px; border-radius: 50%; background: #7ee2a8; }
+.desk-tab-dot { width: 5px; height: 5px; border-radius: 50%; background: #7ee2a8; flex: none; }
+.desk-tab-add { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px;
+  margin: 0 0 2px 4px; border-radius: 7px; border: 1px solid transparent; background: transparent;
+  color: var(--desk-dim); cursor: pointer; flex: none; transition: background .12s ease, color .12s ease; }
+.desk-tab-add:hover:not(:disabled) { color: var(--desk-text); background: rgb(255 255 255 / .08); }
+.desk-tab-add:disabled { opacity: .5; cursor: progress; }
+.desk-tab-add:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .desk-tab-menu { position: absolute; right: auto; min-width: 150px; z-index: 8; }
 .desk-tab-menu .desktop-menu-item { display: flex; align-items: center; gap: 6px; }
 .desktop-btn.active { border-color: var(--accent); }

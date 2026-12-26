@@ -479,6 +479,7 @@ def _desktop_env(monkeypatch):
     monkeypatch.setattr(vnc, "list_screens", lambda platform=None: [dict(SCREENS[0])])
     monkeypatch.setattr(dc, "open_clipboard", lambda platform=None: None)
     monkeypatch.setattr(lp, "local_addresses", lambda include_loopback=False: [(socket.AF_INET, "127.0.0.1")])
+    monkeypatch.setattr(lane, "physical_bind_ipv4", lambda: "0.0.0.0")
     monkeypatch.setattr(lane.LaneEndpoint, "_shared", {})
     return vnc
 
@@ -600,13 +601,53 @@ def test_the_hub_gives_the_desktop_the_lane_only_on_end_to_end_streams():
 
 def test_udp_lane_setting_and_features(tmp_path):
     from agent_nexus import features, registry
-    assert registry.load_manager_config(tmp_path).remote_udp_lane == "off"
+    assert registry.load_manager_config(tmp_path).remote_udp_lane == "on"
     (tmp_path / "agent-nexus.json").write_text(json.dumps({"remote": {"udp_lane": "lan"}}), encoding="utf-8")
     assert registry.load_manager_config(tmp_path).remote_udp_lane == "lan"
     (tmp_path / "agent-nexus.json").write_text(json.dumps({"remote": {"udp_lane": "yes"}}), encoding="utf-8")
     assert registry.load_manager_config(tmp_path).remote_udp_lane == "off"
     assert {"lane/1", "desktop/4"} <= set(features.AGENT_OPTIONAL_FEATURES)
     assert lane.FEATURE == "lane/1"
+
+
+def test_physical_bind_ipv4_bypasses_vpn_and_honors_override(monkeypatch):
+    # Pure selector: prefers wired > Wi-Fi with gateway when VPN interface is UP
+    ifaces = [
+        ("Meta", ["10.18.0.1"]),
+        ("vEthernet (WSLCore)", ["172.30.128.1"]),
+        ("WLAN 3", ["192.168.110.200"]),
+        ("Ethernet", ["192.168.1.50"]),
+    ]
+    chosen, vpn = lane._select_physical_ipv4(ifaces, {"192.168.110.200", "192.168.1.50"})
+    assert vpn == "Meta" and chosen == "192.168.1.50"
+    # Wi-Fi only when no Ethernet
+    chosen2, vpn2 = lane._select_physical_ipv4(ifaces[:-1], {"192.168.110.200"})
+    assert vpn2 == "Meta" and chosen2 == "192.168.110.200"
+    # No VPN UP -> None (binds 0.0.0.0)
+    chosen3, vpn3 = lane._select_physical_ipv4(ifaces[1:], {"192.168.110.200"})
+    assert vpn3 is None and chosen3 is None
+    # Explicit env override
+    monkeypatch.setenv("ANX_LANE_BIND_ADDRESS", "any")
+    assert lane.physical_bind_ipv4() == "0.0.0.0"
+    monkeypatch.setenv("ANX_LANE_BIND_ADDRESS", "10.0.0.2")
+    assert lane.physical_bind_ipv4() == "10.0.0.2"
+
+
+def test_lane_rtt_guard_blocks_vpn_detour_but_allows_direct_high_rtt():
+    from agent_nexus import vnc
+    import time
+    session = vnc.Session(None, None, "host", lane={"mode": "on", "digest": "00" * 32})
+    now = time.monotonic()
+    session.flow.rtts.append((now, 0.005))  # 5 ms LAN direct stream
+    session.lane = SimpleNamespace(link=SimpleNamespace(srtt=0.180))  # 180 ms VPN detour
+    assert not session._lane_rtt_ok()
+    session.lane = SimpleNamespace(link=SimpleNamespace(srtt=0.010))  # 10 ms LAN UDP
+    assert session._lane_rtt_ok()
+    # Cross-border 220 ms direct link: 220 ms UDP lane is allowed
+    session.flow.rtts.clear()
+    session.flow.rtts.append((now, 0.220))
+    session.lane = SimpleNamespace(link=SimpleNamespace(srtt=0.225))
+    assert session._lane_rtt_ok()
 
 
 def test_a_lane_reported_closed_by_both_ends_is_asked_for_once():
@@ -623,5 +664,82 @@ def test_a_lane_reported_closed_by_both_ends_is_asked_for_once():
         await asyncio.sleep(0.15)
         assert starts == [1]
         viewer.close()
+
+    asyncio.run(scenario())
+
+
+def test_gf256_rs_fec_recovers_arbitrary_multi_packet_losses_and_10pct_220ms_stays_smooth():
+    au = bytes((i * 53 + 7) & 0xFF for i in range(11_123))
+    frags = lw.fragment(au, 7, 1234, key=True)
+    fecs = lw.rs_fec_for(frags, group=10, parities=8)
+    # Round-trip pack/decode through wire format and drop 8 arbitrary fragments (including the last)
+    reasm = lw.Reassembler()
+    dropped = {0, 1, 3, 4, 6, 7, 8, len(frags) - 1}
+    out = None
+    for pkt in [f for f in frags if f.idx not in dropped] + fecs:
+        decoded = lw.decode(pkt.ptype, pkt.pack())
+        assert decoded is not None
+        out = reasm.push(decoded)
+    assert out is not None and out.data == au and out.recovered == len(dropped)
+
+    # 10% random loss + 220ms RTT: RS FEC eliminates freezes and keeps >=95% on-time delivery
+    sim = Sim(Impairment(101, loss=0.10, delay=0.11, rate_bps=10_900_000),
+              Impairment(102, loss=0.10, delay=0.11, rate_bps=10_900_000), rate=4_000_000)
+    sim.run(10.0)
+    sim.check_integrity()
+    assert sim.on_time(2.0) >= 0.95
+    assert sim.receiver.stats["freezes"] == 0
+    assert sim.sender.rate >= 2_500_000
+
+
+def test_p2p_connector_multiplexes_targets_over_single_daemon(tmp_path):
+    """Multiple targets share ONE connect-daemon process and expose udp_port_for + clean close."""
+    import sys
+    from agent_nexus import p2p
+
+    fake_daemon = tmp_path / "fake_daemon.py"
+    fake_daemon.write_text(
+        "import json, sys\n"
+        "if sys.argv[1:2] != ['connect-daemon']:\n"
+        "    sys.exit(2)\n"
+        "print(json.dumps({'event': 'daemon-ready', 'pid': 1}), flush=True)\n"
+        "port = 41000\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('cmd') == 'open':\n"
+        "        port += 2\n"
+        "        print(json.dumps({'event': 'ready', 'id': msg['id'], 'target': msg['target'], "
+        "'port': port, 'udp_port': port + 1, 'route': 'P2P-QUIC'}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    async def scenario():
+        conn = p2p.Connector(sys.executable)
+        orig_exec = asyncio.create_subprocess_exec
+
+        async def wrapped_exec(exe, *args, **kwargs):
+            return await orig_exec(sys.executable, str(fake_daemon), *args, **kwargs)
+
+        old = asyncio.create_subprocess_exec
+        asyncio.create_subprocess_exec = wrapped_exec
+        try:
+            cfg = {"control_plane": "http://127.0.0.1:1", "reflectors": []}
+            p1, r1 = await conn.port_for(cfg, "dev-a", {})
+            p2, r2 = await conn.port_for(cfg, "dev-b", {})
+            p3, r3 = await conn.port_for(cfg, "dev-c", {})
+            assert (r1, r2, r3) == ("P2P-QUIC", "P2P-QUIC", "P2P-QUIC")
+            assert len({p1, p2, p3}) == 3
+            assert conn.udp_port_for("dev-a") == p1 + 1
+            assert conn.udp_port_for("dev-b") == p2 + 1
+            assert conn._daemon is not None and conn._daemon_supported is True
+            assert all(link.daemon and link.process is None for link in conn.links.values())
+            conn.forget("dev-b")
+            assert conn.udp_port_for("dev-b") is None
+            proc = conn._daemon
+            conn.close()
+            if proc is not None:
+                await asyncio.wait_for(proc.wait(), 3.0)
+        finally:
+            asyncio.create_subprocess_exec = old
 
     asyncio.run(scenario())

@@ -372,6 +372,8 @@ class RemoteHub:
                 return
             if service == "desktop":
                 request = self._lane_request(request, ticket, secure)
+            elif service == "terminal" and secure and ticket:
+                request = {**request, "_fast_ticket": ticket}
             live = None
             if secure and service == "desktop" and request.get("resume") == 1 and self.desktop is not None:
                 # resume/1: the session can move to another stream later (resume.py)
@@ -382,20 +384,23 @@ class RemoteHub:
                 live = self.sessions[sid] = LiveSession(stream, ticket, caller, service)
                 reader, writer = stream.reader, stream.writer
             self.active[service] = self.active.get(service, 0) + 1
-            try:
-                if service == "terminal":
-                    await self._terminal(request, reader, writer)
-                elif service in ("desktop", PASSIVE_SERVICE) and self.desktop is not None:
-                    await self.desktop.serve(request, reader, writer)
-                elif service == "files" and self.files is not None:
-                    await self._files(request, reader, writer)
-                elif service == "ports" and self.ports is not None:
-                    await self.ports.serve(caller, reader, writer)
-            finally:
-                self.active[service] = max(0, self.active.get(service, 0) - 1)
-                if live is not None:
-                    self.sessions.pop(live.stream.sid, None)
-                    live.stream.close()
+            from .file_transfer import bulk_pacer
+            qos = bulk_pacer.desktop_hold() if service in ("desktop", PASSIVE_SERVICE) else contextlib.nullcontext()
+            with qos:
+                try:
+                    if service == "terminal":
+                        await self._terminal(request, reader, writer)
+                    elif service in ("desktop", PASSIVE_SERVICE) and self.desktop is not None:
+                        await self.desktop.serve(request, reader, writer)
+                    elif service == "files" and self.files is not None:
+                        await self._files(request, reader, writer)
+                    elif service == "ports" and self.ports is not None:
+                        await self.ports.serve(caller, reader, writer)
+                finally:
+                    self.active[service] = max(0, self.active.get(service, 0) - 1)
+                    if live is not None:
+                        self.sessions.pop(live.stream.sid, None)
+                        live.stream.close()
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, ValueError):
             pass
         except Exception:
@@ -511,7 +516,24 @@ class RemoteHub:
             await writer.drain()
             return
         sid = opened["sid"]
-        writer.write(frame(READY, {"shell": opened.get("shell"), "cwd": opened.get("cwd")}))
+        fast = None
+        fast_sid_raw = request.get("fast_sid")
+        fast_ticket = request.get("_fast_ticket")
+        if isinstance(fast_sid_raw, str) and len(fast_sid_raw) == 16 and isinstance(fast_ticket, str) and fast_ticket:
+            try:
+                from . import lane as lane_mod
+                from . import lane_wire as lw
+                from . import term_fast as tf
+                fast_sid = int(fast_sid_raw, 16)
+                endpoint = await lane_mod.LaneEndpoint.get()
+                fast = tf.TermFastLink(endpoint, fast_sid, lw.HOST, fast_ticket, None)
+                fast.start()
+            except Exception:
+                fast = None
+        ready_body = {"shell": opened.get("shell"), "cwd": opened.get("cwd")}
+        if fast is not None:
+            ready_body["fast"] = 1
+        writer.write(frame(READY, ready_body))
         await writer.drain()
 
         async def output():
@@ -520,8 +542,11 @@ class RemoteHub:
                 if read_raw is not None:
                     data, exited, code = await read_raw(sid, 20.0)
                     if data:
-                        writer.write(frame(DATA, data))
-                        await writer.drain()
+                        if fast is not None and fast.ready.is_set() and len(data) <= 320:
+                            fast.send(data)
+                        else:
+                            writer.write(frame(DATA, data))
+                            await writer.drain()
                     if exited:
                         writer.write(frame(EXIT, {"code": code}))
                         await writer.drain()
@@ -530,12 +555,26 @@ class RemoteHub:
                     result = await self.terminals.read({"sid": sid, "wait": 20})
                     data = base64.b64decode(result.get("data") or "")
                     if data:
-                        writer.write(frame(DATA, data))
-                        await writer.drain()
+                        if fast is not None and fast.ready.is_set() and len(data) <= 320:
+                            fast.send(data)
+                        else:
+                            writer.write(frame(DATA, data))
+                            await writer.drain()
                     if result.get("exited"):
                         writer.write(frame(EXIT, {"code": result.get("code")}))
                         await writer.drain()
                         return
+
+        async def fast_input():
+            if fast is None:
+                return
+            write_raw = getattr(self.terminals, "write_raw", None)
+            while True:
+                payload = await fast.rx_queue.get()
+                if write_raw is not None:
+                    await write_raw(sid, payload)
+                else:
+                    await self.terminals.write({"sid": sid, "data": base64.b64encode(payload).decode("ascii")})
 
         async def input_():
             write_raw = getattr(self.terminals, "write_raw", None)
@@ -551,9 +590,13 @@ class RemoteHub:
                     await self.terminals.resize({"sid": sid, "cols": size.get("cols"), "rows": size.get("rows")})
 
         tasks = [asyncio.create_task(output()), asyncio.create_task(input_())]
+        if fast is not None:
+            tasks.append(asyncio.create_task(fast_input()))
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            if fast is not None:
+                fast.close()
             for task in tasks:
                 task.cancel()
             for task in tasks:
@@ -583,11 +626,14 @@ class RemoteHub:
                 await writer.drain()
                 handle = await asyncio.to_thread(open, path, "rb")
                 try:
+                    from .file_transfer import bulk_pacer
                     await asyncio.to_thread(handle.seek, offset)
                     while True:
-                        data = await asyncio.to_thread(handle.read, STREAM_CHUNK)
+                        step = bulk_pacer.chunk_size(STREAM_CHUNK)
+                        data = await asyncio.to_thread(handle.read, step)
                         if not data:
                             break
+                        await bulk_pacer.pace(len(data))
                         writer.write(frame(DATA, data))
                         await writer.drain()
                 finally:
@@ -769,9 +815,10 @@ class RemoteHub:
                             writer.write(frame(READY, {"seq": seq, "hashing": progress["read"]}))
                             await writer.drain()
                     await asyncio.to_thread(handle.seek, offset)
+                    from .file_transfer import bulk_pacer
 
                     def chunk() -> bytes:
-                        data = handle.read(STREAM_CHUNK)
+                        data = handle.read(bulk_pacer.chunk_size(STREAM_CHUNK))
                         hasher.update(data)
                         return data
 
@@ -781,6 +828,7 @@ class RemoteHub:
                         if not data:
                             break
                         sent += len(data)
+                        await bulk_pacer.pace(len(data))
                         writer.write(frame(DATA, data))
                         await writer.drain()
                 finally:

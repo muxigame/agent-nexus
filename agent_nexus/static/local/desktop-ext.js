@@ -106,7 +106,8 @@ export class ExtState {
         // lane_ws: the local core runs the UDP lane for this session and serves its frames on a video socket
         // of their own (agent_nexus/desktop_video.py, desktop-video.js); added by the core, not the host
         const laneWs = typeof message.lane_ws === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(message.lane_ws) ? message.lane_ws : "";
-        this.hello = { v: Number(message.v) || 1, features, clipDir, hostOs: String(message.host_os || ""), laneWs };
+        this.hello = { v: Number(message.v) || 1, features, clipDir, hostOs: String(message.host_os || ""), laneWs,
+          virtualScreen: Boolean(message.virtual_screen) };
         return [{ do: "hello" }];
       }
       case "chroma": return [{ do: "chroma", mode: message.mode === "444" ? "444" : "420" }];
@@ -124,6 +125,9 @@ export class ExtState {
         }
         return actions;
       }
+      case "screen-add-result":
+        return [{ do: "screen-add-result", ok: Boolean(message.ok),
+          index: Number.isInteger(message.index) ? message.index : null, error: String(message.error || "") }];
       case "clip-ok": return [{ do: "clip-done", id: message.id, ok: true, error: "" }];
       case "clip-error": return [{ do: "clip-done", id: message.id, ok: false, error: String(message.error || "主机没有说明原因") }];
       case "clip": {

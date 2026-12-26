@@ -395,17 +395,36 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
   const tabs = el("div", { class: "desk-tabs", role: "tablist", "aria-label": "屏幕" });
   const tabMenu = el("div", { class: "desktop-menu desk-tab-menu", role: "menu", hidden: true });
   let drag = null;
+  let addingScreen = false;
+  function addVirtualScreen() {
+    if (addingScreen || !rfb || !connected) return;
+    addingScreen = true;
+    drawTabs();
+    const sent = rfb.anxSendExt({ t: "screen-add", width: 1920, height: 1080 });
+    if (!sent) { addingScreen = false; drawTabs(); toast("连接尚未就绪", { type: "warn" }); return; }
+    setTimeout(() => { if (addingScreen) { addingScreen = false; drawTabs(); } }, 6000);
+  }
   function drawTabs() {
-    const list = solo ? [] : screenTabs(ext.screens, ext.current, pendingScreen);
+    let list = solo ? [] : screenTabs(ext.screens, ext.current, pendingScreen);
+    const canAddScreen = Boolean(!solo && !passive && ext.hello?.virtualScreen);
+    if (!solo && !list.length && ext.screens.length === 1 && canAddScreen) {
+      const only = ext.screens[0];
+      list = [{ index: only.index, label: "屏幕 1", title: `${only.name} · ${only.width}×${only.height}`, active: true, primary: only.primary }];
+    }
     tabs.hidden = !list.length;
-    mount(tabs, list.map((tab) => el("button", { class: `desk-tab${tab.active ? " active" : ""}`, type: "button", role: "tab",
-      "aria-selected": String(tab.active), tabindex: tab.active ? "0" : "-1", title: `${tab.title}\n拖出标签栏可在新窗口打开`,
+    const addBtn = canAddScreen ? el("button", {
+      class: "desk-tab-add", type: "button", disabled: addingScreen,
+      title: addingScreen ? "正在创建远程虚拟屏…" : "新建远程虚拟屏", "aria-label": "新建远程虚拟屏",
+      onclick: addVirtualScreen,
+    }, icon(addingScreen ? "loader-circle" : "plus", { size: 14 })) : null;
+    mount(tabs, [...list.map((tab) => el("button", { class: `desk-tab${tab.active ? " active" : ""}`, type: "button", role: "tab",
+      "aria-selected": String(tab.active), tabindex: tab.active ? "0" : "-1", title: `${tab.title}\n长按或拖出标签栏可在新窗口打开`,
       dataset: { index: tab.index },
       onclick: () => { if (drag?.moved) return; selectScreen(tab.index); },
       onkeydown: (event) => tabKey(event, tab.index, list),
       oncontextmenu: (event) => { event.preventDefault(); showTabMenu(tab.index, event.clientX, event.clientY); },
       onpointerdown: (event) => startDrag(event, tab.index) },
-    tab.label, tab.primary ? el("span", { class: "desk-tab-dot", title: "主显示器" }) : null)));
+    tab.label, tab.primary ? el("span", { class: "desk-tab-dot", title: "主显示器" }) : null)), addBtn]);
     drawName();
   }
   function tabKey(event, index, list) {
@@ -425,10 +444,20 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
   function startDrag(event, index) {
     if (event.button !== 0) return;
     const tab = event.currentTarget;
-    drag = { index, x: event.clientX, y: event.clientY, moved: false, out: false };
+    drag = { index, x: event.clientX, y: event.clientY, moved: false, out: false, timer: null };
     tab.setPointerCapture?.(event.pointerId);
+    // Long-press (320ms) lifts the tab immediately so touch/trackpad users can drag it out cleanly.
+    drag.timer = setTimeout(() => {
+      if (!drag || drag.moved) return;
+      drag.moved = true;
+      tab.classList.add("dragging");
+      tabs.classList.add("is-dragging");
+    }, 320);
     const move = (e) => {
-      if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 6) drag.moved = true;
+      if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 6) {
+        clearTimeout(drag.timer);
+        drag.moved = true;
+      }
       drag.out = drag.moved && draggedOut(bar.getBoundingClientRect(), e.clientX, e.clientY);
       tab.classList.toggle("dragging", drag.moved);
       tabs.classList.toggle("is-dragging", drag.moved);  // the tab leaves the strip's scroll box
@@ -436,6 +465,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
       if (drag.moved) tab.style.transform = `translate(${e.clientX - drag.x}px, ${e.clientY - drag.y}px)`;
     };
     const up = () => {
+      clearTimeout(drag.timer);
       tab.removeEventListener("pointermove", move);
       tab.removeEventListener("pointerup", up);
       tab.removeEventListener("pointercancel", up);
@@ -468,12 +498,14 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
       el("button", { class: `desktop-btn${tab.active ? " active" : ""}`, type: "button", title: `${soloLabel()}：${tab.title}`,
         onclick: () => { closePanel(); openSolo(tab.index); } }, icon("external-link", { size: 13 }), tab.label))));
   }
+  let pendingScreenAt = 0;
   function selectScreen(index) {
     if (index === (pendingScreen ?? ext.current)) return;
     screenIndex = index;
     if (!solo) { prefs.screen = index; savePrefs(deviceId, prefs); }
     if (rfb?.anxSendExt({ t: "screen", index })) {
       pendingScreen = index;
+      pendingScreenAt = Date.now();
       setTimeout(() => { if (pendingScreen === index) { pendingScreen = null; drawTabs(); } }, 8000);
     }
     drawTabs();
@@ -676,6 +708,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
 
   function stop() {
     leaving = true;
+    if (!passive) document.removeEventListener("paste", onDocumentPaste);
     resetClipboardWork();
     closeLaneVideo();
     clearTimeout(retryTimer);
@@ -746,11 +779,25 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
       }
       else if (action.do === "chroma") { chromaMode = action.mode; drawChroma(); }
       else if (action.do === "screens") {
+        // Ignore stale in-flight screens notifications from the old monitor while a switch is pending.
+        if (pendingScreen !== null && ext.current !== pendingScreen && Date.now() - pendingScreenAt < 3500) {
+          drawTabs();
+          if (!panel.hidden) drawScreenItems();
+          continue;
+        }
         pendingScreen = null;
         if (ext.current !== null) screenIndex = ext.current;
         drawTabs();
         if (!panel.hidden) drawScreenItems();
         drawStatus();
+      } else if (action.do === "screen-add-result") {
+        addingScreen = false;
+        if (action.ok) {
+          toast("已创建远程虚拟屏");
+        } else {
+          toast(action.error || "无法创建远程虚拟屏", { type: "warn", timeout: 8000 });
+        }
+        drawTabs();
       } else if (action.do === "clip-done") pending.settle(action.id, action.ok, action.error);
       else if (action.do === "host-clip" && !passive && prefs.clip !== false) hostCopied(session, action.clip);
     }
@@ -774,6 +821,37 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     heldModifier = null;
     combo(pasteChord(ext.hello?.hostOs));
   }
+  async function fallbackClipboardPaste() {
+    if (!clipOn()) { sendChord(); return; }
+    const owner = rfb;
+    try {
+      if (navigator.clipboard?.read && (ext.has("clip-image") || ext.has("clip-text"))) {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const imgType = item.types.find((t) => t === "image/png" || t === "image/jpeg");
+          if (imgType && ext.has("clip-image")) {
+            const blob = await item.getType(imgType);
+            const file = new File([blob], "clipboard.png", { type: imgType });
+            await pasteToHost({ kind: "image", file });
+            return;
+          }
+          if (item.types.includes("text/plain") && ext.has("clip-text")) {
+            const text = await (await item.getType("text/plain")).text();
+            if (text && text !== lastHostText) { await pasteToHost({ kind: "text", text }); return; }
+          }
+        }
+      } else if (navigator.clipboard?.readText && ext.has("clip-text")) {
+        const text = await navigator.clipboard.readText();
+        if (text && text !== lastHostText) { await pasteToHost({ kind: "text", text }); return; }
+      }
+    } catch (error) {
+      if (transfers.active(owner) && error?.name !== "AbortError" && error?.name !== "NotAllowedError") {
+        toast(`粘贴失败：${error.message || error}`, { type: "bad" });
+      }
+    }
+    if (sessionActive(owner)) sendChord();
+  }
+  function sessionActive(owner) { return owner && owner === rfb && connected; }
   function keyDown(event) {
     if (!clipOn() || !isPasteKey(event)) return;
     // noVNC would send the V and keep the browser from pasting: hold it back, wait for the paste event
@@ -781,7 +859,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     heldKey = event.code;
     heldModifier = event.metaKey ? "meta" : "ctrl";
     clearTimeout(pasteTimer);
-    pasteTimer = setTimeout(() => { pasteTimer = null; sendChord(); }, PASTE_EVENT_MS);  // no paste event (Safari): keys only
+    pasteTimer = setTimeout(() => { pasteTimer = null; fallbackClipboardPaste(); }, PASTE_EVENT_MS);
   }
   function keyUp(event) {
     if (heldKey && event.code === heldKey) { event.stopPropagation(); heldKey = null; }
@@ -840,10 +918,19 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     }
     toast(`粘贴失败：${result.error}`, { type: "bad" });
   }
+  function onDocumentPaste(event) {
+    if (!clipOn()) return;
+    const active = document.activeElement;
+    // Let inputs/textareas outside the remote canvas paste normally.
+    if (active && !screen.contains(active) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.isContentEditable)) return;
+    if (screen.contains(event.target)) return;  // screen listener already handles it
+    onPaste(event);
+  }
   if (!passive) {
     screen.addEventListener("keydown", keyDown, true);
     screen.addEventListener("keyup", keyUp, true);
     screen.addEventListener("paste", onPaste);
+    document.addEventListener("paste", onDocumentPaste);
   }
 
   // -- copy on the host: to this clipboard (when the page has focus, else on the next focus), files as a chip

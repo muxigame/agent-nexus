@@ -45,9 +45,27 @@ def test_loss_over_ten_percent_decreases_and_fec_follows_loss():
     for i in range(30):
         ctl.on_feedback(_fb(pkts=95, lost=5), 3 + i * 0.05)
     assert ctl.fec_level() == 2
-    for i in range(60):
-        ctl.on_feedback(_fb(pkts=100, lost=0), 6 + i * 0.05)
+    for i in range(30):
+        ctl.on_feedback(_fb(pkts=89, lost=11), 5 + i * 0.05)
+    assert ctl.fec_level() == 3
+    for i in range(30):
+        ctl.on_feedback(_fb(pkts=85, lost=15), 7 + i * 0.05)
+    assert ctl.fec_level() == 4
+    for i in range(80):
+        ctl.on_feedback(_fb(pkts=100, lost=0), 9 + i * 0.05)
     assert ctl.fec_level() == 0
+
+
+def test_random_12_percent_isp_loss_without_queueing_does_not_collapse_rate():
+    ctl = lane.RateController(4_000_000, now=0.0)
+    for i in range(40):
+        ctl.on_feedback(_fb(owd=(2.0,), recv=22_000, pkts=88, lost=12, sent=4_000_000), (i + 1) * 0.05)
+    assert ctl.fec_level() >= 3
+    assert ctl.rate >= 3_500_000, "flat-queue random 12% ISP loss must not panic-cut to 300 kbps"
+    # When queueing delay rises alongside 12% loss, congestion backoff still engages immediately.
+    before = ctl.rate
+    ctl.on_feedback(_fb(owd=(40.0,), recv=22_000, pkts=88, lost=12, sent=4_000_000), 2.10)
+    assert ctl.last == "decrease" and ctl.rate < before
 
 
 def test_increase_multiplicative_then_additive_near_the_last_congestion():

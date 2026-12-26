@@ -891,7 +891,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 if not await current_viewer():
                     return
                 with connector.hold(device_id):
-                    await remote.p2p_terminal(socket, path, ticket, query, route)
+                    udp_port = connector.udp_port_for(device_id) if connector is not None else None
+                    await remote.p2p_terminal(socket, path, ticket, query, route, udp_port=udp_port)
                 return
             except Exception as exc:  # any failure: the relay still works
                 log.info("p2p terminal to %s unavailable (%s); using the gateway relay", device_id, exc)
@@ -1680,18 +1681,23 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             log.info("remote desktop: no UDP lane to %s for now (it failed %d sessions in a row)", lane_target,
                      lane_metrics.BREAKER_FAILS)
             lane_mode = "off"
-        configured = getattr(sup.cfg, "remote_udp_lane", "off")
+        configured = getattr(sup.cfg, "remote_udp_lane", "on")
         # lane-metrics/1: what this session measures, for links_report (not with remote.udp_lane off)
         telemetry = TELEMETRY.open(lane_target, lane_mode) if configured != "off" else None
         config = p2p_state.get("config") or {}
 
         async def lane_relay() -> dict | None:
             return await take_udp_alloc(lane_target)
+        lane_opts: dict[str, Any] = {}
+        if lane_mode == "on":
+            lane_opts["relay_fn"] = lane_relay
+        if connector is not None and lane_mode in ("lan", "on"):
+            lane_opts["p2p_udp_port_fn"] = lambda t=lane_target: connector.udp_port_for(t)
         session = remote.DesktopSession(path, ticket, screen=index if index is not None and index < 64 else None,
                                         fresh_ticket=fresh_ticket if path.resume else None,
                                         redial=redial if path.resume else None, on_ready=desktop_ready, lane_mode=lane_mode,
                                         lane_reflectors=[r for r in config.get("reflectors") or [] if isinstance(r, str)],
-                                        lane_options={"relay_fn": lane_relay} if lane_mode == "on" else None,
+                                        lane_options=lane_opts or None,
                                         telemetry=telemetry, measure=configured == "auto")
         session.device_id = device_id
         live = desktop_live.setdefault(path.target or device_id, set())
@@ -2837,7 +2843,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     def lane_mode_now() -> str:
         """This device's lane mode now: remote.udp_lane, or for ``auto`` the gateway's stage."""
-        configured = getattr(sup.cfg, "remote_udp_lane", "off")
+        configured = getattr(sup.cfg, "remote_udp_lane", "on")
         if configured == "auto":
             return lane_rollout_state["mode"]
         return configured if configured in lane_metrics_modes else "off"
@@ -2880,7 +2886,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         # lane/1: the desktop's video over a direct UDP lane (lane.py), when remote.udp_lane is lan / on
         # (auto: the stage the gateway names, lane-metrics/1 -- off until it says otherwise)
         remote_hub.lane_mode = lane_mode_now()
-        if getattr(sup.cfg, "remote_udp_lane", "off") in ("lan", "on", "auto"):
+        if getattr(sup.cfg, "remote_udp_lane", "on") in ("lan", "on", "auto"):
             hub.extra_features = (*hub.extra_features, "lane/1")
         from .lifecycle import log_path as sidecar_log_path
         p2p_state["sidecar"] = p2p_mod.AgentSidecar(
@@ -2948,7 +2954,14 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             if not remote_hub.port:
                 await remote_hub.start()
             remote_hub.lane_reflectors = [r for r in config.get("reflectors") or [] if isinstance(r, str)]
-            sidecar.apply(config, remote_hub.port)
+            udp_target_port = None
+            if lane_mode_now() != "off":
+                try:
+                    from . import lane as lane_mod
+                    udp_target_port = (await lane_mod.LaneEndpoint.get()).local_udp_port
+                except Exception as exc:
+                    log.debug("p2p udp target endpoint unavailable: %s", exc)
+            sidecar.apply(config, remote_hub.port, udp_target_port=udp_target_port)
         except Exception as exc:
             log.warning("p2p tunnel agent not started: %s", exc)
 
@@ -3013,7 +3026,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                               "rtt_ms": link.get("rtt_ms"), "pinned": bool(link.get("pinned"))}
                              for peer, link in (await connection_snapshot()).items()]
                     args: dict[str, Any] = {"links": links, "gateway_rtt_ms": gateway_rtt["ms"]}
-                    if LANE_METRICS in hub.features and getattr(sup.cfg, "remote_udp_lane", "off") != "off":
+                    if LANE_METRICS in hub.features and getattr(sup.cfg, "remote_udp_lane", "on") != "off":
                         args.update(TELEMETRY.report())  # lanes, lane_totals (lane_metrics.py)
                     if p2p_state.get("hub") is not None:
                         with contextlib.suppress(Exception):

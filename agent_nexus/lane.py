@@ -37,11 +37,14 @@ import asyncio
 import base64
 import contextlib
 import ctypes
+import ipaddress
 import json
 import logging
 import math
+import os
 import secrets
 import socket
+import struct
 import sys
 import time
 import typing
@@ -162,7 +165,7 @@ class RateController:
     RECV_WINDOW = 0.25
     LOSS_WINDOW = 0.5
     QD_DECREASE, QD_RISING, QD_INCREASE = 60.0, 25.0, 15.0
-    LOSS_DECREASE, LOSS_INCREASE = 0.10, 0.02
+    LOSS_DECREASE, LOSS_DECREASE_UNCONGESTED, LOSS_INCREASE = 0.10, 0.195, 0.02
     #: the loss rule needs this many packets in LOSS_WINDOW: one packet late from a slower pair at the start
     #: (a relay's, while a direct probe already arrived) is not 33 % loss
     LOSS_MIN_PACKETS = 20
@@ -199,11 +202,27 @@ class RateController:
 
     def fps(self) -> int:
         base = 60 if self.rate >= 3_000_000 else 30 if self.rate >= 1_200_000 else 15
+        # Under heavy cross-border random loss (>7%), cap at 30 fps so RS FEC has ample headroom
+        # and each second exposes half as many P-frame boundaries to burst drops.
+        if self.loss > 0.07:
+            base = min(base, 30)
         return min(base, self.fps_cap)
 
     def fec_level(self) -> int:
-        """Parities per 10 fragments by smoothed loss: none below 1 %, 1 up to 3 %, 2 above."""
-        return 0 if self.loss < 0.01 else 1 if self.loss <= 0.03 else 2
+        """Parities per 10 fragments by smoothed loss: 0 (<1%), 1 (<=3%), 2 (<=7%), 3 (<=12%), 4 (>12%).
+
+        High-overhead FEC (3-4 parities) is used only when queueing delay is low (random ISP loss);
+        pouring 30-40% extra parity into a congested bottleneck queue would slow queue drain.
+        """
+        if self.loss < 0.01:
+            return 0
+        if self.loss <= 0.03:
+            return 1
+        if self.loss <= 0.07 or self.qd >= self.QD_RISING:
+            return 2
+        if self.loss <= 0.12:
+            return 3
+        return 4
 
     def on_feedback(self, fb: FbSample, now: float) -> tuple[int, int]:
         keyed = now < self.key_until  # a key frame's own burst queues briefly: no delay-based cut for it
@@ -236,7 +255,10 @@ class RateController:
         decode_slow = fb.decode_ms > 0.8 * self.interval * 1000
         delayed = not keyed and not self.app_limited and (
             self.qd >= self.QD_DECREASE or (self.qd >= self.QD_RISING and rising))
-        lossy = loss > self.LOSS_DECREASE and total >= self.LOSS_MIN_PACKETS
+        # Distinguish congested loss (queueing + >10% loss) from random non-congested ISP loss
+        # (10-16% cross-border loss with flat queue, which 30-40% FEC absorbs without collapsing rate).
+        lossy = total >= self.LOSS_MIN_PACKETS and (
+            loss > self.LOSS_DECREASE_UNCONGESTED or (loss > self.LOSS_DECREASE and self.qd >= self.QD_INCREASE))
         if now >= self.hold_until and (delayed or lossy):
             # what got through says what the path carries -- unless the sender sent little (app-limited)
             base = received if received and not self.app_limited else self.rate
@@ -260,13 +282,17 @@ class RateController:
                 if lower:
                     self.fps_cap = lower[0]
                 self.fps_at = now
-        elif self.qd < self.QD_INCREASE and loss < self.LOSS_INCREASE and now >= self.hold_until and not keyed:
+        elif self.qd < self.QD_INCREASE and (loss < self.LOSS_INCREASE or (loss <= 0.16 and self.rate < 2_500_000)) \
+                and now >= self.hold_until and not keyed:
             if self.app_limited:
                 self.inc_at = now
                 self.last = "app-limited"
             elif now - self.inc_at >= self.INCREASE_EVERY - 1e-6:
                 elapsed = min(1.0, now - self.inc_at)
-                if self.congested and abs(self.rate - self.congested) <= 0.15 * self.congested:
+                if loss >= self.LOSS_INCREASE:
+                    # Flat-queue random ISP loss: gently recover up to 2.5 Mbps floor after any spike cut.
+                    self.rate = min(2_500_000, self.rate + self.ADDITIVE_BPS * elapsed)
+                elif self.congested and abs(self.rate - self.congested) <= 0.15 * self.congested:
                     self.rate += self.ADDITIVE_BPS * elapsed
                 else:
                     self.rate *= self.INCREASE_FACTOR ** (elapsed / self.INCREASE_EVERY)
@@ -348,9 +374,34 @@ class LaneSender:
     def set_rtt(self, rtt: float) -> None:
         self.rtt = rtt
 
+    def _fec_params(self, key: bool, frag_count: int = 10) -> tuple[int, int, bool]:
+        """(group, parities, use_rs) for lane_wire FEC based on current fec_level().
+
+        Levels 0-2 use lightweight interleaved XOR; levels 3-4 (>7% random ISP loss) use
+        GF(256) Cauchy Reed-Solomon so ANY ``parities`` lost packets per group are recovered
+        in 0 extra RTT without XOR stripe collisions.
+        """
+        level = self.ctl.fec_level()
+        if level == 0:
+            return (8, 1, False) if key else (10, 0, False)
+        if level == 1:
+            return (8, 1, False) if key else (10, 1, False)
+        if level == 2:
+            return (10, 2, False)
+        # RS FEC for high cross-border random loss (7-16%+):
+        # Small frames need a minimum floor of 4-5 parities because binomial variance is wider on small N.
+        span = min(10, max(1, frag_count))
+        if level == 3:
+            parities = max(4, int(math.ceil(span * 0.6))) if not key else max(5, int(math.ceil(span * 0.7)))
+            return (10, min(10, parities), True)
+        parities = max(5, int(math.ceil(span * 0.8))) if not key else max(6, int(math.ceil(span * 0.9)))
+        return (10, min(12, parities), True)
+
     def media_rate(self) -> int:
         """The encoder's bit rate: 0.9 x the lane's rate, less what the FEC parities add."""
-        return int(0.9 * self.ctl.rate / (1 + 0.1 * self.ctl.fec_level()))
+        group, parities, _use_rs = self._fec_params(key=False, frag_count=10)
+        overhead = 1.0 + (parities / group if parities else 0.0)
+        return int(0.9 * self.ctl.rate / overhead)
 
     def submit(self, au: bytes, key: bool, cap_ts_ms: int | None = None, now: float | None = None,
                reset: bool | None = None) -> int:
@@ -358,11 +409,8 @@ class LaneSender:
         now = time.monotonic() if now is None else now
         cap_ts_ms = int(now * 1000) if cap_ts_ms is None else cap_ts_ms
         frags = lw.fragment(au, self.frame, cap_ts_ms, key=key, reset=key if reset is None else reset, gen=self.gen)
-        level = self.ctl.fec_level()
-        group, parities = 10, level
-        if key:
-            group, parities = (8, max(1, level)) if level <= 1 else (10, level)
-        fec = lw.fec_for(frags, group, parities) if parities else []
+        group, parities, use_rs = self._fec_params(key=key, frag_count=len(frags))
+        fec = (lw.rs_fec_for(frags, group, parities) if use_rs else lw.fec_for(frags, group, parities)) if parities else []
         deadline = now + DEADLINE_MAX + self.rtt / 2
         for msg in (*frags, *fec):
             size = len(msg.payload if isinstance(msg, lw.Media) else msg.parity) + 60
@@ -890,10 +938,17 @@ class LaneEndpoint:
         self.handlers: dict[tuple[int, int], object] = {}
         self.transport = None
         self.transport6 = None
+        self.transport_lo = None
         self.port = 0
         self.port6: int | None = None
+        self.port_lo: int | None = None
         self.reflects: dict[str, asyncio.Future] = {}
         self.closed = False
+
+    @property
+    def local_udp_port(self) -> int:
+        """Loopback-reachable UDP port for local sidecar bridges (e.g. muxi-p2p --udp-target)."""
+        return self.port_lo or self.port
 
     @classmethod
     async def get(cls) -> LaneEndpoint:
@@ -918,22 +973,48 @@ class LaneEndpoint:
         return endpoint
 
     @classmethod
-    async def create(cls, host: str = "0.0.0.0", port: int = 0, v6: bool = True) -> LaneEndpoint:
+    async def create(cls, host: str | None = None, port: int = 0, v6: bool = True) -> LaneEndpoint:
         endpoint = cls()
         loop = asyncio.get_running_loop()
+        bind_host = physical_bind_ipv4() if host is None else host
         if sys.platform == "win32":
             with contextlib.ExitStack() as cleanup:
-                sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM)
+                sock = socket.socket(socket.AF_INET6 if ":" in bind_host else socket.AF_INET, socket.SOCK_DGRAM)
                 cleanup.callback(sock.close)
-                sock.bind((host, port))
+                try:
+                    sock.bind((bind_host, port))
+                except OSError:
+                    if host is None and bind_host != "0.0.0.0":
+                        log.warning("lane: bind to physical IPv4 %s failed; falling back to 0.0.0.0", bind_host)
+                        bind_host = "0.0.0.0"
+                        sock.bind((bind_host, port))
+                    else:
+                        raise
                 _without_udp_connreset(sock)
                 endpoint.transport, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), sock=sock)
                 cleanup.pop_all()  # the event loop owns the socket
         else:
-            endpoint.transport, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), local_addr=(host, port))
+            endpoint.transport, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), local_addr=(bind_host, port))
         endpoint.port = endpoint.transport.get_extra_info("sockname")[1]
         _buffers(endpoint.transport)
-        if v6 and socket.has_ipv6 and host in ("0.0.0.0", "::"):
+        # When bound to a specific physical IPv4 (Windows VPN bypass), open a companion loopback
+        # UDP socket so local bridges (e.g. muxi-p2p datagram loopback port) remain reachable.
+        if ":" not in bind_host and bind_host not in ("0.0.0.0", "127.0.0.1"):
+            try:
+                sock_lo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    sock_lo.bind(("127.0.0.1", 0))
+                    if sys.platform == "win32":
+                        _without_udp_connreset(sock_lo)
+                    endpoint.transport_lo, _ = await loop.create_datagram_endpoint(lambda: _Proto(endpoint), sock=sock_lo)
+                except BaseException:
+                    sock_lo.close()
+                    raise
+                endpoint.port_lo = endpoint.transport_lo.get_extra_info("sockname")[1]
+                _buffers(endpoint.transport_lo)
+            except OSError:
+                endpoint.transport_lo = None
+        if v6 and socket.has_ipv6 and (bind_host in ("0.0.0.0", "::") or (host is None and ":" not in bind_host)):
             try:
                 sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
                 with contextlib.suppress(OSError, AttributeError):
@@ -960,7 +1041,12 @@ class LaneEndpoint:
             self.handlers.pop((sid, direction), None)
 
     def sendto(self, data: bytes, addr) -> None:
-        transport = self.transport6 if ":" in addr[0] else self.transport
+        if ":" in addr[0]:
+            transport = self.transport6
+        elif addr[0].startswith("127.") and self.transport_lo is not None:
+            transport = self.transport_lo
+        else:
+            transport = self.transport
         if transport is None or self.closed:
             return
         try:
@@ -1013,7 +1099,7 @@ class LaneEndpoint:
 
     def close(self) -> None:
         self.closed = True
-        for transport in (self.transport, self.transport6):
+        for transport in (self.transport, self.transport6, self.transport_lo):
             if transport is not None:
                 transport.close()
 
@@ -1049,6 +1135,148 @@ def _buffers(transport) -> None:
     for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
         with contextlib.suppress(OSError):
             sock.setsockopt(socket.SOL_SOCKET, option, 2 << 20)
+
+
+# --------------------------------------------------------------------------- Windows VPN egress bypass
+
+#: Virtual / container / VPN adapter substrings (mirrors muxi-p2p Egress.cs).
+VIRTUAL_HINTS = (
+    "hyper-v", "virtual", "vmware", "virtualbox", "vethernet", "wsl", "docker",
+    "tap-", "tun", "meta", "mihomo", "clash", "wintun", "zerotier", "tailscale",
+    "loopback", "teredo", "isatap", "wireguard", "openvpn", "sing-box",
+    "radmin", "hamachi", "softether", "n2n", "easytier", "netbird", "nebula", "sakura",
+    "br-", "veth", "virbr", "cni", "flannel", "calico", "kube", "lxc", "lxd", "podman", "vxlan",
+)
+VPN_HINTS = (
+    "meta", "mihomo", "clash", "wintun", "tun", "tap-", "wireguard", "openvpn",
+    "sing-box", "v2ray", "xray", "zerotier", "tailscale",
+)
+WIFI_HINTS = ("wi-fi", "wifi", "wlan", "wireless")
+
+
+def _win_gateway_ipv4s() -> set[str]:
+    """IPv4 addresses on Windows interfaces that have an IPv4 default gateway (0.0.0.0/0)."""
+    if sys.platform != "win32":
+        return set()
+    try:
+        from ctypes import wintypes
+        iphlp = ctypes.WinDLL("iphlpapi.dll")
+
+        # 1) Default-route interface indices from GetIpForwardTable (MIB_IPFORWARDROW is 56 bytes).
+        size = wintypes.DWORD(0)
+        iphlp.GetIpForwardTable(None, ctypes.byref(size), False)
+        if not size.value:
+            return set()
+        buf = (ctypes.c_ubyte * size.value)()
+        if iphlp.GetIpForwardTable(buf, ctypes.byref(size), False) != 0:
+            return set()
+        raw = bytes(buf)
+        num = struct.unpack_from("<I", raw, 0)[0]
+        gw_ifaces: set[int] = set()
+        for i in range(num):
+            off = 4 + i * 56
+            if off + 56 > len(raw):
+                break
+            dest, _mask, _policy, next_hop, if_idx = struct.unpack_from("<IIIII", raw, off)
+            if dest == 0 and next_hop != 0:
+                gw_ifaces.add(if_idx)
+        if not gw_ifaces:
+            return set()
+
+        # 2) Map those interface indices to their IPv4 addresses via GetIpAddrTable (MIB_IPADDRROW is 24 bytes).
+        size2 = wintypes.DWORD(0)
+        iphlp.GetIpAddrTable(None, ctypes.byref(size2), False)
+        if not size2.value:
+            return set()
+        buf2 = (ctypes.c_ubyte * size2.value)()
+        if iphlp.GetIpAddrTable(buf2, ctypes.byref(size2), False) != 0:
+            return set()
+        raw2 = bytes(buf2)
+        num2 = struct.unpack_from("<I", raw2, 0)[0]
+        out: set[str] = set()
+        for i in range(num2):
+            off = 4 + i * 24
+            if off + 24 > len(raw2):
+                break
+            addr_u32, if_idx = struct.unpack_from("<II", raw2, off)
+            if if_idx in gw_ifaces and addr_u32:
+                out.add(socket.inet_ntoa(struct.pack("<I", addr_u32)))
+        return out
+    except Exception:
+        return set()
+
+
+def _select_physical_ipv4(ifaces: list[tuple[str, list[str]]], gateway_ips: set[str] | None = None) -> tuple[str | None, str | None]:
+    """Pure selector: returns ``(physical_ipv4, vpn_name)`` when a VPN interface is UP, else ``(None, None)``."""
+    vpn_name = None
+    for name, ips in ifaces:
+        low = name.lower()
+        if ips and any(h in low for h in VPN_HINTS):
+            vpn_name = name
+            break
+    if vpn_name is None:
+        return None, None
+    candidates: list[tuple[int, int, str]] = []
+    for name, ips in ifaces:
+        low = name.lower()
+        if any(h in low for h in VIRTUAL_HINTS):
+            continue
+        is_wifi = 1 if any(h in low for h in WIFI_HINTS) else 0
+        for ip in ips:
+            try:
+                addr = ipaddress.IPv4Address(ip)
+            except ValueError:
+                continue
+            if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+                continue
+            # Skip RFC 2544 benchmark / Clash Fake-IP range
+            if addr.packed[0] == 198 and addr.packed[1] in (18, 19):
+                continue
+            has_gw = 0 if (not gateway_ips or ip in gateway_ips) else 1
+            candidates.append((has_gw, is_wifi, ip))
+    if not candidates:
+        return None, vpn_name
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    return candidates[0][2], vpn_name
+
+
+def physical_bind_ipv4() -> str:
+    """IPv4 address to bind the shared UDP lane socket to.
+
+    Mirrors muxi-p2p's Windows Strong Host Model VPN bypass: when a VPN TUN interface (Clash/Meta,
+    WireGuard, OpenVPN, etc.) is UP on Windows, binding to the physical NIC IPv4 bypasses the TUN
+    and avoids routing domestic/direct UDP traffic through an overseas VPN exit.
+    Override with ``ANX_LANE_BIND_ADDRESS`` or ``MUXI_BIND_ADDRESS`` (``any`` disables bypass).
+    """
+    forced = (os.environ.get("ANX_LANE_BIND_ADDRESS") or os.environ.get("MUXI_BIND_ADDRESS") or "").strip()
+    if forced:
+        if forced.lower() in ("any", "0.0.0.0"):
+            return "0.0.0.0"
+        try:
+            return str(ipaddress.IPv4Address(forced))
+        except ValueError:
+            pass
+    if sys.platform != "win32":
+        return "0.0.0.0"
+    try:
+        import psutil
+        stats = psutil.net_if_stats()
+        addrs = psutil.net_if_addrs()
+    except Exception:
+        return "0.0.0.0"
+    up_ifaces: list[tuple[str, list[str]]] = []
+    for name, items in addrs.items():
+        st = stats.get(name)
+        if st is not None and not st.isup:
+            continue
+        ips = [a.address for a in items if a.family == socket.AF_INET]
+        if ips:
+            up_ifaces.append((name, ips))
+    chosen, vpn_name = _select_physical_ipv4(up_ifaces, _win_gateway_ipv4s())
+    if chosen is not None:
+        log.info("lane: VPN interface %r detected; binding UDP lane to physical IPv4 %s", vpn_name, chosen)
+        return chosen
+    return "0.0.0.0"
 
 
 # --------------------------------------------------------------------------- one lane, driven
@@ -1513,7 +1741,7 @@ class ViewerLane:
 
     def __init__(self, mode: str, digest: bytes, post, *, reflectors=(), endpoint=None, gather_fn=None,
                  retry_every: float = RETRY_EVERY, retry_max: int = RETRY_MAX, check_window: float = CHECK_WINDOW,
-                 on_change=None, relay_fn=None):
+                 on_change=None, relay_fn=None, p2p_udp_port_fn=None):
         self.mode = mode_of(mode)
         self.digest = digest
         self.post = post
@@ -1524,6 +1752,7 @@ class ViewerLane:
         self.retry_max = retry_max
         self.check_window = check_window
         self.on_change = on_change
+        self.p2p_udp_port_fn = p2p_udp_port_fn
         self.gen = 0
         self.attempts = 0
         self.private = None
@@ -1617,6 +1846,14 @@ class ViewerLane:
             except ValueError:
                 sid = None
             remote = lp.parse_candidates(message.get("cands"), self.mode)
+            if self.p2p_udp_port_fn is not None:
+                p2p_port = self.p2p_udp_port_fn()
+                if isinstance(p2p_port, int) and 0 < p2p_port < 65536:
+                    # Non-HoL datagram channel over the already-punched VPN-bypassed muxi-p2p QUIC tunnel:
+                    # ranked above NAT-punched srflx (2000) so it works immediately without a 2nd punch,
+                    # and below LAN host (4000) / IPv6 host6 (3000) so LAN direct UDP still wins.
+                    dg_cand = lp.Candidate("host", "127.0.0.1", p2p_port, lp.KIND_RANK["srflx"] + 100)
+                    remote = sorted([dg_cand, *remote], key=lambda c: -c.priority)[:lp.MAX_CANDIDATES]
             keys = lw.derive(self.private, peer, self.digest) if peer is not None and len(peer) == 32 else None
             if sid is None or keys is None or not remote:
                 self.history.append("bad-offer")

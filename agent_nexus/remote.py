@@ -188,11 +188,14 @@ async def proxy_terminal(local, root: Path, device_id: str, query: dict, relay_n
             await local.close()
 
 
-async def p2p_terminal(local, port: int, ticket: str, query: dict, route: str) -> None:
+async def p2p_terminal(local, port: int, ticket: str, query: dict, route: str, *, udp_port: int | None = None) -> None:
     """Bridge a local console WebSocket to a terminal on the other device over the P2P tunnel.
 
     The browser side speaks the same messages as the relay (binary output, JSON ready / exit /
-    error, JSON resize and input); the tunnel side speaks remote_hub frames."""
+    error, JSON resize and input); the tunnel side speaks remote_hub frames. When ``udp_port``
+    (muxi-p2p non-HoL datagram bridge) is available, small interactive keystrokes and echoes ride
+    over :class:`term_fast.TermFastLink` with redundant piggyback delivery to avoid 12% loss PTO stalls."""
+    import secrets
     from starlette.websockets import WebSocketDisconnect
 
     from . import remote_hub as rh
@@ -202,18 +205,41 @@ async def p2p_terminal(local, port: int, ticket: str, query: dict, route: str) -
             return int(query.get(name) or default)
         except (TypeError, ValueError):
             return default
-    reader, writer = await rh.as_path(port).open("terminal", ticket, shell=str(query.get("shell") or ""),
-                                                 cols=number("cols", 120), rows=number("rows", 32))
+
+    fast = None
+    open_kwargs: dict[str, Any] = {"shell": str(query.get("shell") or ""),
+                                    "cols": number("cols", 120), "rows": number("rows", 32)}
+    if udp_port and ticket:
+        try:
+            from . import lane as lane_mod
+            from . import lane_wire as lw
+            from . import term_fast as tf
+            fast_sid = secrets.randbits(64) or 1
+            endpoint = await lane_mod.LaneEndpoint.get()
+            fast = tf.TermFastLink(endpoint, fast_sid, lw.VIEWER, ticket, ("127.0.0.1", udp_port))
+            fast.start()
+            open_kwargs["fast_sid"] = f"{fast_sid:016x}"
+        except Exception:
+            fast = None
+
+    reader, writer = await rh.as_path(port).open("terminal", ticket, **open_kwargs)
     try:
         await local.send_text(json.dumps({"type": "route", "route": route, "p2p": True}, ensure_ascii=False))
+        fast_enabled = False
 
         async def down():
+            nonlocal fast_enabled
             while True:
                 kind, payload = await rh.read_frame(reader)
                 if kind == rh.DATA:
                     await local.send_bytes(payload)
                 elif kind == rh.READY:
-                    await local.send_text(json.dumps({"type": "ready", **json.loads(payload)}, ensure_ascii=False))
+                    body = json.loads(payload)
+                    if fast is not None and body.get("fast") == 1:
+                        fast_enabled = True
+                        fast.ping()
+                        fast.ping()
+                    await local.send_text(json.dumps({"type": "ready", **body}, ensure_ascii=False))
                 elif kind == rh.EXIT:
                     await local.send_text(json.dumps({"type": "exit", **json.loads(payload)}))
                     return
@@ -221,13 +247,24 @@ async def p2p_terminal(local, port: int, ticket: str, query: dict, route: str) -
                     await local.send_text(json.dumps({"type": "error", **json.loads(payload)}, ensure_ascii=False))
                     return
 
+        async def fast_down():
+            if fast is None:
+                return
+            while True:
+                chunk = await fast.rx_queue.get()
+                await local.send_bytes(chunk)
+
         async def up():
             while True:
                 message = await local.receive()
                 if message.get("type") == "websocket.disconnect":
                     return
                 if message.get("bytes") is not None:
-                    writer.write(rh.frame(rh.DATA, message["bytes"]))
+                    raw = message["bytes"]
+                    if fast is not None and fast_enabled and fast.ready.is_set() and len(raw) <= 320:
+                        fast.send(raw)
+                        continue
+                    writer.write(rh.frame(rh.DATA, raw))
                 elif message.get("text") is not None:
                     try:
                         payload = json.loads(message["text"])
@@ -236,10 +273,16 @@ async def p2p_terminal(local, port: int, ticket: str, query: dict, route: str) -
                     if payload.get("type") == "resize":
                         writer.write(rh.frame(rh.RESIZE, {"cols": payload.get("cols"), "rows": payload.get("rows")}))
                     elif payload.get("type") == "input" and isinstance(payload.get("data"), str):
-                        writer.write(rh.frame(rh.DATA, payload["data"].encode("utf-8")))
+                        raw = payload["data"].encode("utf-8")
+                        if fast is not None and fast_enabled and fast.ready.is_set() and len(raw) <= 320:
+                            fast.send(raw)
+                            continue
+                        writer.write(rh.frame(rh.DATA, raw))
                 await writer.drain()
 
         tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
+        if fast is not None:
+            tasks.append(asyncio.create_task(fast_down()))
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -252,6 +295,8 @@ async def p2p_terminal(local, port: int, ticket: str, query: dict, route: str) -
         with contextlib.suppress(Exception):
             await local.send_text(json.dumps({"type": "error", "error": f"直连中断（{type(exc).__name__}）"}, ensure_ascii=False))
     finally:
+        if fast is not None:
+            fast.close()
         with contextlib.suppress(Exception):
             writer.close()
         with contextlib.suppress(Exception, WebSocketDisconnect):
@@ -363,7 +408,17 @@ class DesktopSession:
         elif getattr(self.path, "resume", False):
             extra["resume"] = 1
         reader, writer = await self.path.open(PASSIVE_SERVICE if self.passive else "desktop", self.ticket, **extra)
+        from .file_transfer import bulk_pacer
         local_closed = False
+        with bulk_pacer.desktop_hold():
+            await self._run_connected(local, reader, writer, extra, local_closed)
+
+    async def _run_connected(self, local, reader, writer, extra: dict, local_closed: bool) -> None:
+        from starlette.websockets import WebSocketDisconnect
+
+        from . import remote_hub as rh
+        from . import resume as resume_mod
+
         try:
             kind, payload = await asyncio.wait_for(rh.read_frame(reader), 20)
             if kind == rh.READY and extra.get("resume"):

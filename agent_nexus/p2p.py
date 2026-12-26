@@ -19,6 +19,7 @@ import contextlib
 import json
 import logging
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -166,13 +167,15 @@ class AgentSidecar:
         self.task: asyncio.Task | None = None
         self.config: dict | None = None
         self.target_port = 0
+        self.udp_target_port: int | None = None
         self.status: dict = {"state": "stopped"}
 
-    def apply(self, config: dict, target_port: int) -> None:
+    def apply(self, config: dict, target_port: int, *, udp_target_port: int | None = None) -> None:
         """(Re)start with this gateway configuration; same configuration keeps the running agent."""
-        if self.task is not None and not self.task.done() and config == self.config and target_port == self.target_port:
+        if (self.task is not None and not self.task.done() and config == self.config
+                and target_port == self.target_port and udp_target_port == self.udp_target_port):
             return
-        self.config, self.target_port = config, target_port
+        self.config, self.target_port, self.udp_target_port = config, target_port, udp_target_port
         if self.task is not None:
             self.task.cancel()
         self.task = asyncio.ensure_future(self._run())
@@ -185,6 +188,8 @@ class AgentSidecar:
                 "--target", f"127.0.0.1:{self.target_port}",
                 "--control-plane", config["control_plane"], "--server-id", config["server_id"],
                 "--reflector", ",".join(config.get("reflectors") or [])]
+        if self.udp_target_port:
+            args += ["--udp-target", f"127.0.0.1:{self.udp_target_port}"]
         env = {**child_env(self.exe), "MUXI_TUNNEL_TOKEN": config["token"], "MUXI_TCP_PUNCH": "1"}
         if self.log_file is not None:
             env["MUXI_AGENT_LOG"] = str(self.log_file)
@@ -241,8 +246,10 @@ class AgentSidecar:
 
 
 class _Link:
-    def __init__(self, process: asyncio.subprocess.Process, port: int, route: str):
-        self.process, self.port, self.route = process, port, route
+    def __init__(self, process: asyncio.subprocess.Process | None, port: int, route: str,
+                 udp_port: int | None = None, *, daemon: bool = False):
+        self.process, self.port, self.route, self.udp_port = process, port, route, udp_port
+        self.daemon = daemon
         self.used = time.monotonic()
         self.lost = False
         #: streams using the tunnel now (an open terminal or desktop): never idle meanwhile
@@ -250,7 +257,11 @@ class _Link:
 
     @property
     def alive(self) -> bool:
-        return not self.lost and self.process.returncode is None
+        if self.lost:
+            return False
+        if self.daemon:
+            return True
+        return self.process is not None and self.process.returncode is None
 
 
 def _safe_name(target: str) -> str:
@@ -259,17 +270,24 @@ def _safe_name(target: str) -> str:
 
 
 class Connector:
-    """``muxi-p2p-agent connect`` processes, one per target device."""
+    """P2P tunnel connector: multiplexes all target tunnels inside ONE ``muxi-p2p-agent connect-daemon``
+    process (~35 MB total instead of ~40 MB per target), falling back to legacy per-target ``connect``
+    only if an older binary does not support ``connect-daemon``."""
 
     def __init__(self, exe: str, log_dir: Path | None = None):
         self.exe = exe
-        #: one file per target with the forwarder's own log of its last attempt (NAT type,
-        #: decoys, port sweep, candidates): what a failed punch is diagnosed from.
+        #: one file per target (legacy) or ``connect-daemon.log`` (multiplexed) with punch diagnostics.
         self.log_dir = log_dir
         self.links: dict[str, _Link] = {}
         self.locks: dict[str, asyncio.Lock] = {}
         #: standing tunnels (relay mesh): never closed for being idle, only when dead
         self.pinned: set[str] = set()
+        self._daemon: asyncio.subprocess.Process | None = None
+        self._daemon_lock: asyncio.Lock | None = None
+        self._daemon_reader: asyncio.Task | None = None
+        self._daemon_supported: bool | None = None  # None: untested, True/False once probed
+        self._pending: dict[str, tuple[asyncio.Future, list[str]]] = {}  # req_id -> (fut, [last_progress])
+        self._pending_by_target: dict[str, str] = {}  # target -> req_id
 
     def pin(self, target: str) -> None:
         self.pinned.add(target)
@@ -294,7 +312,143 @@ class Connector:
             self.links[target] = link
             return link.port, link.route
 
+    async def _ensure_daemon(self) -> asyncio.subprocess.Process | None:
+        if self._daemon_supported is False:
+            return None
+        if self._daemon_lock is None:
+            self._daemon_lock = asyncio.Lock()
+        async with self._daemon_lock:
+            if self._daemon is not None and self._daemon.returncode is None:
+                return self._daemon
+            if self._daemon_supported is False:
+                return None
+            env = {**child_env(self.exe), "MUXI_TCP_PUNCH": "1"}
+            stderr = subprocess.DEVNULL
+            if self.log_dir is not None:
+                env["MUXI_LOG_FILE"] = str(self.log_dir / "connect-daemon.log")
+                with contextlib.suppress(OSError):
+                    self.log_dir.mkdir(parents=True, exist_ok=True)
+                    stderr = open(self.log_dir / "connect-daemon.stderr.log", "wb")
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    self.exe, "connect-daemon", env=env,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr,
+                    creationflags=NO_WINDOW)
+            except OSError:
+                return None
+            finally:
+                if stderr is not subprocess.DEVNULL:
+                    stderr.close()
+            assert proc.stdout is not None
+            try:
+                raw = await asyncio.wait_for(proc.stdout.readline(), 5.0)
+                event = json.loads(raw) if raw else {}
+            except Exception:
+                event = {}
+            if event.get("event") != "daemon-ready":
+                # Older muxi-p2p-agent binary without connect-daemon: fall back cleanly to per-target connect.
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                self._daemon_supported = False
+                log.info("p2p: binary does not support connect-daemon; falling back to per-target connect")
+                return None
+            self._daemon_supported = True
+            self._daemon = proc
+            self._daemon_reader = asyncio.ensure_future(self._read_daemon(proc))
+            log.info("p2p connect-daemon started (pid %s)", proc.pid)
+            return proc
+
+    async def _read_daemon(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stdout is not None
+        try:
+            async for raw in proc.stdout:
+                try:
+                    event = json.loads(raw)
+                except ValueError:
+                    continue
+                kind = event.get("event")
+                target = str(event.get("target") or "")
+                req_id = str(event.get("id") or "")
+                if kind == "progress" and event.get("text"):
+                    text = str(event["text"])[:200]
+                    log.info("p2p connect %s: %s", target or "daemon", text)
+                    rid = req_id or self._pending_by_target.get(target, "")
+                    if rid in self._pending:
+                        self._pending[rid][1][0] = text
+                elif kind == "ready" and req_id in self._pending:
+                    fut, _ = self._pending.pop(req_id)
+                    if not fut.done():
+                        raw_udp = event.get("udp_port")
+                        udp_port = int(raw_udp) if isinstance(raw_udp, int) and not isinstance(raw_udp, bool) and 0 < raw_udp < 65536 else None
+                        fut.set_result((int(event["port"]), str(event.get("route") or "P2P"), udp_port))
+                elif kind == "error" and req_id in self._pending:
+                    fut, _ = self._pending.pop(req_id)
+                    if not fut.done():
+                        fut.set_exception(RuntimeError(str(event.get("error") or "打洞失败")))
+                elif kind == "lost" and target:
+                    link = self.links.get(target)
+                    if link is not None and link.daemon:
+                        link.lost = True
+        except Exception:
+            pass
+        # Daemon exited: fail any pending opens and mark all daemon-backed links as lost.
+        if self._daemon is proc:
+            self._daemon = None
+        for fut, last in list(self._pending.values()):
+            if not fut.done():
+                fut.set_exception(RuntimeError("打洞守护进程退出" + (f"，最后：{last[0]}" if last[0] else "")))
+        self._pending.clear()
+        self._pending_by_target.clear()
+        for link in self.links.values():
+            if link.daemon:
+                link.lost = True
+
+    def _daemon_send(self, payload: dict) -> bool:
+        proc = self._daemon
+        if proc is None or proc.returncode is not None or proc.stdin is None:
+            return False
+        try:
+            proc.stdin.write((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+            return True
+        except Exception:
+            return False
+
     async def _open(self, config: dict, target: str, headers: dict) -> _Link:
+        proc = await self._ensure_daemon()
+        if proc is not None:
+            return await self._open_via_daemon(proc, config, target, headers)
+        return await self._open_legacy(config, target, headers)
+
+    async def _open_via_daemon(self, proc: asyncio.subprocess.Process, config: dict, target: str, headers: dict) -> _Link:
+        req_id = secrets.token_hex(8)
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        last = [""]
+        self._pending[req_id] = (fut, last)
+        self._pending_by_target[target] = req_id
+        cmd = {
+            "cmd": "open",
+            "id": req_id,
+            "target": target,
+            "control_plane": config["control_plane"],
+            "reflector": ",".join(config.get("reflectors") or []),
+            "headers": dict(headers),
+        }
+        try:
+            if not self._daemon_send(cmd):
+                raise RuntimeError("打洞守护进程已退出")
+            assert proc.stdin is not None
+            await proc.stdin.drain()
+            port, route, udp_port = await asyncio.wait_for(fut, CONNECT_TIMEOUT_S)
+            return _Link(None, port, route, udp_port=udp_port, daemon=True)
+        except asyncio.TimeoutError:
+            self._daemon_send({"cmd": "close", "target": target})
+            raise RuntimeError(f"打洞超时（{CONNECT_TIMEOUT_S:.0f} 秒）" + (f"，停在：{last[0]}" if last[0] else "")) from None
+        finally:
+            self._pending.pop(req_id, None)
+            if self._pending_by_target.get(target) == req_id:
+                self._pending_by_target.pop(target, None)
+
+    async def _open_legacy(self, config: dict, target: str, headers: dict) -> _Link:
         env = {**child_env(self.exe), "MUXI_TCP_PUNCH": "1",
                "MUXI_CONTROL_PLANE_HEADERS": "\n".join(f"{k}: {v}" for k, v in headers.items())}
         # the forwarder's own log (MUXI_LOG_FILE), and its stderr next to it: a native abort
@@ -336,7 +490,9 @@ class Connector:
                     last = str(event["text"])[:200]
                     log.info("p2p connect %s: %s", target, last)
                 if event.get("event") == "ready":
-                    link = _Link(process, int(event["port"]), str(event.get("route") or "P2P"))
+                    raw_udp = event.get("udp_port")
+                    udp_port = int(raw_udp) if isinstance(raw_udp, int) and not isinstance(raw_udp, bool) and 0 < raw_udp < 65536 else None
+                    link = _Link(process, int(event["port"]), str(event.get("route") or "P2P"), udp_port=udp_port)
                     asyncio.ensure_future(self._watch(link))
                     return link
                 if event.get("event") == "error":
@@ -360,11 +516,17 @@ class Connector:
             idle = now - link.used > IDLE_S and target not in self.pinned and link.streams <= 0
             if not link.alive or idle:
                 self.links.pop(target, None)
-                self._kill(link)
+                self._close_link(target, link)
+
+    def _close_link(self, target: str, link: _Link) -> None:
+        if link.daemon:
+            self._daemon_send({"cmd": "close", "target": target})
+            return
+        self._kill(link)
 
     @staticmethod
     def _kill(link: _Link) -> None:
-        if link.process.returncode is None:
+        if link.process is not None and link.process.returncode is None:
             with contextlib.suppress(Exception):
                 if link.process.stdin is not None:
                     link.process.stdin.close()  # the forwarder exits when its stdin closes
@@ -385,12 +547,24 @@ class Connector:
                 link.streams -= 1
                 link.used = time.monotonic()
 
+    def udp_port_for(self, target: str) -> int | None:
+        """Loopback UDP datagram bridge port on the live P2P QUIC tunnel to ``target``, if supported."""
+        link = self.links.get(target)
+        return link.udp_port if link is not None and link.alive else None
+
     def forget(self, target: str) -> None:
         link = self.links.pop(target, None)
         if link is not None:
-            self._kill(link)
+            self._close_link(target, link)
 
     def close(self) -> None:
-        for link in self.links.values():
-            self._kill(link)
+        for target, link in list(self.links.items()):
+            self._close_link(target, link)
         self.links.clear()
+        proc, self._daemon = self._daemon, None
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(Exception):
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()

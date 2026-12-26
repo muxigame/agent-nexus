@@ -7,7 +7,10 @@ console decides which (``web.py``); both paths offer the same three calls here.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
+import time
 from pathlib import Path
 from typing import AsyncIterator
 from urllib.parse import quote, unquote
@@ -15,6 +18,59 @@ from urllib.parse import quote, unquote
 from . import remote
 from . import remote_hub as rh
 from .file_share import CHUNK, STREAM_CHUNK
+
+
+#: Default aggregate file-transfer ceiling (bytes/s) while a remote desktop session is active
+#: (16 Mbps in 16 KB bursts so interactive H.264 video, cursor and input never queue behind bulk files).
+DESKTOP_FILE_LIMIT_BPS = 2 * 1024 * 1024
+DESKTOP_FILE_CHUNK = 16 * 1024
+
+
+class BulkPacer:
+    """Process-wide QoS token bucket that yields bandwidth to active remote desktop sessions."""
+
+    def __init__(self, limit_bytes_per_s: int | None = None):
+        env_limit = os.environ.get("ANX_DESKTOP_FILE_LIMIT_BPS")
+        if limit_bytes_per_s is None and env_limit and env_limit.isdigit():
+            limit_bytes_per_s = max(64 * 1024, int(env_limit))
+        self.limit_bytes_per_s = float(limit_bytes_per_s or DESKTOP_FILE_LIMIT_BPS)
+        self.active_desktops = 0
+        self._tokens = float(DESKTOP_FILE_CHUNK * 2)
+        self._last = time.monotonic()
+
+    @property
+    def active(self) -> bool:
+        return self.active_desktops > 0
+
+    @contextlib.contextmanager
+    def desktop_hold(self):
+        self.active_desktops += 1
+        if self.active_desktops == 1:
+            self._tokens = float(DESKTOP_FILE_CHUNK * 2)
+            self._last = time.monotonic()
+        try:
+            yield
+        finally:
+            self.active_desktops = max(0, self.active_desktops - 1)
+
+    def chunk_size(self, default: int = STREAM_CHUNK) -> int:
+        return min(default, DESKTOP_FILE_CHUNK) if self.active else default
+
+    async def pace(self, nbytes: int) -> None:
+        if not self.active or nbytes <= 0 or self.limit_bytes_per_s <= 0:
+            return
+        rate = self.limit_bytes_per_s
+        burst = max(float(DESKTOP_FILE_CHUNK * 2), rate * 0.05)
+        now = time.monotonic()
+        self._tokens = min(burst, self._tokens + (now - self._last) * rate)
+        self._last = now
+        self._tokens -= nbytes
+        if self._tokens < 0:
+            wait = (-self._tokens) / rate
+            await asyncio.sleep(min(wait, 0.25))
+
+
+bulk_pacer = BulkPacer()
 
 
 class TransferError(remote.RemoteError):
@@ -82,11 +138,16 @@ async def p2p_put(port: int, ticket: str, directory: str, name: str, size: int |
         pending = b""
         async for part in body:
             pending += part
-            while len(pending) >= STREAM_CHUNK:
-                writer.write(rh.frame(rh.DATA, pending[:STREAM_CHUNK]))
-                pending = pending[STREAM_CHUNK:]
+            step = bulk_pacer.chunk_size(STREAM_CHUNK)
+            while len(pending) >= step:
+                chunk = pending[:step]
+                pending = pending[step:]
+                await bulk_pacer.pace(len(chunk))
+                writer.write(rh.frame(rh.DATA, chunk))
                 await writer.drain()
+                step = bulk_pacer.chunk_size(STREAM_CHUNK)
         if pending:
+            await bulk_pacer.pace(len(pending))
             writer.write(rh.frame(rh.DATA, pending))
         writer.write(rh.frame(rh.EXIT, {"code": 0}))
         await writer.drain()
@@ -222,8 +283,15 @@ class P2PPutStream(_Stream):
                 async for part in body:
                     if future.done():
                         break
-                    for start in range(0, len(part), STREAM_CHUNK):
-                        writer.write(rh.frame(rh.DATA, part[start:start + STREAM_CHUNK]))
+                    start = 0
+                    while start < len(part):
+                        if future.done():
+                            break
+                        step = bulk_pacer.chunk_size(STREAM_CHUNK)
+                        chunk = part[start:start + step]
+                        start += len(chunk)
+                        await bulk_pacer.pace(len(chunk))
+                        writer.write(rh.frame(rh.DATA, chunk))
                         await writer.drain()
             digest = sha256() if not future.done() else None
             writer.write(rh.frame(rh.EXIT, {"seq": seq, **({"sha256": digest} if digest else {})}))

@@ -1469,11 +1469,13 @@ class Session:
         #: list_screens), None: the main one; a switch asked for, applied before the next capture (_pace)
         self.screen_index = screen
         self.switch_to: int | None = None
+        self._switching_screen = False
         #: the extension (ANX_EXT): negotiated; its tasks (hello, watches, clipboard writes); the clipboard
         #: (desktop_clipboard.ClipBridge, also for a legacy ClientCutText); the screens message last sent
         self.ext = False
         self.ext_tasks: set[asyncio.Task] = set()
         self.clip = None
+        self.vdisplay = None
         self.screens_sent = None
 
     def _resumed(self) -> None:
@@ -1557,6 +1559,8 @@ class Session:
                     self.lane.close()
             if self.clip is not None:  # the paste folder goes with the session
                 self.clip.close()
+            if self.vdisplay is not None:
+                self.vdisplay.close_all()
             if self._has_cadence():
                 self._log_cadence(time.monotonic())
             if self.stats.total_frames:
@@ -1801,6 +1805,8 @@ class Session:
             index = message.get("index")
             if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < 64:
                 self._request_screen(index)
+        elif kind == "screen-add" and not self.passive:
+            self._spawn(self._add_virtual_screen(message))
         elif kind == "clip" and not self.passive:
             self._spawn(self._clip_apply(message))
         elif kind == "fb":
@@ -1905,12 +1911,28 @@ class Session:
         self.pending.set()
         self.poke.set()
 
+    def _lane_rtt_ok(self) -> bool:
+        """Keep video on the existing stream if the UDP lane is dramatically slower (e.g. VPN detour)."""
+        link = getattr(self.lane, "link", None)
+        if link is None or getattr(link, "srtt", None) is None or not self.flow.rtts:
+            return True
+        stream_rtt = self.flow.rtt_min()
+        limit = max(stream_rtt * 2.5, stream_rtt + 0.080)
+        if link.srtt > limit:
+            if not getattr(self, "_lane_rtt_warned", False):
+                self._lane_rtt_warned = True
+                log.warning("remote desktop: UDP lane srtt %.1fms exceeds stream %.1fms (limit %.1fms); staying on stream",
+                            link.srtt * 1000, stream_rtt * 1000, limit * 1000)
+            return False
+        self._lane_rtt_warned = False
+        return True
+
     def _lane_switch(self) -> None:
         """Before a frame: the video onto the lane (usable, H.264) or back into the RFB stream. The marker
         goes into the RFB stream right here, in order with the frames (rfb_splice.py), and the next frame
         is a key frame on its new path."""
         lane = self.lane
-        want = lane is not None and lane.usable and self._want_h264() and self.ext
+        want = lane is not None and lane.usable and self._want_h264() and self.ext and self._lane_rtt_ok()
         if want == self.on_lane and (not want or self.lane_gen == lane.gen):
             return
         self.on_lane = want
@@ -1950,6 +1972,7 @@ class Session:
             except Exception as exc:
                 log.warning("remote desktop: no clipboard (%s)", exc)
         hello = {"t": "hello", "v": EXT_VERSION, "features": ["screens", *(clip.features if clip is not None else ())], "host_os": host_os(),
+                 "virtual_screen": not self.passive,
                  "video": list(VIDEO_FEATURES) + (["lane"] if self.lane_config is not None else [])}
         if clip is not None and clip.dir_ok:
             hello["clip_dir"] = str(clip.clip_dir.path)
@@ -1985,7 +2008,7 @@ class Session:
         while True:
             await asyncio.sleep(SCREENS_POLL)
             screens = await asyncio.to_thread(list_screens)
-            if not screens or self.switch_to is not None:
+            if not screens or self.switch_to is not None or getattr(self, "_switching_screen", False):
                 continue
             # the monitor captured is known by its origin, not its position in the list: one unplugged
             # before it shifts the indices, one unplugged in its place leaves the index in range
@@ -2007,46 +2030,87 @@ class Session:
         """Capture monitor ``switch_to`` from now on (in :meth:`_pace`, between two captures): a new
         capture of it opened (the old one closed only when it opened), input mapped onto it, the
         framebuffer laid out again (DesktopSize when its size differs) and a new screens message."""
-        index, self.switch_to = self.switch_to, None
-        screens = await asyncio.to_thread(list_screens)
-        if screens and not 0 <= index < len(screens):
-            await self._send_screens(screens)  # no such monitor (any more): the viewer sees what is current
-            return
-        if screens and self._current_screen(screens) == index:
-            self.screen_index = index  # captured already
-            await self._send_screens(screens)
-            return
-        if self.ahead is not None:
-            self.ahead.cancel()
-            self.ahead = None
-        loop = asyncio.get_running_loop()
-
-        def swap():
-            old = self.screen
-            new = open_screen(index=index)
-            with contextlib.suppress(Exception):
-                old.close()
-            return new
+        self._switching_screen = True
         try:
-            self.screen = await self._bounded(loop.run_in_executor(self.capture, swap), "screen switch")
-        except _Stuck:
-            raise
-        except Exception as exc:
-            log.warning("remote desktop: monitor %d does not open (%s); staying on this one", index, exc)
-            await self._send_screens(screens or None)
+            index, self.switch_to = self.switch_to, None
+            screens = await asyncio.to_thread(list_screens)
+            if screens and not 0 <= index < len(screens):
+                await self._send_screens(screens)  # no such monitor (any more): the viewer sees what is current
+                return
+            if screens and self._current_screen(screens) == index:
+                self.screen_index = index  # captured already
+                await self._send_screens(screens)
+                return
+            if self.ahead is not None:
+                self.ahead.cancel()
+                self.ahead = None
+            # Release the native GPU DXGI/NVENC session before switching outputs so opening the
+            # target monitor never contends with the previous monitor's DXGI duplication handle.
+            await self._stop_gpu_h264(force=True)
+            loop = asyncio.get_running_loop()
+
+            def swap():
+                old = self.screen
+                new = open_screen(index=index)
+                with contextlib.suppress(Exception):
+                    old.close()
+                return new
+            try:
+                self.screen = await self._bounded(loop.run_in_executor(self.capture, swap), "screen switch")
+            except _Stuck:
+                raise
+            except Exception as exc:
+                log.warning("remote desktop: monitor %d does not open (%s); staying on this one", index, exc)
+                await self._send_screens(screens or None)
+                return
+            self.screen_index = index
+            if self.input is not None and hasattr(self.input, "screen"):
+                self.input.screen = self.screen  # input maps onto the new monitor (its origin, its scale)
+            log.info("remote desktop: now capturing monitor %d (%dx%d at %d,%d)", index, self.screen.width,
+                     self.screen.height, self.screen.left, self.screen.top)
+            self.full = True
+            self.previous = None
+            self.last_raw = None
+            self.cursor_key = None
+            self.changed_at = time.monotonic()
+            await self._layout()  # DesktopSize first (a new size), then the screens message
+            if self.switch_to is None:
+                await self._send_screens(screens or None)
+        finally:
+            self._switching_screen = False
+
+    async def _add_virtual_screen(self, message: dict) -> None:
+        from .virtual_display import VirtualDisplayError, VirtualDisplayManager
+        if self.vdisplay is None:
+            self.vdisplay = VirtualDisplayManager()
+        before = await asyncio.to_thread(list_screens)
+        before_origins = {(s["left"], s["top"]) for s in before}
+        width = message.get("width") or 1920
+        height = message.get("height") or 1080
+        try:
+            await asyncio.to_thread(self.vdisplay.create, width, height)
+        except VirtualDisplayError as exc:
+            await self._ext_send({"t": "screen-add-result", "ok": False, "error": str(exc)})
             return
-        self.screen_index = index
-        if self.input is not None and hasattr(self.input, "screen"):
-            self.input.screen = self.screen  # input maps onto the new monitor (its origin, its scale)
-        log.info("remote desktop: now capturing monitor %d (%dx%d at %d,%d)", index, self.screen.width,
-                 self.screen.height, self.screen.left, self.screen.top)
-        self.full = True
-        self.previous = None
-        self.last_raw = None
-        self.cursor_key = None
-        self.changed_at = time.monotonic()
-        await self._layout()  # DesktopSize first (a new size), then the screens message
+        except Exception as exc:
+            await self._ext_send({"t": "screen-add-result", "ok": False, "error": f"创建虚拟屏失败：{exc}"})
+            return
+        new_index = None
+        screens = before
+        for _ in range(15):
+            await asyncio.sleep(0.2)
+            screens = await asyncio.to_thread(list_screens)
+            added = [s for s in screens if (s["left"], s["top"]) not in before_origins]
+            if added:
+                new_index = added[-1]["index"]
+                break
+            if len(screens) > len(before):
+                new_index = screens[-1]["index"]
+                break
+        if new_index is not None:
+            self._request_screen(new_index)
         await self._send_screens(screens or None)
+        await self._ext_send({"t": "screen-add-result", "ok": True, "index": new_index})
 
     async def _clip_watch(self) -> None:
         """A copy made on the host (not this session's own paste): to the viewer."""

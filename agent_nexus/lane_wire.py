@@ -75,7 +75,7 @@ MAX_PACKET = 1200
 MAX_BODY = MAX_PACKET - HEADER_LEN - TAG_LEN  # 1170
 MAX_PSEQ = 0xFFFFFFFF
 
-F_KEY, F_RESET_CTX, F_RTX = 0x01, 0x02, 0x04
+F_KEY, F_RESET_CTX, F_RTX, F_RS = 0x01, 0x02, 0x04, 0x08
 _FRAME_FLAGS = F_KEY | F_RESET_CTX
 
 _MEDIA = struct.Struct(">BBIIHH")
@@ -442,8 +442,11 @@ def _fec(body: bytes) -> Fec | None:
     if len(body) < _FEC.size:
         return None
     flags, gen, frame, cap_ts, count, base, span, stride, j, len_xor = _FEC.unpack_from(body)
+    is_rs = bool(flags & F_RS)
     if not (0 < count <= MAX_FRAGS and span > 0 and base + span <= count
-            and 0 < stride and j < stride and j < span):
+            and 0 < stride and j < stride and (is_rs or j < span)):
+        return None
+    if is_rs and (span > 128 or stride > 128):
         return None
     return Fec(frame, cap_ts, count, base, span, stride, j, len_xor, bytes(body[_FEC.size:]), flags, gen)
 
@@ -524,6 +527,109 @@ def _xor(chunks) -> bytes:
     for c in chunks:
         acc ^= int.from_bytes(c.ljust(width, b"\0"), "big")
     return acc.to_bytes(width, "big")
+
+
+# --------------------------------------------------------------------------- GF(256) Cauchy Reed-Solomon FEC
+
+def _build_gf256():
+    exp = [0] * 512
+    log = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        log[x] = i
+        x <<= 1
+        if x & 0x100:
+            x ^= 0x11D
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    mul_tables = [bytes(256)]
+    for c in range(1, 256):
+        lc = log[c]
+        mul_tables.append(bytes([0] + [exp[lc + log[b]] for b in range(1, 256)]))
+    return exp, log, tuple(mul_tables)
+
+
+_GF_EXP, _GF_LOG, _GF_MUL = _build_gf256()
+
+
+def _gf_mul(a: int, b: int) -> int:
+    return 0 if (a == 0 or b == 0) else _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _gf_inv(a: int) -> int:
+    return _GF_EXP[255 - _GF_LOG[a]]
+
+
+def _cauchy(j: int, i: int) -> int:
+    """Entry (j, i) of the GF(256) Cauchy matrix with x_j = 128 + j, y_i = i (all square submatrices invertible)."""
+    return _gf_inv((128 + j) ^ i)
+
+
+def _gf_invert(matrix: list[list[int]]) -> list[list[int]] | None:
+    """Gauss-Jordan inverse of a square matrix over GF(256)."""
+    n = len(matrix)
+    aug = [row[:] + [1 if r == c else 0 for c in range(n)] for r, row in enumerate(matrix)]
+    for col in range(n):
+        pivot = next((r for r in range(col, n) if aug[r][col] != 0), None)
+        if pivot is None:
+            return None
+        if pivot != col:
+            aug[col], aug[pivot] = aug[pivot], aug[col]
+        inv_p = _gf_inv(aug[col][col])
+        if inv_p != 1:
+            row = aug[col]
+            for k in range(col, 2 * n):
+                row[k] = _gf_mul(row[k], inv_p)
+        for r in range(n):
+            if r != col and aug[r][col] != 0:
+                factor = aug[r][col]
+                target, src = aug[r], aug[col]
+                for k in range(col, 2 * n):
+                    target[k] ^= _gf_mul(factor, src[k])
+    return [row[n:] for row in aug]
+
+
+def _gf_linear_comb(coeffs_and_chunks: list[tuple[int, bytes]], width: int) -> bytes:
+    """Compute sum(c * chunk) over GF(256) using C-speed bytes.translate + big-int XOR."""
+    acc = 0
+    for c, chunk in coeffs_and_chunks:
+        if c == 0:
+            continue
+        padded = chunk if len(chunk) == width else chunk.ljust(width, b"\0")
+        scaled = padded if c == 1 else padded.translate(_GF_MUL[c])
+        acc ^= int.from_bytes(scaled, "big")
+    return acc.to_bytes(width, "big")
+
+
+def rs_fec_for(frags: list[Media], group: int = 10, parities: int = 6) -> list[Fec]:
+    """GF(256) Cauchy Reed-Solomon parity packets: recovers ANY ``parities`` lost fragments per ``group``."""
+    if not frags or not 1 <= group <= 128 or not 1 <= parities <= 128:
+        raise ValueError("bad RS FEC parameters")
+    first = frags[0]
+    count = first.count
+    if len(frags) != count or [f.idx for f in frags] != list(range(count)):
+        raise ValueError("rs_fec_for needs every fragment of one frame, in order")
+    out = []
+    flags = (first.flags & _FRAME_FLAGS) | F_RS
+    for base in range(0, count, group):
+        span = min(group, count - base)
+        block = frags[base:base + span]
+        width = max(len(f.payload) for f in block)
+        for j in range(parities):
+            len_hi = 0
+            len_lo = 0
+            terms = []
+            for i, frag in enumerate(block):
+                c = _cauchy(j, i)
+                L = len(frag.payload)
+                len_hi ^= _gf_mul(c, L >> 8)
+                len_lo ^= _gf_mul(c, L & 0xFF)
+                terms.append((c, frag.payload))
+            parity = _gf_linear_comb(terms, width)
+            out.append(Fec(first.frame, first.cap_ts, count, base, span, parities, j,
+                           (len_hi << 8) | len_lo, parity, flags, first.gen))
+    return out
 
 
 def fec_for(frags: list[Media], group: int = 10, parities: int = 1) -> list[Fec]:
@@ -608,7 +714,7 @@ class Reassembler:
         if isinstance(msg, Media):
             part.frags.setdefault(msg.idx, msg.payload)
         else:
-            slot = (msg.base, msg.span, msg.stride, msg.j)
+            slot = (msg.base, msg.span, msg.stride, msg.j, bool(msg.flags & F_RS))
             # A sender needs at most one parity per fragment; more is a broken peer.
             if slot not in part.fecs and len(part.fecs) < part.count + 16:
                 part.fecs[slot] = msg
@@ -621,9 +727,13 @@ class Reassembler:
 
     def _recover(self, part: _Partial) -> None:
         progress = True
-        while progress and len(part.frags) < part.count:
+        while progress and len(part.fecs) and len(part.frags) < part.count:
             progress = False
+            rs_blocks: dict[tuple[int, int, int], list[Fec]] = {}
             for fec in part.fecs.values():
+                if fec.flags & F_RS:
+                    rs_blocks.setdefault((fec.base, fec.span, fec.stride), []).append(fec)
+                    continue
                 missing = [i for i in fec.covers() if i not in part.frags]
                 if len(missing) != 1:
                     continue
@@ -636,6 +746,55 @@ class Reassembler:
                 part.frags[missing[0]] = _xor([fec.parity, *known])[:length]
                 part.recovered += 1
                 progress = True
+            for (base, span, _stride), fecs in rs_blocks.items():
+                missing = [i for i in range(span) if (base + i) not in part.frags]
+                if not missing or len(fecs) < len(missing):
+                    continue
+                r = len(missing)
+                chosen = fecs[:r]
+                width = max(len(f.parity) for f in chosen)
+                if any(len(f.parity) != width for f in chosen):
+                    continue
+                known = [i for i in range(span) if (base + i) in part.frags]
+                if any(len(part.frags[base + i]) > width for i in known):
+                    continue
+                sub = [[_cauchy(f.j, m) for m in missing] for f in chosen]
+                inv = _gf_invert(sub)
+                if inv is None:
+                    continue
+                # Subtract known fragments from each chosen parity equation
+                rhs_hi: list[int] = []
+                rhs_lo: list[int] = []
+                rhs_data: list[bytes] = []
+                for f in chosen:
+                    hi = f.len_xor >> 8
+                    lo = f.len_xor & 0xFF
+                    terms = [(1, f.parity)]
+                    for i in known:
+                        c = _cauchy(f.j, i)
+                        chunk = part.frags[base + i]
+                        L = len(chunk)
+                        hi ^= _gf_mul(c, L >> 8)
+                        lo ^= _gf_mul(c, L & 0xFF)
+                        terms.append((c, chunk))
+                    rhs_hi.append(hi)
+                    rhs_lo.append(lo)
+                    rhs_data.append(_gf_linear_comb(terms, width))
+                # Multiply by inv to recover every missing fragment in this block simultaneously
+                for row_idx, m in enumerate(missing):
+                    inv_row = inv[row_idx]
+                    rec_hi = 0
+                    rec_lo = 0
+                    for col_idx, c in enumerate(inv_row):
+                        rec_hi ^= _gf_mul(c, rhs_hi[col_idx])
+                        rec_lo ^= _gf_mul(c, rhs_lo[col_idx])
+                    rec_len = (rec_hi << 8) | rec_lo
+                    if rec_len > width:
+                        continue
+                    rec_payload = _gf_linear_comb(list(zip(inv_row, rhs_data)), width)[:rec_len]
+                    part.frags[base + m] = rec_payload
+                    part.recovered += 1
+                    progress = True
 
     def _finish(self, frame: int) -> None:
         self.pending.pop(frame, None)

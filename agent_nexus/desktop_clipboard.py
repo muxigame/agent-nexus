@@ -246,9 +246,14 @@ class ClipDir:
     def __init__(self, base: str | Path | None = None):
         if base is None:
             name = "agent-nexus-clip" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
-            # Windows: the user's own temp (its ACL keeps other users out), never a shared one (see create)
+            # Windows: the user's own temp (its ACL keeps other users out), never a shared one (see create).
+            # When running as LocalSystem service (no user LOCALAPPDATA, temp points to C:\Windows\Temp),
+            # use Agent Nexus's own protected data directory instead of disabling file paste.
             local = os.environ.get("LOCALAPPDATA") if sys.platform == "win32" else None
-            base = (Path(local) / "Temp" if local else Path(tempfile.gettempdir())) / name
+            candidate = (Path(local) / "Temp" if local else Path(tempfile.gettempdir())) / name
+            if sys.platform == "win32" and _shared_windows_temp(str(candidate)):
+                candidate = paths.default_root() / "clip-tmp"
+            base = candidate
         self.base = Path(base)
         self.path: Path | None = None
 
@@ -382,10 +387,21 @@ class WindowsClipboard:
         pass
 
     def counter(self):
+        self._sync_desktop()
         return int(self.user32.GetClipboardSequenceNumber())
+
+    @staticmethod
+    def _sync_desktop() -> None:
+        """Keep the clipboard worker thread attached to the active input desktop (Windows service / lock-unlock)."""
+        try:
+            from . import winsession
+            winsession.sync_input_desktop()
+        except Exception:
+            pass
 
     @contextlib.contextmanager
     def _open(self, hwnd=None):
+        self._sync_desktop()
         for _ in range(OPEN_TRIES):
             if self.user32.OpenClipboard(hwnd):
                 break
@@ -612,6 +628,8 @@ class LinuxClipboard:
     def _types(self) -> list[str]:
         if self.tool == "wl":
             out = _run(["wl-paste", "--list-types"])
+        elif self.tool == "xsel":
+            return ["UTF8_STRING"]
         else:
             out = _run(["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"])
         return [line.strip() for line in out.decode("utf-8", "replace").splitlines() if line.strip()]
@@ -619,11 +637,15 @@ class LinuxClipboard:
     def _get(self, kind: str) -> bytes:
         if self.tool == "wl":
             return _run(["wl-paste", "--no-newline", "--type", kind], timeout=10)
+        if self.tool == "xsel":
+            return _run(["xsel", "--clipboard", "--output"], timeout=10)
         return _run(["xclip", "-selection", "clipboard", "-o", "-t", kind], timeout=10)
 
     def _set(self, kind: str, data: bytes) -> None:
         if self.tool == "wl":
             _run(["wl-copy", "--type", kind], data)
+        elif self.tool == "xsel":
+            _run(["xsel", "--clipboard", "--input"], data)
         else:
             _run(["xclip", "-selection", "clipboard", "-t", kind, "-i"], data)
 
@@ -684,6 +706,8 @@ def open_clipboard(platform: str | None = None):
         # wl-paste needs focus, and the poll would make a surface flash on the host every second
         if os.environ.get("DISPLAY") and shutil.which("xclip"):
             return LinuxClipboard("xclip")
+        if os.environ.get("DISPLAY") and shutil.which("xsel"):
+            return LinuxClipboard("xsel")
         if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy") and shutil.which("wl-paste"):
             return LinuxClipboard("wl")
     except Exception as exc:
