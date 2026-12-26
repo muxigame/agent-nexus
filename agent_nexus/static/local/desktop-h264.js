@@ -40,7 +40,7 @@ export const STALL_MS = 2000;
  *  noVNC waits for Display.flush() before reading another picture. A decoder that accepted the
  *  first one but waits for more (e.g. a legacy VideoToolbox SPS without VUI on D3D11) never gets
  *  those frames. Keep the ordinary stall and failure thresholds everywhere else. */
-export const BLOCKED_FIRST_MS = 500;
+export const BLOCKED_FIRST_MS = 1500;
 /** failures within this window that move to software, and that give up */
 export const FAILURE_WINDOW_MS = 30000;
 export const SOFTWARE_AFTER = 2;

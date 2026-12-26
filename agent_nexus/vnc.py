@@ -1121,8 +1121,11 @@ class Flow:
 
     def budget(self) -> int:
         rate = self.rate()
+        severe_queue = bool(self.rtts) and self.rtt_recent() - self.rtt_min() > 0.5
         if rate is None:
-            return INITIAL_WINDOW
+            return MIN_WINDOW if severe_queue else INITIAL_WINDOW
+        if severe_queue:
+            return int(max(32 * 1024, rate * max(self.rtt_min(), 0.03)))
         return int(max(MIN_WINDOW, rate * max(self.rtt_min(), 0.03) * 2.5))
 
     async def wait(self, reason=None) -> None:
@@ -2544,11 +2547,13 @@ class Session:
         sent), else 85 % of ``current`` (the content needed less: what got through says nothing of the link);
         70 % of it when nothing got measured."""
         delivered = self._delivered()
+        severe_queue = (bool(self.flow.rtts) and self.flow.rtt_recent() - self.flow.rtt_min() > 0.5
+                        and self.flow.rtt_min() >= 0.15)
         if not delivered:
-            return current * 0.7
+            return current * (0.5 if severe_queue else 0.7)
         sent = self.flow.sent_rate()
         sent = None if sent is None else sent * 8
-        if link_limited or delivered >= current * LINK_LIMITED or (
+        if severe_queue or link_limited or delivered >= current * LINK_LIMITED or (
                 sent is not None and (sent >= current * LINK_LIMITED or delivered < sent * 0.8)):
             return min(current, delivered) * 0.85
         return current * 0.85
