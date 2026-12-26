@@ -427,6 +427,16 @@ class Screen:
     def grab_raw(self):
         """(BGRA bytes, (w, h), None) -- comparing bytes is far cheaper than comparing images, and the
         session does that (mss cannot tell a change)."""
+        if sys.platform == "win32":
+            try:
+                from . import winsession
+                if winsession.sync_input_desktop():
+                    import mss
+                    with contextlib.suppress(Exception):
+                        self.mss.close()
+                    self.mss = mss.mss()
+            except Exception:
+                pass
         shot = self.mss.grab(self.monitor)
         return shot.bgra, shot.size, None
 
@@ -784,6 +794,7 @@ class WindowsInput:
         self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.screen = screen
         self.buttons = 0
+        self._mods: set[int] = set()
         ULONG_PTR = ctypes.c_size_t
 
         class MOUSEINPUT(ctypes.Structure):
@@ -810,6 +821,11 @@ class WindowsInput:
         self.vh = max(1, self.user32.GetSystemMetrics(79))
 
     def _send(self, *inputs):
+        try:
+            from . import winsession
+            winsession.sync_input_desktop()
+        except Exception:
+            pass
         array = (self.INPUT * len(inputs))(*inputs)
         self.user32.SendInput(len(inputs), array, self.ctypes.sizeof(self.INPUT))
 
@@ -839,6 +855,18 @@ class WindowsInput:
         self._send(*events)
 
     def key(self, down: bool, keysym: int) -> None:
+        if keysym in (0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA):
+            if down:
+                self._mods.add(keysym)
+            else:
+                self._mods.discard(keysym)
+        if down and keysym == 0xFFFF and (self._mods & {0xFFE3, 0xFFE4}) and (self._mods & {0xFFE9, 0xFFEA}):
+            try:
+                from . import winsession
+                if winsession.send_sas():
+                    return
+            except Exception:
+                pass
         flags = 0 if down else 0x0002
         vk = KEYSYM_VK.get(keysym)
         if vk is None and 0x20 <= keysym <= 0x7E:
@@ -868,6 +896,7 @@ class X11Input:
         self.display = display.Display()
         self.screen = screen
         self.buttons = 0
+        self._mods: set[int] = set()
 
     def pointer(self, mask: int, x: int, y: int) -> None:
         d, X = self.display, self.X
@@ -1113,6 +1142,13 @@ class Flow:
                 if not count_full and self.bytes < gate_budget:
                     break
                 now = time.monotonic()
+                if self.replayed and now - self.route_at > 2.5:
+                    # Old-route fences lost across relay->direct migration must not wedge the new path.
+                    while self.replayed and self.inflight:
+                        _, old_size, _ = self.inflight.popleft()
+                        self.bytes -= old_size
+                        self.replayed -= 1
+                    continue
                 if now - self.last_ack > STALL_TIMEOUT:
                     raise ConnectionError("the viewer stopped answering")
                 # only a full byte window says the link is the limit (a full frame count: just a long round trip)

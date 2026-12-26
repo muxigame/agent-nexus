@@ -879,16 +879,10 @@ def cmd_peer_relay(args: argparse.Namespace, _root: Path) -> int:
     return 0
 
 
-def cmd_model_proxy(args: argparse.Namespace, root: Path) -> int:
-    from .agents.api import proxy_cli
-
-    return proxy_cli.main(args, root)
-
-
 ROOT_COMMANDS = {"peer-relay": cmd_peer_relay, "migrate": cmd_migrate, "secrets": cmd_secrets, "device": cmd_device, "wake": cmd_wake,
                  "hook": cmd_hook, "integrate": cmd_integrate, "term": cmd_term, "mcp": cmd_mcp,
                  "devices": cmd_remote, "exec": cmd_remote, "wait": cmd_remote, "kill": cmd_remote,
-                 "cp": cmd_remote, "model-proxy": cmd_model_proxy}
+                 "cp": cmd_remote}
 
 COMMANDS = {
     "serve": cmd_serve, "status": cmd_status, "start": cmd_lifecycle, "stop": cmd_lifecycle,
@@ -905,9 +899,6 @@ def build_parser() -> argparse.ArgumentParser:
     from . import __version__
     parser.add_argument("--version", action="version", version=f"{PROG} {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    from .agents.api import proxy_cli
-
-    proxy_cli.add_parser(sub)
 
     p = sub.add_parser("serve", help="run the supervisor and the web console")
     p.add_argument("--qa-supervisor-product", action="store_true", help=argparse.SUPPRESS)

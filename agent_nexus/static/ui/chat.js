@@ -2198,9 +2198,8 @@ export function mountChat(container, api, opts = {}) {
       row("CLI Agent", isApiKind(S.kind) ? "未选 CLI" : kindShort(S.kind, agentInfo()), jump("选择 CLI", "bot", () => agentMenu(anchor, { cliOnly: true }))),
       modelChoosable(agentInfo(), S.kind) ? row("CLI 账号模型", currentModel() || "默认模型", jump("更改模型", "cpu", () => modelMenu(anchor))) : null);
     const apiFields = el("div", { class: "chat-config-models stack" },
-      field("API 模型（含合并反代节点）", flatApiSelect),
+      field("API 模型", flatApiSelect),
       el("div", { class: "row wrap", style: { gap: "12px" } },
-        el("a", { href: "#/agent?tab=proxy&device=", class: "small" }, "账号池与反代"),
         el("a", { href: "#/agent?tab=api&device=", class: "small" }, "模型与 API 设置")));
     mount(body, apiFields, cliByDevice,
       row("工作目录", folder.title, el("div", { class: "row wrap" },
@@ -2341,7 +2340,6 @@ export function mountChat(container, api, opts = {}) {
       if (!active) entries.push({ label: info?.label || apiName(kind), checked: true, disabled: true, hint: "不可用" });
       for (const e of allApi) entries.push(apiItem(e, e === active && ok));
       entries.push("sep",
-        { label: "管理账号池与反代…", onClick: () => { location.hash = `#/agent?tab=proxy&device=${encodeURIComponent(S.device ?? "")}`; } },
         { label: "管理模型与 API…", onClick: () => apiSettings() });
       menu(anchor, entries, { label: "模型", cls: "chat-model-pop", align: "end" });
       return;

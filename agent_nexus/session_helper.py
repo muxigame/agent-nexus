@@ -141,12 +141,33 @@ def helper_argv(python: Path | None = None) -> list[str]:
     return [str(python), "-m", "agent_nexus.session_helper"]
 
 
+def active_desktop_session() -> dict | None:
+    """The graphical session to share (on Windows includes the pre-login console lock screen)."""
+    if WINDOWS:
+        from . import winsession
+        return winsession.active_desktop_session()
+    return active_session()
+
+
 def _launch_windows(root: Path, active: dict) -> bool:
     from . import winsession
     try:
-        env = paths.clean_env(winsession.environment(active["uid"]))
+        try:
+            base_env = winsession.environment(active["uid"])
+        except OSError:
+            base_env = dict(os.environ)
+        env = paths.clean_env(base_env)
         env.update(ANX_ROOT=str(root), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
-        winsession.spawn(active["uid"], helper_argv(), paths.app_dir(), env, flags=winsession.CREATE_NO_WINDOW)
+        if winsession.is_system():
+            try:
+                winsession.spawn_system_in_session(active["uid"], helper_argv(), paths.app_dir(), env,
+                                                   flags=winsession.CREATE_NO_WINDOW)
+            except OSError:
+                winsession.spawn(active["uid"], helper_argv(), paths.app_dir(), env,
+                                 flags=winsession.CREATE_NO_WINDOW)
+        else:
+            winsession.spawn(active["uid"], helper_argv(), paths.app_dir(), env,
+                             flags=winsession.CREATE_NO_WINDOW)
     except OSError as exc:
         log.warning("could not start the session helper in session %s: %s", active["uid"], exc)
         return False
@@ -258,7 +279,7 @@ class _Helper:
 class SessionRegistry:
     """The core's end of the socket, and the remote hub's ``desktop`` service when it runs as root."""
 
-    def __init__(self, path: Path | None = None, *, root: Path | None = None, active=active_session,
+    def __init__(self, path: Path | None = None, *, root: Path | None = None, active=active_desktop_session,
                  launch=launch_helper, peer_pid=_peer_pid, end_process=_end_process):
         self.path = path or socket_path()
         self.root = root
@@ -424,8 +445,11 @@ class SessionRegistry:
 async def _connect():
     """The core's socket (Linux) or loopback port (Windows: ``<ANX_ROOT>/session.port``)."""
     if WINDOWS:
+        from .remote_hub import set_tcp_nodelay
         port = int((Path(os.environ.get("ANX_ROOT") or ".") / PORT_FILE).read_text(encoding="ascii").strip())
-        return await asyncio.open_connection("127.0.0.1", port)
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        set_tcp_nodelay(writer)
+        return reader, writer
     return await asyncio.open_unix_connection(str(socket_path()))
 
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 
 WINDOWS = sys.platform == "win32"
 
@@ -29,11 +30,18 @@ if WINDOWS:
 
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    _u32 = ctypes.WinDLL("user32", use_last_error=True)
     _wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
     _env = ctypes.WinDLL("userenv", use_last_error=True)
 
     HANDLE = wintypes.HANDLE
     TOKEN_QUERY = 0x0008
+    TOKEN_ALL_ACCESS = 0x000F_01FF
+    MAXIMUM_ALLOWED = 0x0200_0000
+    TOKEN_SESSION_ID = 12
+    SECURITY_IDENTIFICATION = 1
+    TOKEN_PRIMARY = 1
+    UOI_NAME = 2
     WTS_CURRENT_SERVER_HANDLE = 0
     WTSUserName, WTSDomainName = 5, 7
     WTSActive = 0
@@ -112,6 +120,21 @@ if WINDOWS:
     _adv.CreateProcessAsUserW.argtypes = (HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
                                           wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
                                           ctypes.POINTER(_StartupInfoEx), ctypes.POINTER(_ProcessInformation))
+    _adv.DuplicateTokenEx.argtypes = (HANDLE, wintypes.DWORD, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                      ctypes.POINTER(HANDLE))
+    _adv.SetTokenInformation.argtypes = (HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    _k32.GetCurrentThreadId.restype = wintypes.DWORD
+    _u32.OpenInputDesktop.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _u32.OpenInputDesktop.restype = HANDLE
+    _u32.GetThreadDesktop.argtypes = (wintypes.DWORD,)
+    _u32.GetThreadDesktop.restype = HANDLE
+    _u32.SetThreadDesktop.argtypes = (HANDLE,)
+    _u32.SetThreadDesktop.restype = wintypes.BOOL
+    _u32.CloseDesktop.argtypes = (HANDLE,)
+    _u32.CloseDesktop.restype = wintypes.BOOL
+    _u32.GetUserObjectInformationW.argtypes = (HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                               ctypes.POINTER(wintypes.DWORD))
+    _u32.GetUserObjectInformationW.restype = wintypes.BOOL
     _wts.WTSQueryUserToken.argtypes = (wintypes.ULONG, ctypes.POINTER(HANDLE))
     _wts.WTSQuerySessionInformationW.argtypes = (HANDLE, wintypes.DWORD, ctypes.c_int,
                                                  ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(wintypes.DWORD))
@@ -290,6 +313,73 @@ def active_session() -> dict | None:
     return None
 
 
+def active_desktop_session() -> dict | None:
+    """The graphical session to share, including the pre-login console lock screen when no user is logged on."""
+    found = active_session()
+    if found is not None or not WINDOWS:
+        return found
+    console = _k32.WTSGetActiveConsoleSessionId()
+    if console == NO_SESSION:
+        return None
+    domain, user = session_user(int(console))
+    return {"id": str(int(console)), "uid": int(console), "user": user or "SYSTEM",
+            "domain": domain, "type": "console"}
+
+
+_thread_desktop = threading.local()
+
+
+def _desktop_name(handle) -> str:
+    if not handle:
+        return ""
+    buf = ctypes.create_unicode_buffer(256)
+    needed = wintypes.DWORD()
+    if not _u32.GetUserObjectInformationW(handle, UOI_NAME, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+        return ""
+    return buf.value or ""
+
+
+def sync_input_desktop() -> bool:
+    """Attach the calling thread to the current input desktop (Default / Winlogon / UAC) when it changes.
+
+    Returns True when the thread switched to a different desktop. Safe no-op when unprivileged."""
+    if not WINDOWS:
+        return False
+    hdesk = _u32.OpenInputDesktop(0, False, MAXIMUM_ALLOWED)
+    if not hdesk:
+        return False
+    try:
+        target = _desktop_name(hdesk)
+        current = _desktop_name(_u32.GetThreadDesktop(_k32.GetCurrentThreadId()))
+        if not target or target.lower() == current.lower():
+            _u32.CloseDesktop(hdesk)
+            return False
+        if not _u32.SetThreadDesktop(hdesk):
+            _u32.CloseDesktop(hdesk)
+            return False
+        prev = getattr(_thread_desktop, "handle", None)
+        _thread_desktop.handle = hdesk
+        if prev:
+            _u32.CloseDesktop(prev)
+        return True
+    except Exception:
+        _u32.CloseDesktop(hdesk)
+        return False
+
+
+def send_sas() -> bool:
+    """Inject Secure Attention Sequence (Ctrl+Alt+Del) when running as LocalSystem."""
+    if not WINDOWS:
+        return False
+    try:
+        sas = ctypes.WinDLL("sas", use_last_error=True)
+        sas.SendSAS.argtypes = (wintypes.BOOL,)
+        sas.SendSAS(False)
+        return True
+    except OSError:
+        return False
+
+
 def process_session(pid: int) -> int | None:
     value = wintypes.DWORD()
     if WINDOWS and _k32.ProcessIdToSessionId(pid, ctypes.byref(value)):
@@ -392,18 +482,84 @@ def _attribute_list(count: int):
     return attributes
 
 
-def _create(session: int, argv: list[str], cwd, env: dict[str, str] | None, flags: int, startup,
-            inherit: bool = True) -> tuple[int, int]:
+def _create_with_token(token, argv: list[str], cwd, env: dict[str, str] | None, flags: int, startup,
+                       inherit: bool = True) -> tuple[int, int]:
     info = _ProcessInformation()
     command = ctypes.create_unicode_buffer(subprocess.list2cmdline([str(item) for item in argv]))
     block = _environment_block(env) if env is not None else None
-    with _Token(session) as token:
-        if not _adv.CreateProcessAsUserW(token, None, command, None, None, inherit,
-                                         flags | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                                         block, str(cwd) if cwd else None, ctypes.byref(startup), ctypes.byref(info)):
-            raise _error()
+    if not _adv.CreateProcessAsUserW(token, None, command, None, None, inherit,
+                                     flags | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                                     block, str(cwd) if cwd else None, ctypes.byref(startup), ctypes.byref(info)):
+        raise _error()
     _k32.CloseHandle(info.hThread)
     return int(info.dwProcessId), info.hProcess
+
+
+def _create(session: int, argv: list[str], cwd, env: dict[str, str] | None, flags: int, startup,
+            inherit: bool = True) -> tuple[int, int]:
+    with _Token(session) as token:
+        return _create_with_token(token, argv, cwd, env, flags, startup, inherit=inherit)
+
+
+class _SystemSessionToken:
+    """Duplicate the LocalSystem service token into ``session`` so a helper can capture Winlogon/UAC."""
+
+    def __init__(self, session: int):
+        self.handle = HANDLE()
+        proc_token = HANDLE()
+        if not _adv.OpenProcessToken(_k32.GetCurrentProcess(), TOKEN_ALL_ACCESS, ctypes.byref(proc_token)):
+            raise _error()
+        try:
+            if not _adv.DuplicateTokenEx(proc_token, MAXIMUM_ALLOWED, None, SECURITY_IDENTIFICATION,
+                                         TOKEN_PRIMARY, ctypes.byref(self.handle)):
+                raise _error()
+        finally:
+            _k32.CloseHandle(proc_token)
+        sid = wintypes.DWORD(int(session))
+        if not _adv.SetTokenInformation(self.handle, TOKEN_SESSION_ID, ctypes.byref(sid), ctypes.sizeof(sid)):
+            err = _error()
+            _k32.CloseHandle(self.handle)
+            raise err
+
+    def __enter__(self):
+        return self.handle
+
+    def __exit__(self, *_):
+        _k32.CloseHandle(self.handle)
+
+
+def spawn_system_in_session(session: int, argv: list[str], cwd, env: dict[str, str] | None,
+                            log_file=None, flags: int = 0):
+    """Start ``argv`` as LocalSystem inside interactive ``session`` (captures lock screen & UAC)."""
+    from .winspawn import HeldProcess
+    null = open(os.devnull, "rb")
+    attributes = None
+    try:
+        handles = [msvcrt.get_osfhandle(null.fileno())]
+        if log_file is not None:
+            handles.append(msvcrt.get_osfhandle(log_file.fileno()))
+        for handle in handles:
+            os.set_handle_inheritable(handle, True)
+        attributes = _attribute_list(1)
+        handle_list = (HANDLE * len(handles))(*handles)
+        if not _k32.UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handle_list,
+                                              ctypes.sizeof(handle_list), None, None):
+            raise _error()
+        startup = _StartupInfoEx()
+        startup.StartupInfo.cb = ctypes.sizeof(_StartupInfoEx)
+        startup.StartupInfo.lpDesktop = "winsta0\\default"
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+        startup.StartupInfo.hStdInput = handles[0]
+        startup.StartupInfo.hStdOutput = handles[-1] if log_file is not None else None
+        startup.StartupInfo.hStdError = handles[-1] if log_file is not None else None
+        startup.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
+        with _SystemSessionToken(session) as token:
+            pid, process = _create_with_token(token, argv, cwd, env, flags, startup)
+        return HeldProcess(pid, process)
+    finally:
+        if attributes is not None:
+            _k32.DeleteProcThreadAttributeList(attributes)
+        null.close()
 
 
 def spawn(session: int, argv: list[str], cwd, env: dict[str, str] | None, log_file=None, flags: int = 0):

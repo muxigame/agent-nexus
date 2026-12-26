@@ -7,13 +7,11 @@
 
 import { el, icon, mount, toast, bytes, relTime, emptyState, skeletonRows, errorState, confirmDialog, copy } from "./ui.js";
 import { mountApiAdmin } from "./api-admin.js";
-import { mountProxyAdmin } from "./proxy-admin.js";
 import { kindGlyph, kindSvg } from "./kind-icons.js";
 
 /** Extra tabs of the 「Agent」 page (agent-wire.js agentPage): {id, label, mount(container, api, {device, local})}. */
 export const AGENT_PAGE_TABS = [
   { id: "api", label: "API", mount: (container, api, options) => mountApiAdmin(container, api, options) },
-  { id: "proxy", label: "账号池", mount: (container, api, options) => mountProxyAdmin(container, api, options) },
 ];
 
 // ---------------------------------------------------------------- icons not in the shared set (Lucide, ISC)

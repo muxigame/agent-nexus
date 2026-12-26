@@ -1071,7 +1071,34 @@ class DxgiScreen:
             raise AttributeError("wait_change")
         return self._wait_change
 
+    def _sync_desktop(self) -> bool:
+        """Follow Windows input desktop switches (Default <-> Winlogon lock screen / UAC)."""
+        try:
+            from . import winsession
+            if not winsession.sync_input_desktop():
+                return False
+        except Exception:
+            return False
+        log.info("remote desktop: switched capture thread to active Windows input desktop")
+        self._close_native_encoder()
+        if self.dup is not None:
+            if self.held:
+                with contextlib.suppress(Exception):
+                    self.dup.release()
+                self.held = False
+            self._drop()
+        if self.gdi is not None:
+            with contextlib.suppress(Exception):
+                self.gdi.close()
+            self.gdi = None
+        self.gdi_failing = False
+        self.retry_at = 0.0
+        self.gdi_retry_at = 0.0
+        return True
+
     def _wait_change(self, timeout: float) -> bool:
+        if self._sync_desktop():
+            return True
         self._power_tick()
         if self.dup is None or self.held or self.fresh:
             return True
@@ -1115,6 +1142,8 @@ class DxgiScreen:
         # Windows pre-3.13 uses QPC there and GetTickCount64 in standard monotonic().
         started = session_clock.monotonic()
         encoder = getattr(self, "_native_encoder", None)
+        if self._sync_desktop():
+            return "legacy", b"", started, False, bool(encoder)
         if getattr(self, "_native_fault", False) or self.dup is None or self.fresh:
             return "legacy", b"", started, False, bool(encoder)
         original = self.dup
@@ -1179,6 +1208,7 @@ class DxgiScreen:
     def _grab_raw(self):
         if self.closed:
             raise RuntimeError("capture closed")
+        self._sync_desktop()
         self._power_tick()
         if self.dup is None:
             self._retry()

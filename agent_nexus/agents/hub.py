@@ -30,7 +30,7 @@ from . import prompts as prompts_mod
 from . import commands as commands_mod
 from . import registry, sessions, workdirs
 from .api import config as api_config
-from .api import proxy_ops, service as api_service
+from .api import service as api_service
 from . import model_catalog
 from .installs import InstallError, Installs, npm_latest
 from .mcp_probe import NAME as MCP_NAME
@@ -60,15 +60,12 @@ OPS: tuple[str, ...] = (
     "agent_file_stat", "agent_file_read", "agent_commands",
     "agent_attach_begin", "agent_attach_put", "agent_attach_drop", "agent_scratch",
     *api_service.OPS,
-    *proxy_ops.OPS,
 )
 READ_WAIT_S = 20.0
 #: How long a forwarded call may take before the caller gives up waiting (it is never cancelled).
 CALL_TIMEOUT_S = {"agent_info": 45.0, "agent_install": 45.0, "agent_sessions": 45.0, "agent_session_read": 45.0,
                   "agent_run_open": 60.0, "agent_api_test": 45.0, "agent_api_models": 45.0,
-                  "agent_models": 45.0, "agent_model_check": 60.0,
-                  "model_proxy_account_login": 180.0, "model_proxy_account_quota": 60.0,
-                  "model_proxy_account_refresh": 60.0}
+                  "agent_models": 45.0, "agent_model_check": 60.0}
 DEFAULT_TIMEOUT_S = 30.0
 SWEEP_EVERY_S = 6 * 3600.0
 #: how long a run waits for the target device's scratch folder (gateway mode) before it goes on without one (the
@@ -459,7 +456,6 @@ class AgentHub:
         #: API providers as agents (§16.4): kinds ``api:<provider>/<model>``, in-process runs
         self.api = api_service.ApiAgents(self.root, config=self._config, gateway=self._gateway_call,
                                          env=lambda: self._env(self._account()))
-        self.proxy_ops = proxy_ops.ProxyOps(self.root, api_agents=self.api)
         self._sweeper: asyncio.Task | None = None
         self._last_sweep = 0.0
         self._releases: set[asyncio.Task] = set()
@@ -3286,7 +3282,6 @@ class AgentHub:
             "agent_attach_drop": threaded(self.agent_attach_drop),
             "agent_scratch": self.agent_scratch,
             **self.api.handlers(),
-            **self.proxy_ops.handlers(),
         }
         assert set(table) == set(OPS), set(table) ^ set(OPS)
         return {name: guard(name, table[name]) for name in OPS}
