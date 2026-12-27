@@ -127,6 +127,41 @@ def test_legacy_live_record_blocks_without_touching_process_or_record(tmp_path):
         pass
 
 
+def test_legacy_record_from_prior_boot_or_access_denied_or_corrupt_does_not_brick_startup(tmp_path, monkeypatch):
+    import psutil
+    from agent_nexus import supervisor_root as sr
+
+    root = tmp_path / "stale"
+    run_dir = root / ".anx" / "run"
+    run_dir.mkdir(parents=True)
+    record = run_dir / "anx-manager.state"
+
+    # 1. Truncated/corrupt legacy state file after crash
+    record.write_text("{", encoding="utf-8")
+    with exclusive_root(root):
+        pass
+
+    # 2. PID recorded before current OS boot (even if PID 4 System exists and denies access)
+    record.write_text(json.dumps({"pid": 4, "create_time": psutil.boot_time() - 3600}), encoding="utf-8")
+    with exclusive_root(root):
+        pass
+
+    # 3. Same-boot PID recycled by a protected process (psutil.AccessDenied)
+    record.write_text(json.dumps({"pid": 999998, "create_time": psutil.boot_time() + 10}), encoding="utf-8")
+
+    class DeniedProc:
+        def __init__(self, _pid):
+            pass
+
+        def create_time(self):
+            raise psutil.AccessDenied(999998)
+
+    monkeypatch.setattr(psutil, "Process", DeniedProc)
+    monkeypatch.setattr(sr, "_win_process_create_time", lambda _pid: None)
+    with exclusive_root(root):
+        pass
+
+
 def test_standalone_agent_without_api_does_not_compete_for_supervision(held,monkeypatch):
     from agent_nexus import agent, supervisor
     monkeypatch.setattr(cli.Api,"alive",lambda _:False)

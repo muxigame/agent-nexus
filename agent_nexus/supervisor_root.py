@@ -11,25 +11,83 @@ class RootOwnerUnavailable(RuntimeError):
     """Root ownership is busy or could not be proved; do not act offline."""
 
 
+def _win_process_create_time(pid: int) -> float | None:
+    """Query a Windows process's creation time with PROCESS_QUERY_LIMITED_INFORMATION (works on most non-PPL SYSTEM processes)."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+        ]
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            ct, et, kt, ut = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+            if not k32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                return None
+            ft = (ct.dwHighDateTime << 32) | ct.dwLowDateTime
+            # Windows FILETIME (100ns since 1601-01-01) -> Unix epoch seconds
+            return (ft / 10_000_000.0) - 11644473600.0
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
 def _refuse_live_legacy(state: Path) -> None:
     """One-way compatibility check for an unleased older Manager's PID record."""
     import psutil
 
+    state_file = state / "run" / "anx-manager.state"
     try:
-        record = json.loads((state / "run" / "anx-manager.state").read_text(encoding="utf-8"))
+        raw = state_file.read_text(encoding="utf-8")
     except FileNotFoundError:
         return
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
         raise RootOwnerUnavailable("the previous Manager's ownership could not be checked") from exc
+    try:
+        record = json.loads(raw)
+        if not isinstance(record, dict):
+            return
+    except ValueError:
+        # Empty or truncated legacy PID record after a hard crash/power loss (we already hold supervisor-owner.lock).
+        return
     try:
         pid = record["pid"]
         if type(pid) is not int or pid <= 0:
-            raise ValueError("invalid Manager PID")
+            return
         if pid == os.getpid():
             return
-        proc = psutil.Process(pid)
         born = record.get("create_time")
-        if born is not None and abs(proc.create_time() - float(born)) >= 1:
+        if born is not None:
+            try:
+                if float(born) < psutil.boot_time() - 5.0:
+                    return  # recorded before the current OS boot: guaranteed dead, PID was recycled
+            except Exception:
+                pass
+        proc = psutil.Process(pid)
+        try:
+            actual_born = proc.create_time()
+        except psutil.AccessDenied:
+            actual_born = _win_process_create_time(pid)
+            if actual_born is None:
+                # A PPL/protected OS process that refuses even PROCESS_QUERY_LIMITED_INFORMATION
+                # cannot be a legacy Agent Nexus Manager; treat the PID as recycled.
+                return
+        if born is not None and abs(actual_born - float(born)) >= 1:
             return  # an unrelated reuse of the recorded PID is not the legacy owner
     except psutil.NoSuchProcess:
         return
