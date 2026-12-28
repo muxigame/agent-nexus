@@ -299,7 +299,7 @@ export function mountViewerCaption(bar, drag, close, win = globalThis) {
   drag.addEventListener("mousedown", onDrag);
   bar.classList.add("desktop-caption", "winbar");
   drag.classList.add("winbar-drag");
-  bar.append(controls);
+  if (bridge.controls !== false) bar.append(controls);  // macOS keeps its own buttons over the bar
   apply(win.__ANX_WINDOW__);
   call("state");
   return () => {

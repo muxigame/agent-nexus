@@ -43,11 +43,11 @@ def test_hosted_terminal_windows():
             for id in ("alpha", "beta"):
                 with p.expect_popup() as launch:
                     p.locator(f'tr[data-device="{id}"] a[title*="终端"]').click()
-                expect(launch.value.locator(".term-status")).to_contain_text("已连接")
+                expect(launch.value.locator(".tw-status")).to_contain_text("已连接")
             p.locator('tr[data-device="alpha"] a[title*="终端"]').click()
             p.locator('.sidebar a[href="#/topology"]').click()
             assert len(ctx.pages) == 3 and sorted(opened) == [f"/api/devices/{id}/terminal/ws" for id in ("alpha","beta")]
-            ctx.pages[1].locator('[data-action=exit]').click()
-            expect(ctx.pages[-1].locator(".term-status")).to_contain_text("已连接")
+            ctx.pages[1].locator('.tw-x').click()
+            expect(ctx.pages[-1].locator(".tw-status")).to_contain_text("已连接")
         finally:
             browser.close()

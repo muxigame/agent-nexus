@@ -1,8 +1,7 @@
 // The 远程桌面 viewer's side of the Agent Nexus RFB extension (ANX_EXT; the host is agent_nexus/vnc.py and
 // desktop_clipboard.py, docs/design.md §22.6): the framing of the type-251 messages, what the viewer does
-// with each message (hello, screens, clip, clip-ok / clip-error), the paste classification, the screen
-// tabs, the bar's short status and the 在新窗口打开 window. No DOM and no /ui/ imports: node's tests load
-// it as it is (tests/test_desktop_ext.cjs).
+// with each message (hello, screens, clip, clip-ok / clip-error), the paste classification and the bar's
+// short status. No DOM and no /ui/ imports: node's tests load it as it is (tests/test_desktop_ext.cjs).
 //
 //   * Negotiation: the viewer lists ANX_EXT in SetEncodings (desktop-rfb.js); only then does the host send
 //     extension messages, and only then may the viewer send them.
@@ -165,47 +164,6 @@ export function chromaRequest({ want, decodes, offered, asked }) {
 export function h264444Codec(width, height) {
   const blocks = Math.ceil((width || 0) / 16) * Math.ceil((height || 0) / 16);
   return blocks > 36864 ? "avc1.f4003c" : "avc1.f40033";
-}
-
-/** The screen tabs: one per monitor in the OS's order ("屏幕 1", "屏幕 2"…), the current one active; none
- *  for a single monitor. ``pending``: the monitor just clicked, shown active until the host answers. */
-export function screenTabs(screens, current, pending = null) {
-  if (!Array.isArray(screens) || screens.length < 2) return [];
-  const active = pending ?? current;
-  return screens.map((s) => ({
-    index: s.index,
-    label: `屏幕 ${s.index + 1}`,
-    title: `${s.name} · ${s.width}×${s.height}${s.primary ? " · 主显示器" : ""}${s.scale && s.scale !== 1 ? ` · 缩放 ${Math.round(s.scale * 100)}%` : ""}`,
-    active: s.index === active,
-    primary: s.primary,
-  }));
-}
-
-/** Whether a tab dragged to (x, y) was pulled out of the bar's rectangle (by more than ``margin``). */
-export function draggedOut(rect, x, y, margin = 24) {
-  return x < rect.left - margin || x > rect.right + margin || y < rect.top - margin || y > rect.bottom + margin;
-}
-
-/** The page's URL for one monitor in a window of its own (#/desktop/<id>?screen=n&solo=1). */
-export function soloURL(href, deviceId, index) {
-  const base = String(href).split("#")[0];
-  return `${base}#/desktop/${encodeURIComponent(deviceId)}?screen=${index}&solo=1`;
-}
-
-/** window.open's features for a monitor: its aspect ratio, within ``avail`` (the viewer's screen), plus
- *  the slim bar. */
-export function soloFeatures(screen, avail = { width: 1920, height: 1080 }, bar = 40) {
-  const aspect = screen?.width > 0 && screen?.height > 0 ? screen.width / screen.height : 16 / 9;
-  let width = Math.min(1280, Math.round((avail.width || 1920) * 0.8));
-  let height = Math.round(width / aspect) + bar;
-  const maxHeight = Math.round((avail.height || 1080) * 0.85);
-  if (height > maxHeight) {
-    height = maxHeight;
-    width = Math.round((height - bar) * aspect);
-  }
-  width = Math.max(480, width);
-  height = Math.max(320, height);
-  return `popup=yes,width=${width},height=${height}`;
 }
 
 /** The bar's status, a few characters (the tooltip has the rest):

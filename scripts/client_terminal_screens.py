@@ -108,9 +108,9 @@ async def main_async(out: Path | None) -> int:
                 out.mkdir(parents=True, exist_ok=True)
                 await page.screenshot(path=str(out / "client-devices.png"))
             await page.click('[data-device="host-beta"] a[href="#/terminal/host-beta"]')
-            await page.wait_for_selector('.term-status .pill[data-state="online"]', timeout=20000)
+            await page.wait_for_selector('.tw-status .pill[data-state="online"]', timeout=20000)
             await page.wait_for_timeout(2500)
-            await page.click(".term-frame")
+            await page.click(".term-screen")
             await page.keyboard.type(command)
             await page.keyboard.press("Enter")
             rows = []

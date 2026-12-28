@@ -180,14 +180,14 @@ test("the terminal and desktop pages draw before the network answers", () => {
   const page = fs.readFileSync(path.join(STATIC, "ui/terminal.js"), "utf8");
   // no Promise.all over the device list / info before the first paint, the socket opens at once
   assert.ok(!/await Promise\.all\(\[\s*fetchJSON\(api\.devices/.test(page));
-  assert.match(page, /cachedJSON\(api\.devices\)/);
-  assert.match(page, /query\?\.get\?\.\("run"\) === "codex"/);
+  assert.match(page, /cachedJSON\(catalog\)/);
+  assert.match(page, /launchCodex = spec\.run === "codex"/);
   const desktop = fs.readFileSync(path.join(STATIC, "local/desktop.js"), "utf8");
   const [, prepareExpression] = desktop.match(/^\s*const prepareURL = (.+);$/m);
   const prepareURL = new Function("deviceId", "passive", `return ${prepareExpression};`);
   assert.equal(prepareURL("device/test", false), "/api/remote/devices/device%2Ftest/desktop/prepare");
   assert.equal(prepareURL("device/test", true), "/api/remote/devices/device%2Ftest/desktop/passive/prepare");
-  const warmup = /let preparing = peer \? null : fetchJSON\(prepareURL,\s*\{ method: "POST", quiet: true, keepCache: true, signal: requests.signal,\s*headers: ctx.gatewayId \? \{ "X-ANX-Gateway": ctx.gatewayId \} : \{\} \}\)/.exec(desktop);
+  const warmup = /let preparing = peer \? null : fetchJSON\(prepareURL,\s*\{ method: "POST", quiet: true, keepCache: true, signal: requests.signal,\s*headers: gateway \? \{ "X-ANX-Gateway": gateway \} : \{\} \}\)/.exec(desktop);
   assert.ok(warmup);
   assert.ok(desktop.indexOf("cachedJSON(deviceCatalog)") < warmup.index);
   const ui = fs.readFileSync(path.join(STATIC, "ui/ui.js"), "utf8");

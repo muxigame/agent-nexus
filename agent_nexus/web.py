@@ -308,6 +308,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     from .lock import Lock, LockError
     from . import remote
+    from .term_sessions import GONE_CODE, TerminalSessions
 
     lock = Lock(sup.cfg.root)
 
@@ -851,6 +852,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         except PeerError as exc:
             return peer_runtime.response({"error": str(exc)}, 409)
 
+    #: terminals belong to the core, not to the page showing them: a tab moves between windows (term_sessions.py)
+    terminal_sessions = TerminalSessions()
+
     async def remote_terminal_socket(socket) -> None:
         await socket.accept()
         try:
@@ -861,23 +865,45 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return
         device_id = socket.path_params["device_id"]
         query = dict(socket.query_params)
+        taken = query.pop("session", None)
+        if taken is not None:  # another page takes over a running terminal
+            session = terminal_sessions.get(taken, device_id)
+            if session is None:
+                await socket.send_text(json.dumps({"type": "gone"}))
+                await socket.close(code=GONE_CODE)
+                return
+            await session.attach(socket)
+            return
+        session = terminal_sessions.open(device_id, cols=query.get("cols"), rows=query.get("rows"))
         if device_id.startswith("peer."):
             try:
                 path = peer_path(device_id, socket)
-                await remote.p2p_terminal(socket, path, "", query, "独立组网")
-            except (PeerError, OSError, asyncio.TimeoutError):
-                with contextlib.suppress(Exception):
-                    await socket.send_text(json.dumps({"type": "error", "error": "独立终端不可用或未授权"}, ensure_ascii=False))
-                    await socket.close(code=4404)
-            return
+            except PeerError:
+                path = None
+            session.start(lambda local: bridge_peer_terminal(local, path, query))
+        else:
+            session.start(lambda local: bridge_terminal(local, device_id, query))
+        await session.attach(socket)
+
+    async def bridge_peer_terminal(local, path, query: dict) -> None:
+        try:
+            if path is None:
+                raise OSError("no path")
+            await remote.p2p_terminal(local, path, "", query, "独立组网")
+        except (PeerError, OSError, asyncio.TimeoutError):
+            await local.send_text(json.dumps({"type": "error", "error": "独立终端不可用或未授权"}, ensure_ascii=False))
+            await local.close(code=4404)
+
+    async def bridge_terminal(local, device_id: str, query: dict) -> None:
+        """One terminal on ``device_id`` for ``local`` (a term_sessions.TerminalSession), until either side ends."""
         # A detached central viewer belongs to the selected enrollment, including on reconnect.
         binding = query.pop("gateway_id", None)
 
         async def current_viewer():
             if binding is None or (hub.available and hub.connection_id == binding):
                 return True
-            await socket.send_text(json.dumps({"type": "error", "error": "网关连接已变化，请从设备列表重新打开终端"}, ensure_ascii=False))
-            await socket.close(code=4409)
+            await local.send_text(json.dumps({"type": "error", "error": "网关连接已变化，请从设备列表重新打开终端"}, ensure_ascii=False))
+            await local.close(code=4409)
             return False
 
         if not await current_viewer():
@@ -892,7 +918,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                     return
                 with connector.hold(device_id):
                     udp_port = connector.udp_port_for(device_id) if connector is not None else None
-                    await remote.p2p_terminal(socket, path, ticket, query, route, udp_port=udp_port)
+                    await remote.p2p_terminal(local, path, ticket, query, route, udp_port=udp_port)
                 return
             except Exception as exc:  # any failure: the relay still works
                 log.info("p2p terminal to %s unavailable (%s); using the gateway relay", device_id, exc)
@@ -902,11 +928,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         try:
             if not await current_viewer():
                 return
-            await remote.proxy_terminal(socket, sup.cfg.root, device_id, query, relay_note)
+            await remote.proxy_terminal(local, sup.cfg.root, device_id, query, relay_note)
         except remote.RemoteError as exc:
-            with contextlib.suppress(Exception):
-                await socket.send_text(json.dumps({"type": "error", "error": exc.message}, ensure_ascii=False))
-                await socket.close(code=4404)
+            await local.send_text(json.dumps({"type": "error", "error": exc.message}, ensure_ascii=False))
+            await local.close(code=4404)
 
     async def tunnel_port(device_id: str) -> tuple[int, str]:
         """(loopback port, route) of this device's P2P tunnel to ``device_id`` (built on demand)."""

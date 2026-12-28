@@ -76,9 +76,9 @@ async def main_async(out: Path | None) -> int:
                 await page.wait_for_selector('a[href="#/terminal/pc-main"]', timeout=15000)
                 await page.click('a[href="#/terminal/pc-main"]')
                 await page.wait_for_selector(".xterm-rows", timeout=15000)
-                await page.wait_for_selector('.term-status .pill[data-state="online"]', timeout=20000)
+                await page.wait_for_selector('.tw-status .pill[data-state="online"]', timeout=20000)
                 await page.wait_for_timeout(2500)  # the prompt
-                await page.click(".term-frame")
+                await page.click(".term-screen")
                 await page.keyboard.type(command)
                 await page.keyboard.press("Enter")
                 rows = []

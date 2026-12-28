@@ -165,11 +165,11 @@ async def browser_check(port: int, beta_id: str, out: Path | None) -> None:
             await page.screenshot(path=str(out / "p2p-devices.png"))
         print("H.264 decode here:", await page.evaluate("import('/local/desktop.js').then(m => m.canDecodeH264())"))
         await page.click(f'[data-device="{beta_id}"] a[href="#/desktop/{beta_id}"]')
-        await page.wait_for_selector('.term-status .pill[data-state="online"]', timeout=30000)
+        await page.wait_for_selector('.tw-status .pill[data-state="online"]', timeout=30000)
         await page.wait_for_timeout(2500)
         size = await page.evaluate("() => { const c = document.querySelector('.desktop-screen canvas'); return c ? [c.width, c.height] : null; }")
-        route = await page.inner_text(".term-route")
-        codec = await page.inner_text(".term-toolbar .tag:not(.term-route)")
+        route = await page.get_attribute(".tw-status", "title")
+        codec = await page.inner_text(".tw-status")
         lit = await page.evaluate("""() => { const c = document.querySelector('.desktop-screen canvas');
             const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0;
             for (let i = 0; i < d.length; i += 4 * 997) if (d[i] + d[i + 1] + d[i + 2] > 30) n++; return n; }""")
@@ -180,13 +180,12 @@ async def browser_check(port: int, beta_id: str, out: Path | None) -> None:
         if out:
             await page.screenshot(path=str(out / "p2p-desktop.png"))
         await page.evaluate(f"location.hash = '#/terminal/{beta_id}'")
-        await page.wait_for_selector('.term-status .pill[data-state="online"]', timeout=30000)
-        await page.wait_for_selector(".term-route.is-p2p", timeout=10000)
-        print("terminal route:", await page.inner_text(".term-route"))
+        await page.wait_for_selector('.tw-status[data-route] .pill[data-state="online"]', timeout=30000)
+        print("terminal route:", await page.get_attribute(".tw-status", "title"))
         if out:
             await page.wait_for_timeout(1500)
             await page.screenshot(path=str(out / "p2p-terminal.png"))
-        await page.click('button[data-action="exit"]')
+        await page.click(".tw-x")
         await page.wait_for_selector(f'[data-device="{beta_id}"]', timeout=10000)
         assert (await page.evaluate("location.hash")) == "#/devices"
         await page.evaluate("location.hash = '#/connectors'")

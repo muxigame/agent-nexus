@@ -1,5 +1,6 @@
-// The device picker stays put. A viewer owns its own document, transport and cleanup.
-import { toast } from "/ui/ui.js";
+// The device pages stay put: a terminal or a desktop opens in a window of remote tabs (tab-window.js), with its own
+// document, connections and cleanup. This is both ends of that: the links that open one, and what a window shows.
+import { cacheGets, restoreTheme, toast } from "/ui/ui.js";
 
 const windows = new Map();
 export function viewerLink(service, device, gateway = "", extra = {}) {
@@ -25,11 +26,26 @@ export function viewerLink(service, device, gateway = "", extra = {}) {
   return { ...attrs, attrs, open };
 }
 
-// Select only dedicated viewer URLs. Ordinary deep links and CLI login handoffs keep their existing routes.
+/** The address of a remote window: one device's terminal or desktop, or (``service`` null) a window that is given its
+ *  tab by the one it was dragged out of. Ordinary deep links and CLI login handoffs keep their existing routes. */
 export function viewerRoute(hash) {
-  const m = /^#\/(desktop|terminal)\/([^/?#]+)\?([^#]*)$/.exec(hash);
+  const m = /^#\/(?:(desktop|terminal)\/([^/?#]+)|viewer)\?([^#]*)$/.exec(hash);
   if (!m) return null;
   const query = new URLSearchParams(m[3]);
   if (query.get("viewer") !== "1" && !(m[1] === "desktop" && query.get("solo") === "1")) return null;
-  try { return { service: m[1], params: { device: decodeURIComponent(m[2]) }, query }; } catch { return null; }
+  try { return { service: m[1] || null, params: { device: m[2] ? decodeURIComponent(m[2]) : "" }, query }; } catch { return null; }
+}
+
+/** Fill this document with a window of remote tabs: no main shell, no router. ``kinds``: what it can show. */
+export async function mountViewer(route, kinds) {
+  const [{ tabWindow }, { specFromRoute }] = await Promise.all([import("/ui/tab-window.js"), import("/ui/tab-layout.js")]);
+  restoreTheme();
+  cacheGets(["/api/devices", "/api/peer-network/device"]);  // every tab asks for its device's name and what it offers
+  document.documentElement.dataset.viewer = "";
+  document.title = "Agent Nexus";
+  const win = tabWindow(document.body, { kinds });
+  window.addEventListener("pagehide", () => win.dispose(), { once: true });
+  const spec = specFromRoute(route) || await win.host.ready();
+  if (spec) win.open(spec);
+  return win;
 }

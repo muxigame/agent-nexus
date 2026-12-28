@@ -10,6 +10,7 @@ mod shutdown;
 #[cfg(target_os = "windows")]
 mod service;
 mod system;
+mod tab_windows;
 mod updates;
 mod verbs;
 mod window_shell;

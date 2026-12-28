@@ -577,12 +577,6 @@ html:where([data-style="adwaita"]) { background: var(--window-bg); scrollbar-col
 :where(:root[data-style="adwaita"]) .chat-code, :where(:root[data-style="adwaita"]) .chat-table-wrap, :where(:root[data-style="adwaita"]) .chat-preview-code { border-radius: 12px; border-color: var(--separator); }
 :where(:root[data-style="adwaita"]) .chat-ctx { border-radius: 6px; }
 
-/* ---------- remote terminal: a card whose top strip is a header bar ---------- */
-:where(:root[data-style="adwaita"]) .term-shell { border: 0; border-radius: 12px; box-shadow: var(--card-shadow); }
-:where(:root[data-style="adwaita"]) .term-toolbar { background: var(--headerbar-bg); border-bottom: 1px solid var(--headerbar-shade); padding: 6px 8px 6px 14px; }
-:where(:root[data-style="adwaita"]) .term-toolbar .title { font-weight: 700; }
-:where(:root[data-style="adwaita"]) .term-toolbar .select { height: 30px; }
-:where(:root[data-style="adwaita"]) .term-keys { background: var(--headerbar-bg); border-top-color: var(--headerbar-shade); }
 
 /* ---------- misc ---------- */
 :where(:root[data-style="adwaita"]) .empty .empty-icon { width: 64px; height: 64px; border-radius: 50%; background: var(--fill); color: var(--text-3); }

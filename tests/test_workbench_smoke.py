@@ -177,7 +177,7 @@ def test_workbench_navigation(console):
     expect(page.locator("main")).not_to_contain_text("最近远程")
     with page.expect_popup() as launch:
         page.locator('main a[href^="#/terminal/d1?viewer=1"]').click()
-    expect(launch.value.locator(".term-status")).to_contain_text("已连接")
+    expect(launch.value.locator(".tw-status")).to_contain_text("已连接")
     expect(page).to_have_url(ORIGIN + "/#/connections")
     expect(sidebar.locator(".active")).to_have_attribute("href", "#/connections")
     page.wait_for_function("Object.keys(localStorage).some(k => k.startsWith('anx.recentRemote:'))")

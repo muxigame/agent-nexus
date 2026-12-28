@@ -115,17 +115,20 @@ impl Lifecycle {
 pub struct Chrome {
     pub script: String,
     pub allow: fn(&AppHandle, &Url),
-    /// Authorize this exact viewer and return its caption script, or keep native decorations.
-    pub viewer: fn(&AppHandle, &Url, &str) -> Option<String>,
     pub sync: fn(&WebviewWindow),
     pub external: fn(&Url),
 }
+
+/// Opens a remote terminal's or desktop's address in a window of tabs (tab_windows.rs `open`): the address, the size
+/// the page asked for, the window it was asked from. False: not such an address.
+pub type Viewer = fn(&AppHandle, &Url, Option<LogicalSize<f64>>, &str) -> bool;
 
 #[derive(Default)]
 pub struct ConsoleWindowState {
     inner: Mutex<Lifecycle>,
     profile: Option<PathBuf>,
     chrome: Option<Chrome>,
+    viewer: Option<Viewer>,
     /// The console failed to load (the core was gone) and the window went back to the startup page; the
     /// next answer from the core brings it back ([`recover`]).
     fell_back: AtomicBool,
@@ -159,9 +162,9 @@ pub fn may_show(url: &Url, console: Option<&Url>) -> bool {
     is_startup_url(url) || url.as_str() == "about:blank" || console.is_some_and(|console| same_origin(url, console))
 }
 
-/// What a `window.open` from the console window does (the 远程桌面's 在新窗口打开: one monitor of the host in a
-/// window of its own, docs/design.md §22.6). WebKit (macOS) opens nothing for a page without a handler and
-/// WebView2 a bare popup outside the app's control, so the console window decides here.
+/// What a `window.open` from the console window does (a device's 终端 / 远程桌面 in a window of tabs, tab_windows.rs).
+/// WebKit (macOS) opens nothing for a page without a handler and WebView2 a bare popup outside the app's control, so
+/// the console window decides here.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Popup {
     /// a page of the current console: a window of its own (a native title bar, no window-bar bridge)
@@ -180,74 +183,65 @@ pub fn popup_kind(url: &Url, console: Option<&Url>) -> Popup {
 static POPUPS: AtomicU64 = AtomicU64::new(1);
 
 /// The navigation a popup's `window.close()` becomes (POPUP_CLOSE_SCRIPT): never loaded, it closes the window.
-const POPUP_CLOSE_URL: &str = "about:blank#anx-close-window";
-const POPUP_CLOSE_SCRIPT: &str = "window.__ANX_NATIVE_POPUPS__ = true; window.close = function () { location.href = 'about:blank#anx-close-window'; };";
+pub const POPUP_CLOSE_URL: &str = "about:blank#anx-close-window";
+pub const POPUP_CLOSE_SCRIPT: &str = "window.__ANX_NATIVE_POPUPS__ = true; window.close = function () { location.href = 'about:blank#anx-close-window'; };";
 
-/// The console page `url` in a window of its own, `size` as the page asked (window.open's features). It follows
+/// The remote-capability URL pattern for the console at `url`: its exact scheme, host and port, any path.
+/// Only the loopback HTTP console qualifies (the same rule as bootstrap.rs `local_url`, without IPv6, whose
+/// bracketed host a URL pattern cannot express).
+pub fn console_pattern(url: &Url) -> Option<String> {
+    if url.scheme() != "http" { return None; }
+    let host = url.host_str().filter(|host| matches!(*host, "127.0.0.1" | "localhost"))?;
+    let port = url.port_or_known_default()?;
+    Some(format!("http://{host}:{port}/*"))
+}
+
+/// The window's state for a bar the page draws (the maximise / restore glyph, the dimmed inactive bar).
+pub fn state_of(window: &WebviewWindow) -> Value {
+    json!({
+        "maximized": window.is_maximized().unwrap_or(false),
+        "fullscreen": window.is_fullscreen().unwrap_or(false),
+        "focused": window.is_focused().unwrap_or(true),
+    })
+}
+
+/// macOS: centre the system's own window buttons in the 40-point bar the page draws (--winbar-h, .tw-bar). An empty
+/// toolbar in the compact unified style makes AppKit's title bar exactly that high and AppKit keeps the buttons in its
+/// middle through every resize. (An offset for the buttons, `traffic_light_position`, is wrong by a few points on some
+/// macOS version whatever it is, and gone after a resize.) Clicks still reach the page under it. Full screen has no
+/// buttons to place, and would show the toolbar as a strip of its own.
+#[cfg(target_os = "macos")]
+pub fn centre_lights(window: &WebviewWindow) {
+    use objc2_app_kit::{NSTitlebarSeparatorStyle, NSToolbar, NSWindow, NSWindowToolbarStyle};
+    let own = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let Some(main) = objc2_foundation::MainThreadMarker::new() else { return };
+        let Some(window) = own.ns_window().ok().and_then(|w| unsafe { w.cast::<NSWindow>().as_ref() }) else { return };
+        let bar = window.toolbar().unwrap_or_else(|| {
+            let bar = NSToolbar::new(main);
+            window.setToolbar(Some(&bar));
+            window.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+            window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+            bar
+        });
+        let wanted = !own.is_fullscreen().unwrap_or(false);
+        if bar.isVisible() != wanted { bar.setVisible(wanted); }
+    });
+}
+
+/// The WebView profile every window of this app shares; None: the app's own.
+pub fn profile(app: &AppHandle) -> Option<PathBuf> { app.state::<ConsoleWindowState>().profile.clone() }
+
+/// Another page of the console in a window of its own, `size` as the page asked (window.open's features). It follows
 /// only that console; its pages have no window bar here (no bridge), so the window keeps the native title bar.
-fn viewer_label(url: &Url) -> Option<String> {
-    let frag = url.fragment()?;
-    let (route, query) = frag.split_once('?')?;
-    if !(route.starts_with("/desktop/") || route.starts_with("/terminal/")) ||
-       !query.split('&').any(|s| s == "viewer=1" || s == "solo=1") { return None; }
-    if url.as_str().len() > 4096 { return None; }
-    // Full canonical local URL: service, device, network binding, optional display and explicit launch intent.
-    // A reversible encoding gives unequal viewers unequal Tauri labels (even for punctuation in device IDs).
-    use std::fmt::Write;
-    let mut label = String::from("viewer-");
-    for b in url.as_str().bytes() { let _ = write!(&mut label, "{b:02x}"); }
-    Some(label)
-}
-
-pub fn desktop_caption_label(url: &Url) -> Option<String> {
-    if !url.fragment()?.starts_with("/desktop/") { return None; }
-    viewer_label(url)
-}
-
-static POPUP_BUILD: Mutex<()> = Mutex::new(());
-
-fn open_popup(app: AppHandle, url: Url, size: Option<LogicalSize<f64>>, profile: Option<PathBuf>, parent: String) {
-    // All callers run on worker threads. Serialize check-and-create; Tauri cancels the original popup
-    // and returns no WindowProxy, so the opener's JS reference alone cannot prevent duplicates.
-    let _creating = POPUP_BUILD.lock().unwrap_or_else(|err| err.into_inner());
-    let label = viewer_label(&url).unwrap_or_else(|| format!("popup-{}", POPUPS.fetch_add(1, Ordering::SeqCst)));
-    if let Some(view) = app.get_webview_window(&label) {
-        let _ = view.unminimize();
-        let _ = view.show();
-        let _ = view.set_focus();
-        return;
-    }
+fn open_popup(app: AppHandle, url: Url, size: Option<LogicalSize<f64>>) {
+    let label = format!("popup-{}", POPUPS.fetch_add(1, Ordering::SeqCst));
     let size = size.filter(|s| s.width >= 320.0 && s.height >= 240.0).unwrap_or(LogicalSize::new(1100.0, 700.0));
     let console = url.clone();
     let (closer, own) = (app.clone(), label.clone());
-    let source = app.get_webview_window(&parent);
-    let mut owner_monitor = source.as_ref().and_then(|win| win.current_monitor().ok().flatten());
-    // Keep the main console visible. Prefer a secondary display for its viewers; a monitor-specific
-    // child, or a console already on a secondary display, stays on the originating display.
-    if parent == LABEL {
-        if let (Some(view), Some(current)) = (&source, &owner_monitor) {
-            if view.primary_monitor().ok().flatten().is_some_and(|p| p.position() == current.position()) {
-                if let Some(other) = view.available_monitors().ok().and_then(|monitors| monitors.into_iter()
-                    .filter(|m| m.position() != current.position()).min_by_key(|m| (m.position().x, m.position().y))) {
-                    owner_monitor = Some(other);
-                }
-            }
-        }
-    }
-    let (sub_app, sub_parent, sub_profile, sub_origin) = (app.clone(), label.clone(), profile.clone(), console.clone());
-    // Leave the native frame intact if the exact viewer grant is unavailable.
-    let caption = app.state::<ConsoleWindowState>().chrome.as_ref()
-        .and_then(|chrome| (chrome.viewer)(&app, &url, &label).map(|script| (script, chrome.sync)));
     let mut builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url))
-        .title("Agent Nexus · 远程会话")
-        .visible(false)
-        .on_new_window(move |next, features| {
-            if same_origin(&next, &sub_origin) && viewer_label(&next).is_some() {
-                let (app, profile, parent, size) = (sub_app.clone(), sub_profile.clone(), sub_parent.clone(), features.size());
-                thread::spawn(move || open_popup(app, next, size, profile, parent));
-            }
-            NewWindowResponse::Deny
-        })
+        .title("Agent Nexus")
+        .on_new_window(|_, _| NewWindowResponse::Deny)
         .inner_size(size.width.min(4000.0), size.height.min(3000.0))
         .min_inner_size(400.0, 300.0)
         // the WebView ignores window.close() in a window it did not open: the page's close goes to POPUP_CLOSE_URL,
@@ -264,45 +258,8 @@ fn open_popup(app: AppHandle, url: Url, size: Option<LogicalSize<f64>>, profile:
             next.as_str() == "about:blank" || same_origin(next, &console)
         })
         .on_document_title_changed(|window, title| { let _ = window.set_title(&title); });
-    if let Some((script, _)) = &caption {
-        builder = builder.decorations(false).initialization_script(script.clone());
-    }
-    if let Some(profile) = profile { builder = builder.data_directory(profile); }
-    match builder.build() {
-        Ok(view) => {
-            if let Some((_, sync)) = caption {
-                let own_app = app.clone();
-                let own_label = view.label().to_owned();
-                view.on_window_event(move |event| {
-                    if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_)) {
-                        if let Some(own) = own_app.get_webview_window(&own_label) { sync(&own); }
-                    }
-                });
-            }
-            // Place on the originating console/viewer's monitor (including negative desktop coordinates).
-            if let Some(monitor) = owner_monitor {
-                let area = monitor.work_area();
-                let pad = (24.0 * monitor.scale_factor()) as i32;
-                let count = app.webview_windows().keys().filter(|key| key.starts_with("viewer-")).count();
-                let offset = pad * (1 + (count.saturating_sub(1) % 5) as i32);
-                let available = view.outer_size().ok();
-                let inset = |extent: u32, len: u32| offset.min(extent.saturating_sub(len) as i32).max(0);
-                let x = available.map_or(pad, |s| inset(area.size.width, s.width));
-                let y = available.map_or(pad, |s| inset(area.size.height, s.height));
-                let _ = view.set_position(PhysicalPosition::new(area.position.x + x, area.position.y + y));
-                if let Some(size) = available {
-                    if size.width > area.size.width.saturating_sub(pad as u32) ||
-                       size.height > area.size.height.saturating_sub(pad as u32) {
-                        let _ = view.set_size(tauri::PhysicalSize::new(
-                            size.width.min(area.size.width.saturating_sub(2 * pad as u32)),
-                            size.height.min(area.size.height.saturating_sub(2 * pad as u32))));
-                    }
-                }
-            }
-            let _ = view.show();
-        }
-        Err(error) => eprintln!("无法打开新窗口：{error}"),
-    }
+    if let Some(profile) = profile(&app) { builder = builder.data_directory(profile); }
+    if let Err(error) = builder.build() { eprintln!("无法打开新窗口：{error}"); }
 }
 
 impl ConsoleWindowState {
@@ -318,6 +275,9 @@ impl ConsoleWindowState {
     pub fn isolated(profile: PathBuf) -> Self {
         Self { profile: Some(profile), ..Self::default() }
     }
+
+    /// Remote terminals and desktops open in windows of tabs.
+    pub fn with_viewer(self, viewer: Viewer) -> Self { Self { viewer: Some(viewer), ..self } }
 }
 
 #[allow(dead_code)]  // not in the isolated lifecycle example
@@ -443,13 +403,15 @@ fn create_window(app: AppHandle, generation: u64) {
         // window.open (the 远程桌面's 在新窗口打开): built on a thread of its own -- WebView2 creation inside a
         // WebView callback can deadlock on Windows -- and the page's own popup refused.
         let handle = app.clone();
-        let popup_profile = profile.clone();
         let external = chrome.as_ref().map(|chrome| chrome.external);
+        let viewer = app.state::<ConsoleWindowState>().viewer;
         builder = builder.on_new_window(move |url, features| {
             match popup_kind(&url, console_target(&handle).as_ref()) {
                 Popup::Window => {
-                    let (app, profile, size) = (handle.clone(), popup_profile.clone(), features.size());
-                    thread::spawn(move || open_popup(app, url, size, profile, LABEL.into()));
+                    let (app, size) = (handle.clone(), features.size());
+                    thread::spawn(move || {
+                        if !viewer.is_some_and(|open| open(&app, &url, size, LABEL)) { open_popup(app, url, size); }
+                    });
                 }
                 Popup::Browser => if let Some(external) = external { external(&url); },
                 Popup::Ignore => {}
@@ -476,12 +438,13 @@ fn create_window(app: AppHandle, generation: u64) {
         // title; the menus are in the system menu bar (app_menu.rs).
         #[cfg(target_os = "macos")]
         {
-            builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true)
-                .traffic_light_position(tauri::LogicalPosition::new(16.0, 13.0));
+            builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
         }
     }
     match builder.build() {
         Ok(window) => {
+            #[cfg(target_os = "macos")]
+            if app.state::<ConsoleWindowState>().chrome.is_some() { centre_lights(&window); }
             let created = {
                 let state = app.state::<ConsoleWindowState>();
                 let mut current = state.inner.lock().unwrap();
@@ -656,7 +619,12 @@ pub fn handle_event(app: &AppHandle, event: &RunEvent, quitting: bool) {
         }
         RunEvent::WindowEvent { label, event: WindowEvent::Resized(_), .. } if label == LABEL => {
             remember_geometry(app);
-            if let Some(window) = app.get_webview_window(LABEL) { sync_visibility(&window); sync_chrome(&window); }
+            if let Some(window) = app.get_webview_window(LABEL) {
+                sync_visibility(&window);
+                sync_chrome(&window);
+                #[cfg(target_os = "macos")]
+                if app.state::<ConsoleWindowState>().chrome.is_some() { centre_lights(&window); }
+            }
         }
         RunEvent::WindowEvent { label, event: WindowEvent::Focused(_), .. } if label == LABEL => {
             if let Some(window) = app.get_webview_window(LABEL) { sync_chrome(&window); }
@@ -674,19 +642,6 @@ mod tests {
 
     fn console(tab: &str) -> Target {
         Target::Console(format!("http://127.0.0.1:8399/#tab={tab}").parse().unwrap())
-    }
-
-    #[test]
-    fn viewer_keys_distinguish_owner_service_enrollment_and_screen() {
-        let addr = |suffix: &str| -> Url { format!("http://127.0.0.1:8399/{suffix}").parse().unwrap() };
-        let paths = ["#/terminal/a?viewer=1&gateway=1", "#/desktop/a?viewer=1&gateway=1",
-            "#/terminal/b?viewer=1&gateway=1", "#/terminal/a?viewer=1&gateway=2",
-            "#/desktop/a?screen=1&solo=1&gateway=1", "#/desktop/a?screen=2&solo=1&gateway=1"];
-        let labels: std::collections::HashSet<_> = paths.iter().map(|s| viewer_label(&addr(s)).unwrap()).collect();
-        assert_eq!(labels.len(), paths.len());
-        assert!(labels.contains(&viewer_label(&addr(paths[0])).unwrap()));
-        assert!(viewer_label(&addr("#/settings?viewer=1")).is_none());
-        assert!(viewer_label(&addr("#/terminal/a")).is_none());
     }
 
     #[test]

@@ -177,10 +177,22 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the tab_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-tab-window",
+          "markdownDescription": "Enables the tab_window command without any pre-configured scope."
+        },
+        {
           "description": "Enables the window_shell command without any pre-configured scope.",
           "type": "string",
           "const": "allow-window-shell",
           "markdownDescription": "Enables the window_shell command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the tab_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-tab-window",
+          "markdownDescription": "Denies the tab_window command without any pre-configured scope."
         },
         {
           "description": "Denies the window_shell command without any pre-configured scope.",

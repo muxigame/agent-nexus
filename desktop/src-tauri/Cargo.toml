@@ -1,6 +1,6 @@
 [package]
 name = "agent-nexus-desktop"
-version = "0.8.75"
+version = "0.8.76"
 description = "Agent Nexus desktop shell (window and tray for the local console)"
 edition = "2021"
 rust-version = "1.89"
@@ -25,6 +25,10 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 opt-level = "s"
 lto = true
 strip = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSButton", "NSControl", "NSGraphics", "NSResponder", "NSToolbar", "NSView", "NSWindow", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "objc2-core-foundation"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

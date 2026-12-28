@@ -1498,9 +1498,10 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     let builder = builder.menu(crate::app_menu::build)
         .on_menu_event(|app, event| crate::app_menu::on_event(app, event.id().as_ref()));
-    let app = builder.manage(StartupState::default()).manage(ConsoleWindowState::with_chrome(crate::window_shell::chrome()))
+    let app = builder.manage(StartupState::default()).manage(ConsoleWindowState::with_chrome(crate::window_shell::chrome()).with_viewer(crate::tab_windows::open))
         .manage(crate::window_shell::ConsoleAcl::default())
-        .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell])
+        .manage(crate::tab_windows::TabWindows::new(crate::window_shell::FALLBACK_BAR))
+        .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell, crate::tab_windows::tab_window])
         .plugin(tauri_plugin_single_instance::init(|app, args, _| launch(app, &args, false)))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))

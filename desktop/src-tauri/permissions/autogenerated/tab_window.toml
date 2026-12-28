@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tab-window"
+description = "Enables the tab_window command without any pre-configured scope."
+commands.allow = ["tab_window"]
+
+[[permission]]
+identifier = "deny-tab-window"
+description = "Denies the tab_window command without any pre-configured scope."
+commands.deny = ["tab_window"]

@@ -1,14 +1,16 @@
 // Pure settings and helpers of the remote terminal page (importable by node tests).
 
-// Close to Windows Terminal's default look: Cascadia, One Half Dark-ish colours.
+// Windows Terminal's proportions (Cascadia, a bar cursor, room around the text) on a slightly cool black; the bright
+// colours are brighter than the plain ones, so bold prompts and `ls` keep their weight.
 export const TERMINAL_THEME = {
-  background: "#0c0c0c", foreground: "#d4d4d4", cursor: "#d4d4d4", cursorAccent: "#0c0c0c",
-  selectionBackground: "#264f78",
-  black: "#0c0c0c", red: "#e06c75", green: "#98c379", yellow: "#e5c07b", blue: "#61afef", magenta: "#c678dd", cyan: "#56b6c2", white: "#dcdfe4",
-  brightBlack: "#5a6374", brightRed: "#e06c75", brightGreen: "#98c379", brightYellow: "#e5c07b", brightBlue: "#61afef",
-  brightMagenta: "#c678dd", brightCyan: "#56b6c2", brightWhite: "#ffffff",
+  background: "#0e1116", foreground: "#d5dae3", cursor: "#7ab4ff", cursorAccent: "#0e1116",
+  selectionBackground: "#2f5d9e80", selectionInactiveBackground: "#3a455880",
+  black: "#1b2028", red: "#f0717b", green: "#8fce7e", yellow: "#e8c46c", blue: "#6cb0ff", magenta: "#cf8ef4", cyan: "#5cc9d3", white: "#d5dae3",
+  brightBlack: "#67718a", brightRed: "#ff8f97", brightGreen: "#aee59d", brightYellow: "#ffdc8a", brightBlue: "#93c7ff",
+  brightMagenta: "#e0b0ff", brightCyan: "#86e3ea", brightWhite: "#ffffff",
 };
-export const TERMINAL_FONT = '"Cascadia Mono", "Cascadia Code", "JetBrains Mono", "Sarasa Mono SC", Consolas, Menlo, "Microsoft YaHei Mono", monospace';
+export const TERMINAL_FONT = '"Cascadia Mono", "Cascadia Code", "JetBrains Mono", "SF Mono", "Sarasa Mono SC", Consolas, Menlo, "Microsoft YaHei Mono", "PingFang SC", monospace';
+export const FONT_SIZES = [10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24];
 
 /** ws(s)://host<base>/<id>/terminal/ws?shell=…&cols=…&rows=… — base is /api/devices (gateway) or /api/remote/devices (client). */
 export function terminalSocketURL(deviceId, { shell = "", cols = 120, rows = 32 } = {}, loc = location, base = "/api/devices") {

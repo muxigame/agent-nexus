@@ -1,26 +1,24 @@
 // The client's 远程桌面: noVNC over the P2P tunnel to another device's built-in VNC (agent_nexus/vnc.py).
-// The page fills the content area: a slim bar (device, one tab per monitor of the host, a few words of
-// status, the 控制中心 button) over the remote screen. 控制中心 holds every control (画质, 帧率, view, keys,
-// 剪贴板同步, the connection's details, 重连, full screen, 退出). A dropped connection reconnects by itself;
-// a host that refuses (4404 + "code:<x>", e.g. a Mac without the screen-recording permission) gets its
-// guidance and a 重试 button instead (desktop-protocol.js).
+// One view of a window of remote tabs (ui/tab-window.js), which has the bar, the strip and the dragging: here are the
+// remote screen, a few words of status and the 控制中心 button, which holds every control (画质, 帧率, view, keys,
+// 剪贴板同步, the connection's details, 重连). A dropped connection reconnects by itself; a host that refuses
+// (4404 + "code:<x>", e.g. a Mac without the screen-recording permission) gets its guidance and a 重试 button
+// instead (desktop-protocol.js).
 //
-// The Agent Nexus extension (desktop-ext.js, docs/design.md §22.6) brings the host's monitors and its
-// clipboard: a tab per monitor (switching sends {"t":"screen"} on the same connection -- no second punch;
-// a reconnect asks for that monitor with ?screen=), a tab dragged out of the bar (or its menu's 在新窗口打开)
-// opens that monitor alone in a window of its own (#/desktop/<id>?screen=n&solo=1), and Ctrl/Cmd+V on the
+// The Agent Nexus extension (desktop-ext.js, docs/design.md §22.6) brings the host's monitors and its clipboard: a tab
+// per monitor, all on this view's one connection (switching sends {"t":"screen"} -- no second punch; a reconnect
+// asks for that monitor with ?screen=). A monitor's tab moved to another window gets a view of its own there. Ctrl/Cmd+V on the
 // remote screen first puts this machine's clipboard (text, an image, files uploaded into the host's
 // clip_dir) on the host's, then sends the paste chord; a copy on the host lands in this clipboard, or as a
 // 下载 chip for files.
 import { desktopTransfers } from "/local/desktop-transfers.js";
-import { mountViewerCaption } from "/ui/winbar.js";
-import { el, mount, icon, fetchJSON, cachedJSON, toast, errorState, pill } from "/ui/ui.js";
-import { osMark } from "/ui/os-icons.js";
+import { tabWindow } from "/ui/tab-window.js";
+import { el, mount, icon, fetchJSON, cachedJSON, toast, pill } from "/ui/ui.js";
 import { InlineCommitGaps } from "/local/desktop-commit-gaps.js";
 import { ENCODING_H264, armFirstPicture, withH264 } from "/local/desktop-rfb.js";
 import { closeOutcome, codecLabel, displayDecoder, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, statsText, statsTitle, STUCK_MS } from "/local/desktop-protocol.js";
-import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath, draggedOut,
-  feedbackMessage, filesChipText, h264444Codec, isPasteKey, pasteChord, screenTabs, shortStatus, soloFeatures, soloURL } from "/local/desktop-ext.js";
+import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath,
+  feedbackMessage, filesChipText, h264444Codec, isPasteKey, pasteChord, shortStatus } from "/local/desktop-ext.js";
 import { laneVideoSid, openLaneVideo, videoSocketURL } from "/local/desktop-video.js";
 /** how often a relayed session asks whether it moved to the direct tunnel (ms) */
 const ROUTE_POLL_MS = 2000;
@@ -109,34 +107,54 @@ function refusal(list, device) {
   return "";
 }
 
-/** The Ubuntu launcher's window opens no second window: 在新窗口打开 goes to the browser there. */
-const inGtk = () => window.__ANX_DESKTOP__?.shell === "gtk";
+/** a hidden desktop stops streaming after this long; it reconnects when its tab is shown again */
+const SLEEP_MS = 30000;
 
-/** The page draws at once and connects as soon as the tunnel is prepared: the device list (a
- *  gateway round trip) is checked meanwhile instead of first. */
+/** The desktop kind of a tab window. ``onReady(device, "desktop", gateway)``: the first picture is there. */
+export function desktopKind({ onReady = null, passive = false } = {}) {
+  const kind = (spec, tab, win) => desktopView(spec, tab, win, { onReady, passive });
+  /** The + menu's part: this device's desktop, when it shares one and no tab here shows it. */
+  kind.menu = ({ device, gateway, name, os }, win) => {
+    const known = (cachedJSON(catalogOf(device))?.devices || []).find((d) => d.device_id === device);
+    if (!known?.desktop || win.hasView("desktop", device, gateway)) return [];
+    return [{ label: "远程桌面", icon: "monitor", run: () => win.open({ kind: "desktop", device, gateway, name, os }) }];
+  };
+  return kind;
+}
+
+const catalogOf = (deviceId) => (deviceId.startsWith("peer.") ? `/api/peer-network/device/${encodeURIComponent(deviceId)}` : "/api/devices");
+
+/** A desktop inside a console page (``#/desktop/<device>``). */
 export async function desktopPage(ctx, { params, query, passive = false }) {
-  const deviceId = params.device;
   const { page, shell: appShell } = ctx;
-  const solo = query?.get?.("solo") === "1";
+  const back = params.device.startsWith("peer.") ? { label: "独立组网", href: "#/network" } : { label: "设备", href: "#/devices" };
+  appShell.setTitle("远程桌面", [back]);
+  page.classList.add("wide", "tabwin-page");
+  const win = tabWindow(page, { embedded: true, movable: !passive, onEmpty: () => { location.hash = back.href; },
+    kinds: { desktop: desktopKind({ passive }) } });
+  ctx.onLeave(() => { win.dispose(); page.classList.remove("wide", "tabwin-page"); });
+  const screen = /^\d{1,2}$/.test(query?.get?.("screen") || "") ? Number(query.get("screen")) : undefined;
+  win.open({ kind: "desktop", device: params.device, gateway: ctx.gatewayId || "", screen });
+}
+
+/** The view draws at once and connects as soon as the tunnel is prepared: the device list (a
+ *  gateway round trip) is checked meanwhile instead of first. */
+function desktopView(spec, firstTab, win, { onReady, passive }) {
+  const deviceId = spec.device;
+  const gateway = spec.gateway || "";
   const prepareURL = `/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/${passive ? "passive/" : ""}prepare`;
-  const askedScreen = /^\d{1,2}$/.test(query?.get?.("screen") || "") ? Number(query.get("screen")) : null;
+  const askedScreen = Number.isInteger(spec.screen) ? spec.screen : null;
   const peer = deviceId.startsWith("peer.");
-  const deviceCatalog = peer ? `/api/peer-network/device/${encodeURIComponent(deviceId)}` : "/api/devices";
-  const back = peer ? "#/network" : "#/devices";
-  appShell.setTitle("远程桌面", [{ label: peer ? "独立组网" : "设备", href: back }]);
-  page.classList.add("wide", "page-desktop");
-  // a monitor in a window of its own: only the remote screen, none of the console around it
-  if (solo) document.documentElement.dataset.deskSolo = "1";
+  const deviceCatalog = catalogOf(deviceId);
 
   const findDevice = (list) => (list?.devices || []).find((d) => d.device_id === deviceId) || null;
   let device = findDevice(cachedJSON(deviceCatalog));
   const filesBase = `/api/remote/devices/${encodeURIComponent(deviceId)}/files`;
   // the tunnel (and the socket's ticket) is prepared while the page loads, not after it
   const requests = new AbortController();
-  ctx.onLeave(() => requests.abort());
   let preparing = peer ? null : fetchJSON(prepareURL,
     { method: "POST", quiet: true, keepCache: true, signal: requests.signal,
-      headers: ctx.gatewayId ? { "X-ANX-Gateway": ctx.gatewayId } : {} })
+      headers: gateway ? { "X-ANX-Gateway": gateway } : {} })
     .catch((error) => ({ failed: error }));
   const h264Check = canDecodeH264();
   const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, clip: true, ...loadPrefs(deviceId) };
@@ -147,26 +165,27 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
   const sentQuality = () => (prefs.quality === DEFAULT_QUALITY && !device?.desktop_auto ? 6 : prefs.quality);
   let failed = false;
   let leaving = false;
-  fetchJSON(deviceCatalog, { quiet: true, signal: requests.signal }).then((list) => {
+  fetchJSON(deviceCatalog, { quiet: true }).then((list) => {
     if (leaving || requests.signal.aborted) return;
     device = findDevice(list) || device;
-    drawName();
-    drawMark();
+    drawTabs();
     if (rfb) rfb.qualityLevel = sentQuality();
     drawFps();
     drawPermissions();
     const why = refusal(list, findDevice(list));
-    if (why && !connected && !leaving) fail(new Error(why));
+    if (why && !connected) fail(why);
   }, () => { /* the connection says what is wrong */ });
 
-  function fail(error) {
+  /** This device cannot show its desktop (from the device list): the reason, and 重试. */
+  function fail(why) {
     if (failed) return;
-    failed = true;
     stop();
-    mount(page, el("div", { class: "page-head" }, el("div", { class: "titles" }, el("h1", {}, "远程桌面"))),
-      errorState(error, () => { page.classList.remove("page-desktop"); desktopPage(ctx, { params, query, passive }); }));
-    page.classList.remove("page-desktop");
+    failed = true;
+    setStatus("error", "无法连接");
+    showOverlay(why, { busy: false, action: retryButton("重试") });
   }
+  const retryButton = (label) => el("button", { class: "btn btn-primary", type: "button",
+    onclick: () => { failed = leaving = false; attempts = 0; connect(); } }, icon("refresh-cw", { size: 14 }), label);
 
   let h264 = false;
   let jpegOnly = false;  // H.264 gave up on this page: JPEG from now on
@@ -183,7 +202,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
   /** the extension on the current connection (desktop-ext.js): hello, the monitors */
   let ext = new ExtState(null);
   /** the monitor to show: the one asked for (?screen=), else the last one on this device; null = the host's main one */
-  let screenIndex = askedScreen ?? (solo || !Number.isInteger(prefs.screen) ? null : prefs.screen);
+  let screenIndex = askedScreen ?? (Number.isInteger(prefs.screen) ? prefs.screen : null);
   /** a tab clicked, until the host's screens message says it switched */
   let pendingScreen = null;
   const pending = new PendingClips();
@@ -195,23 +214,8 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
   let statusState = "connecting";
   let statusLabel = "连接中…";
 
-  // -- the bar: device, monitor tabs, status, 控制中心
-  const nameNode = el("span", { class: "desktop-name truncate" });
-  const drawName = () => {
-    const name = device?.display_name || deviceId;
-    nameNode.textContent = name;
-    nameNode.title = `${name}（${deviceId}）`;
-    if (ctx.detached && !solo) document.title = `${name} · 远程桌面`;
-    if (solo) document.title = `${name} · 屏幕 ${(screenIndex ?? 0) + 1}`;
-  };
-  drawName();
-  const markNode = el("span", { class: "desktop-mark" }, icon("monitor", { size: 15 }));
-  const drawMark = () => {
-    const mark = device ? osMark(device.os_family) : null;
-    if (mark) { markNode.innerHTML = mark.svg; markNode.title = mark.label; }
-  };
-  drawMark();
-  const status = el("span", { class: "desktop-status" });
+  // -- the bar's right side: status, 控制中心
+  const status = el("span", { class: "tw-status" });
   /** the state for a screen reader, said once per change (the bar's pill repaints every second with the fps) */
   const statusLive = el("span", { class: "sr-only", "aria-live": "polite" });
   /** a Mac without 辅助功能 streams but takes no input (vnc_mac): say so in the bar, from the device list */
@@ -264,7 +268,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     applyFit();
   } });
   const fullButton = el("button", { class: "desktop-btn", type: "button",
-    onclick: () => { closePanel(); return document.fullscreenElement ? document.exitFullscreen() : shell.requestFullscreen?.(); } });
+    onclick: () => { closePanel(); return win.toggleFullscreen(); } });
   const keys = el("div", { class: "desk-cc-keys" },
     keyItem("Ctrl+Alt+Del", "Ctrl + Alt + Del", () => rfb?.sendCtrlAltDel()),
     keyItem("Win", "Win（开始菜单）", () => tap(0xFFEB, "MetaLeft")),
@@ -327,29 +331,11 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
           : `在远程画面里粘贴会先同步本机的${["文字", "图片", "文件"].filter((_, i) => ext.has(["clip-text", "clip-image", "clip-files"][i])).join("、")}；远程复制的内容同步到本机`;
   }
 
-  const screensGroup = el("section", { class: "desk-cc-group" });
   const details = el("div", { class: "desk-cc-details mono" });
   const reconnectButton = el("button", { class: "desktop-btn", type: "button", onclick: () => { closePanel(); attempts = 0; connect(); } },
     icon("refresh-cw", { size: 14 }), "重新连接");
-  const exitButton = el("button", { class: "desktop-btn danger", type: "button", "data-action": "exit",
-    title: (solo || ctx.detached) ? "断开并关闭这个窗口" : "断开远程桌面并返回设备列表",
-    onclick: () => {
-      stop();
-      if (document.fullscreenElement) document.exitFullscreen();
-      if (solo || ctx.detached) {
-        window.close();
-        // a window the page did not open stays (a browser tab opened by hand): say so, offer to come back
-        setTimeout(() => {
-          if (window.closed) return;
-          setStatus("offline", "已断开");
-          showOverlay("已断开", { busy: false, hint: "可以关闭这个窗口了",
-            action: el("button", { class: "btn btn-primary", type: "button", onclick: () => { leaving = false; attempts = 0; connect(); } },
-              icon("refresh-cw", { size: 14 }), "重新连接") });
-        }, 500);
-        return;
-      }
-      location.hash = back;
-    } }, icon("log-out", { size: 14 }), solo ? "关闭" : "退出");
+  const exitButton = el("button", { class: "desktop-btn danger", type: "button", "data-action": "exit", title: "断开并关闭标签页",
+    onclick: () => win.close(win.current()) }, icon("log-out", { size: 14 }), "断开");
 
   const group = (title, ...rows) => el("section", { class: "desk-cc-group" }, el("h3", {}, title), ...rows);
   const row = (label, control) => el("label", { class: "desk-cc-row" }, el("span", { class: "desk-cc-label" }, label), control);
@@ -357,18 +343,16 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     onkeydown: (event) => { if (event.key === "Escape") { event.stopPropagation(); closePanel(true); } } },
   group("画面", row("画质", quality), row("帧率", fpsSelect), el("div", { class: "desk-cc-row" }, el("span", { class: "desk-cc-label" }, "视图"), fitButton, fullButton),
     el("label", { class: "desk-cc-row desk-cc-switch" }, chromaSwitch, el("span", {}, "文字锐利（4:4:4）")), chromaHint),
-  screensGroup,
   group("发送按键", keys),
   group("剪贴板", el("label", { class: "desk-cc-row desk-cc-switch" }, clipSwitch, el("span", {}, "剪贴板同步")), clipHint),
   group("连接", details, el("div", { class: "desk-cc-row desk-cc-actions" }, reconnectButton, exitButton)));
-  const ccButton = el("button", { class: "desktop-btn desk-cc-button", type: "button", title: "控制中心", "aria-label": "控制中心",
+  const ccButton = el("button", { class: "tw-btn", type: "button", title: "控制中心", "aria-label": "控制中心",
     "aria-haspopup": "dialog", "aria-expanded": "false", "aria-controls": panel.id,
-    onclick: (event) => { event.stopPropagation(); if (panel.hidden) openPanel(); else closePanel(true); } }, icon("sliders-horizontal", { size: 16 }));
+    onclick: (event) => { event.stopPropagation(); if (panel.hidden) openPanel(); else closePanel(true); } }, icon("sliders-horizontal", { size: 15 }));
   function openPanel() {
     drawDetails();
     drawClip();
     drawChroma();
-    drawScreenItems();
     panel.hidden = false;
     ccButton.setAttribute("aria-expanded", "true");
     panel.querySelector("select, button, input")?.focus();
@@ -379,130 +363,60 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     ccButton.setAttribute("aria-expanded", "false");
     if (refocus) ccButton.focus();
   }
-  const outside = (event) => {
-    if (!panel.hidden && !panel.contains(event.target) && !ccButton.contains(event.target)) closePanel();
-    if (!tabMenu.hidden && !tabMenu.contains(event.target)) tabMenu.hidden = true;
-  };
+  const outside = (event) => { if (!panel.hidden && !panel.contains(event.target) && !ccButton.contains(event.target)) closePanel(); };
   document.addEventListener("pointerdown", outside, true);
-  const escape = (event) => {
-    if (event.key !== "Escape") return;
-    if (!tabMenu.hidden) { tabMenu.hidden = true; return; }
-    if (!panel.hidden) closePanel(true);
-  };
+  const escape = (event) => { if (event.key === "Escape" && !panel.hidden) closePanel(true); };
   document.addEventListener("keydown", escape);
 
-  // -- the monitor tabs (one connection: the active tab owns it; switching sends {"t":"screen"})
-  const tabs = el("div", { class: "desk-tabs", role: "tablist", "aria-label": "屏幕" });
-  const tabMenu = el("div", { class: "desktop-menu desk-tab-menu", role: "menu", hidden: true });
-  let drag = null;
+  // -- the host's monitors are this view's tabs (tab.screen; one connection: the shown one owns it)
+  firstTab.screen = askedScreen;
+  /** a window made for some of the monitors shows only those; null: all of them, new ones too, but for ``elsewhere`` */
+  const only = spec.only ? new Set([askedScreen]) : null;
+  /** monitors whose tab was closed here, or went to another window */
+  const elsewhere = new Set();
+  let ordered = false;
+  let syncing = false;
   let addingScreen = false;
+  const canAddScreen = () => Boolean(connected && !passive && ext.hello?.virtualScreen);
   function addVirtualScreen() {
-    if (addingScreen || !rfb || !connected) return;
+    if (addingScreen || !canAddScreen()) return;
     addingScreen = true;
-    drawTabs();
-    const sent = rfb.anxSendExt({ t: "screen-add", width: 1920, height: 1080 });
-    if (!sent) { addingScreen = false; drawTabs(); toast("连接尚未就绪", { type: "warn" }); return; }
-    setTimeout(() => { if (addingScreen) { addingScreen = false; drawTabs(); } }, 6000);
+    if (!rfb.anxSendExt({ t: "screen-add", width: 1920, height: 1080 })) { addingScreen = false; toast("连接尚未就绪", { type: "warn" }); return; }
+    toast("正在创建远程虚拟屏…", { type: "info" });
+    setTimeout(() => { addingScreen = false; }, 6000);
   }
+
+  /** The tabs as the host's monitors are now: their words, new monitors, monitors that were unplugged. */
   function drawTabs() {
-    let list = solo ? [] : screenTabs(ext.screens, ext.current, pendingScreen);
-    const canAddScreen = Boolean(!solo && !passive && ext.hello?.virtualScreen);
-    if (!solo && !list.length && ext.screens.length === 1 && canAddScreen) {
-      const only = ext.screens[0];
-      list = [{ index: only.index, label: "屏幕 1", title: `${only.name} · ${only.width}×${only.height}`, active: true, primary: only.primary }];
+    const own = win.tabsOf(view);
+    if (!own.length) return;  // not in the window yet, or on its way out
+    const wanted = ext.screens.filter((s) => (only ? only.has(s.index) : !elsewhere.has(s.index)));
+    const shown = pendingScreen ?? ext.current;
+    if (ext.screens.length) {
+      syncing = true;
+      if (!wanted.length) wanted.push(ext.screens.find((s) => s.index === shown) || ext.screens[0]);
+      const unnamed = own.find((tab) => !wanted.some((s) => s.index === tab.screen));
+      if (unnamed && !own.some((tab) => tab.screen === shown)) unnamed.screen = shown;
+      for (const s of wanted) if (!win.tabsOf(view).some((tab) => tab.screen === s.index)) win.addTab(view, { ...spec, screen: s.index }).screen = s.index;
+      for (const tab of win.tabsOf(view)) if (!wanted.some((s) => s.index === tab.screen)) win.dropTab(tab);
+      if (!ordered) { ordered = true; win.reorder(view, win.tabsOf(view).sort((a, b) => a.screen - b.screen)); }
+      syncing = false;
     }
-    tabs.hidden = !list.length;
-    const addBtn = canAddScreen ? el("button", {
-      class: "desk-tab-add", type: "button", disabled: addingScreen,
-      title: addingScreen ? "正在创建远程虚拟屏…" : "新建远程虚拟屏", "aria-label": "新建远程虚拟屏",
-      onclick: addVirtualScreen,
-    }, icon(addingScreen ? "loader-circle" : "plus", { size: 14 })) : null;
-    mount(tabs, [...list.map((tab) => el("button", { class: `desk-tab${tab.active ? " active" : ""}`, type: "button", role: "tab",
-      "aria-selected": String(tab.active), tabindex: tab.active ? "0" : "-1", title: `${tab.title}\n长按或拖出标签栏可在新窗口打开`,
-      dataset: { index: tab.index },
-      onclick: () => { if (drag?.moved) return; selectScreen(tab.index); },
-      onkeydown: (event) => tabKey(event, tab.index, list),
-      oncontextmenu: (event) => { event.preventDefault(); showTabMenu(tab.index, event.clientX, event.clientY); },
-      onpointerdown: (event) => startDrag(event, tab.index) },
-    tab.label, tab.primary ? el("span", { class: "desk-tab-dot", title: "主显示器" }) : null)), addBtn]);
-    drawName();
-  }
-  function tabKey(event, index, list) {
-    const at = list.findIndex((t) => t.index === index);
-    const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
-    if (step) {
-      event.preventDefault();
-      const next = list[(at + step + list.length) % list.length];
-      selectScreen(next.index);
-      tabs.querySelector(`[data-index="${next.index}"]`)?.focus();
-    } else if ((event.key === "F10" && event.shiftKey) || event.key === "ContextMenu") {
-      event.preventDefault();
-      const box = event.currentTarget.getBoundingClientRect();
-      showTabMenu(index, box.left, box.bottom);
+    for (const tab of win.tabsOf(view)) {
+      const s = ext.screens.find((one) => one.index === tab.screen);
+      win.update(tab, { name: device?.display_name || spec.name || deviceId, os: device?.os_family || spec.os || "",
+        detail: ext.screens.length > 1 && s ? `屏幕 ${s.index + 1}` : spec.detail || "远程桌面",
+        state: statusState === "online" ? "online" : statusState === "connecting" ? "connecting" : "offline",
+        tip: s ? `${s.name} · ${s.width}×${s.height}${s.primary && ext.screens.length > 1 ? " · 主显示器" : ""}` : "" });
     }
-  }
-  function startDrag(event, index) {
-    if (event.button !== 0) return;
-    const tab = event.currentTarget;
-    drag = { index, x: event.clientX, y: event.clientY, moved: false, out: false, timer: null };
-    tab.setPointerCapture?.(event.pointerId);
-    // Long-press (320ms) lifts the tab immediately so touch/trackpad users can drag it out cleanly.
-    drag.timer = setTimeout(() => {
-      if (!drag || drag.moved) return;
-      drag.moved = true;
-      tab.classList.add("dragging");
-      tabs.classList.add("is-dragging");
-    }, 320);
-    const move = (e) => {
-      if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 6) {
-        clearTimeout(drag.timer);
-        drag.moved = true;
-      }
-      drag.out = drag.moved && draggedOut(bar.getBoundingClientRect(), e.clientX, e.clientY);
-      tab.classList.toggle("dragging", drag.moved);
-      tabs.classList.toggle("is-dragging", drag.moved);  // the tab leaves the strip's scroll box
-      tab.classList.toggle("tearing", drag.out);
-      if (drag.moved) tab.style.transform = `translate(${e.clientX - drag.x}px, ${e.clientY - drag.y}px)`;
-    };
-    const up = () => {
-      clearTimeout(drag.timer);
-      tab.removeEventListener("pointermove", move);
-      tab.removeEventListener("pointerup", up);
-      tab.removeEventListener("pointercancel", up);
-      tab.classList.remove("dragging", "tearing");
-      tabs.classList.remove("is-dragging");
-      tab.style.transform = "";
-      const done = drag;
-      if (done.out) openSolo(done.index);
-      setTimeout(() => { if (drag === done) drag = null; }, 0);  // the click that follows a drag is not a switch
-    };
-    tab.addEventListener("pointermove", move);
-    tab.addEventListener("pointerup", up);
-    tab.addEventListener("pointercancel", up);
-  }
-  const soloLabel = () => (inGtk() ? "在浏览器中打开" : "在新窗口打开");
-  function showTabMenu(index, x, y) {
-    mount(tabMenu, el("button", { class: "desktop-menu-item", type: "button", role: "menuitem",
-      onclick: () => { tabMenu.hidden = true; openSolo(index); } }, icon("external-link", { size: 14 }), ` ${soloLabel()}`));
-    const box = shell.getBoundingClientRect();
-    tabMenu.style.left = `${Math.max(4, x - box.left)}px`;
-    tabMenu.style.top = `${Math.max(4, y - box.top)}px`;
-    tabMenu.hidden = false;
-    tabMenu.querySelector("button")?.focus();
-  }
-  function drawScreenItems() {
-    const list = solo ? [] : screenTabs(ext.screens, ext.current, pendingScreen);
-    screensGroup.hidden = !list.length;
-    if (!list.length) return;
-    mount(screensGroup, el("h3", {}, "屏幕"), el("div", { class: "desk-cc-row desk-cc-wrap" }, list.map((tab) =>
-      el("button", { class: `desktop-btn${tab.active ? " active" : ""}`, type: "button", title: `${soloLabel()}：${tab.title}`,
-        onclick: () => { closePanel(); openSolo(tab.index); } }, icon("external-link", { size: 13 }), tab.label))));
+    const front = win.tabsOf(view).find((tab) => tab.screen === shown);
+    if (front && win.isShown(view) && win.current() !== front) win.select(front);
   }
   let pendingScreenAt = 0;
   function selectScreen(index) {
     if (index === (pendingScreen ?? ext.current)) return;
     screenIndex = index;
-    if (!solo) { prefs.screen = index; savePrefs(deviceId, prefs); }
+    if (!only) { prefs.screen = index; savePrefs(deviceId, prefs); }
     if (rfb?.anxSendExt({ t: "screen", index })) {
       pendingScreen = index;
       pendingScreenAt = Date.now();
@@ -511,30 +425,6 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     drawTabs();
     rfb?.focus();
   }
-  /** One monitor alone in a new window (Tauri: console_window.rs opens it; the Ubuntu launcher: the browser). */
-  function openSolo(index) {
-    const screenInfo = ext.screens.find((s) => s.index === index);
-    if (passive) return false; // Never open an ordinary (input-capable) monitor window.
-    const bound = ctx.gatewayId ? "&gateway=" + encodeURIComponent(ctx.gatewayId) : "";
-    const name = "anx-screen-" + encodeURIComponent(JSON.stringify([ctx.gatewayId || "", deviceId, index]));
-    const opened = window.open(soloURL(location.href, deviceId, index) + bound, name,
-      soloFeatures(screenInfo, { width: window.screen?.availWidth, height: window.screen?.availHeight }));
-    if (!opened && !window.__ANX_DESKTOP__ && !window.__ANX_NATIVE_POPUPS__) toast("浏览器拦截了新窗口：请允许这个页面打开弹出窗口", { type: "warn" });
-    // the monitor this window showed went to its own window: this one moves on to another
-    const others = ext.screens.filter((s) => s.index !== index);
-    if (index === ext.current && others.length) selectScreen((others.find((s) => s.primary) || others[0]).index);
-  }
-
-  const captionDrag = el("div", { "aria-hidden": "true" });
-  const bar = el("div", { class: "desktop-bar" },
-    el("div", { class: "desktop-bar-left" }, markNode, nameNode, tabs),
-    el("div", { class: "desktop-bar-right" }, permTag, status, statusLive, ccButton));
-  let unmountCaption = null;
-  if (window.__ANX_VIEWER_CAPTION__ && (solo || ctx.detached)) {
-    bar.insertBefore(captionDrag, bar.lastElementChild);
-    unmountCaption = mountViewerCaption(bar, captionDrag, () => exitButton.click());
-  }
-
   // -- the screen, with an overlay for every state that is not a live picture
   const screen = el("div", { class: "desktop-screen" });
   const overlayText = el("div", { class: "desktop-overlay-text" });
@@ -545,10 +435,17 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
   const overlay = el("div", { class: "desktop-overlay" }, spinner, overlayText, overlayHint, overlaySteps, overlayAction);
   /** what the host copied, when it cannot go to this clipboard by itself (files, a refused write) */
   const clipChip = el("div", { class: "desk-clip-chip", hidden: true, role: "status" });
-  const reveal = el("div", { class: "desktop-reveal", "aria-hidden": "true" });
-  const shell = el("div", { class: `desktop-shell${solo ? " is-solo" : ""}` }, reveal, bar, panel, tabMenu,
-    el("div", { class: "desktop-stage" }, screen, overlay, clipChip));
-  mount(page, shell);
+  /** the last picture of a tab that came from another window (or slept), until the live one is here */
+  const poster = el("img", { class: "desktop-poster", alt: "", hidden: !spec.poster, ...(spec.poster ? { src: spec.poster } : {}) });
+  const root = el("div", { class: "tw-view desktop-view" }, el("div", { class: "desktop-stage" }, poster, screen, overlay, clipChip), panel);
+  function picture() {
+    const canvas = screen.querySelector("canvas");
+    if (!connected || !canvas?.width) return "";
+    const small = document.createElement("canvas");
+    small.width = Math.min(960, canvas.width);
+    small.height = Math.max(1, Math.round((canvas.height * small.width) / canvas.width));
+    try { small.getContext("2d").drawImage(canvas, 0, 0, small.width, small.height); return small.toDataURL("image/jpeg", 0.6); } catch { return ""; }
+  }
 
   function showOverlay(text, { hint = "", busy = true, action = null, steps = [], notes = [] } = {}) {
     overlay.hidden = false;
@@ -559,7 +456,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
       notes.map((note) => el("p", {}, note)));
     mount(overlayAction, action);
   }
-  function hideOverlay() { overlay.hidden = true; }
+  function hideOverlay() { overlay.hidden = true; poster.hidden = true; }
   showOverlay("正在建立直连…", { hint: "首次连接要打洞，可能需要几秒" });
 
   function applyFit() {
@@ -570,9 +467,8 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
   }
   applyFit();
   drawFps();
-  drawTabs();
   const fullscreenChanged = () => {
-    const on = document.fullscreenElement === shell;
+    const on = win.fullscreen();
     mount(fullButton, icon(on ? "minimize-2" : "maximize", { size: 14 }), on ? "退出全屏" : "全屏");
     fullButton.title = on ? "退出全屏（Esc）" : "全屏";
   };
@@ -582,10 +478,12 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
   // -- the status: a few words in the bar, the details in its tooltip and in 控制中心
   function setStatus(state, label) {
     if (state !== statusState || label !== statusLabel) statusLive.textContent = state === "online" ? "已连接" : label || "";
+    const changed = state !== statusState;
     statusState = state;
     statusLabel = label;
     if (state !== "online") liveFps = null;
     drawStatus();
+    if (changed) drawTabs();
   }
   function routeText() {
     if (!link) return "";
@@ -651,7 +549,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     // back-off (RECONNECT_DELAYS, then 连接中断 with 重新连接) rather than wait for a close. The host
     // beats on while its capture fails too (lock screen, UAC), so that is not taken for wedged.
     if (linkStuck({ silentMs: now - (rfb.anxLastByte || now), heartbeats: Boolean(device?.desktop_fps),
-      visible: document.visibilityState !== "hidden" })) {
+      visible: document.visibilityState !== "hidden" && win.isShown(view) })) {
       console.warn("remote desktop: nothing from the host for", Math.round(now - rfb.anxLastByte), "ms; reconnecting");
       dropStuck();
     }
@@ -781,14 +679,11 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
       else if (action.do === "screens") {
         // Ignore stale in-flight screens notifications from the old monitor while a switch is pending.
         if (pendingScreen !== null && ext.current !== pendingScreen && Date.now() - pendingScreenAt < 3500) {
-          drawTabs();
-          if (!panel.hidden) drawScreenItems();
           continue;
         }
         pendingScreen = null;
         if (ext.current !== null) screenIndex = ext.current;
         drawTabs();
-        if (!panel.hidden) drawScreenItems();
         drawStatus();
       } else if (action.do === "screen-add-result") {
         addingScreen = false;
@@ -797,7 +692,6 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
         } else {
           toast(action.error || "无法创建远程虚拟屏", { type: "warn", timeout: 8000 });
         }
-        drawTabs();
       } else if (action.do === "clip-done") pending.settle(action.id, action.ok, action.error);
       else if (action.do === "host-clip" && !passive && prefs.clip !== false) hostCopied(session, action.clip);
     }
@@ -919,7 +813,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     toast(`粘贴失败：${result.error}`, { type: "bad" });
   }
   function onDocumentPaste(event) {
-    if (!clipOn()) return;
+    if (!clipOn() || !win.isShown(view)) return;
     const active = document.activeElement;
     // Let inputs/textareas outside the remote canvas paste normally.
     if (active && !screen.contains(active) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.isContentEditable)) return;
@@ -1018,7 +912,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
       const prepared = peer ? { route: "去中心化网络", relayed: null } : preparing ? await preparing
         : await fetchJSON(prepareURL,
           { method: "POST", quiet: true, keepCache: true, signal: requests.signal,
-          headers: ctx.gatewayId ? { "X-ANX-Gateway": ctx.gatewayId } : {} });
+          headers: gateway ? { "X-ANX-Gateway": gateway } : {} });
       preparing = null;  // a reconnect prepares again
       if (prepared.failed) throw prepared.failed;
       if (passive && prepared.passive_desktop !== true) throw new Error("Passive desktop unavailable");
@@ -1034,7 +928,7 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     if (leaving || turn !== connecting) return;
     showOverlay("正在打开画面…");
     const viewerURL = new URL(desktopSocketURL(deviceId, location, screenIndex, passive));
-    if (ctx.gatewayId) viewerURL.searchParams.set("gateway_id", ctx.gatewayId);
+    if (gateway) viewerURL.searchParams.set("gateway_id", gateway);
     const session = new RFB(screen, viewerURL.href, { wsProtocols: ["binary"], anxPassive: passive });
     rfb = session;
     if (!passive) transfers.begin(session);
@@ -1074,9 +968,9 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
       connect();
     };
     armFirstPicture(session, () => session === rfb && connected && !leaving, () => {
-      ctx.remoteReady?.(deviceId, "desktop");
+      onReady?.(deviceId, "desktop", gateway);
       hideOverlay();
-      session.focus();
+      if (win.isShown(view)) session.focus();
     });
     session.addEventListener("connect", () => {
       if (session !== rfb) return;
@@ -1165,10 +1059,33 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     });
     session.addEventListener("securityfailure", (event) => toast(`远程桌面被拒绝：${event.detail?.reason || ""}`, { type: "bad" }));
   }
-  connect();
 
-  ctx.onLeave(() => {
-    unmountCaption?.();
+  // -- a tab nobody looks at does not stream for long
+  let asleep = false;
+  let sleepTimer = null;
+  function sleep() {
+    if (leaving || win.isShown(view) || (!connected && !retryTimer)) return;
+    const last = picture();
+    if (last) { poster.src = last; poster.hidden = false; }
+    asleep = true;
+    connecting += 1;  // a connect() under way stops
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    clearInterval(statsTimer);
+    resetClipboardWork();
+    closeLaneVideo();
+    pending.fail("连接已断开");
+    const old = rfb;
+    rfb = null;
+    connected = false;
+    try { old?.disconnect(); } catch { /* already closed */ }
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    requests.abort();
+    clearTimeout(sleepTimer);
     stop();
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("visibilitychange", commitBoundary);
@@ -1178,7 +1095,54 @@ export async function desktopPage(ctx, { params, query, passive = false }) {
     document.removeEventListener("keydown", escape);
     document.removeEventListener("fullscreenchange", fullscreenChanged);
     window.removeEventListener("focus", focused);
-    delete document.documentElement.dataset.deskSolo;
-    page.classList.remove("wide", "page-desktop");
-  });
+  }
+  let disposed = false;
+
+  const view = {
+    el: root,
+    right: el("div", { class: "tw-view-right" }, permTag, status, statusLive, ccButton),
+    show(tab) {
+      root.classList.remove("hidden");
+      clearTimeout(sleepTimer);
+      drawTabs();
+      if (Number.isInteger(tab.screen)) selectScreen(tab.screen);
+      if (asleep) { asleep = false; attempts = 0; connect(); }
+    },
+    hide() {
+      root.classList.add("hidden");
+      closePanel();
+      drawTabs();
+      clearTimeout(sleepTimer);
+      sleepTimer = setTimeout(sleep, SLEEP_MS);
+    },
+    focus() { rfb?.focus(); },
+    /** a link to this device's desktop finds the window that shows all of it */
+    scope: (tab) => (only ? { screen: tab.screen, only: true } : {}),
+    describe: (tab, light) => ({ ...(Number.isInteger(tab.screen) ? { screen: tab.screen } : {}), only: Boolean(only) || ext.screens.length > 1,
+      poster: light || !win.isShown(view) ? "" : picture() }),
+    /** a tab of the same desktop joins this connection */
+    take(other) {
+      if (passive || other.kind !== "desktop" || other.device !== deviceId || (other.gateway || "") !== gateway) return null;
+      const own = win.tabsOf(view);
+      if (!Number.isInteger(other.screen)) return own[0];
+      const here = own.find((tab) => tab.screen === other.screen);
+      if (here) return here;
+      only?.add(other.screen);
+      elsewhere.delete(other.screen);
+      const tab = win.addTab(view, other);
+      tab.screen = other.screen;
+      return tab;
+    },
+    menu: () => [...ext.screens.filter((s) => !win.tabsOf(view).some((tab) => tab.screen === s.index))
+      .map((s) => ({ label: `屏幕 ${s.index + 1}（${s.width}×${s.height}）`, icon: "monitor", run: () => win.open({ kind: "desktop", device: deviceId, gateway, screen: s.index }) })),
+    ...(canAddScreen() ? [{ label: "新建远程虚拟屏", icon: "plus", run: addVirtualScreen }] : [])],
+    release(tab) {
+      if (!win.tabsOf(view).length) { dispose(); return true; }
+      if (!syncing && Number.isInteger(tab.screen)) { only?.delete(tab.screen); elsewhere.add(tab.screen); }
+      return false;
+    },
+    dispose,
+  };
+  connect();
+  return view;
 }

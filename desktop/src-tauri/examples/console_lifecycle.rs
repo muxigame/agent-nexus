@@ -3,6 +3,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #[path = "../src/console_window.rs"]
 mod console_window;
+#[path = "../src/tab_windows.rs"]
+#[allow(dead_code)]
+mod tab_windows;
 
 use std::{env, fs, path::PathBuf, sync::{Arc, atomic::{AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
 use serde_json::{json, Value};
@@ -15,6 +18,23 @@ fn write_status(path: &PathBuf, value: &Value) {
         let _ = fs::rename(temporary, path);
     }
 }
+
+/// How far below the window's top the middle of macOS's own buttons is (points); null elsewhere.
+#[cfg(target_os = "macos")]
+fn lights(app: &tauri::AppHandle, window: &tauri::WebviewWindow) -> Value {
+    let (own, (answer, answered)) = (window.clone(), std::sync::mpsc::channel());
+    let _ = app.run_on_main_thread(move || {
+        let middle = own.ns_window().ok().and_then(|w| unsafe { w.cast::<objc2_app_kit::NSWindow>().as_ref() }).and_then(|w| {
+            let button = w.standardWindowButton(objc2_app_kit::NSWindowButton::CloseButton)?;
+            let at = button.convertRect_toView(button.bounds(), None);
+            Some(w.frame().size.height - at.origin.y - at.size.height / 2.0)
+        });
+        let _ = answer.send(json!(middle));
+    });
+    answered.recv_timeout(Duration::from_millis(500)).unwrap_or(Value::Null)
+}
+#[cfg(not(target_os = "macos"))]
+fn lights(_: &tauri::AppHandle, _: &tauri::WebviewWindow) -> Value { Value::Null }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -31,7 +51,9 @@ fn main() {
     let destroyed = Arc::new(AtomicU64::new(0));
     let close_in_worker = close_requests.clone();
     let destroyed_in_worker = destroyed.clone();
-    let app = tauri::Builder::default().manage(ConsoleWindowState::isolated(profile))
+    let app = tauri::Builder::default().manage(ConsoleWindowState::isolated(profile).with_viewer(tab_windows::open))
+        .manage(tab_windows::TabWindows::new(""))
+        .invoke_handler(tauri::generate_handler![tab_windows::tab_window])
         .setup(move |app| {
             let app = app.handle().clone();
             console_window::open(&app, Target::Console(url.clone()));
@@ -46,7 +68,9 @@ fn main() {
                         if id > last_id {
                             last_id = id;
                             let action = command["action"].as_str().unwrap_or("");
-                            let window = if let Some(target) = command["fragment"].as_str() {
+                            let window = if let Some(label) = command["label"].as_str() {
+                                app.get_webview_window(label)
+                            } else if let Some(target) = command["fragment"].as_str() {
                                 app.webview_windows().into_values().find(|w| w.url().ok().and_then(|u|
                                     u.fragment().map(|s| s == target)).unwrap_or(false))
                             } else { app.get_webview_window(LABEL) };
@@ -78,6 +102,17 @@ fn main() {
                                     console_window::navigate_if_open(&app, target);
                                     Ok(())
                                 }
+                                "place" => window.as_ref().map(|window| {
+                                    window.set_size(tauri::LogicalSize::new(620.0, 300.0))?;
+                                    window.set_position(tauri::LogicalPosition::new(command["x"].as_f64().unwrap_or(0.0), command["y"].as_f64().unwrap_or(0.0)))?;
+                                    window.set_focus()
+                                }).unwrap_or(Ok(())),
+                                // the pointer the tab windows follow, in their own units (tab_windows.rs PLAYED)
+                                "pointer" => {
+                                    *tab_windows::PLAYED.lock().unwrap() = command["x"].as_f64().zip(command["y"].as_f64())
+                                        .map(|(x, y)| (x, y, command["down"].as_bool().unwrap_or(false)));
+                                    Ok(())
+                                }
                                 "exit" => { app.exit(0); return; }
                                 _ => { error = format!("unknown test command: {action}"); Ok(()) }
                             };
@@ -96,9 +131,14 @@ fn main() {
                     });
                     write_status(&status, &json!({"pid":std::process::id(),"last_command":last_id,
                         "windows":app.webview_windows().len(),"window":details,"error":error,
+                        "tab_windows":app.webview_windows().iter().filter(|(label, _)| label.starts_with("view-")).map(|(label, w)| {
+                            let (at, size, scale) = (w.inner_position().unwrap_or_default(), w.inner_size().unwrap_or_default(), w.scale_factor().unwrap_or(1.0));
+                            json!({"label":label,"visible":w.is_visible().ok(),"title":w.title().ok(),"focused":w.is_focused().ok(),
+                                "lights":lights(&app, w),                                "x":at.x,"y":at.y,"width":size.width,"height":size.height,"scale":scale})
+                        }).collect::<Vec<_>>(),
                         "close_requests":close_in_worker.load(Ordering::SeqCst),
                         "destroyed":destroyed_in_worker.load(Ordering::SeqCst)}));
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(25));
                 }
             });
             Ok(())

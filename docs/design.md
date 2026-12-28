@@ -1436,7 +1436,7 @@ for job in due(state=queued, next_at<=now):
 
 为什么不三个平台都用页面画的栏：macOS 的菜单不在全局菜单栏里、编辑菜单不是系统的，用起来就不像 Mac 应用（服务、⌘H、窗口菜单、帮助搜索都没有）；GNOME 下无边框窗口要自己实现拖动和缩放（Wayland 只从合成器知道的那次鼠标按下开始移动窗口），按钮布局（左 / 右）也要自己读，原生标题栏这些都现成。
 
-- **窗口**（`console_window.rs` 的 `Chrome`，`window_shell.rs`）：Windows / Linux 上 `decorations(false)` + `shadow(true)`。tao 对无边框窗口自己做命中测试：带阴影时左右下三边用系统的不可见边框缩放、顶边由 `WM_NCHITTEST` 返回 `HTTOP`，所以仍能拖边缩放；Windows 11 上还有圆角和系统阴影（Windows 10 上是 1px 边线）。macOS 用 `TitleBarStyle::Overlay` + `hidden_title`，内容延伸到顶，保留系统的红黄绿按钮（`traffic_light_position(16, 13)` 让它们在 40px 的拖动区里居中），页面不画窗口按钮。Windows 11 悬停最大化按钮弹出的贴靠布局（Snap Layouts）需要原生标题按钮，这里没有；Win+方向键、拖到屏幕边缘贴靠照常可用。孤立的生命周期验证示例（`examples/console_lifecycle.rs`）没有 `Chrome`，仍是系统标题栏。
+- **窗口**（`console_window.rs` 的 `Chrome`，`window_shell.rs`）：Windows / Linux 上 `decorations(false)` + `shadow(true)`。tao 对无边框窗口自己做命中测试：带阴影时左右下三边用系统的不可见边框缩放、顶边由 `WM_NCHITTEST` 返回 `HTTOP`，所以仍能拖边缩放；Windows 11 上还有圆角和系统阴影（Windows 10 上是 1px 边线）。macOS 用 `TitleBarStyle::Overlay` + `hidden_title`，内容延伸到顶，保留系统的红黄绿按钮（`console_window::centre_lights` 让它们在 40px 的栏里居中，见 §22.10），页面不画窗口按钮。Windows 11 悬停最大化按钮弹出的贴靠布局（Snap Layouts）需要原生标题按钮，这里没有；Win+方向键、拖到屏幕边缘贴靠照常可用。孤立的生命周期验证示例（`examples/console_lifecycle.rs`）没有 `Chrome`，仍是系统标题栏。
 - **页面怎么知道在桌面应用里**：窗口的初始化脚本（`window_shell::bridge_script`）在页面脚本之前定义 `window.__ANX_DESKTOP__`，只在顶层框架、只对启动页（`tauri://localhost` / `http(s)://tauri.localhost`）和本机回环的 http 控制台定义；它只是告诉页面“在桌面应用里”，本身不授予任何权力。
 - **谁能调用窗口操作**：页面只能调一个应用命令 `window_shell(action, value)`，动作是固定的枚举（`state`、`minimize`、`toggle_maximize`、`close`、`start_dragging`、`toggle_fullscreen`、`zoom`（钳到 0.5–2）、`open_data_dir`、`open_log_dir`、`open_homepage`、`quit`、`menu_state`（0–47 的整数，只改原生菜单的勾选和可用状态）），不接受页面给的路径、URL 或脚本：数据目录取 bootstrap 找到的根目录，日志目录是其中的 `.anx/logs`，主页是常量 `https://github.com/muxigame/agent-nexus`，退出走托盘同一个 `quit`。访问控制交给 Tauri 2 的 ACL：
   - `build.rs` 给应用命令声明了 ACL 清单（`AppManifest::new().commands(&["window_shell"])`），于是没有能力（capability）的页面一律调不到它（Tauri 2.11 对远程来源本来也要求能力，这里本地页面也一样）。
@@ -2246,19 +2246,19 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **旧查看端**：没带 `ANX_EXT` 的查看端发的 ClientCutText（RFB 规定 Latin-1）照样放进主机剪贴板（以前读了就丢）；带了 `ANX_EXT` 的查看端的 ClientCutText 忽略，剪贴板走 clip 消息。
 - 测试：`tests/test_desktop_ext.py`——端到端会话（hello、screens、粘贴后回 clip-ok 且不回声、clip_dir 外的路径被拒、主机复制送到查看端、切到左上为负的第二块屏幕：DesktopSize、`current=1`、输入落在那块屏幕上、会话结束删掉 clip_dir）；没带 `ANX_EXT` 发 251、超过上限都是协议错误；`ANX_EXT_ALT`；旧 ClientCutText；`DROPFILES`、DIB 的构造和解析；路径检查（`..`、链接、别的会话的文件夹）；有计数和只有指纹两种后端的防回声；读失败的复制下次再读；alpha 全 0 的 DIB 当不透明、PNG 截掉填充；太长的文字 `omitted`；屏幕监视按原点认采集的屏幕；`screen_index`、hello 带 `screen`；`pick_output` 按矩形选；`open_screen` 把屏幕交给每个后端；`MacScreen(index=...)` 与 `list_displays`。
 
-### 22.7 查看端：精简的栏、控制中心、屏幕标签页与剪贴板
+### 22.7 查看端：控制中心、屏幕标签页与剪贴板
 
-主人要求：原来一整排控件单独做成“控制中心”，点开再操作；连接状态不要那么长，几个字就够；一个屏幕一个标签页，标签页可以拖成新窗口；本机复制的文本、图片、文件能粘贴到远程（`static/local/desktop.js`，纯函数在 `desktop-ext.js`，noVNC 子类在 `desktop-rfb.js`）。
+主人要求：原来一整排控件单独做成“控制中心”，点开再操作；连接状态不要那么长，几个字就够；一个屏幕一个标签页；本机复制的文本、图片、文件能粘贴到远程（`static/local/desktop.js`，纯函数在 `desktop-ext.js`，noVNC 子类在 `desktop-rfb.js`）。
 
-- **栏**只有一行：系统图标、设备名（悬停是设备 ID）、屏幕标签页（主机有两块以上显示器时）、Mac 缺权限的标签、状态、控制中心按钮。状态是一个圆点加几个字（`shortStatus`，最多约 12 个字）：“连接中…”“重连中…”“直连 · 60fps”“中转 · 静止”“连接中断”“需要授权”等；线路、编码与码率、解码队列和当前屏幕在悬停提示和控制中心里。状态不是 live region（帧率每秒都变）：连接状态变了才由一个只给读屏的节点念一次。
+- **栏**是远程窗口的标签栏（§22.10）：右边是 Mac 缺权限的标签、状态、控制中心按钮。状态是一个圆点加几个字（`shortStatus`，最多约 12 个字）：“连接中…”“重连中…”“直连 · 60fps”“中转 · 静止”“连接中断”“需要授权”等；线路、编码与码率、解码队列和当前屏幕在悬停提示和控制中心里。状态不是 live region（帧率每秒都变）：连接状态变了才由一个只给读屏的节点念一次。
 - **控制中心**（滑块图标，`role="dialog"`）：画面（画质、帧率、视图：适应窗口 / 原始大小、全屏）、屏幕（每块屏幕一个“在新窗口打开”）、发送按键（Ctrl+Alt+Del、Win、Alt+Tab、Win+D、PrtSc）、剪贴板（“剪贴板同步”开关，默认开，按设备存在 `anx.desktop.<id>` 的 `clip`；下面一行说明对方支持什么）、连接（状态、线路、画面、解码、屏幕，以及“重新连接”“退出”）。打开时焦点进面板，Esc 或点面板外关闭，Esc 关闭后焦点回到按钮。原来的功能（Mac 权限指引、拒绝码的说明和“重试”、断线重连）都不变。
-- **屏幕标签页**：hello 的 `features` 有 `screens` 且 `screens` 消息里多于一块时，每块一个“屏幕 N”（按系统顺序，主显示器带绿点，当前的高亮，悬停是名称、分辨率和缩放）。只有一条连接：点标签页在同一条连接上发 `{"t":"screen","index":n}`（不再打一次洞，比每个标签页一条连接省得多），标签页先高亮，主机的 `screens` 到了以它为准（8 秒没到就恢复）。选的屏幕按设备存在 `screen`，重连时用 `?screen=n` 直接打开那块；主机从别的屏幕开始（转发不了查询参数的旧核心）时查看端补发一次 `screen` 消息。左右方向键切换，Shift+F10 / 菜单键或右键打开“在新窗口打开”。
-- **拖成新窗口**：按住标签页拖出栏（离栏的边超过 24px，标签页显示虚线框）松开，或者用“在新窗口打开”：`window.open` 同一个页面的 `#/desktop/<id>?screen=n&solo=1`，窗口按那块屏幕的宽高比（不超过本机屏幕的 80% 宽、85% 高，再加栏高）。`solo=1` 的页面只有远程画面（隐藏侧栏、顶栏、标签栏，没有标签页，“退出”变成“关闭”窗口（关不掉时——比如手动打开的浏览器标签——显示“已断开 · 可以关闭这个窗口了”和“重新连接”），标题是“设备名 · 屏幕 N”），自己一条连接。拖出的正是当前屏幕时，原窗口换到另一块（优先主显示器）。桌面 App：`console_window.rs` 的 `on_new_window` 对当前控制台来源的页面（`popup_kind` = `Window`）在单独的线程上新建一个带原生标题栏的窗口（标签 `popup-N`，大小取 `window.open` 给的，只跟随控制台来源，没有窗口栏桥接；WebView 不理会这种窗口里的 `window.close()`，所以初始化脚本把它改成导航到 `about:blank#anx-close-window`，`on_navigation` 拦下这个地址并在主线程上销毁窗口），拒绝 WebView 自己的弹窗；其他网页链接交给默认浏览器。Ubuntu 启动器只有一个窗口：WebView 的 `create` 信号把这个地址交给默认浏览器（菜单项因此叫“在浏览器中打开”）。普通浏览器里被拦截时提示允许弹出窗口。
+- **屏幕标签页**：hello 的 `features` 有 `screens` 且 `screens` 消息里多于一块时，每块一个标签页“设备名 屏幕 N”（按系统顺序）。一个窗口里同一台设备只有一条连接：点标签页在同一条连接上发 `{"t":"screen","index":n}`（不再打一次洞，比每个标签页一条连接省得多），标签页先高亮，主机的 `screens` 到了以它为准（8 秒没到就恢复）。选的屏幕按设备存在 `screen`，重连时用 `?screen=n` 直接打开那块；主机从别的屏幕开始（转发不了查询参数的旧核心）时查看端补发一次 `screen` 消息。拖出去的屏幕在新窗口里有自己的一条连接，拖回来就并回原来那条。
+- **拖出、合并、新窗口**：见 §22.10。
 - **粘贴（本机 → 远程）**：剪贴板同步开着、对方支持时，远程画面上的 Ctrl/Cmd+V（`isPasteKey`）在捕获阶段被拦下（不给 noVNC，也不阻止默认动作），等浏览器的 `paste` 事件读 `clipboardData`（`classifyPaste`）：有非图片文件或多个文件 → 逐个 `POST /api/remote/devices/{id}/files/upload?dir=<clip_dir>&name=<名字>&size=<字节>`（请求头 `X-ANX: 1`、`Content-Type: application/octet-stream`，回答里的 `path` 就是主机上的路径，否则 `clip_dir` + 名字）后发 `{"t":"clip","kind":"files","paths":[...]}`；有文本 → `kind:"text"`（从文档复制时文本优先）；只有一张 PNG/JPEG 且不超过 16 MiB → `kind:"image"`（base64），超过就当文件。等 `clip-ok`（20 秒，`PendingClips`）后再按主机发粘贴键：Mac 主机 Cmd+V，其他 Ctrl+V。`clip-error` 或超时提示“粘贴失败：…”，不按键；连接断了等待中的粘贴都算失败。300 ms 内没有 `paste` 事件（Safari 之类）就只发按键。刚从主机同步来的文本再粘贴回去不发 clip，只按键；本窗口往主机粘贴过之后（文字、图片、文件）这个记录换成刚粘贴成功的文字或清空，不会拿旧文字少发一次 clip。
 - **复制（远程 → 本机）**：主机的 `clip` 到了：文本 `navigator.clipboard.writeText`，图片 `navigator.clipboard.write(ClipboardItem)`；页面没有焦点时等下一次获得焦点再写；浏览器拒绝时画面右上角出现“远程复制了文字/图片 · 复制到本机”（点一下是用户手势，剪贴板就肯了）。文件：“远程复制了 N 个文件 · 下载”，点下载对每个文件走 `GET /api/remote/devices/{id}/files/download?path=<路径>`（流式，不限大小，间隔 400 ms 逐个触发）；文件夹提示去“文件”里下载。文字或图片太大（`omitted`）提示“远程复制的文字/图片太大（N MB），没有同步”。
 - **协议这一侧**：`desktop-rfb.js` 在 SetEncodings 末尾加 `ANX_EXT`（`anxExt = false` 不加），覆盖 `_normalMsg`：不在帧更新中间、第一个字节是 251 时由 `readExt` 读整条（不完整就等，一个字节都不取；超过 24 MiB 是协议错误），交给 `anxEvents.ext`；`anxSendExt` 用 `encodeExt` 写进 noVNC 的发送队列，只在已连接且带了 `ANX_EXT` 时发。`ExtState.receive` 把 hello、screens、clip-ok / clip-error、clip 变成页面的动作。
-- 测试：`tests/test_desktop_ext.cjs`（用 noVNC 自己的 Websock 做帧的往返、半条消息、超长；子类取走 251 而把别的留给 noVNC、帧更新中间的 251 是画面数据；`ExtState`、标签页、拖出判定、状态长度、粘贴分类与路径、按键、新窗口地址和尺寸、`PendingClips` 超时；常量与 `vnc.py` 一致）；`tests/test_desktop_viewer.cjs`（SetEncodings 带 `ANX_EXT`）；`console_window.rs` 的 `window_open_gives_the_console_a_window_and_a_link_the_browser`。
-- **没在真机上试过**：这里没有 Windows / macOS 的桌面 App 和第二块显示器；WKWebView / Safari 对不可编辑元素上的 `paste` 事件、WebView2 的 `navigator.clipboard.write` 图片需要实测。
+- 测试：`tests/test_desktop_ext.cjs`（用 noVNC 自己的 Websock 做帧的往返、半条消息、超长；子类取走 251 而把别的留给 noVNC、帧更新中间的 251 是画面数据；`ExtState`、状态长度、粘贴分类与路径、按键、`PendingClips` 超时；常量与 `vnc.py` 一致）；`tests/test_desktop_viewer.cjs`（SetEncodings 带 `ANX_EXT`）。
+- **没在真机上试过**：WKWebView / Safari 对不可编辑元素上的 `paste` 事件、WebView2 的 `navigator.clipboard.write` 图片需要实测。
 
 ### 22.8 画质与码率控制：DXGI 默认、自动原生分辨率、查看端反馈、4:4:4（快速改进）
 
@@ -2309,3 +2309,30 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **冻结包**：新模块都在 `agent_nexus` 包里，`packaging/pyinstaller/anx.spec` 用 `collect_submodules("agent_nexus")` 全部收进去，没有手写列表要维护（`tests/test_freeze_manifest.py` 检查）。
 - **测试**：`tests/test_relay_tier.py`、`tests/test_resume.py`、`tests/test_lane_wire.py`、`tests/test_lane_punch.py`、`tests/test_rate_controller.py`、`tests/test_lane.py`（模拟丢包 / 突发 / 乱序、真实回环 UDP 的回退与恢复、端到端、特性门控）、`tests/test_desktop_video.py` 与 `tests/desktop_video.test.cjs`、`tests/test_udp_relay.py`、`tests/test_lane_metrics.py`（接收端的冻结与丢包、卡顿规则、帧龄对齐与浏览器回报、拼接的画面计数、会话与累计、熔断、网关清洗与阶段、按 `boot` 累加不重复、7 天结论、`device_admin` 操作与锁定、真实回环通道上的会话指标、只测量不要通道）。
 - **只能在真机和真实网络上验证**：手机热点到家里电脑的对称 NAT 经云中转起通道、之后换直连；60 fps 的局域网和锥形 NAT 通道；5 % 丢包下每分钟零冻结、p95 采集到上屏不差于干净链路上的内嵌；浏览器上报的帧龄与真实观感是否一致；上线第 ② 步的 7 天数据本身。
+
+### 22.10 远程窗口：终端和远程桌面共用的标签页窗口
+
+主人要求：标签页要像 Windows Terminal 或浏览器；远程终端也要自己画标题栏；拖出成新窗口和合并要可靠。
+
+以前拖动的那一层画在网页里：网页画不出自己的窗口，也看不到别的窗口，所以拖出去时没有东西跟着指针，松手才 `window.open`，合并只能靠各窗口广播自己的位置来猜；终端的会话又跟着页面走，换窗口就断。现在每件事放在知道答案的那一层：
+
+| 事情 | 归谁 | 代码 |
+| --- | --- | --- |
+| 栏里的标签页：点、排序、关、让位 | 页面 | `ui/tab-strip.js`，几何和命名是纯函数 `ui/tab-layout.js` |
+| 离开栏以后：窗口跟指针、指针在谁的栏上、合并、关掉空窗口 | 桌面应用 | `desktop/src-tauri/src/tab_windows.rs` |
+| 终端会话 | 本机核心 | `agent_nexus/term_sessions.py` |
+| 一个窗口里有哪些标签页、菜单、快捷键、全屏 | 页面 | `ui/tab-window.js`；终端 `ui/terminal.js`、桌面 `local/desktop.js` 各是一“种”（kind） |
+
+- **窗口是标签页的容器**：同一个栏里可以混放任何设备的终端和远程桌面。桌面应用里每个窗口（标签 `view-<n>`）打开的都是 `#/viewer?viewer=1`，标签页的内容（spec：种类、设备、网关、屏幕、会话）由桌面应用交给它；浏览器里直接打开 `#/terminal/<id>?viewer=1`、`#/desktop/<id>?viewer=1` 也是这个页面。从控制台再点一次已经开着的设备，会切到那个标签页而不是再开一个（`tab_key`，页面和 Rust 各一份，测试核对一致）。
+- **拖动**：指针离开栏上下 16px、左右 24px（`TEAR_Y` / `TEAR_X`）时页面调一次 `tab_window("tear")`（窗口只有一个标签页时是 `lift`，直接拖整个窗口），以后的事页面不参与。Rust 每 7ms 读一次系统的指针和左键（`pointer`，Windows 是 `GetCursorPos` + `GetAsyncKeyState`，macOS 是 CoreGraphics），移动真正的窗口，让指针始终停在标签页上按下的那一点。指针到了另一个远程窗口的栏上（按窗口前后次序，被盖住的不算）：拖着的窗口藏起来，那边的页面收到 `over`，在栏里让出一个半透明的位置；离开就收回；松手发 `adopt`，等那边回报 `adopted` 才关掉原窗口，超时就把窗口还给用户，标签页不会丢。窗口创建要几百毫秒，所以有远程窗口开着时总备着一个隐藏的空窗口。
+  - 事件用 `anx:tabs`（CustomEvent）推给页面。命令 `tab_window` 有自己的权限 `allow-tab-window`，运行时只授给 `view-*` 窗口里控制台的准确来源，参数里的 spec 逐项检查；主窗口调不到它，这些窗口也调不到 `window_shell`。
+  - 藏窗口：macOS 不让窗口整个离开屏幕，用透明度 0；别的系统移到屏幕外。
+  - 拖动中的窗口是由程序移动的，所以拖**标签页**时没有 Windows 的贴边分屏；拖栏上的空白处是系统拖动，贴边照常。
+- **普通浏览器和 Ubuntu 启动器**没有这一层：标签页脱出后在页面里画虚线框，松手时用 `BroadcastChannel`（`anx.tab-windows`）问别的窗口谁的栏在这个位置，没有就 `window.open`（`tab-host.js` 的 `browserHost`）。
+- **终端会话归核心**：`/api/remote/devices/{id}/terminal/ws` 的第一条消息是 `{"type":"session","id":…}`，接着是最近 2 MiB 输出的回放，再是 `{"type":"live"}`，之后和以前一样。另一个页面用 `?session=<id>` 接上同一个会话，原来的页面收到 `{"type":"moved"}` 和关闭码 4410。页面断开时会话立即结束，除非它先发过 `{"type":"hold"}`（正在换窗口），那样保留 30 秒；接不上的会话是 `{"type":"gone"}` 和 4411。到对方设备的那条连接不变，所以对方不需要更新。
+- **远程桌面**：换窗口是重新连接（`?screen=n`），连上之前显示拖出时的最后一帧。隐藏的桌面标签页 30 秒后断开，切回来再连。
+- **一条中线**：栏高 40px，标签页文字、＋、状态、控制中心和窗口按钮的中心都在 20px。macOS 的红黄绿按钮由系统摆放：标题栏高度由窗口的工具栏样式决定，所以 `centre_lights` 给窗口装一个空的 `NSToolbar`（`UnifiedCompact`），系统的标题栏正好 40pt，按钮就居中，缩放和退出全屏后也一样；以前用固定坐标，窗口一缩放系统就把按钮放回 16pt。主窗口用同一段代码。
+- **颜色**：栏和内容总是深色（`color-scheme: dark`），状态颜色（`--ok` 等）在 `.tabwin` 里固定为深色底用的那组，不随应用的浅色主题变。
+- **全屏**：栏收起，指针碰到屏幕顶端时滑出来，Esc 退出。Windows 上无边框窗口的顶端盖着一条系统缩放区（Tauri 的 `undecorated_resizing`），会把指针截走，所以全屏期间窗口设为不可缩放（`free_top_edge`），退出时恢复。
+- **快捷键**只在终端标签页里生效（远程桌面要把按键原样送过去）：Ctrl+Shift+T / W、Ctrl+Tab；macOS 上是 ⌘T / ⌘W / ⌘1–9。
+- 测试：`tests/test_tab_window.cjs`（几何、命名、让位、两个浏览器窗口之间的合并）、`tests/test_term_sessions.py`、`tab_windows.rs` 的单元测试、`tests/test_tab_windows_native.py`（真实窗口：拖出后同一个会话、跟随、预览、合并、整窗合并、两块屏幕各成一窗再并回、中线对齐；需要 `ANX_NATIVE_VIEWER_FIXTURE`）。macOS 和 Windows 11 上都跑过；Windows 11 上另外用 `SendInput` 的真实鼠标试过排序、拖出、合并、全屏。Ubuntu 启动器还没在真机上试过。

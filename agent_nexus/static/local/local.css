@@ -46,86 +46,6 @@
   .segmented.source-tabs > button { min-width: 0; padding: 0 8px; }
 }
 
-/* 远程桌面 (local/desktop.js; the base rules are in /ui/ui.css): one slim row -- device, a tab per monitor,
-   a few words of status, the 控制中心 button -- and 控制中心, a panel with every other control. */
-.desktop-bar { flex-wrap: nowrap; min-height: 40px; padding: 4px 8px; gap: 8px; }
-.desktop-bar-left { flex: 1 1 auto; gap: 8px; }
-.desktop-bar-right { flex: none; gap: 6px; }
-/* A native remote popup gets the main window's caption glyphs and theme, in its existing toolbar. */
-.desktop-bar.desktop-caption {
-  display: flex; padding: 0 0 0 8px; color: var(--winbar-fg);
-  background: var(--winbar-bg); border-color: var(--border); user-select: none;
-}
-.desktop-caption .desktop-bar-left { flex: 0 1 auto; }
-.desktop-caption .winbar-drag { min-width: 24px; }
-.desktop-caption .winbar-caps { flex: none; margin-inline-start: 4px; }
-.desktop-caption .winbar-cap:focus-visible { outline: none; box-shadow: inset 0 0 0 1.5px var(--accent); }
-.desktop-caption[data-window-focused="false"] .winbar-cap:not(:hover) { color: var(--winbar-dim); }
-@media (max-width: 640px) {
-  .desktop-caption .desktop-status { max-width: 7em; }
-  .desktop-caption .winbar-cap { width: 34px; }
-  .desktop-caption .winbar-drag { min-width: 18px; }
-}
-@media (max-width: 450px) {
-  .desktop-caption .desktop-bar-right { flex: 0 1 auto; flex-wrap: nowrap; }
-  .desktop-caption .desktop-chip { display: inline-block; max-width: 5em; overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap; line-height: 22px; }
-  .desktop-caption .desktop-chip[hidden] { display: none; }
-  .desktop-caption .desk-cc-button { flex: none; }
-}
-.desktop-name { max-width: 220px; }
-.desktop-status { display: inline-flex; max-width: 13em; }
-.desktop-status .pill { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.desk-cc-button { width: 32px; padding: 0; justify-content: center; }
-.desk-cc-button[aria-expanded="true"] { background: #2a2e36; border-color: #464b55; }
-/* Monitor tabs: browser / Windows Terminal tab strip flush against the canvas stage */
-.desk-tabs { display: flex; align-items: flex-end; align-self: stretch; gap: 2px; min-width: 0; padding: 5px 4px 0;
-  margin-bottom: -5px; overflow-x: auto; scrollbar-width: none; }
-.desktop-caption .desk-tabs { margin-bottom: 0; padding-top: 6px; }
-.desk-tabs[hidden] { display: none; }
-.desk-tabs.is-dragging { overflow: visible; }
-.desk-tab { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 13px;
-  border-radius: 8px 8px 0 0; border: 1px solid transparent; border-bottom: 0; background: transparent;
-  color: var(--desk-dim); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer;
-  white-space: nowrap; touch-action: none; user-select: none; transition: background .12s ease, color .12s ease; }
-.desk-tab + .desk-tab::before { content: ""; position: absolute; left: -2px; top: 8px; bottom: 8px; width: 1px;
-  background: rgb(255 255 255 / .09); pointer-events: none; }
-.desk-tab.active::before, .desk-tab.active + .desk-tab::before, .desk-tab:hover::before, .desk-tab:hover + .desk-tab::before { opacity: 0; }
-.desk-tab:hover { color: var(--desk-text); background: rgb(255 255 255 / .06); }
-.desk-tab.active { color: var(--desk-text); background: #0e1014; border-color: var(--desk-line);
-  box-shadow: inset 0 2px 0 var(--accent); margin-bottom: -1px; z-index: 1; }
-.desk-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.desk-tab.dragging { z-index: 6; cursor: grabbing; background: #262a33; border-radius: 8px; box-shadow: 0 6px 18px rgb(0 0 0 / .45); }
-.desk-tab.tearing { outline: 2px dashed var(--accent); outline-offset: 2px; }
-.desk-tab-dot { width: 5px; height: 5px; border-radius: 50%; background: #7ee2a8; flex: none; }
-.desk-tab-add { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px;
-  margin: 0 0 2px 4px; border-radius: 7px; border: 1px solid transparent; background: transparent;
-  color: var(--desk-dim); cursor: pointer; flex: none; transition: background .12s ease, color .12s ease; }
-.desk-tab-add:hover:not(:disabled) { color: var(--desk-text); background: rgb(255 255 255 / .08); }
-.desk-tab-add:disabled { opacity: .5; cursor: progress; }
-.desk-tab-add:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.desk-tab-menu { position: absolute; right: auto; min-width: 150px; z-index: 8; }
-.desk-tab-menu .desktop-menu-item { display: flex; align-items: center; gap: 6px; }
-.desktop-btn.active { border-color: var(--accent); }
-/* 控制中心 */
-.desk-cc { position: absolute; top: 44px; right: 8px; z-index: 7; width: min(340px, calc(100% - 16px)); max-height: calc(100% - 56px);
-  overflow-y: auto; padding: 6px 12px 12px; border-radius: 12px; background: #1b1e23; border: 1px solid var(--desk-line);
-  box-shadow: 0 14px 40px rgb(0 0 0 / .5); color: var(--desk-text); font-size: 12.5px; }
-.desk-cc[hidden], .desk-cc-group[hidden] { display: none; }
-.desk-cc-group { padding: 8px 0; border-bottom: 1px solid var(--desk-line); display: flex; flex-direction: column; gap: 6px; }
-.desk-cc-group:last-child { border-bottom: 0; }
-.desk-cc-group h3 { margin: 0; font-size: 11px; font-weight: 600; color: var(--desk-dim); letter-spacing: .02em; }
-.desk-cc-row { display: flex; align-items: center; gap: 8px; }
-.desk-cc-row .desktop-select { flex: 1; min-width: 0; }
-.desk-cc-wrap, .desk-cc-keys { display: flex; flex-wrap: wrap; gap: 6px; }
-.desk-cc-label { flex: none; width: 34px; color: var(--desk-dim); }
-.desk-cc-switch { cursor: pointer; }
-.desk-cc-switch input { width: 16px; height: 16px; accent-color: var(--accent); }
-.desk-cc-hint { color: var(--desk-dim); font-size: 11.5px; line-height: 1.5; text-wrap: pretty; }
-.desk-cc-details { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
-.desk-cc-detail { display: flex; gap: 8px; min-width: 0; }
-.desk-cc-detail > span:first-child { flex: none; width: 34px; color: var(--desk-dim); font-family: var(--font-sans, inherit); }
-.desk-cc-actions { justify-content: space-between; margin-top: 4px; }
 /* what the host copied (files to download, or a write the browser refused) */
 .desk-clip-chip { position: absolute; top: 10px; right: 10px; z-index: 2; display: flex; align-items: center; gap: 6px; max-width: min(420px, calc(100% - 20px));
   height: 30px; padding: 0 4px 0 12px; border-radius: 15px; background: rgb(27 30 35 / .94); border: 1px solid var(--desk-line);
@@ -134,19 +54,6 @@
 .desk-clip-act { border: 0; background: transparent; color: var(--accent-text, #8ab4ff); font: inherit; font-weight: 600; cursor: pointer; padding: 0 6px; }
 .desk-clip-x { display: inline-flex; border: 0; background: transparent; color: var(--desk-dim); cursor: pointer; padding: 4px; border-radius: 50%; }
 .desk-clip-x:hover { background: #2a2e36; color: var(--desk-text); }
-:root[data-viewer="desktop"] .desktop-shell { height: 100dvh; min-height: 0; }
-/* a monitor in a window of its own (#/desktop/<id>?screen=n&solo=1): only the remote screen */
-:root[data-desk-solo] .sidebar, :root[data-desk-solo] .topbar, :root[data-desk-solo] .tabbar, :root[data-desk-solo] .winbar { display: none !important; }
-:root[data-desk-solo] body { padding-top: 0; }
-:root[data-desk-solo] .app { padding-left: 0; min-height: 0; }
-.desktop-shell.is-solo { height: 100dvh; min-height: 0; }
-@media (max-width: 768px) {
-  .desktop-bar { flex-wrap: nowrap; }
-  .desktop-status { display: inline-flex; max-width: 7.5em; }
-  .desktop-name { max-width: 110px; }
-  .desk-tab { padding: 0 8px; }
-}
-
 /* Connectors: the search field is stable while independently loaded sources update. */
 .connector-filters { display: flex; gap: var(--sp-3); justify-content: space-between; align-items: center; flex-wrap: wrap; }
 .connector-filters .input { flex: 1 1 230px; max-width: 420px; }

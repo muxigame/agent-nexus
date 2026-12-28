@@ -112,7 +112,7 @@ def test_detached_viewers_refuse_previous_gateway_before_connect(console):
     with console.client.websocket_connect(URL + "ws?gateway_id=old-epoch", headers=host, subprotocols=["binary"]) as ws:
         closed(ws, 4404)
     with console.client.websocket_connect("/api/remote/devices/pc-b/terminal/ws?gateway_id=old-epoch", headers=host) as ws:
-        assert ws.receive_json()["type"] == "error"
+        assert [ws.receive_json()["type"] for _ in range(3)] == ["session", "live", "error"]
         closed(ws, 4409)
     assert not console.sessions and not console.calls
 

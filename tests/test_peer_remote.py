@@ -104,6 +104,7 @@ def test_peer_remote_entrypoints_do_not_need_gateway(tmp_path):
             async with connect(f"ws://127.0.0.1:{port}{path}/desktop/ws", subprotocols=["binary"]) as desktop:
                 assert await asyncio.wait_for(desktop.recv(), 4) == b"RFB 003.008\n"
             async with connect(f"ws://127.0.0.1:{port}{path}/terminal/ws?shell=fixture") as terminal:
+                assert [json.loads(await terminal.recv())["type"] for _ in range(2)] == ["session", "live"]
                 assert json.loads(await terminal.recv())["route"] == "独立组网"
                 assert json.loads(await terminal.recv())["type"] == "ready"
                 await terminal.send(b"echo-once\r")

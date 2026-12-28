@@ -15,6 +15,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
 import socket
 from pathlib import Path
 
@@ -46,13 +47,16 @@ def test_only_the_startup_page_has_a_static_capability_and_it_grants_only_the_wi
     assert capability.get("local", True) is True and "remote" not in capability
     # the app's commands need a capability at all (an ACL manifest), and the console's is added for its origin only
     build = (TAURI / "build.rs").read_text(encoding="utf-8")
-    assert 'AppManifest::new().commands(&["window_shell"])' in build
+    assert 'AppManifest::new().commands(&["window_shell", "tab_window"])' in build
     shell = (TAURI / "src" / "window_shell.rs").read_text(encoding="utf-8")
-    assert "allow_window(app, url, LABEL)" in shell
-    assert ".remote(pattern).local(false).window(label).permission(PERMISSION)" in shell
+    assert ".remote(pattern.clone()).local(false).window(LABEL).permission(PERMISSION)" in shell
+    # the windows of remote tabs have a command of their own, for their labels and the console's exact origin
+    tabs = (TAURI / "src" / "tab_windows.rs").read_text(encoding="utf-8")
+    assert re.search(r'\.remote\(pattern\.clone\(\)\)\.local\(false\)\s+\.window\(format!\("\{PREFIX\}\*"\)\)\.permission\(PERMISSION\)', tabs)
+    window = (TAURI / "src" / "console_window.rs").read_text(encoding="utf-8")
     # the console asks for the remote desktop's macOS permissions over HTTP (POST /api/desktop/permissions), not IPC
     assert 'macos' not in build and 'crate::macos::PERMISSION' not in shell
-    assert 'format!("http://{host}:{port}/*")' in shell
+    assert 'format!("http://{host}:{port}/*")' in window
 
 
 def test_the_ubuntu_window_has_a_gtk_header_bar(launcher):
@@ -419,12 +423,12 @@ def test_remote_caption_without_a_live_viewer():
                         return route.fulfill(content_type="text/html; charset=utf-8", body="""<!doctype html><meta charset=utf-8>
                           <link rel=stylesheet href=/ui/tokens.css><link rel=stylesheet href=/ui/ui.css>
                           <link rel=stylesheet href=/local/local.css>
-                          <body><section class="desktop-shell"><div class="desktop-bar" id="bar">
-                          <div class="desktop-bar-left"><span class="desktop-mark"></span><span class="desktop-name truncate">模拟工作台 · 屏幕 1</span></div>
-                          <div id="drag"></div><div class="desktop-bar-right"><span class="desktop-chip is-warn">屏幕权限待确认</span>
-                          <span class="desktop-status"><span class="pill">正在直连</span></span>
-                          <button class="desktop-btn desk-cc-button" id="tools" aria-label="控制中心">⚙</button></div>
-                          </div></section></body>""")
+                          <body><main class="tabwin"><header class="tw-bar" id="bar"><div class="tw-strip"><div class="tw-tabs">
+                          <div class="tw-tab active"><span class="tw-icon"></span><span class="tw-text"><span class="tw-name">模拟工作台</span><span class="tw-detail">屏幕 1</span></span></div></div></div>
+                          <div id="drag" class="tw-drag"></div><div class="tw-right"><div class="tw-view-right"><span class="desktop-chip is-warn">屏幕权限待确认</span>
+                          <span class="tw-status"><span class="pill">正在直连</span></span>
+                          <button class="tw-btn" id="tools" aria-label="控制中心">⚙</button></div></div>
+                          </header></main></body>""")
                     if path == "/favicon.ico":
                         return route.fulfill(status=204)
                     item = (static / path.lstrip("/")).resolve()

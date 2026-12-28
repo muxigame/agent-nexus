@@ -1,7 +1,7 @@
 "use strict";
 // The 远程桌面 viewer's side of the Agent Nexus RFB extension (agent_nexus/static/local/desktop-ext.js and
 // the noVNC subclass in desktop-rfb.js): the type-251 framing over noVNC's own Websock, what each host
-// message does, the paste classification, the screen tabs, the short status and the 在新窗口打开 window.
+// message does, the paste classification and the short status.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -154,21 +154,6 @@ test("hello, screens, clip answers and host copies become the page's actions", a
   assert.equal(noDir.has("clip-files"), false, "nowhere to upload to: no file paste");
 });
 
-test("screen tabs: one per monitor, 屏幕 n in OS order, the current (or the one clicked) active", async () => {
-  const { screenTabs, draggedOut } = await load("local/desktop-ext.js");
-  const screens = [{ index: 0, name: "显示器 1", width: 2560, height: 1440, primary: true, scale: 1.25 },
-    { index: 1, name: "显示器 2", width: 1920, height: 1080, primary: false, scale: 1 }];
-  assert.deepEqual(screenTabs([screens[0]], 0), [], "a single monitor needs no tabs");
-  const tabs = screenTabs(screens, 0);
-  assert.deepEqual(tabs.map((t) => [t.label, t.active]), [["屏幕 1", true], ["屏幕 2", false]]);
-  assert.match(tabs[0].title, /显示器 1 · 2560×1440 · 主显示器 · 缩放 125%/);
-  assert.deepEqual(screenTabs(screens, 0, 1).map((t) => t.active), [false, true], "a click shows at once");
-  const bar = { left: 0, right: 800, top: 0, bottom: 40 };
-  assert.equal(draggedOut(bar, 300, 50), false, "a little below the bar is still the bar");
-  assert.equal(draggedOut(bar, 300, 120), true);
-  assert.equal(draggedOut(bar, -40, 20), true);
-});
-
 test("the bar's status is a few words", async () => {
   const { shortStatus } = await load("local/desktop-ext.js");
   assert.equal(shortStatus({ state: "online", relayed: false, fps: 60 }), "直连 · 60fps");
@@ -216,18 +201,6 @@ test("the paste chord follows the host; Ctrl/Cmd+V is the paste key", async () =
   assert.equal(isPasteKey({ ctrlKey: true, altKey: true, code: "KeyV" }), false);
   assert.equal(isPasteKey({ code: "KeyV" }), false);
   assert.equal(isPasteKey({ ctrlKey: true, code: "KeyC" }), false);
-});
-
-test("a monitor in its own window: the page's URL with screen and solo, sized to its aspect", async () => {
-  const { soloURL, soloFeatures } = await load("local/desktop-ext.js");
-  assert.equal(soloURL("http://localhost:8765/#/desktop/pc-1", "pc 1", 2), "http://localhost:8765/#/desktop/pc%201?screen=2&solo=1");
-  const wide = soloFeatures({ width: 3440, height: 1440 }, { width: 1920, height: 1080 });
-  const [, w, h] = wide.match(/width=(\d+),height=(\d+)/).map(Number);
-  assert.ok(Math.abs((h - 40) * 3440 / 1440 - w) < 3, wide);
-  const tall = soloFeatures({ width: 1080, height: 1920 }, { width: 1920, height: 1080 });
-  const [, tw, th] = tall.match(/width=(\d+),height=(\d+)/).map(Number);
-  assert.ok(th <= 1080 * 0.85 && tw < th, tall);
-  assert.match(soloFeatures(null), /^popup=yes,width=\d+,height=\d+$/);
 });
 
 test("pastes wait for clip-ok / clip-error, time out, and fail with the connection", async (t) => {
