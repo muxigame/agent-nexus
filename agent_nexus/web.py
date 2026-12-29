@@ -1717,7 +1717,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if lane_mode == "on":
             lane_opts["relay_fn"] = lane_relay
         if connector is not None and lane_mode in ("lan", "on"):
-            lane_opts["p2p_udp_port_fn"] = lambda t=lane_target: connector.udp_port_for(t)
+            lane_opts["p2p_udp_fn"] = lambda t=lane_target: connector.udp_bridge_for(t)
         session = remote.DesktopSession(path, ticket, screen=index if index is not None and index < 64 else None,
                                         fresh_ticket=fresh_ticket if path.resume else None,
                                         redial=redial if path.resume else None, on_ready=desktop_ready, lane_mode=lane_mode,

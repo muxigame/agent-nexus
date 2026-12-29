@@ -245,10 +245,20 @@ class AgentSidecar:
         self.status = {"state": "stopped"}
 
 
+def _udp_bridge(event: dict) -> tuple[int | None, bool]:
+    """The datagram bridge a ready tunnel reports: its loopback port and whether it is plain UDP."""
+    port = event.get("udp_port")
+    if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
+        return None, False
+    return port, event.get("udp_raw") is True
+
+
 class _Link:
     def __init__(self, process: asyncio.subprocess.Process | None, port: int, route: str,
-                 udp_port: int | None = None, *, daemon: bool = False):
+                 udp_port: int | None = None, *, udp_raw: bool = False, daemon: bool = False):
         self.process, self.port, self.route, self.udp_port = process, port, route, udp_port
+        #: the datagram bridge at udp_port is plain UDP next to QUIC in one hole (both ends 0.8.77 or later)
+        self.udp_raw = udp_raw and udp_port is not None
         self.daemon = daemon
         self.used = time.monotonic()
         self.lost = False
@@ -378,9 +388,7 @@ class Connector:
                 elif kind == "ready" and req_id in self._pending:
                     fut, _ = self._pending.pop(req_id)
                     if not fut.done():
-                        raw_udp = event.get("udp_port")
-                        udp_port = int(raw_udp) if isinstance(raw_udp, int) and not isinstance(raw_udp, bool) and 0 < raw_udp < 65536 else None
-                        fut.set_result((int(event["port"]), str(event.get("route") or "P2P"), udp_port))
+                        fut.set_result((int(event["port"]), str(event.get("route") or "P2P"), *_udp_bridge(event)))
                 elif kind == "error" and req_id in self._pending:
                     fut, _ = self._pending.pop(req_id)
                     if not fut.done():
@@ -438,8 +446,8 @@ class Connector:
                 raise RuntimeError("打洞守护进程已退出")
             assert proc.stdin is not None
             await proc.stdin.drain()
-            port, route, udp_port = await asyncio.wait_for(fut, CONNECT_TIMEOUT_S)
-            return _Link(None, port, route, udp_port=udp_port, daemon=True)
+            port, route, udp_port, udp_raw = await asyncio.wait_for(fut, CONNECT_TIMEOUT_S)
+            return _Link(None, port, route, udp_port=udp_port, udp_raw=udp_raw, daemon=True)
         except asyncio.TimeoutError:
             self._daemon_send({"cmd": "close", "target": target})
             raise RuntimeError(f"打洞超时（{CONNECT_TIMEOUT_S:.0f} 秒）" + (f"，停在：{last[0]}" if last[0] else "")) from None
@@ -490,9 +498,9 @@ class Connector:
                     last = str(event["text"])[:200]
                     log.info("p2p connect %s: %s", target, last)
                 if event.get("event") == "ready":
-                    raw_udp = event.get("udp_port")
-                    udp_port = int(raw_udp) if isinstance(raw_udp, int) and not isinstance(raw_udp, bool) and 0 < raw_udp < 65536 else None
-                    link = _Link(process, int(event["port"]), str(event.get("route") or "P2P"), udp_port=udp_port)
+                    udp_port, udp_raw = _udp_bridge(event)
+                    link = _Link(process, int(event["port"]), str(event.get("route") or "P2P"), udp_port=udp_port,
+                                 udp_raw=udp_raw)
                     asyncio.ensure_future(self._watch(link))
                     return link
                 if event.get("event") == "error":
@@ -551,6 +559,11 @@ class Connector:
         """Loopback UDP datagram bridge port on the live P2P QUIC tunnel to ``target``, if supported."""
         link = self.links.get(target)
         return link.udp_port if link is not None and link.alive else None
+
+    def udp_bridge_for(self, target: str) -> tuple[int, bool] | None:
+        """The same port, and whether what goes in there travels as plain UDP."""
+        port = self.udp_port_for(target)
+        return (port, self.links[target].udp_raw) if port is not None else None
 
     def forget(self, target: str) -> None:
         link = self.links.pop(target, None)

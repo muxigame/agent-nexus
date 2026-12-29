@@ -709,7 +709,7 @@ def test_p2p_connector_multiplexes_targets_over_single_daemon(tmp_path):
         "    if msg.get('cmd') == 'open':\n"
         "        port += 2\n"
         "        print(json.dumps({'event': 'ready', 'id': msg['id'], 'target': msg['target'], "
-        "'port': port, 'udp_port': port + 1, 'route': 'P2P-QUIC'}), flush=True)\n",
+        "'port': port, 'udp_port': port + 1, 'udp_raw': msg['target'] == 'dev-a', 'route': 'P2P-QUIC'}), flush=True)\n",
         encoding="utf-8",
     )
 
@@ -731,10 +731,12 @@ def test_p2p_connector_multiplexes_targets_over_single_daemon(tmp_path):
             assert len({p1, p2, p3}) == 3
             assert conn.udp_port_for("dev-a") == p1 + 1
             assert conn.udp_port_for("dev-b") == p2 + 1
+            assert conn.udp_bridge_for("dev-a") == (p1 + 1, True)
+            assert conn.udp_bridge_for("dev-b") == (p2 + 1, False)
             assert conn._daemon is not None and conn._daemon_supported is True
             assert all(link.daemon and link.process is None for link in conn.links.values())
             conn.forget("dev-b")
-            assert conn.udp_port_for("dev-b") is None
+            assert conn.udp_port_for("dev-b") is None and conn.udp_bridge_for("dev-b") is None
             proc = conn._daemon
             conn.close()
             if proc is not None:
@@ -743,3 +745,152 @@ def test_p2p_connector_multiplexes_targets_over_single_daemon(tmp_path):
             asyncio.create_subprocess_exec = old
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------- long paths (208 ms: the work PC and the Mac mini)
+
+def _long_path(loss: float, burst=None, seed: int = 5) -> Sim:
+    from net_impair import Impairment
+    kw = dict(delay=0.104, rate_bps=20_000_000, jitter=0.004)
+    sim = Sim(Impairment(seed, loss=loss, burst=burst, **kw), Impairment(seed + 1, loss=0.002, **kw),
+              rate=6_000_000, srtt=0.208, key_bytes=130_000)
+    sim.run(20)
+    return sim
+
+
+@pytest.mark.parametrize("loss,fps", [(0.0, 55), (0.01, 55), (0.03, 55), (0.05, 50), (0.09, 27), (0.15, 25)])
+def test_a_208_ms_path_stays_smooth_at_any_usual_loss(loss, fps):
+    """1-5% loss used to give 20-25 fps with a freeze a second and 40 key frames: no parity for a delta frame
+    below 1%, one XOR parity up to 3%, and never a retransmission (150 ms deadline, 208 ms round trip)."""
+    sim = _long_path(loss)
+    at = [d[3] for d in sim.delivered if d[3] > 5]
+    gaps = [b - a for a, b in zip(at, at[1:])]
+    assert len(at) / 15 >= fps
+    assert sum(g > 0.1 for g in gaps) <= 5 and max(gaps) < 0.4
+    assert sum(1 for d in sim.submitted.values() if d[1]) <= 6, "loss must not cost key frames"
+
+
+def test_a_208_ms_path_gets_its_retransmissions():
+    assert _long_path(0.03).sender.stats["nacked"] > 0
+
+
+def test_parities_grow_with_loss_and_group_and_short_paths_are_unchanged():
+    assert lane.parities_for(1, 0.0) == 1
+    assert [lane.parities_for(10, p) for p in (0.01, 0.05, 0.09)] == sorted(
+        lane.parities_for(10, p) for p in (0.01, 0.05, 0.09))
+    assert lane.parities_for(10, 0.9) == lane.FEC_PARITIES_MAX
+    assert lane.deadline_max(0.02) == lane.DEADLINE_MAX
+    assert 0.208 < lane.deadline_max(0.208) < 0.3 and lane.deadline_max(5.0) == lane.DEADLINE_LONG
+
+
+def _checked(rtts: dict) -> lane.LaneLink:
+    """A viewer link whose candidates answered with these round trips (kind -> seconds; "tunnel" the bridge,
+    "raw" the bridge as plain UDP)."""
+    lp = lane.lp
+    ranks = {"tunnel": lp.TUNNEL_RANK, "raw": lp.RAW_TUNNEL_RANK}
+    cands = [lp.Candidate("host", "127.0.0.1", 5555, ranks[kind]) if kind in ranks else
+             lp.Candidate(kind, "203.0.113.7", 1000 + i, lp.KIND_RANK[kind]) for i, kind in enumerate(rtts)]
+    endpoint = SimpleNamespace(sendto=lambda *a: None, register=lambda *a: None, unregister=lambda *a: None)
+    link = lane.LaneLink(endpoint, lw.VIEWER, 1, b"k" * 32, b"v" * 32, 1, cands, tunnel=("127.0.0.1", 5555) if "tunnel" in rtts else None)
+    for i, rtt in enumerate(rtts.values()):
+        link.checker.valid[i] = lp.Valid(cands[i].addr, rtt, 0.0)
+    link._consider()
+    return link
+
+
+def test_the_tunnel_bridge_never_beats_a_direct_pair_nor_carries_video_far():
+    assert _checked({"tunnel": 0.01, "srflx": 0.02}).dest == ("203.0.113.7", 1001)
+    assert _checked({"tunnel": 0.01, "srflx-sym": 0.02}).dest == ("203.0.113.7", 1001)
+    assert _checked({"tunnel": 0.01, "relay": 0.02}).dest == ("127.0.0.1", 5555)
+    assert _checked({"tunnel": 0.208}).state == "checking", "far away the ordinary stream is better"
+    assert _checked({"tunnel": 0.208, "relay": 0.21}).dest == ("203.0.113.7", 1001)
+
+
+def test_a_plain_udp_bridge_carries_the_video_at_any_distance():
+    assert _checked({"raw": 0.23, "srflx": 0.2}).dest == ("127.0.0.1", 5555)
+    assert _checked({"raw": 0.23}).dest == ("127.0.0.1", 5555)
+    assert _checked({"raw": 0.01, "host": 0.001}).dest == ("203.0.113.7", 1001), "the same network is better"
+
+
+def test_the_viewer_learns_from_the_tunnel_whether_its_bridge_is_plain_udp(monkeypatch):
+    made = []
+
+    class Link:
+        def __init__(self, endpoint, role, sid, tx, rx, gen, remote, **kwargs):
+            made.append((remote[0], kwargs["tunnel"]))
+
+        def start(self):
+            pass
+    monkeypatch.setattr(lane, "LaneLink", Link)
+
+    async def run(found):
+        viewer = lane.ViewerLane("on", b"d" * 32, lambda m: None, p2p_udp_fn=lambda: found)
+        viewer.private = lw.keypair()[0]
+        viewer.on_message({"t": "lane-offer", "gen": 0, "sid": "0" * 15 + "1", "pub": lane._b64(lw.keypair()[1]),
+                           "cands": [["srflx", "203.0.113.7", 1000, 2000]]})
+    asyncio.run(run((5555, True)))
+    asyncio.run(run((5555, False)))
+    asyncio.run(run(None))
+    (raw, raw_far), (old, old_far), (none, none_far) = made
+    assert (raw.port, raw.priority, raw_far) == (5555, lane.lp.RAW_TUNNEL_RANK, None)
+    assert old.port == 1000 and old_far == ("127.0.0.1", 5555)
+    assert none.port == 1000 and none_far is None
+
+
+def test_a_lane_that_keeps_dying_young_is_asked_for_less_and_less(monkeypatch):
+    delays = []
+
+    async def run():
+        viewer = lane.ViewerLane("on", b"d" * 32, lambda m: None)
+        monkeypatch.setattr(asyncio.get_running_loop(), "call_later",
+                            lambda delay, fn, *a: delays.append(delay) or SimpleNamespace(cancel=lambda: None),
+                            raising=False)
+        for _ in range(7):
+            viewer.link = link = SimpleNamespace(state="ready", why="silent", gen=1)
+            viewer._changed(link)
+            link.state = "closed"
+            viewer._changed(link)
+            viewer.retry_timer = None
+        viewer.link = link = SimpleNamespace(state="ready", why="silent", gen=1)
+        viewer._changed(link)
+        viewer.ready_at -= lane.WORKED_AFTER + 1
+        link.state = "closed"
+        viewer._changed(link)
+    asyncio.run(run())
+    assert delays == [30, 60, 120, 240, 480, 600, 600, 30]
+
+
+def test_a_lane_left_for_being_slow_is_not_taken_back_at_once(monkeypatch):
+    from agent_nexus import vnc
+    clock = [1000.0]
+    monkeypatch.setattr(vnc.time, "monotonic", lambda: clock[0])
+    session = vnc.Session(None, None, "host", lane={"mode": "on", "digest": "00" * 32})
+    session.flow.rtts.append((clock[0], 0.208))
+    link = SimpleNamespace(srtt=0.8)
+    session.lane = SimpleNamespace(link=link)
+    session.on_lane = True
+    assert not session._lane_rtt_ok()
+    session.on_lane, link.srtt = False, 0.21
+    clock[0] += vnc.LANE_HOLD - 1
+    session.flow.rtts.append((clock[0], 0.208))
+    assert not session._lane_rtt_ok(), "fast again only because no video is on it"
+    clock[0] += 2
+    session.flow.rtts.append((clock[0], 0.208))
+    assert session._lane_rtt_ok()
+    session.on_lane, link.srtt = True, 0.8
+    assert not session._lane_rtt_ok() and session.lane_hold == 2 * vnc.LANE_HOLD
+
+
+def test_more_updates_in_flight_on_a_long_path_only_while_it_does_not_queue():
+    from agent_nexus import vnc
+    import time
+    flow = vnc.Flow()
+    assert flow.count_limit() == vnc.MAX_INFLIGHT
+    now = time.monotonic()
+    flow.rtts.append((now, 0.01))
+    assert flow.count_limit() == vnc.MAX_INFLIGHT
+    flow.rtts.clear()
+    flow.rtts.append((now, 0.208))
+    assert flow.count_limit() == 18
+    flow.rtts.extend([(now, 0.95)] * 4)
+    assert flow.count_limit() == vnc.MAX_INFLIGHT, "the link queues: no more on top"
