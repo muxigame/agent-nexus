@@ -19,7 +19,11 @@
 //   * with skipBacklog (a host whose hello offers "kf"): a decoder more than BACKLOG_MAX pictures behind
 //     (for BACKLOG_HOLD_MS) is not fed further deltas -- they are skipped until the next key frame, which is asked for at once
 //     ({"t":"kf"}, events.backlog) -- so a stalled decoder catches up to the present instead of working
-//     through seconds of old pictures.
+//     through seconds of old pictures;
+//   * the decoder is told that no picture is reordered when the host's encoder left that out
+//     (desktop-sps.js): otherwise a hardware decoder keeps several pictures back and the screen stands still.
+
+import { withoutReordering } from "./desktop-sps.js";
 
 /** pictures a decoder may hold before the deltas behind them are skipped (skipBacklog) */
 export const BACKLOG_MAX = 2;
@@ -172,6 +176,7 @@ class Context {
       return null;
     }
     if (!slices) return null;
+    if (parser.profileIdc !== null) payload = withoutReordering(payload);  // this update carries an SPS
     if (key && this.configured() && !sameProfile(this.profile, this.configuredProfile)) {
       // the host switched the profile at this size (4:2:0 <-> High 4:4:4): a decoder configured for the
       // old one would be fed a stream it may not take (hardware rejects profile 244) -- configure afresh

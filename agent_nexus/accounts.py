@@ -8,10 +8,11 @@ The core (gateway link, updates, P2P, the remote hub) is root; what it runs for 
 
 The default is the account agent-nexus was installed for (``accounts.default``, written by the
 system setup: the desktop user, or root on a server installed as root). ``root`` means no switch.
-On Windows the system service (LocalSystem, "为所有用户安装") runs them in the session in front of
+On Windows the system service (LocalSystem) runs them in the session in front of
 the screen, as its user (``active``, the default; agent_nexus/winsession.py), or as ``SYSTEM``.
-There is no switching to a user who is not logged on (that would need their password); without
-anyone logged on, ``active`` falls back to SYSTEM. A per-user manager never switches.
+A user whose session is only disconnected (Remote Desktop closed) is still logged on and stays the
+account. There is no switching to a user who is not logged on (that would need their password);
+without anyone logged on, ``active`` falls back to SYSTEM. A core started by hand never switches.
 """
 from __future__ import annotations
 
@@ -129,11 +130,12 @@ def effective(root: Path, purpose: str) -> Account | None:
 
 
 def _windows_account(name: str) -> Account | None:
-    """``active``: the user at the screen, in their session; ``SYSTEM`` (or nobody logged on): no switch."""
+    """``active``: the user at the screen (or in a disconnected session), in their session; ``SYSTEM`` (or nobody
+    logged on): no switch."""
     from . import winsession
     if name.upper() in ("SYSTEM", "ROOT"):
         return None
-    active = winsession.active_session()
+    active = winsession.user_session()
     if active is None:
         return None
     if name != ACTIVE and name.lower() not in (active["user"].lower(), f"{active['domain']}\\{active['user']}".lower()):
@@ -151,7 +153,7 @@ def local_users() -> list[dict]:
     """Accounts a person would pick: root and regular users with a login shell (Windows: active / SYSTEM)."""
     if WINDOWS:
         from . import winsession
-        active = winsession.active_session()
+        active = winsession.user_session()
         now = f"（现在是 {active['user']}）" if active else "（现在没有人登录）"
         return [{"name": ACTIVE, "uid": -1, "label": "当前登录的用户" + now},
                 {"name": "SYSTEM", "uid": 0, "label": "SYSTEM（不切换）"}]

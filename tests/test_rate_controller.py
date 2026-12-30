@@ -169,3 +169,53 @@ def test_the_bottleneck_stepping_down_to_1_mbps_backs_off_within_a_second():
     late = sorted(link.queue_delays[-200:])
     assert late[len(late) // 2] < 0.1, "and the queue drained afterwards"
     sim.check_integrity()
+
+
+def test_in_the_hole_the_paths_own_loss_never_cuts_the_rate():
+    ctl = lane.RateController(3_300_000, now=0.0)
+    ctl.rtt = 0.208
+    ctl.set_hole(lane.HoleState(True, None, 0.001, 0.12), 0.0)
+    for i in range(1, 100):  # 12 % here, delays that jump about: 0.5 Mbit/s was the end of that
+        ctl.on_feedback(_fb(owd=(0.0, 45.0, 60.0), recv=22_000, pkts=88, lost=12, sent=4_000_000), i * 0.05)
+    assert ctl.decreases == 0 and ctl.rate >= 6_000_000
+
+
+def test_in_the_hole_the_rate_follows_the_room_and_comes_back_quickly():
+    ctl = lane.RateController(3_300_000, now=0.0)
+    ctl.rtt = 0.208
+    t = 0.0
+
+    def run(seconds, room, mbps):
+        nonlocal t
+        for _ in range(int(seconds / 0.05)):
+            t += 0.05
+            ctl.set_hole(lane.HoleState(True, room, 0.0, 0.09), t)
+            ctl.on_feedback(_fb(recv=int(mbps * 1e6 * 0.05 / 8), pkts=60, sent=int(mbps * 1e6)), t)
+    run(8, None, 8)
+    assert ctl.rate >= 7_000_000
+    run(0.5, 1_000_000, 1)
+    assert ctl.rate <= 1_000_000
+    run(2.0, None, 4)
+    assert ctl.rate >= 7_000_000, "a stall is not paid for with minutes of a bad picture"
+
+
+def test_one_stall_outside_the_hole_takes_at_most_half():
+    ctl = lane.RateController(8_000_000, now=0.0)
+    ctl.rtt = 0.208
+    for i in range(1, 40):
+        ctl.on_feedback(_fb(recv=50_000, pkts=60, sent=8_000_000), i * 0.05)
+    before = ctl.rate
+    ctl.on_feedback(_fb(owd=(500.0,), recv=500, pkts=60, lost=0, sent=8_000_000), 2.05)
+    assert ctl.rate >= 0.85 * lane.RateController.CUT_MAX * before
+
+
+def test_the_loss_a_path_always_has_is_not_congestion():
+    ctl = lane.RateController(4_000_000, now=0.0)
+    ctl.rtt = 0.208
+    import random
+    rnd = random.Random(3)
+    for i in range(1, 400):
+        lost = sum(rnd.random() < 0.13 for _ in range(60))
+        ctl.on_feedback(_fb(owd=(0.0, 12.0, 30.0, 8.0), recv=(60 - lost) * 1100, pkts=60 - lost, lost=lost,
+                            sent=9_000_000), i * 0.05)
+    assert ctl.decreases == 0

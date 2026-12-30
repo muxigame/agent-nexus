@@ -20,7 +20,7 @@ def artifacts(tmp_path, version):
     (dist / "setup.exe").write_bytes(b"verified desktop " + version.encode())
     (dist / "mobile.apk").write_bytes(b"verified apk " + version.encode())
     feed = {"version": version, "pub_date": "2026-12-22T16:00:00Z",
-            "platforms": {"windows-x86_64": {"url": f"{BASE}/releases/{version}/setup.exe", "signature": "sig"}}}
+            "platforms": {"darwin-aarch64": {"url": f"{BASE}/releases/{version}/app.tar.gz", "signature": "sig"}}}
     (dist / oss.FEED).write_text(json.dumps(feed), encoding="utf8")
     return dist
 

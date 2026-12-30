@@ -116,9 +116,6 @@ INITIAL_WINDOW = 512 * 1024
 MIN_WINDOW = 96 * 1024
 #: seconds of fence answers behind the round-trip minimum and the delivery rate
 RTT_WINDOW = 10.0
-#: the video left the UDP lane because it was much slower than the stream: not back on it before this long,
-#: twice as long after every further time, at most LANE_HOLD_MAX
-LANE_HOLD, LANE_HOLD_MAX = 60.0, 600.0
 RATE_WINDOW = 2.0
 #: no answer to a fence for this long: the viewer (or the tunnel) is gone; also the longest a write may
 #: wait for the link to take it (``drain``: a wedged tunnel stream held the sender there for good)
@@ -1359,9 +1356,6 @@ class Session:
         self.lane_config = lane if isinstance(lane, dict) and lane.get("mode") in ("lan", "on") else None
         self.lane = None
         self.on_lane = False
-        #: the pause before the video goes back to a lane it left for being slow (LANE_HOLD), and its end
-        self.lane_hold = 0.0
-        self.lane_held_until = 0.0
         self.lane_gen = None
         self.lane_fps: int | None = None
         # mss keeps per-thread handles: every capture call runs on this one thread (the capture thread:
@@ -1928,36 +1922,13 @@ class Session:
         self.pending.set()
         self.poke.set()
 
-    def _lane_rtt_ok(self) -> bool:
-        """Keep video on the existing stream if the UDP lane is dramatically slower (e.g. VPN detour)."""
-        now = time.monotonic()
-        if now < self.lane_held_until:
-            return False
-        link = getattr(self.lane, "link", None)
-        if link is None or getattr(link, "srtt", None) is None or not self.flow.rtts:
-            return True
-        stream_rtt = self.flow.rtt_min()
-        limit = max(stream_rtt * 2.5, stream_rtt + 0.080)
-        if link.srtt > limit:
-            # measured again without the video on it, the same lane looks fast: without a pause the video went
-            # to and fro every half minute, with a key frame each time
-            if self.on_lane:
-                self.lane_hold = min(LANE_HOLD_MAX, self.lane_hold * 2 if self.lane_hold else LANE_HOLD)
-                self.lane_held_until = now + self.lane_hold
-            if not getattr(self, "_lane_rtt_warned", False):
-                self._lane_rtt_warned = True
-                log.warning("remote desktop: UDP lane srtt %.1fms exceeds stream %.1fms (limit %.1fms); staying on stream",
-                            link.srtt * 1000, stream_rtt * 1000, limit * 1000)
-            return False
-        self._lane_rtt_warned = False
-        return True
-
     def _lane_switch(self) -> None:
-        """Before a frame: the video onto the lane (usable, H.264) or back into the RFB stream. The marker
-        goes into the RFB stream right here, in order with the frames (rfb_splice.py), and the next frame
-        is a key frame on its new path."""
+        """Before a frame: the video onto the lane (usable, H.264) or back into the RFB stream -- only when the
+        lane does not get through, never for being slower: both go through the same hole, and a video that
+        went to and fro between them was worse than either. The marker goes into the RFB stream right here,
+        in order with the frames (rfb_splice.py), and the next frame is a key frame on its new path."""
         lane = self.lane
-        want = lane is not None and lane.usable and self._want_h264() and self.ext and self._lane_rtt_ok()
+        want = lane is not None and lane.usable and self._want_h264() and self.ext
         if want == self.on_lane and (not want or self.lane_gen == lane.gen):
             return
         self.on_lane = want

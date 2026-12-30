@@ -250,6 +250,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                     await p2p_state["sidecar"].stop()
             if p2p_state.get("connector") is not None:
                 p2p_state["connector"].close()
+            if p2p_state.get("daemon") is not None:
+                p2p_state["daemon"].close()
             if p2p_state.get("hub") is not None:
                 with contextlib.suppress(Exception):
                     await p2p_state["hub"].close()
@@ -760,10 +762,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 log.warning("restart %s after the account change: %s", name, exc)
 
     async def follow_active_session() -> None:
-        """Windows system service: plugins follow the user at the screen (log on, log off, switch user)."""
+        """Windows system service: plugins follow the logged-on user (log on, log off, switch user)."""
         from . import accounts as anx_accounts, winsession
-        last = await asyncio.to_thread(winsession.active_session)
-        if last is not None:  # an update closed the windows: bring back the one at the screen
+        last = await asyncio.to_thread(winsession.user_session)
+        if last is not None:  # an update closed the windows: bring back the user's
             await asyncio.to_thread(winsession.ensure_window, os.environ.get("ANX_GUI_EXE"), last["uid"])
         stamp = await asyncio.to_thread(winsession.active_logon_scope) if owner_accounts is not None else None
         while True:
@@ -777,7 +779,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                         stamp = current
                         await owner_accounts.active_session_changed()
                     continue
-                now = await asyncio.to_thread(winsession.active_session)
+                now = await asyncio.to_thread(winsession.user_session)
                 if (now or {}).get("uid") != (last or {}).get("uid"):
                     log.info("the active session changed (%s -> %s)", (last or {}).get("user"), (now or {}).get("user"))
                     last = now
@@ -2691,7 +2693,13 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     # Windows: from <root>\tools\p2p, a path that survives updates (Windows Firewall asks per program path)
     from . import p2p_firewall
     p2p_exe = None if supervisor_preview else p2p_firewall.launch_path(p2p_mod.binary(sup.cfg.root), sup.cfg.root)
-    p2p_state: dict[str, Any] = {"config": None, "sidecar": None, "connector": None, "hub": None, "sessions": None}
+    p2p_daemon = None
+    if p2p_exe:  # one process for both halves, however many devices are connected
+        from .lifecycle import log_path as manager_log_path
+        log_dir = manager_log_path(sup.cfg.root).parent
+        p2p_daemon = p2p_mod.Daemon(p2p_exe, log_dir=log_dir / "p2p-connect", agent_log=log_dir / "p2p-agent.log",
+                                    prepare=lambda: p2p_firewall.ensure(p2p_exe))
+    p2p_state: dict[str, Any] = {"config": None, "daemon": p2p_daemon, "sidecar": None, "connector": None, "hub": None, "sessions": None}
 
     from . import port_mapping
     import time as port_clock
@@ -2913,13 +2921,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         remote_hub.lane_mode = lane_mode_now()
         if getattr(sup.cfg, "remote_udp_lane", "on") in ("lan", "on", "auto"):
             hub.extra_features = (*hub.extra_features, "lane/1")
-        from .lifecycle import log_path as sidecar_log_path
-        p2p_state["sidecar"] = p2p_mod.AgentSidecar(
-            p2p_exe, log_file=sidecar_log_path(sup.cfg.root).parent / "p2p-agent.log")
-    if p2p_exe:
-        from .lifecycle import log_path as manager_log_path
-        p2p_state["connector"] = p2p_mod.Connector(
-            p2p_exe, log_dir=manager_log_path(sup.cfg.root).parent / "p2p-connect")
+        p2p_state["sidecar"] = p2p_mod.AgentSidecar(p2p_daemon)
+    if p2p_daemon is not None:
+        p2p_state["connector"] = p2p_mod.Connector(p2p_daemon)
 
     from .peer_streams import PeerPath, RemoteStreams, nonprivileged_terminal
     from .peer_agents import parse_ref
@@ -2994,15 +2998,16 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
     async def p2p_firewall_api(request: Request) -> JSONResponse:
         """``GET|POST /api/p2p/firewall {action: allow|remove}``: the inbound rule for the tunnel agent
-        (Windows; p2p_firewall.py). POST asks through UAC: only when the owner clicks."""
+        (Windows; p2p_firewall.py). POST: the service does it itself, any other core asks through UAC."""
+        program = Path(p2p_exe or p2p_firewall.stable_dir(sup.cfg.root) / p2p_firewall.EXE)
         if request.method == "POST":
             body = await json_body(request) or {}
             if body.get("action") not in ("allow", "remove"):
                 return JSONResponse({"error": "action must be allow or remove"}, status_code=400)
-            result = await run_in_threadpool(p2p_firewall.request, sup.cfg.root, body["action"] == "allow")
+            result = await run_in_threadpool(p2p_firewall.request, sup.cfg.root, program, body["action"] == "allow")
             if not result.get("ok"):
                 return JSONResponse(result, status_code=409)
-        return JSONResponse(await run_in_threadpool(p2p_firewall.status, sup.cfg.root), headers={"Cache-Control": "no-store"})
+        return JSONResponse(await run_in_threadpool(p2p_firewall.status, program), headers={"Cache-Control": "no-store"})
 
     # -- relay mesh (docs/relay-mesh.md): standing tunnels to the nearest relays --
     if p2p_state["connector"] is not None and getattr(sup.cfg, "mesh", True):

@@ -1,5 +1,5 @@
 """In-app updates for the system packages: the Ubuntu .deb, the Windows installer when the
-core is the system service ("为所有用户安装"; a per-user Windows app updates itself through Tauri),
+core is the system service (the only way the installer sets Agent Nexus up),
 and the Android app's APK.
 
 Windows: the installer (``agent-nexus_<v>_x64-setup.exe``, SHA-256 from the gateway) runs
@@ -360,7 +360,7 @@ def _windows_task_command(package: Path) -> str:
     ``sc start`` after it covers an installer that failed or was killed after it stopped the
     service (``1056``, already running, is harmless). ``start /wait`` because the installer is a
     GUI program, which ``cmd`` would not wait for otherwise."""
-    return f'cmd.exe /c "start "" /wait "{package}" /S /AllUsers /UPDATE & sc.exe start {SERVICE}"'
+    return f'cmd.exe /c "start "" /wait "{package}" /S /UPDATE & sc.exe start {SERVICE}"'
 
 
 def _apply_windows(root: Path, data: dict, package: Path) -> dict:

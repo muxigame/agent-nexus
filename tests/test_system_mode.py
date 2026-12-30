@@ -459,3 +459,30 @@ def test_device_commands_run_as_the_user_without_sudo_or_uv(monkeypatch, tmp_pat
     assert "ANX_ROOT" not in env
 
 
+
+
+def test_commands_stay_with_a_user_whose_remote_desktop_was_closed(tmp_path, monkeypatch):
+    """Only the desktop needs a session that is drawn: the user of a disconnected one is still logged on, and
+    their commands must not turn into SYSTEM's."""
+    from agent_nexus import winsession
+    monkeypatch.setattr(accounts, "WINDOWS", True)
+    monkeypatch.setattr(accounts, "switching_supported", lambda: True)
+    monkeypatch.setattr(winsession, "WINDOWS", True)
+    monkeypatch.setattr(winsession, "WTSDisconnected", 4, raising=False)
+    monkeypatch.setattr(winsession, "active_session", lambda: None)  # the console shows the logon screen
+    monkeypatch.setattr(winsession, "environment", lambda session: {"USERPROFILE": rf"D:\home\{session}"})
+    users = {0: ("", ""), 2: ("PC", "old"), 3: ("PC", "me"), 4: ("", ""), 5: ("", "")}
+    monkeypatch.setattr(winsession, "session_user", users.get)
+    monkeypatch.setattr(winsession, "_disconnected_at", {2: 100, 3: 200, 5: 300}.get)
+    monkeypatch.setattr(winsession, "_sessions", lambda: [(0, 4), (2, 4), (3, 4), (4, 1), (5, 4), (65536, 6)])
+    (tmp_path / "agent-nexus.json").write_text("{}")
+    for purpose in ("mcp", "terminal"):
+        account = accounts.effective(tmp_path, purpose)
+        assert (account.name, account.session) == ("me", 3)  # the last one disconnected, not session 0 or 5
+    assert "me" in accounts.local_users()[0]["label"]
+    monkeypatch.setattr(winsession, "active_session",
+                        lambda: {"id": "2", "uid": 2, "user": "old", "domain": "PC", "type": "console"})
+    assert accounts.effective(tmp_path, "mcp").session == 2  # whoever is at the screen comes first
+    monkeypatch.setattr(winsession, "active_session", lambda: None)
+    monkeypatch.setattr(winsession, "_sessions", lambda: [(0, 4), (4, 1)])
+    assert accounts.effective(tmp_path, "mcp") is None  # nobody logged on at all: SYSTEM

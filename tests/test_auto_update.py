@@ -591,7 +591,7 @@ def test_the_windows_installer_task_runs_once_and_starts_the_service(tmp_path, m
     # The trigger is already past (00:00 today): only /Run starts it, so the installer runs exactly once.
     assert create[create.index("/SC") + 1] == "ONCE" and create[create.index("/ST") + 1] == "00:00"
     command = create[create.index("/TR") + 1]
-    assert command.startswith('cmd.exe /c "start "" /wait "') and f'"{package}" /S /AllUsers /UPDATE' in command
+    assert command.startswith('cmd.exe /c "start "" /wait "') and f'"{package}" /S /UPDATE' in command
     assert command.endswith(' & sc.exe start AgentNexus"')  # the service is started even if the installer was not
     assert len(command) < 262  # schtasks /TR limit
     assert json.loads((tmp_path / desktop.UPDATE_FILE).read_text(encoding="utf-8"))["available"] is False

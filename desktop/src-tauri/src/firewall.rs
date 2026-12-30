@@ -11,11 +11,11 @@
 //!   which only administrators can write (system.rs): the service runs the agent as SYSTEM.
 //! * `--setup-system` (elevated) adds the inbound allow rule [`RULE_NAME`] for that program;
 //!   `--remove-system` deletes it.
-//! * Per user the installer is not elevated: `--allow-firewall` / `--remove-firewall`, started through
-//!   UAC (`runas`) when the owner clicks 允许 P2P 通过防火墙 in 设置, add or delete the same rule for the
-//!   per-user path. Never started silently: only that click asks.
-//!   The per-user uninstaller offers `--remove-firewall` when `--has-firewall-rule` finds a rule, and
-//!   `--setup-system` deletes the per-user rules when it retires per-user installs (system.rs).
+//!   It also deletes the rules older copies left ([`purge_stale`]).
+//! * A core its user runs is not elevated: `--allow-firewall` / `--remove-firewall`, started through UAC
+//!   (`runas`) when the owner clicks 允许 in 设置 › P2P 防火墙, add or delete the same rule for that
+//!   core's path. Never started silently: only that click asks.
+//! * The service puts its own rule back before each start of the agent (agent_nexus/p2p_firewall.py `ensure`).
 //!
 //! Rules are added and deleted by name *and* program: another user's per-user rule (same name, another
 //! path) is left alone, and running either twice changes nothing (delete, then add). Allowing also
@@ -171,28 +171,41 @@ pub fn purge_script(program: &str, block_only: bool) -> String {
         ps_literal(program), if block_only { " -and $_.Action -eq 'Block'" } else { "" })
 }
 
+/// What a PowerShell script printed.
+fn powershell(script: &str) -> Result<String, String> {
+    let args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script].map(String::from);
+    output("powershell", &args).map(|(_, out)| out)
+}
+
 /// Run [`purge_script`] (elevated callers only); the names of the rules deleted.
 pub fn purge(program: &Path, block_only: bool) -> Result<Vec<String>, String> {
-    let script = purge_script(&program.display().to_string(), block_only);
-    let args: Vec<String> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script].map(String::from).to_vec();
-    let (_, out) = output("powershell", &args)?;
+    let out = powershell(&purge_script(&program.display().to_string(), block_only))?;
     Ok(out.lines().map(str::trim).filter(|line| !line.is_empty()).map(String::from).collect())
 }
 
-/// PowerShell printing the number of inbound rules (any action, enabled or not) on exactly `program`.
-pub fn count_script(program: &str) -> String {
+/// PowerShell deleting the inbound rules that older copies of the agent left behind, printing how many:
+/// those of per-user installs and of `root`'s versioned runtimes (each update used to be a new program to
+/// Windows, with a pair of rules of its own), and of copies in a temp folder that are gone. Never the current one's,
+/// nor those of a muxi-p2p-agent some other product runs. The registry value names are the rules' own ids.
+pub fn stale_script(root: &Path) -> String {
     format!(concat!(
-        "$ErrorActionPreference='SilentlyContinue';$p={};",
-        "@((New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object {{ $_.Direction -eq 1 -and $_.ApplicationName -and ",
-        "[string]::Equals($_.ApplicationName, $p, [StringComparison]::OrdinalIgnoreCase) }}).Count"), ps_literal(program))
+        "$ErrorActionPreference='SilentlyContinue';$root={};$keep={};",
+        "$k=Get-Item 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules';",
+        "$old=@($k.GetValueNames() | Where-Object {{ $v=[string]$k.GetValue($_); ",
+        "if ($v -match '\\|Dir=In\\|' -and $v -match '\\|App=([^|]*\\\\muxi-p2p-agent\\.exe)\\|') {{ ",
+        "$p=[Environment]::ExpandEnvironmentVariables($Matches[1]); ",
+        "-not [string]::Equals($p, $keep, [StringComparison]::OrdinalIgnoreCase) -and (",
+        "$p -match '\\\\AppData\\\\Local\\\\AgentNexus\\\\' -or $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or ",
+        "($p -match '\\\\Temp\\\\' -and -not (Test-Path -LiteralPath $p))) }} else {{ $false }} }});",
+        "if ($old.Count) {{ Remove-NetFirewallRule -Name $old }};$old.Count"),
+        ps_literal(&format!("{}\\", root.display().to_string().trim_end_matches(['\\', '/']))),
+        ps_literal(&program(root).display().to_string()))
 }
 
-/// `--has-firewall-rule`: some inbound rule names this root's agent (read only, no elevation needed).
-/// The per-user uninstaller asks this before offering `--remove-firewall` through UAC.
-pub fn has_rule(root: &Path) -> bool {
-    let script = count_script(&program(root).display().to_string());
-    let args: Vec<String> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script].map(String::from).to_vec();
-    matches!(output("powershell", &args), Ok((_, out)) if out.trim().parse::<u32>().is_ok_and(|n| n > 0))
+/// Run [`stale_script`] (elevated callers only); how many rules went.
+pub fn purge_stale(root: &Path) -> Result<u32, String> {
+    let out = powershell(&stale_script(root))?;
+    out.trim().parse().map_err(|_| out)
 }
 
 /// `netsh` arguments that list the rules named [`RULE_NAME`] with their programs.
@@ -206,7 +219,7 @@ pub fn mentions(output: &str, program: &str) -> bool {
     output.to_lowercase().contains(&program.to_lowercase())
 }
 
-/// `--allow-firewall` / `--remove-firewall` (elevated through UAC by the core for the per-user install;
+/// `--allow-firewall` / `--remove-firewall` (elevated through UAC by a core its user runs;
 /// an administrator may also run them by hand): the rule for `<root>\tools\p2p`. The copy itself is the
 /// core's (as the owner, not elevated); a missing file still gets its rule. Exit code 0 when done.
 pub fn verb(root: &Path, add: bool) -> i32 {
@@ -267,7 +280,16 @@ mod tests {
         assert!(!block.contains("-DisplayName"), "never by name: Windows' rules for other paths share it");
         let all = purge_script(program, false);
         assert!(all.contains("$_.Direction -eq 'Inbound' }") && !all.contains("'Block'"), "removing deletes every inbound rule on it");
-        assert!(count_script(program).contains(&format!("$p={};", ps_literal(program))));
+    }
+
+    #[test]
+    fn the_rules_of_older_copies_are_found_by_path() {
+        let script = stale_script(Path::new(r"C:\ProgramData\AgentNexus"));
+        assert!(script.contains(r"$root='C:\ProgramData\AgentNexus\';"), "{script}");
+        assert!(script.contains(r"-match '\|App=([^|]*\\muxi-p2p-agent\.exe)\|'"), "{script}");
+        assert!(script.contains(r"-match '\\AppData\\Local\\AgentNexus\\'"), "{script}");
+        assert!(script.contains("-not [string]::Equals($p, $keep") && script.contains("Remove-NetFirewallRule -Name $old"));
+        assert!(!script.contains("{{") && !script.contains("}}"));
     }
 
     #[test]

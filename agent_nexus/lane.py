@@ -9,7 +9,7 @@ retransmission or an FEC repair inside a frame deadline, never a TCP stall of ev
 Signaling rides the E2E stream as extension messages (vnc.py, rfb_splice.py), each with the lane
 negotiation's ``gen`` (messages of an older gen are ignored)::
 
-    viewer core -> host   {"t":"lane-hello","gen","pub","cands","mode"[,"relay":{ip,port,key}]}
+    viewer core -> host   {"t":"lane-hello","gen","pub","cands","mode"[,"relay":{ip,port,key}][,"hole":1]}
     host -> viewer core   {"t":"lane-offer","gen","sid","pub","cands"[,"relay":1]}  (or lane-close)
     viewer core -> host   {"t":"lane-use","gen","pair"}   the checked pair to send on (again on a better one)
     either way            {"t":"lane-close","gen","why"}
@@ -27,6 +27,11 @@ relay's address to its candidates and the allocation (address, key) to the hello
 adds the same candidate to its offer and says ``relay``: both ends then BIND there, and the relay pair (the
 lowest priority) carries the lane until a direct pair answers -- the viewer's ``lane-use`` moves it, the
 pseq continuing, and RELAY_RELEASE later the ends stop binding. An older host ignores ``relay``.
+
+The peer tunnel's hole: with a muxi-p2p tunnel open to the host the video shares its punched hole, next to QUIC and
+under the same sliding-window code and pacer (``p2p_udp_fn``: the tunnel's datagram bridge on loopback; the hello says
+``"hole":1``). No second hole is punched then, the lane adds no parities of its own, and the hole says how much the
+video may send (HoleState). Only when nothing comes through it the next hello asks for a path of the lane's own.
 
 The sender, receiver and rate controller are sans-IO (time passed in), so the impairment tests run
 them in simulated time; :class:`LaneLink` drives them with asyncio over a :class:`LaneEndpoint`.
@@ -93,8 +98,8 @@ LONG_RTT = 0.100
 FEC_MISS = 1e-3
 FEC_LOSS_FLOOR = 0.01
 FEC_PARITIES_MAX = 10
-#: the peer tunnel's datagram bridge carries the video only when its round trip is at most this -- unless it is
-#: plain UDP (both ends share the punched hole between QUIC and the video, see muxi-p2p's SharedHole)
+#: the peer tunnel's datagram bridge carries the video only when its round trip is at most this -- unless both
+#: ends share the punched hole between QUIC and the video (see muxi-p2p's SharedHole)
 TUNNEL_RTT_MAX = 0.080
 #: a missing pseq is NACKed once REORDER_DISTANCE later ones arrived and it is reorder_wait old
 REORDER_DISTANCE = 3
@@ -103,7 +108,10 @@ REORDER_WAIT_MAX = 0.040
 FB_INTERVAL = 0.05
 FB_PACKETS = 32
 PLI_MIN = 0.150
-RTX_KEEP = 0.300
+#: a frame whose packets keep coming is given up only when none came for its budget, at most this long after its
+#: first: on a line of 1 Mbit/s 250 KB (a key frame, or a delta after a page was scrolled) need 2 s, and given
+#: up half way a key frame takes its place, as large, which goes the same way
+ARRIVING_MAX = 3.0
 RTX_BYTES = 4 << 20
 RTX_MAX = 2
 PACER_FACTOR = 1.25
@@ -114,6 +122,8 @@ SAFETY_IDR = 10.0
 KEY_GAP = 0.3
 KEEPALIVE = 0.25
 SILENCE = 2.0
+#: the hole speaks after every report of the far end while video goes through it (at most 0.1 s apart)
+HOLE_STATE_LIFE = 5.0
 CHECK_WINDOW = lp.CHECK_WINDOW
 OFFER_WAIT = 5.0
 RETRY_EVERY = 30.0
@@ -169,6 +179,28 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 # --------------------------------------------------------------------------- congestion control
 
+@dataclass(frozen=True)
+class HoleState:
+    """What the punched hole of the peer tunnel says about the path (muxi-p2p's SharedHole.State), many times
+    a second while video goes through it. ``coded``: the video is under the hole's sliding-window code, next to
+    QUIC: the path's own loss is repaired there. ``room``: bit/s the hole has for video, None while the path
+    shows no limit. ``queue``: seconds packets wait in the network."""
+    coded: bool = False
+    room: float | None = None
+    queue: float = 0.0
+    loss: float = 0.0
+
+    @classmethod
+    def parse(cls, body) -> HoleState | None:
+        def number(key: str) -> float:
+            value = body.get(key)
+            return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                and 0 <= value < 1e12 else 0.0
+        if not isinstance(body, dict):
+            return None
+        return cls(body.get("coded") is True, number("room") or None, number("queue_ms") / 1000, number("loss"))
+
+
 @dataclass
 class FbSample:
     """What one FB report says, from the sender's side: one-way delays of the sampled packets (ms, with
@@ -191,8 +223,13 @@ class RateController:
     or its jitter buffer over 120 ms: also a lower frame rate); INCREASE (qd < 15 ms and loss < 2 %) x1.08
     every 200 ms, +0.3 Mbit/s a second near the last congested rate. The measured delivery rate caps
     increases, not the current rate (sparse feedback is not loss). A delay-only cut is bounded and
-    ignored when the sender is app-limited. Frame rate: 60 / 30 / 15 by rate. Loss with a flat queue is the
-    path's own, not congestion: the rate still climbs, to FLAT_LOSS_RATE."""
+    ignored when the sender is app-limited. Frame rate: 60 / 30 / 15 by rate. Loss a path always has
+    (``usual``) with a flat queue is its own, not congestion: the rate still climbs, to FLAT_LOSS_RATE.
+
+    Inside the peer tunnel's hole (``hole``, HoleState with ``coded``) one place decides what the path
+    carries, for QUIC and the video together: the hole. It repairs the losses and says how much room there
+    is; the rate follows that and is never cut for loss or delay seen here -- those are the hole's repairs
+    at work, and a second controller on top once held the video at 0.5 Mbit/s on a line that had no queue."""
 
     MIN_RATE = 300_000
     MAX_RATE = 30_000_000
@@ -206,6 +243,14 @@ class RateController:
     LOSS_MIN_PACKETS = 20
     #: a line from China to the US lost 7.0, 7.6 and 7.9 % at 1.5, 4 and 8 Mbit/s, with a flat queue
     FLAT_LOSS_RATE = 8_000_000
+    #: one cut takes at most this much off: a stall of half a second (Wi-Fi) delivers next to nothing, which
+    #: says nothing about the path; a path that really got thinner is cut again 0.3 s later
+    CUT_MAX = 0.5
+    #: the hole's room is for whole packets on the wire; the rate keeps this much below it
+    ROOM_SHARE = 0.92
+    REGAIN_FACTOR = 1.35
+    #: with little on the screen nothing proves a higher rate: up to here, or twice what was carried lately
+    UNPROVEN_RATE = 4_000_000
     HOLD_AFTER_DECREASE = 0.3
     INCREASE_EVERY = 0.2
     INCREASE_FACTOR = 1.08
@@ -233,6 +278,27 @@ class RateController:
         self.key_until = -math.inf
         self.last = "start"
         self.decreases = 0
+        self.hole: HoleState | None = None
+        self.usual: float | None = None  # the loss this path has anyway
+        self.proven = 0.0  # the highest rate that arrived lately
+        self.good = 0.0  # the rate before the last cut: back there without the proof a full sender gives
+
+    def set_hole(self, hole: HoleState | None, now: float) -> None:
+        """The hole spoke (None: the video is not in one that repairs it). Less room counts at once."""
+        self.hole = hole if hole is not None and hole.coded else None
+        if self.hole is not None and self.rate > self._ceiling():
+            self._cut(self._ceiling(), now, "room")
+
+    def _ceiling(self) -> float:
+        """The highest rate the hole has room for."""
+        room = self.hole.room
+        return self.MAX_RATE if room is None else _clamp(self.ROOM_SHARE * room, self.MIN_RATE, self.MAX_RATE)
+
+    def _cut(self, rate: float, now: float, why: str = "decrease") -> None:
+        self.rate = rate
+        self.inc_at = now
+        self.last = why
+        self.decreases += 1
 
     def r_recv(self) -> float | None:
         span = sum(s for _, _, s in self.recv)
@@ -240,6 +306,8 @@ class RateController:
 
     def fps(self) -> int:
         base = 60 if self.rate >= 3_000_000 else 30 if self.rate >= 1_200_000 else 15
+        if self.hole is not None:
+            return min(base, self.fps_cap)
         # Under heavy cross-border random loss (>7%), cap at 30 fps so RS FEC has ample headroom
         # and each second exposes half as many P-frame boundaries to burst drops.
         # (On a long path the parities follow the loss, see parities_for: there up to 12 %.)
@@ -273,7 +341,9 @@ class RateController:
             while self.owd and self.owd[0][0] < now - self.OWD_WINDOW and len(self.owd) > 1:
                 self.owd.popleft()
             floor = self.owd[0][1]
-            self.qd = max(0.0, sum(fb.owd_ms) / len(fb.owd_ms) - floor)
+            # a queue delays every packet, jitter only some: the quicker quarter of the report tells
+            quick = sorted(fb.owd_ms)[:max(1, len(fb.owd_ms) // 4)]
+            self.qd = max(0.0, sum(quick) / len(quick) - floor)
             if not keyed:
                 self.qds.append(self.qd)
         self.losses.append((now, fb.recv_pkts, max(0, fb.lost_pkts)))
@@ -288,16 +358,17 @@ class RateController:
         while self.recv and self.recv[0][0] < now - self.RECV_WINDOW and len(self.recv) > 1:
             self.recv.popleft()
         received = self.r_recv()
-        previous_rate = self.rate
+        self.proven = max(received or 0.0, self.proven * math.exp(-max(0.0, fb.span) / 30))
         self.app_limited = fb.sent_bps is not None and fb.sent_bps < 0.6 * self.rate
-        rising = len(self.qds) == 3 and self.qds[0] < self.qds[1] < self.qds[2]
         decode_slow = fb.decode_ms > 0.8 * self.interval * 1000
+        judged = total >= self.LOSS_MIN_PACKETS  # fewer packets say nothing about the loss
+        if self.hole is not None:
+            return self._in_hole(fb, now, decode_slow, loss if judged else 0.0)
+        previous_rate = self.rate
+        rising = len(self.qds) == 3 and self.qds[0] < self.qds[1] < self.qds[2]
         delayed = not keyed and not self.app_limited and (
             self.qd >= self.QD_DECREASE or (self.qd >= self.QD_RISING and rising))
-        # Distinguish congested loss (queueing + >10% loss) from random non-congested ISP loss
-        # (10-16% cross-border loss with flat queue, which 30-40% FEC absorbs without collapsing rate).
-        lossy = total >= self.LOSS_MIN_PACKETS and (
-            loss > self.LOSS_DECREASE_UNCONGESTED or (loss > self.LOSS_DECREASE and self.qd >= self.QD_INCREASE))
+        lossy = judged and self._congested_loss(loss, total)
         if now >= self.hold_until and (delayed or lossy):
             # what got through says what the path carries -- unless the sender sent little (app-limited)
             base = received if received and not self.app_limited else self.rate
@@ -306,25 +377,17 @@ class RateController:
                 # a scene stops moving or an encoder reconfigures. Step down, don't collapse.
                 # A deep queue or substantial loss still needs an immediate, larger cut.
                 base = max(base, 0.8 * self.rate)
+            base = max(base, self.CUT_MAX * self.rate)
+            self.good = max(self.rate, 0.9 * self.good)
             self.congested = base
-            self.rate = 0.85 * min(base, self.rate)
             self.hold_until = now + self.HOLD_AFTER_DECREASE
-            self.inc_at = now
-            self.last = "decrease"
-            self.decreases += 1
+            self._cut(0.85 * min(base, self.rate), now)
         elif decode_slow or fb.jb_ms > (120 if self.rtt < LONG_RTT else 1000 * deadline_max(self.rtt)):
-            self.last = "hold"
-            self.held_at = now
-            self.inc_at = now
-            if now - self.fps_at >= 0.5:
-                lower = [f for f in self.LADDER if f < self.fps()]
-                if lower:
-                    self.fps_cap = lower[0]
-                self.fps_at = now
+            self._slow_viewer(now)
         elif self.qd < self.QD_INCREASE \
                 and (loss < self.LOSS_INCREASE or (loss <= 0.16 and self.rate < self.FLAT_LOSS_RATE)) \
                 and now >= self.hold_until and not keyed:
-            if self.app_limited:
+            if self.app_limited and self.rate >= 0.9 * self.good:
                 self.inc_at = now
                 self.last = "app-limited"
             elif now - self.inc_at >= self.INCREASE_EVERY - 1e-6:
@@ -343,6 +406,10 @@ class RateController:
         high = self.MAX_RATE
         if received and not self.app_limited:
             high = min(high, max(1.5 * received, previous_rate))
+        return self._settle(high, now)
+
+    def _settle(self, high: float, now: float) -> tuple[int, int]:
+        """A feedback's outcome: the rate, at most ``high``, and the frame rate."""
         self.rate = _clamp(self.rate, self.MIN_RATE, high)
         if self.fps_cap < self.LADDER[0] and now - self.held_at >= 2.0 and now - self.fps_at >= 2.0:
             higher = [f for f in self.LADDER if f > self.fps_cap]
@@ -350,15 +417,71 @@ class RateController:
             self.fps_at = now
         return int(self.rate), self.fps()
 
+    def _congested_loss(self, loss: float, total: int) -> bool:
+        """Is this loss more than the path always has? Judged against ``usual``, learned slowly while there is
+        no queue, with room for chance: of 40 packets on a line that loses 9 %, 8 are lost now and then."""
+        if self.usual is None:
+            self.usual = min(loss, self.LOSS_DECREASE / 2)
+        elif self.qd < self.QD_RISING:
+            self.usual += (loss - self.usual) * 0.01
+        if self.qd >= self.QD_RISING:
+            return loss > self.LOSS_DECREASE  # a queue and loss together: full, whatever is usual
+        usual = min(self.usual, 0.3)
+        chance = 3 * math.sqrt(max(usual, 0.02) * (1 - usual) / total)
+        more = loss > max(self.LOSS_DECREASE, 1.5 * usual + chance)
+        return more and (self.qd >= self.QD_INCREASE or loss > self.LOSS_DECREASE_UNCONGESTED)
+
+    def _slow_viewer(self, now: float) -> None:
+        """The viewer decodes too slowly: no higher rate, and fewer frames."""
+        self.last = "hold"
+        self.held_at = now
+        self.inc_at = now
+        if now - self.fps_at >= 0.5:
+            lower = [f for f in self.LADDER if f < self.fps()]
+            if lower:
+                self.fps_cap = lower[0]
+            self.fps_at = now
+
+    def _in_hole(self, fb: FbSample, now: float, decode_slow: bool, loss: float) -> tuple[int, int]:
+        """The rate for video under the hole's code: up while the hole has room, down only with it
+        (:meth:`set_hole`) -- or when much is lost in spite of the repairs, which only the hole's own
+        limit or a broken path does."""
+        if loss > self.LOSS_DECREASE_UNCONGESTED and now >= self.hold_until:
+            self.hold_until = now + max(self.HOLD_AFTER_DECREASE, self.rtt)
+            self._cut(0.85 * self.rate, now)
+        elif decode_slow or fb.jb_ms > 1000 * deadline_max(self.rtt):
+            self._slow_viewer(now)
+        elif now >= self.hold_until and self.hole.queue < self.QD_INCREASE / 1000:
+            high = self._ceiling()
+            if self.app_limited:
+                high = min(high, max(self.UNPROVEN_RATE, 2 * self.proven))
+            elapsed = min(1.0, now - self.inc_at)
+            if self.rate >= high:
+                self.inc_at = now
+                self.last = "app-limited" if self.app_limited else "steady"
+            elif elapsed >= self.INCREASE_EVERY - 1e-6:
+                # quickly back to what this path carried lately, then on with care
+                factor = self.REGAIN_FACTOR if self.rate < self.proven else self.INCREASE_FACTOR
+                self.rate = min(high, self.rate * factor ** (elapsed / self.INCREASE_EVERY))
+                self.inc_at = now
+                self.last = "increase"
+        else:
+            self.last = "steady"
+        return self._settle(self._ceiling(), now)
+
 
 # --------------------------------------------------------------------------- the host's sender
 
 class _Sent:
-    __slots__ = ("at", "count", "deadline", "msg", "size")
+    __slots__ = ("at", "count", "msg", "size")
 
-    def __init__(self, msg, deadline: float, at: float):
-        self.msg, self.deadline, self.count, self.at = msg, deadline, 0, at
+    def __init__(self, msg, at: float):
+        self.msg, self.at, self.count = msg, at, 0
         self.size = len(msg.payload)
+
+    def wanted(self, arrival: float) -> bool:
+        """The viewer asks again only while it still waits for the frame: at most ARRIVING_MAX."""
+        return arrival < self.at + ARRIVING_MAX
 
 
 class LaneSender:
@@ -367,9 +490,10 @@ class LaneSender:
 
     Pacer: a token bucket at PACER_FACTOR x the rate with a PACER_BURST burst; a key frame may take two
     frame intervals. Queue older than PACER_AGE: flushed, and a key frame asked for (``on_key``). The
-    retransmit buffer keeps RTX_KEEP / RTX_BYTES; a fragment is sent again at most RTX_MAX times and only
-    while ``now + rtt/2 < deadline`` (capture + deadline_max(rtt) + rtt/2: a later copy misses the viewer's
-    deadline anyway). Under more than 3 % loss the first retransmission goes twice."""
+    retransmit buffer keeps ARRIVING_MAX and a round trip, up to RTX_BYTES; a fragment is sent again at most
+    RTX_MAX times and only when that copy arrives within ARRIVING_MAX of the first (the viewer has given the
+    frame up by then). Under more than 3 % loss the first retransmission goes twice, except in the peer
+    tunnel's hole, which repairs the copies too."""
 
     def __init__(self, cipher: lw.LaneCipher, *, gen: int = 0, rate: float = 3_000_000, fps: int = 60,
                  now: float | None = None, on_key=None, on_rate=None):
@@ -378,7 +502,7 @@ class LaneSender:
         self.gen = gen & 0xFF
         self.ctl = RateController(rate, now, 1 / max(1, fps))
         self.interval = 1 / max(1, fps)
-        self.queue: deque = deque()  # (enqueued at, msg, deadline, wire size)
+        self.queue: deque = deque()  # (enqueued at, msg, wire size)
         self.queued = 0  # bytes in the queue
         self.urgent: deque = deque()  # _Sent entries to send again
         self.rtx: OrderedDict[int, _Sent] = OrderedDict()
@@ -393,6 +517,7 @@ class LaneSender:
         self.rtt = 0.05
         self.last_key = now  # the first frame on the lane is a key frame (the switch asks for it)
         self.last_key_frame: int | None = None
+        self.key_size = 0  # bytes of the last key frame
         self.key_tx = 0.0
         self.key_req = -math.inf
         self.on_key = on_key
@@ -414,6 +539,15 @@ class LaneSender:
     def set_rtt(self, rtt: float) -> None:
         self.rtt = self.ctl.rtt = rtt
 
+    def set_hole(self, hole: HoleState | None, now: float) -> None:
+        old = (self.rate, self.fps)
+        self.ctl.set_hole(hole, now)
+        self._tell(old)
+
+    def _tell(self, old: tuple[int, int]) -> None:
+        if (self.rate, self.fps) != old and self.on_rate is not None:
+            self.on_rate(self.rate, self.fps)
+
     def _fec_params(self, key: bool, frag_count: int = 10) -> tuple[int, int, bool]:
         """(group, parities, use_rs) for lane_wire FEC based on current fec_level().
 
@@ -421,7 +555,10 @@ class LaneSender:
         GF(256) Cauchy Reed-Solomon so ANY ``parities`` lost packets per group are recovered
         in 0 extra RTT without XOR stripe collisions. On a long path (LONG_RTT) every level is RS,
         sized by parities_for(): even 1% loss there is a freeze a second when only a round trip repairs it.
+        In the peer tunnel's hole its sliding window repairs the loss: parities here would pay for it twice.
         """
+        if self.ctl.hole is not None:
+            return (10, 0, False)
         if self.rtt >= LONG_RTT:
             # (the smoothed loss trails a change: the last half second's counts when it is worse)
             return (10, parities_for(min(10, max(1, frag_count)), max(self.ctl.loss, self.ctl.last_loss)), True)
@@ -455,19 +592,19 @@ class LaneSender:
         frags = lw.fragment(au, self.frame, cap_ts_ms, key=key, reset=key if reset is None else reset, gen=self.gen)
         group, parities, use_rs = self._fec_params(key=key, frag_count=len(frags))
         fec = (lw.rs_fec_for(frags, group, parities) if use_rs else lw.fec_for(frags, group, parities)) if parities else []
-        deadline = now + deadline_max(self.rtt) + self.rtt / 2
         for msg in (*frags, *fec):
             size = len(msg.payload if isinstance(msg, lw.Media) else msg.parity) + 60
-            self.queue.append((now, msg, deadline, size))
+            self.queue.append((now, msg, size))
             self.queued += size
         if key:
             self.last_key = now
             self.last_key_frame = self.frame
             self.stats["keys"] += 1
-            size = sum(len(m.payload) for m in frags) * 8
+            self.key_size = sum(len(m.payload) for m in frags)
+            size = self.key_size * 8
             # over two frame intervals, but never faster than KEY_BOOST x the rate (a thin link would only
             # queue it): what the link needs to carry it is key_tx
-            self.boost = min(size / (2 * self.interval), KEY_BOOST * self.ctl.rate)
+            self.boost = min(size / (2 * self.interval), self._key_rate(), self._room())
             self.key_tx = size / max(self.boost, PACER_FACTOR * self.ctl.rate)
             self.boost_until = now + self.key_tx
             self.ctl.key_until = now + self.key_tx + self.rtt
@@ -476,17 +613,32 @@ class LaneSender:
         self.stats["frames"] += 1
         return number
 
-    def request_key(self, now: float, force: bool = False) -> None:
-        if force or now - self.key_req >= KEY_GAP:
-            self.key_req = now
-            if self.on_key is not None:
-                self.on_key()
+    def request_key(self, now: float, force: bool = False) -> bool:
+        if not force and now - self.key_req < KEY_GAP:
+            return False
+        self.key_req = now
+        if self.on_key is not None:
+            self.on_key()
+        return True
 
     def _pace_rate(self, now: float) -> float:
         rate = PACER_FACTOR * self.ctl.rate
-        if now < self.boost_until or (self.queue and self.queue[0][1].flags & lw.F_KEY):
-            return max(rate, self.boost)
-        return rate
+        if self.ctl.hole is not None:  # as fast as the path showed it can: a frame is there sooner, not more is sent
+            rate = max(rate, self._key_rate())
+        elif now < self.boost_until or (self.queue and self.queue[0][1].flags & lw.F_KEY):
+            rate = max(rate, self.boost)
+        return min(rate, self._room())
+
+    def _key_rate(self) -> float:
+        """How fast a key frame may go. The hole's limit only answers what was sent a round trip ago: while
+        nothing shows what the path carries, 250 KB at four times the rate would overrun a thin one."""
+        rate = KEY_BOOST * self.ctl.rate
+        return rate if self.ctl.hole is None else min(rate, max(PACER_FACTOR * self.ctl.rate, 2 * self.ctl.proven))
+
+    def _room(self) -> float:
+        """What the hole takes without a queue of its own: what waits there for too long is dropped."""
+        hole = self.ctl.hole
+        return math.inf if hole is None or hole.room is None else max(RateController.MIN_RATE, hole.room)
 
     def backlog(self, now: float | None = None) -> float:
         """Seconds the pacer needs for what is queued."""
@@ -507,14 +659,14 @@ class LaneSender:
         while (self.urgent or self.queue) and self.tokens > 0:
             if self.urgent:
                 entry = self.urgent.popleft()
-                if now + self.rtt / 2 >= entry.deadline:
+                if not entry.wanted(now + self.rtt / 2):
                     continue
                 msg = entry.msg.rtx()
                 self.stats["rtx"] += 1
             else:
-                _, msg, deadline, size = self.queue.popleft()
+                _, msg, size = self.queue.popleft()
                 self.queued -= size
-                entry = _Sent(msg, deadline, now) if isinstance(msg, lw.Media) else None
+                entry = _Sent(msg, now) if isinstance(msg, lw.Media) else None
             packet = self.cipher.seal_msg(msg)
             pseq = self.cipher.next_pseq - 1
             self.tokens -= len(packet)
@@ -525,7 +677,7 @@ class LaneSender:
             out.append(packet)
         while self.rtx:
             pseq, entry = next(iter(self.rtx.items()))
-            if entry.at >= now - max(RTX_KEEP, self.rtt + DEADLINE_MAX) and self.rtx_bytes <= RTX_BYTES:
+            if entry.at >= now - self.rtt - ARRIVING_MAX and self.rtx_bytes <= RTX_BYTES:
                 break
             self.rtx.popitem(last=False)
             self.rtx_bytes -= entry.size
@@ -535,17 +687,18 @@ class LaneSender:
         """The pacer-age flush: what waited longer than PACER_AGE goes, and a key frame is asked for --
         except the packets of a key frame still queued (flushing those would only ask for the next one,
         which a thin link cannot carry in time either: a loop of flushes) and the deltas after it, which
-        reference it (dropping those would leave the receiver a gap to freeze on until its PLI)."""
-        key_frame = next((m.frame for _, m, _, _ in reversed(self.queue) if m.flags & lw.F_KEY), None)
-        kept = deque() if key_frame is None else \
-            deque(item for item in self.queue if not _before(item[1].frame, key_frame))
-        if len(kept) == len(self.queue):
-            for i, (_, msg, deadline, size) in enumerate(kept):  # waited long, all of it needed: stays
-                kept[i] = (now, msg, deadline, size)
-            self.queue = kept
+        reference it (dropping those would leave the receiver a gap to freeze on until its PLI). Nor when
+        the key frame would take longer than what waits: 300 KB of it in place of one 60 KB delta."""
+        key_frame = next((m.frame for _, m, _ in reversed(self.queue) if m.flags & lw.F_KEY), None)
+        if key_frame is not None:
+            kept = [item for item in self.queue if not _before(item[1].frame, key_frame)]
+        else:
+            kept = list(self.queue) if self.queued < self.key_size else []
+        if len(kept) == len(self.queue):  # waited long, all of it needed: stays
+            self.queue = deque((now, msg, size) for _, msg, size in kept)
             return
-        self.queue = kept
-        self.queued = sum(item[3] for item in kept)
+        self.queue = deque(kept)
+        self.queued = sum(size for _, _, size in kept)
         self.stats["flushes"] += 1
         if key_frame is None:
             self.request_key(now, force=True)
@@ -581,9 +734,9 @@ class LaneSender:
         if isinstance(msg, lw.Nack):
             for pseq in msg.pseqs:
                 entry = self.rtx.get(pseq)
-                if entry is None or entry.count >= RTX_MAX or now + self.rtt / 2 >= entry.deadline:
+                if entry is None or entry.count >= RTX_MAX or not entry.wanted(now + self.rtt / 2):
                     continue
-                copies = 2 if entry.count == 0 and self.ctl.loss > 0.03 else 1
+                copies = 2 if entry.count == 0 and self.ctl.loss > 0.03 and self.ctl.hole is None else 1
                 for _ in range(copies):
                     self.urgent.append(entry)
                 entry.count += copies
@@ -595,10 +748,13 @@ class LaneSender:
             # a viewer that has not yet decoded the last key frame (its last frame is older) asked before it
             # arrived: another key frame helps only if that one is likely lost (sent over a round trip and
             # a deadline ago) -- else PLIs and key frames feed each other on a thin link
+            key_queued = any(m.flags & lw.F_KEY for _, m, _ in self.queue)
             if self.last_key_frame is not None and _before(msg.last_frame, self.last_key_frame) \
-                    and now - self.last_key < self.rtt + self.ctl.qd / 1000 + self.key_tx + 0.05:
+                    and (now - self.last_key < self.rtt + self.ctl.qd / 1000 + self.key_tx + 0.05 or key_queued):
                 return
-            self.request_key(now)
+            if self.request_key(now) and not key_queued:
+                self.queue.clear()  # deltas on a frame it does not have: they would only hold the key frame up
+                self.queued = 0
 
     def _feedback(self, fb: lw.Feedback, now: float) -> None:
         prev = self.prev_fb
@@ -627,10 +783,8 @@ class LaneSender:
         sent_bps = sum(size for at, size in self.wire if now - at <= window) * 8 / window
         old = (self.rate, self.fps)
         self.ctl.interval = self.interval
-        rate, fps = self.ctl.on_feedback(FbSample(tuple(owd), d_bytes, d_pkts, d_lost, span, fb.jb_ms,
-                                                  fb.decode_ms, sent_bps), now)
-        if (rate, fps) != old and self.on_rate is not None:
-            self.on_rate(rate, fps)
+        self.ctl.on_feedback(FbSample(tuple(owd), d_bytes, d_pkts, d_lost, span, fb.jb_ms, fb.decode_ms, sent_bps), now)
+        self._tell(old)
 
 
 # --------------------------------------------------------------------------- the viewer's receiver
@@ -647,6 +801,15 @@ class _Meta:
 
     def __init__(self, first: float, deadline: float, key: bool | None):
         self.first, self.deadline, self.key = first, deadline, key
+
+    @property
+    def until(self) -> float:
+        """The longest its deadline may be put off."""
+        return self.first + ARRIVING_MAX
+
+    def wait(self, until: float) -> None:
+        """Not given up before ``until``."""
+        self.deadline = max(self.deadline, min(until, self.until))
 
 
 class LaneReceiver:
@@ -785,8 +948,14 @@ class LaneReceiver:
 
     def _note(self, frame: int, msg, now: float) -> None:
         budget = self.budget()
-        if frame not in self.meta and frame not in self.ready:
+        meta = self.meta.get(frame)
+        if meta is None and frame not in self.ready:
             self.meta[frame] = _Meta(now, now + budget, bool(msg.flags & lw.F_KEY))
+        elif meta is not None:
+            if meta.key is None:  # a gap until now: this is its first packet
+                meta.key, meta.first = bool(msg.flags & lw.F_KEY), now
+            if not msg.flags & lw.F_RTX:  # still being sent; for what is sent again _nacks() waits
+                meta.wait(now + budget)
         if self.top_frame is not None and frame > self.top_frame + 1:
             for gap in range(max(self.top_frame + 1, frame - 256), frame):
                 if gap not in self.meta and gap not in self.ready and (self.next is None or gap >= self.next):
@@ -875,7 +1044,15 @@ class LaneReceiver:
     def _pli_due(self, now: float) -> bool:
         if self.pli_force:
             return now - self.pli_at >= 0.05
-        return self.key_wanted and now - self.pli_at >= max(self.srtt, PLI_MIN)
+        return self.key_wanted and now - self.pli_at >= max(self.srtt, PLI_MIN) and not self._key_arriving(now)
+
+    def _key_arriving(self, now: float) -> bool:
+        """The key frame asked for is on its way in: asking again would only put another one behind it."""
+        return any(m.key and now < m.deadline for m in self._incomplete())
+
+    def _incomplete(self):
+        """The frames still waited for."""
+        return (m for f, m in self.meta.items() if f not in self.ready and (self.next is None or f >= self.next))
 
     def poll(self, now: float) -> list[bytes]:
         self._advance(now)
@@ -912,10 +1089,9 @@ class LaneReceiver:
     def _nacks(self, now: float) -> list[int]:
         if not self.missing:
             return []
-        for pseq in [p for p, m in self.missing.items() if now - m.at > 1.0]:
+        for pseq in [p for p, m in self.missing.items() if now - m.at > ARRIVING_MAX]:
             del self.missing[pseq]
-        deadline = self._waiting_deadline()
-        if deadline is None or deadline - now <= self.srtt:
+        if not any(m.until - now > self.srtt for m in self._incomplete()):
             return []
         out = []
         top = self.top if self.top is not None else 0
@@ -931,12 +1107,31 @@ class LaneReceiver:
             entry.last = now
             out.append(pseq)
         self.stats["nacked"] += len(out)
+        # The answer is waited for: a key frame takes the same round trip, and hundreds of packets instead of these.
+        # Only by the frames that miss them -- one that got no answer twice must not live on the others' requests.
+        answer = now + 1.5 * self.srtt + 2 * self.reorder_wait + self.interval
+        for frame in {f for p in out for f in self._frames_at(p)}:
+            if frame in self.meta and frame not in self.ready:
+                self.meta[frame].wait(answer)
         return out
+
+    def _frames_at(self, pseq: int) -> range:
+        """The frames a missing pseq can belong to: from the one sent before it to the one after it."""
+        below, above = self._around(pseq)
+        if below is None:
+            below = above if above is not None else self.next or 0
+        if above is None or above < below:
+            above = below
+        return range(below, min(above, below + 16) + 1)
+
+    def _around(self, pseq: int) -> tuple[int | None, int | None]:
+        """The frames of the packets that arrived next to it, before and after."""
+        return (next((self.pseq_frame[p] for p in range(pseq - 1, pseq - 9, -1) if p in self.pseq_frame), None),
+                next((self.pseq_frame[p] for p in range(pseq + 1, pseq + 9) if p in self.pseq_frame), None))
 
     def _settled(self, pseq: int) -> bool:
         """The frames on both sides of a missing pseq are done with (whole, or given up): so is it."""
-        below = next((self.pseq_frame[p] for p in range(pseq - 1, pseq - 9, -1) if p in self.pseq_frame), None)
-        above = next((self.pseq_frame[p] for p in range(pseq + 1, pseq + 9) if p in self.pseq_frame), None)
+        below, above = self._around(pseq)
         if below is None or above is None:
             return False
         # Complete neighbors do not settle a wholly missing AU between them.
@@ -988,6 +1183,8 @@ class LaneEndpoint:
         self.port6: int | None = None
         self.port_lo: int | None = None
         self.reflects: dict[str, asyncio.Future] = {}
+        #: what the peer tunnel's datagram bridges on loopback say about their holes: (ip, port) -> (state, when)
+        self.holes: dict[tuple, tuple[HoleState, float]] = {}
         self.closed = False
 
     @property
@@ -1101,7 +1298,7 @@ class LaneEndpoint:
 
     def received(self, data: bytes, addr) -> None:
         if data[:1] == b"{":
-            self._reflected(data)
+            self._told(data, (addr[0], addr[1]))
             return
         header = lw.parse_header(data)
         if header is None:
@@ -1113,12 +1310,27 @@ class LaneEndpoint:
             except Exception:
                 log.exception("lane: packet handler failed")
 
-    def _reflected(self, data: bytes) -> None:
+    def hole(self, addr) -> HoleState | None:
+        """What the hole behind the bridge at ``addr`` said last. Its limit counts for a while only; that the
+        video is under its code does not change."""
+        state, at = self.holes.get(tuple(addr), (None, 0.0))
+        if state is not None and time.monotonic() - at > HOLE_STATE_LIFE:
+            return HoleState(state.coded)
+        return state
+
+    def _told(self, data: bytes, addr: tuple) -> None:
         try:
             body = json.loads(data.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return
         if not isinstance(body, dict):
+            return
+        if "hole" in body:  # only this machine's own tunnel may say what the video's rate is
+            state = HoleState.parse(body["hole"]) if addr[0].startswith("127.") else None
+            if state is not None:
+                if addr not in self.holes and len(self.holes) >= 64:
+                    self.holes.pop(next(iter(self.holes)))
+                self.holes[addr] = (state, time.monotonic())
             return
         future = self.reflects.get(str(body.get("nonce")))
         ip, port = body.get("ip"), body.get("port")
@@ -1418,6 +1630,13 @@ class LaneLink:
             self.endpoint.sendto(lw.pack_bind(relay.key, self.sid, self.cipher.tx_dir, expiry), relay.addr)
         return self.bind_at + interval
 
+    def add(self, candidate: lp.Candidate) -> None:
+        """A path that opened while the lane is up (viewer: the peer tunnel's hole): checked, and used if better."""
+        if self.state != "closed" and all(c.addr != candidate.addr for c in self.remote) \
+                and len(self.remote) < lp.MAX_CANDIDATES:
+            self.remote.append(candidate)
+            self.checker.remote.append(candidate)
+
     def recheck(self) -> None:
         """Check the better candidates densely again (lane_punch.Checker.kick)."""
         if self.state == "closed":
@@ -1574,6 +1793,8 @@ class LaneLink:
                         self.ka_at = now
                         probe = lw.Probe(self.gen, lp.KEEPALIVE_PAIR, self.ka_token, int(now * 1e6))
                         self.endpoint.sendto(self._seal(probe), self.dest)
+                    if self.sender is not None:
+                        self.sender.set_hole(self.endpoint.hole(self.dest), now)
                     core = self.sender if self.sender is not None else self.receiver
                     for packet in core.poll(now):
                         self.endpoint.sendto(packet, self.dest)
@@ -1624,6 +1845,9 @@ class LaneLink:
             out["candidate"] = self.remote[self.pair].kind
         if self.sender is not None:
             out.update(rate=self.sender.rate, fps=self.sender.fps, **self.sender.stats)
+            hole = self.sender.ctl.hole
+            if hole is not None:
+                out["hole"] = {"room": None if hole.room is None else int(hole.room), "loss": hole.loss}
         if self.receiver is not None:
             out.update(self.receiver.stats)
             out["loss"] = round(self.receiver.loss(), 4)
@@ -1732,22 +1956,25 @@ class HostLane:
         self.hello_at = now
         peer = _unb64(message.get("pub"))
         mode = narrower(self.mode, message.get("mode") if message.get("mode") in MODES else "on")
-        remote = lp.parse_candidates(message.get("cands"), mode)
-        if peer is None or len(peer) != 32 or not remote or mode == "off":
+        # the viewer's end of the peer tunnel shares its hole: the video goes in there, next to QUIC. It comes
+        # to this end's loopback bridge by itself, so there is nothing to punch or to look for
+        in_hole = message.get("hole") == 1
+        remote = [] if in_hole else lp.parse_candidates(message.get("cands"), mode)
+        if peer is None or len(peer) != 32 or not (remote or in_hole) or mode == "off":
             self.post({"t": "lane-close", "gen": gen, "why": "bad-hello"})
             return
         if self.link is not None:
             self.link.close("replaced")
         # the viewer's allocation on a cloud relay (udp_relay.py): only where the lane may cross NATs
-        relay = lp.parse_relay(message.get("relay")) if mode == "on" else None
+        relay = lp.parse_relay(message.get("relay")) if mode == "on" and not in_hole else None
         endpoint = self.endpoint or await LaneEndpoint.get()
         gather = self.gather_fn or lp.gather
-        cands = await gather(endpoint, mode, self.reflectors)
+        cands = [] if in_hole else await gather(endpoint, mode, self.reflectors)
         if relay is not None:
             cands = [c for c in cands if c.addr != relay.addr][:lp.MAX_CANDIDATES - 1] + [relay.candidate()]
         private, public = lw.keypair()
         keys = lw.derive(private, peer, self.digest)
-        if keys is None or not cands:
+        if keys is None or not (cands or in_hole):
             self.post({"t": "lane-close", "gen": gen, "why": "bad-key" if keys is None else "no-candidates"})
             return
         sid = secrets.randbits(64) or 1
@@ -1755,7 +1982,8 @@ class HostLane:
         self.link = LaneLink(endpoint, lw.HOST, sid, *keys, gen, remote, rate=self.rate, on_change=self._changed,
                              on_key=self.on_key, on_rate=self.on_rate, check_window=self.check_window, relay=relay)
         self.link.start()
-        log.info("lane %016x offered (%s; %d candidates here, %d there%s)", sid, mode, len(cands), len(remote),
+        log.info("lane %016x offered (%s; %s%s)", sid, mode, "in the tunnel's hole" if in_hole else
+                 f"{len(cands)} candidates here, {len(remote)} there",
                  f"; relay {relay.ip}:{relay.port}" if relay is not None else "")
         offer = {"t": "lane-offer", "gen": gen, "sid": f"{sid:016x}", "pub": _b64(public),
                  "cands": [c.wire() for c in cands]}
@@ -1802,7 +2030,7 @@ class ViewerLane:
         self.retry_max = retry_max
         self.check_window = check_window
         self.on_change = on_change
-        #: ``p2p_udp_fn()``: (loopback port, plain UDP?) of the live peer tunnel's datagram bridge, or None
+        #: ``p2p_udp_fn()``: (loopback port, in a shared hole?) of the live peer tunnel's datagram bridge, or None
         self.p2p_udp_fn = p2p_udp_fn
         self.gen = 0
         self.attempts = 0
@@ -1824,6 +2052,17 @@ class ViewerLane:
         #: None: none) -- asked with every hello in mode "on"; the allocation of the hello in flight
         self.relay_fn = relay_fn
         self.relay: lp.Relay | None = None
+        #: the hello in flight said the video goes through the peer tunnel's hole, and whether that failed once
+        #: (the next hello then looks for a path of its own again)
+        self.in_hole = False
+        self.hole_failed = False
+
+    def _bridge(self) -> tuple[lp.Candidate | None, bool]:
+        """The datagram bridge of the live peer tunnel, if there is one, and whether it leads into a shared hole."""
+        port, shared = (self.p2p_udp_fn() if self.p2p_udp_fn is not None else None) or (None, False)
+        if port is None:
+            return None, False
+        return lp.Candidate("host", "127.0.0.1", port, lp.RAW_TUNNEL_RANK if shared else lp.TUNNEL_RANK), shared
 
     @property
     def usable(self) -> bool:
@@ -1856,7 +2095,13 @@ class ViewerLane:
         endpoint = self.endpoint or await LaneEndpoint.get()
         self.endpoint = endpoint
         gather = self.gather_fn or lp.gather
-        cands, relay = await asyncio.gather(gather(endpoint, self.mode, self.reflectors), self._relay())
+        # With a hole already open to the peer the video shares it: no second one is punched, and nobody is
+        # asked for a relay. The addresses are only there for an older host, which insists on some.
+        self.in_hole = self._bridge()[1] and not self.hole_failed
+        if self.in_hole:
+            cands, relay = await gather(endpoint, "lan", ()), None
+        else:
+            cands, relay = await asyncio.gather(gather(endpoint, self.mode, self.reflectors), self._relay())
         if self.closed:
             return
         if relay is not None:
@@ -1872,6 +2117,8 @@ class ViewerLane:
                  "cands": [c.wire() for c in cands]}
         if relay is not None:
             hello["relay"] = relay.wire()
+        if self.in_hole:
+            hello["hole"] = 1
         self.post(hello)
         gen = self.gen
         self.offer_timer = asyncio.get_running_loop().call_later(OFFER_WAIT, self._no_offer, gen)
@@ -1881,10 +2128,11 @@ class ViewerLane:
             self.history.append("no-offer")
             self._retry()
 
-    def _retry(self) -> None:
+    def _retry(self, delay: float | None = None) -> None:
         if self.closed or self.attempts >= self.retry_max or self.retry_timer is not None:
             return
-        delay = min(max(self.retry_every, RETRY_SLOWEST), self.retry_every * 2 ** min(16, max(0, self.short_lived - 1)))
+        if delay is None:
+            delay = min(max(self.retry_every, RETRY_SLOWEST), self.retry_every * 2 ** min(16, max(0, self.short_lived - 1)))
         self.retry_timer = asyncio.get_running_loop().call_later(delay, self.start)
 
     def on_message(self, message: dict) -> None:
@@ -1900,17 +2148,13 @@ class ViewerLane:
                 sid = int(sid_text, 16) if isinstance(sid_text, str) and len(sid_text) == 16 else None
             except ValueError:
                 sid = None
-            remote = lp.parse_candidates(message.get("cands"), self.mode)
-            bridge, raw = None, False
-            found = self.p2p_udp_fn() if self.p2p_udp_fn is not None else None
-            if found is not None:
-                # The datagram bridge over the already-punched VPN-bypassed muxi-p2p tunnel: it works without
-                # a second punch. Plain UDP there is as good as a direct pair, and paced together with
-                # the tunnel's own traffic. With an older peer it only carries the video until a direct pair
-                # answers: each packet is a reliable stream (at most 64 at a time), so loss becomes delay the
-                # parities cannot see, and a key frame overruns it.
-                p2p_port, raw = found
-                bridge = lp.Candidate("host", "127.0.0.1", p2p_port, lp.RAW_TUNNEL_RANK if raw else lp.TUNNEL_RANK)
+            remote = [] if self.in_hole else lp.parse_candidates(message.get("cands"), self.mode)
+            bridge, shared = self._bridge()
+            if bridge is not None:
+                # The peer tunnel's datagram bridge works without a punch of its own. In a shared hole the
+                # video is under one sliding window and one pacer with QUIC. With an older peer it only carries
+                # the video until a direct pair answers: each packet is a reliable stream (at most 64 at a
+                # time), so loss becomes delay the parities cannot see, and a key frame overruns it.
                 remote = sorted([bridge, *remote[:lp.MAX_CANDIDATES - 1]], key=lambda c: -c.priority)
             keys = lw.derive(self.private, peer, self.digest) if peer is not None and len(peer) == 32 else None
             if sid is None or keys is None or not remote:
@@ -1922,7 +2166,7 @@ class ViewerLane:
             relay = self.relay if message.get("relay") == 1 else None
             self.link = LaneLink(self.endpoint, lw.VIEWER, sid, *keys, self.gen, remote, on_change=self._changed,
                                  on_use=self._use, on_frames=self._frames, check_window=self.check_window,
-                                 relay=relay, tunnel=bridge.addr if bridge is not None and not raw else None)
+                                 relay=relay, tunnel=bridge.addr if bridge is not None and not shared else None)
             self.link.start()
         elif kind == "lane-close":
             self.history.append("host:" + str(message.get("why") or "")[:32])
@@ -1945,6 +2189,7 @@ class ViewerLane:
         if link is not self.link:
             return
         if link.state == "ready":
+            self.hole_failed = False
             self.attempts = 0  # RETRY_MAX counts failures in a row: a lane that worked earns its retries back
             if self.ready_at is None:
                 self.ready_at = time.monotonic()
@@ -1956,15 +2201,28 @@ class ViewerLane:
             if link.why not in ("host", "closed"):
                 self.post({"t": "lane-close", "gen": link.gen, "why": link.why})
             self.link = None
-            self._retry()
+            if self.in_hole and link.why == "no-pair" and not self.hole_failed:
+                self.hole_failed = True  # nothing came through the hole: ask again, now with every address
+                self._retry(1.1)  # (the host refuses a second hello within a second as busy)
+            else:
+                self._retry()
         if self.on_change is not None:
             self.on_change()
 
     def recheck(self) -> None:
         """Something may have opened a better path (the direct tunnel to the host got through): check the
-        better candidates densely again, so a lane on the relay moves to a direct pair at once."""
+        better candidates densely again, so a lane on the relay moves into the tunnel's hole at once."""
+        bridge, shared = self._bridge()
         if self.link is not None:
+            if shared:
+                self.link.add(bridge)
             self.link.recheck()
+        elif shared and self.retry_timer is not None and not self.closed:
+            # the tunnel the video was in broke and is back: not RETRY_EVERY without a lane for that
+            self.retry_timer.cancel()
+            self.retry_timer = None
+            self.hole_failed = False
+            self.start()
 
     def request_key(self) -> None:
         link = self.link

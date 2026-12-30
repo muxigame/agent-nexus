@@ -8,6 +8,7 @@ import contextlib
 import json
 import socket
 import struct
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -115,7 +116,7 @@ def test_the_pacer_flush_keeps_the_key_frame_and_asks_once():
     assert sender.stats["flushes"] == 1 and asked == [1], "a stale delta queue goes, and a key frame is asked for"
     sender.submit(bytes(200_000), True, now=0.3)
     sender.poll(0.6)
-    assert sender.queue and all(m.flags & lw.F_KEY for _, m, _, _ in sender.queue), "the key frame stays"
+    assert sender.queue and all(m.flags & lw.F_KEY for _, m, _ in sender.queue), "the key frame stays"
     assert asked == [1]
 
 
@@ -129,7 +130,7 @@ def test_the_pacer_flush_keeps_the_deltas_after_the_key_frame():
     sender.submit(bytes(2000), False, now=0.03)
     sender.poll(0.2)
     assert sender.stats["flushes"] == 1 and asked == []
-    frames = {m.frame for _, m, _, _ in sender.queue}
+    frames = {m.frame for _, m, _ in sender.queue}
     assert 0 not in frames and {2, 3} <= frames
 
 
@@ -193,9 +194,16 @@ def test_pli_for_a_key_frame_still_in_flight_is_not_answered_with_another():
     sender.submit(bytes(20_000), True, now=1.0)     # frame 1: the key frame
     sender.on_message(lw.Pli(1, 0), 1.03)           # sent before frame 1 got there
     assert asked == []
-    sender.on_message(lw.Pli(2, 0), 1.5)            # long after: it was lost
+    sender.on_message(lw.Pli(2, 0), 1.2)            # it has not even left yet
+    assert asked == []
+    for step in range(20):
+        sender.poll(1.2 + step / 50)
+    assert not sender.queue
+    sender.submit(bytes(500), False, now=1.6)       # frame 2
+    sender.on_message(lw.Pli(2, 0), 1.6)            # long after: it was lost
     assert asked == [1]
-    sender.on_message(lw.Pli(3, 1), 1.9)            # it has frame 1 and lost something after it
+    assert not sender.queue and not sender.queued, "a delta the viewer cannot decode is not in the key frame's way"
+    sender.on_message(lw.Pli(3, 1), 2.0)            # it has frame 1 and lost something after it
     assert asked == [1, 1]
 
 
@@ -633,23 +641,6 @@ def test_physical_bind_ipv4_bypasses_vpn_and_honors_override(monkeypatch):
     assert lane.physical_bind_ipv4() == "10.0.0.2"
 
 
-def test_lane_rtt_guard_blocks_vpn_detour_but_allows_direct_high_rtt():
-    from agent_nexus import vnc
-    import time
-    session = vnc.Session(None, None, "host", lane={"mode": "on", "digest": "00" * 32})
-    now = time.monotonic()
-    session.flow.rtts.append((now, 0.005))  # 5 ms LAN direct stream
-    session.lane = SimpleNamespace(link=SimpleNamespace(srtt=0.180))  # 180 ms VPN detour
-    assert not session._lane_rtt_ok()
-    session.lane = SimpleNamespace(link=SimpleNamespace(srtt=0.010))  # 10 ms LAN UDP
-    assert session._lane_rtt_ok()
-    # Cross-border 220 ms direct link: 220 ms UDP lane is allowed
-    session.flow.rtts.clear()
-    session.flow.rtts.append((now, 0.220))
-    session.lane = SimpleNamespace(link=SimpleNamespace(srtt=0.225))
-    assert session._lane_rtt_ok()
-
-
 def test_a_lane_reported_closed_by_both_ends_is_asked_for_once():
     """Its own silence and the host's lane-close both report one dead lane: one re-ask, not two hellos racing
     (the host refuses the newer as busy, the viewer drops the older, and the retries run out)."""
@@ -690,61 +681,6 @@ def test_gf256_rs_fec_recovers_arbitrary_multi_packet_losses_and_10pct_220ms_sta
     assert sim.on_time(2.0) >= 0.95
     assert sim.receiver.stats["freezes"] == 0
     assert sim.sender.rate >= 2_500_000
-
-
-def test_p2p_connector_multiplexes_targets_over_single_daemon(tmp_path):
-    """Multiple targets share ONE connect-daemon process and expose udp_port_for + clean close."""
-    import sys
-    from agent_nexus import p2p
-
-    fake_daemon = tmp_path / "fake_daemon.py"
-    fake_daemon.write_text(
-        "import json, sys\n"
-        "if sys.argv[1:2] != ['connect-daemon']:\n"
-        "    sys.exit(2)\n"
-        "print(json.dumps({'event': 'daemon-ready', 'pid': 1}), flush=True)\n"
-        "port = 41000\n"
-        "for line in sys.stdin:\n"
-        "    msg = json.loads(line)\n"
-        "    if msg.get('cmd') == 'open':\n"
-        "        port += 2\n"
-        "        print(json.dumps({'event': 'ready', 'id': msg['id'], 'target': msg['target'], "
-        "'port': port, 'udp_port': port + 1, 'udp_raw': msg['target'] == 'dev-a', 'route': 'P2P-QUIC'}), flush=True)\n",
-        encoding="utf-8",
-    )
-
-    async def scenario():
-        conn = p2p.Connector(sys.executable)
-        orig_exec = asyncio.create_subprocess_exec
-
-        async def wrapped_exec(exe, *args, **kwargs):
-            return await orig_exec(sys.executable, str(fake_daemon), *args, **kwargs)
-
-        old = asyncio.create_subprocess_exec
-        asyncio.create_subprocess_exec = wrapped_exec
-        try:
-            cfg = {"control_plane": "http://127.0.0.1:1", "reflectors": []}
-            p1, r1 = await conn.port_for(cfg, "dev-a", {})
-            p2, r2 = await conn.port_for(cfg, "dev-b", {})
-            p3, r3 = await conn.port_for(cfg, "dev-c", {})
-            assert (r1, r2, r3) == ("P2P-QUIC", "P2P-QUIC", "P2P-QUIC")
-            assert len({p1, p2, p3}) == 3
-            assert conn.udp_port_for("dev-a") == p1 + 1
-            assert conn.udp_port_for("dev-b") == p2 + 1
-            assert conn.udp_bridge_for("dev-a") == (p1 + 1, True)
-            assert conn.udp_bridge_for("dev-b") == (p2 + 1, False)
-            assert conn._daemon is not None and conn._daemon_supported is True
-            assert all(link.daemon and link.process is None for link in conn.links.values())
-            conn.forget("dev-b")
-            assert conn.udp_port_for("dev-b") is None and conn.udp_bridge_for("dev-b") is None
-            proc = conn._daemon
-            conn.close()
-            if proc is not None:
-                await asyncio.wait_for(proc.wait(), 3.0)
-        finally:
-            asyncio.create_subprocess_exec = old
-
-    asyncio.run(scenario())
 
 
 # ---------------------------------------------------------------- long paths (208 ms: the work PC and the Mac mini)
@@ -837,6 +773,136 @@ def test_the_viewer_learns_from_the_tunnel_whether_its_bridge_is_plain_udp(monke
     assert none.port == 1000 and none_far is None
 
 
+def test_the_hole_says_what_the_video_may_send():
+    endpoint = lane.LaneEndpoint()
+    said = b'{"hole":{"coded":true,"room":8000000,"queue_ms":3.5,"loss":0.09}}'
+    endpoint.received(said, ("127.0.0.1", 5555))
+    endpoint.received(said, ("203.0.113.7", 5555))
+    assert endpoint.hole(("127.0.0.1", 5555)) == lane.HoleState(True, 8_000_000.0, 0.0035, 0.09)
+    assert endpoint.hole(("203.0.113.7", 5555)) is None, "only this machine's own tunnel is heard"
+    assert endpoint.hole(("127.0.0.1", 5556)) is None
+    endpoint.received(b'{"hole":{"coded":true,"room":0}}', ("127.0.0.1", 5555))
+    assert endpoint.hole(("127.0.0.1", 5555)).room is None, "no limit"
+    for bad in (b'{"hole":7}', b'{"hole":{"coded":"yes","room":"x","loss":-1}}', b'{"hole":'):
+        endpoint.received(bad, ("127.0.0.1", 5557))
+    assert endpoint.hole(("127.0.0.1", 5557)) in (None, lane.HoleState())
+    state, at = endpoint.holes[("127.0.0.1", 5555)]
+    endpoint.holes[("127.0.0.1", 5555)] = (state, at - lane.HOLE_STATE_LIFE - 1)
+    assert endpoint.hole(("127.0.0.1", 5555)) == lane.HoleState(True), "an old limit counts no longer"
+
+
+def test_a_tunnel_that_is_back_takes_the_video_at_once(monkeypatch):
+    async def run():
+        found = []
+        viewer = lane.ViewerLane("on", b"d" * 32, lambda m: None, p2p_udp_fn=lambda: found[0] if found else None)
+        starts, cancelled = [], []
+        monkeypatch.setattr(viewer, "start", lambda: starts.append(1))
+        viewer.retry_timer = SimpleNamespace(cancel=lambda: cancelled.append(1))
+        viewer.recheck()
+        assert not starts, "no hole to go through"
+        found.append((5555, True))
+        viewer.recheck()
+        assert starts == [1] and cancelled == [1] and viewer.retry_timer is None
+        viewer.link = SimpleNamespace(add=lambda c: starts.append(c.port), recheck=lambda: starts.append("look"))
+        viewer.recheck()
+        assert starts == [1, 5555, "look"]
+    asyncio.run(run())
+
+
+def test_in_the_hole_the_video_brings_no_parities_of_its_own_and_keeps_to_the_room():
+    sender = lane.LaneSender(lw.LaneCipher(1, lw.HOST, *lw.keys(b"\x05" * 32, lw.ticket_digest("t"))), rate=4_000_000,
+                             now=0.0)
+    sender.set_rtt(0.208)
+    sender.ctl.loss = sender.ctl.last_loss = 0.12
+    assert sender._fec_params(False)[1] >= 3
+    sender.set_hole(lane.HoleState(True, None, 0.0, 0.12), 0.1)
+    assert sender._fec_params(False)[1] == sender._fec_params(True, 50)[1] == 0
+    assert sender.media_rate() == int(0.9 * sender.rate)
+    sender.set_hole(lane.HoleState(True, 1_000_000.0), 0.2)
+    assert sender.rate == int(lane.RateController.ROOM_SHARE * 1_000_000), "less room counts at once"
+    sender.submit(bytes(60_000), True, now=0.2)
+    assert sender._pace_rate(0.2) <= 1_000_000
+    sender.set_hole(lane.HoleState(False, 1_000_000.0), 0.3)
+    assert sender.ctl.hole is None and sender._fec_params(False)[1] >= 3, "an older peer: the lane's own ways"
+
+
+@pytest.mark.parametrize("hole", [True, False])
+def test_a_video_in_the_hole_punches_no_second_one(monkeypatch, hole):
+    asked, posted = [], []
+
+    async def gather(endpoint, mode, reflectors):
+        asked.append((mode, tuple(reflectors)))
+        return [lane.lp.Candidate("host", "192.168.1.5", 4000, 2000)]
+
+    async def relay():
+        asked.append("relay")
+
+    async def run():
+        endpoint = await lane.LaneEndpoint.create(host="127.0.0.1", v6=False)
+        viewer = lane.ViewerLane("on", b"d" * 32, posted.append, reflectors=("203.0.113.9:1",), endpoint=endpoint,
+                                 gather_fn=gather, relay_fn=relay, p2p_udp_fn=lambda: (5555, hole))
+        viewer.start()
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if posted:
+                break
+        viewer.close()
+        host_posts = []
+        host = lane.HostLane({"mode": "on", "digest": (b"d" * 32).hex(), "reflectors": ["203.0.113.9:1"]},
+                             host_posts.append, endpoint=endpoint, gather_fn=gather)
+        asked_before = len(asked)
+        await host.on_message({**posted[0], "cands": [] if hole else posted[0]["cands"]})
+        offer = next(m for m in host_posts if m["t"] == "lane-offer")
+        host.close()
+        endpoint.close()
+        return offer, asked[asked_before:]
+    offer, host_asked = asyncio.run(run())
+    if hole:
+        assert posted[0]["hole"] == 1 and "relay" not in asked and asked == [("lan", ())]
+        assert offer["cands"] == [] and host_asked == []
+    else:
+        assert "hole" not in posted[0] and "relay" in asked and ("on", ("203.0.113.9:1",)) in asked
+        assert offer["cands"] and host_asked
+
+
+def test_a_hole_that_lets_nothing_through_is_left_for_a_path_of_its_own(monkeypatch):
+    async def run():
+        viewer = lane.ViewerLane("on", b"d" * 32, lambda m: None, p2p_udp_fn=lambda: (5555, True))
+        starts = []
+        monkeypatch.setattr(viewer, "start", lambda: starts.append(viewer.hole_failed))
+        viewer.in_hole = True
+        viewer.link = link = SimpleNamespace(state="closed", why="no-pair", gen=1)
+        viewer._changed(link)
+        wait = viewer.retry_timer.when() - asyncio.get_running_loop().time()
+        assert viewer.hole_failed and 1.0 < wait < 1.2, "at once, but the host refuses a second hello within a second"
+        await asyncio.sleep(wait + 0.05)
+        assert starts == [True]
+        viewer.close()
+        viewer.link = link = SimpleNamespace(state="ready", why="", gen=1)
+        viewer._changed(link)
+        assert not viewer.hole_failed
+    asyncio.run(run())
+
+
+def test_a_large_frame_is_waited_for_while_it_is_still_coming_in():
+    keys = lw.keys(b"\x04" * 32, lw.ticket_digest("t"))
+    host = lw.LaneCipher(2, lw.HOST, *keys)
+    rx = lane.LaneReceiver(lw.LaneCipher(2, lw.VIEWER, *keys), now=0.0)
+
+    def feed(frags, t, step):
+        for frag in frags:
+            packet = host.seal_msg(frag)
+            rx.on_packet(host.next_pseq - 1, frag, len(packet), t)
+            t += step
+        return t
+    t = feed(lw.fragment(bytes(3000), 0, 0, key=True), 0.0, 0.001)
+    t = feed(lw.fragment(bytes(110_000), 1, 0, key=False), t, 0.02)  # two seconds of it
+    assert t > 1.8 and [f.frame for f in rx.pop_frames()] == [0, 1] and rx.stats["plis"] == rx.stats["missed"] == 0
+    feed(lw.fragment(bytes(110_000), 2, 0, key=False)[:20], t, 0.01)  # and one that stops half way
+    rx.poll(t + 1.5)
+    assert rx.stats["missed"] == 1 and rx.key_wanted
+
+
 def test_a_lane_that_keeps_dying_young_is_asked_for_less_and_less(monkeypatch):
     delays = []
 
@@ -860,25 +926,21 @@ def test_a_lane_that_keeps_dying_young_is_asked_for_less_and_less(monkeypatch):
     assert delays == [30, 60, 120, 240, 480, 600, 600, 30]
 
 
-def test_a_lane_left_for_being_slow_is_not_taken_back_at_once(monkeypatch):
+def test_the_video_stays_on_the_lane_however_slow_it_is():
     from agent_nexus import vnc
-    clock = [1000.0]
-    monkeypatch.setattr(vnc.time, "monotonic", lambda: clock[0])
-    session = vnc.Session(None, None, "host", lane={"mode": "on", "digest": "00" * 32})
-    session.flow.rtts.append((clock[0], 0.208))
-    link = SimpleNamespace(srtt=0.8)
-    session.lane = SimpleNamespace(link=link)
-    session.on_lane = True
-    assert not session._lane_rtt_ok()
-    session.on_lane, link.srtt = False, 0.21
-    clock[0] += vnc.LANE_HOLD - 1
-    session.flow.rtts.append((clock[0], 0.208))
-    assert not session._lane_rtt_ok(), "fast again only because no video is on it"
-    clock[0] += 2
-    session.flow.rtts.append((clock[0], 0.208))
-    assert session._lane_rtt_ok()
-    session.on_lane, link.srtt = True, 0.8
-    assert not session._lane_rtt_ok() and session.lane_hold == 2 * vnc.LANE_HOLD
+    session = vnc.Session(SimpleNamespace(), SimpleNamespace(write=lambda data: written.append(data)), "host",
+                          lane={"mode": "on", "digest": "00" * 32})
+    written = []
+    session.ext, session._want_h264 = True, lambda: True
+    session.flow.rtts.append((time.monotonic(), 0.005))
+    session.lane = SimpleNamespace(usable=True, gen=1, sender=SimpleNamespace(frame=7), link=SimpleNamespace(srtt=0.8))
+    session._lane_switch()
+    assert session.on_lane and len(written) == 1 and b'"on":true' in written[0]
+    session._lane_switch()
+    assert session.on_lane and len(written) == 1, "no going back and forth"
+    session.lane.usable = False  # nothing gets through any more: now the stream takes over
+    session._lane_switch()
+    assert not session.on_lane and b'"on":false' in written[1]
 
 
 def test_more_updates_in_flight_on_a_long_path_only_while_it_does_not_queue():

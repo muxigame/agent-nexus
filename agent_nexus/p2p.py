@@ -1,13 +1,14 @@
-"""Client side of the P2P tunnels (muxi-p2p, ``p2p/1``).
+"""The P2P tunnels (muxi-p2p, ``p2p/1``): one ``muxi-p2p-agent connect-daemon`` per device.
 
-Every device runs ``muxi-p2p-agent`` as a sidecar: it registers with the gateway's signaling
-(``<gateway>/p2p``) under the device's id and answers hole punching, carrying the streams it
-accepts to this device's :class:`~agent_nexus.remote_hub.RemoteHub`.
+That one process (:class:`Daemon`) does both halves:
 
-A device that opens a terminal or desktop on another one starts ``muxi-p2p-agent connect``:
-direct routes first (IPv6, LAN, a router mapping), then UDP + QUIC and TCP hole punching. It
-listens on a loopback port; each connection to it is one stream to the other device. One
-connect process per target device is kept while in use (and a few minutes after).
+* serving (:class:`AgentSidecar`): it registers with the gateway's signaling (``<gateway>/p2p``)
+  under the device's id and answers hole punching, carrying the streams it accepts to this
+  device's :class:`~agent_nexus.remote_hub.RemoteHub`;
+* connecting (:class:`Connector`): for a terminal or desktop on another device, direct routes
+  first (IPv6, LAN, a router mapping), then UDP + QUIC and TCP hole punching. Each target gets a
+  loopback port; each connection to it is one stream to that device. A tunnel is kept while in
+  use (and a while after).
 
 The binary comes from ``ANX_MUXI_P2P``, ``<root>/tools/``, or PATH. Without it everything
 still works through the gateway relay, only slower.
@@ -32,8 +33,9 @@ log = logging.getLogger(__name__)
 FEATURE = "p2p/1"
 EXE = "muxi-p2p-agent.exe" if sys.platform == "win32" else "muxi-p2p-agent"
 CONNECT_TIMEOUT_S = 25.0
+START_TIMEOUT_S = 30.0  # a busy computer right after boot, an antivirus reading the program first
 IDLE_S = 1800.0
-NO_WINDOW = getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0)
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 ANDROID_LIBS_ENV = "ANX_ANDROID_NATIVE_LIBS"   # the APK's nativeLibraryDir, set by the Android app
@@ -155,98 +157,238 @@ def nat_label(log_file: Path | None) -> str | None:
     return label[:80] or None
 
 
-class AgentSidecar:
-    """Keeps ``muxi-p2p-agent`` running for this device while the gateway link is up."""
+class Daemon:
+    """The device's one ``muxi-p2p-agent connect-daemon`` process, started when first needed.
 
-    def __init__(self, exe: str, log_file: Path | None = None):
+    JSON lines both ways: commands on its stdin (``open``, ``close``, ``serve``, ``unserve``), events
+    on its stdout, given to every function in ``on_event``. ``on_exit`` runs when it has ended; the
+    next :meth:`ensure` starts another one.
+    """
+
+    def __init__(self, exe: str, log_dir: Path | None = None, agent_log: Path | None = None, prepare=None):
         self.exe = exe
-        #: the agent's own log (both halves of a punch are needed to debug it; its stdout only
-        #: reaches our debug log)
-        self.log_file = log_file
+        #: called (in a thread) before each start: Windows' firewall rule for the program
+        self.prepare = prepare
+        #: ``connect-daemon.log`` (punch diagnostics) and its stderr go here
+        self.log_dir = log_dir
+        #: the serving half's own log: both halves of a punch are needed to debug it
+        self.agent_log = agent_log
         self.process: asyncio.subprocess.Process | None = None
+        self.on_event: list = []
+        self.on_exit: list = []
+        self._lock: asyncio.Lock | None = None
+        self._reader: asyncio.Task | None = None
+
+    async def ensure(self) -> asyncio.subprocess.Process:
+        """The running process; RuntimeError when it does not start."""
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            if self.process is not None and self.process.returncode is None:
+                return self.process
+            if self._reader is not None:  # the last one's on_exit comes before anything of the next one
+                await asyncio.wait({self._reader}, timeout=5)
+            if self.prepare is not None:
+                try:
+                    await asyncio.to_thread(self.prepare)
+                except Exception:
+                    log.exception("p2p: preparing the start")
+            env = {**child_env(self.exe), "MUXI_TCP_PUNCH": "1"}
+            if self.agent_log is not None:
+                env["MUXI_AGENT_LOG"] = str(self.agent_log)
+            # a native abort (e.g. a crypto library that does not load) writes to stderr and nowhere else
+            stderr = subprocess.DEVNULL
+            if self.log_dir is not None:
+                env["MUXI_LOG_FILE"] = str(self.log_dir / "connect-daemon.log")
+                with contextlib.suppress(OSError):
+                    self.log_dir.mkdir(parents=True, exist_ok=True)
+                    stderr = open(self._stderr_log(), "wb")
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    self.exe, "connect-daemon", env=env,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr,
+                    creationflags=NO_WINDOW)
+            except OSError as exc:
+                raise RuntimeError(f"直连组件启动失败：{exc}") from exc
+            finally:
+                if stderr is not subprocess.DEVNULL:
+                    stderr.close()  # the child has its own copy
+            assert process.stdout is not None
+            try:
+                raw = await asyncio.wait_for(process.stdout.readline(), START_TIMEOUT_S)
+                ready = json.loads(raw).get("event") == "daemon-ready"
+            except (asyncio.TimeoutError, ValueError, AttributeError):
+                ready = False
+            except BaseException:
+                self._end(process)
+                raise
+            if not ready:
+                self._end(process)
+                raise RuntimeError("直连组件没有启动（muxi-p2p-agent 没有回应）")
+            self.process = process
+            self._reader = asyncio.ensure_future(self._read(process))
+            log.info("p2p connect-daemon started (pid %s)", process.pid)
+            return process
+
+    def _stderr_log(self) -> Path:
+        assert self.log_dir is not None
+        return self.log_dir / "connect-daemon.stderr.log"
+
+    def _last_words(self) -> str:
+        """The end of what it wrote to stderr (the next one starts that file over)."""
+        if self.log_dir is None:
+            return ""
+        with contextlib.suppress(OSError):
+            return self._stderr_log().read_bytes()[-2000:].decode("utf-8", "replace").strip()
+        return ""
+
+    async def _read(self, process: asyncio.subprocess.Process) -> None:
+        assert process.stdout is not None
+        with contextlib.suppress(OSError):
+            while True:
+                try:
+                    raw = await process.stdout.readline()
+                except ValueError:  # a line over the stream's limit
+                    continue
+                if not raw:
+                    break
+                try:
+                    event = json.loads(raw)
+                except ValueError:
+                    continue
+                for handler in self.on_event:
+                    try:
+                        handler(event)
+                    except Exception:
+                        log.exception("p2p: event %s", event.get("event") if isinstance(event, dict) else event)
+        if self.process is process:  # not close(): it ended on its own
+            self.process = None
+            log.warning("p2p connect-daemon exited (%s) %s", await process.wait(), self._last_words())
+        for handler in self.on_exit:
+            handler()
+
+    def send(self, command: dict) -> bool:
+        process = self.process
+        if process is None or process.returncode is not None or process.stdin is None:
+            return False
+        try:
+            process.stdin.write((json.dumps(command, separators=(",", ":")) + "\n").encode("utf-8"))
+        except (OSError, RuntimeError):
+            return False
+        return True
+
+    @staticmethod
+    def _end(process: asyncio.subprocess.Process) -> None:
+        if process.returncode is not None:
+            return
+        with contextlib.suppress(Exception):
+            if process.stdin is not None:
+                process.stdin.close()  # it also exits when its stdin closes
+        with contextlib.suppress(ProcessLookupError):
+            process.terminate()
+
+    def close(self) -> None:
+        process, self.process = self.process, None
+        if process is not None:
+            self._end(process)
+
+
+class AgentSidecar:
+    """The serving half: keeps this device reachable through the daemon while the gateway link is up."""
+
+    def __init__(self, daemon: Daemon):
+        self.daemon = daemon
         self.task: asyncio.Task | None = None
         self.config: dict | None = None
         self.target_port = 0
         self.udp_target_port: int | None = None
         self.status: dict = {"state": "stopped"}
+        self._id = ""
+        self._ended: asyncio.Future | None = None
+        self._warned: dict[str, float] = {}
+        daemon.on_event.append(self._on_event)
+        daemon.on_exit.append(self._on_exit)
+
+    @property
+    def log_file(self) -> Path | None:
+        return self.daemon.agent_log
 
     def apply(self, config: dict, target_port: int, *, udp_target_port: int | None = None) -> None:
-        """(Re)start with this gateway configuration; same configuration keeps the running agent."""
+        """Serve with this gateway configuration; the same configuration keeps what is running."""
         if (self.task is not None and not self.task.done() and config == self.config
                 and target_port == self.target_port and udp_target_port == self.udp_target_port):
             return
         self.config, self.target_port, self.udp_target_port = config, target_port, udp_target_port
         if self.task is not None:
-            self.task.cancel()
+            self.task.cancel()  # the daemon replaces the old settings when it gets the new ones
         self.task = asyncio.ensure_future(self._run())
 
     async def _run(self) -> None:
         delay = 2.0
-        warned: dict[str, float] = {}
         config = self.config or {}
-        args = [self.exe, "--port", str(_free_port(int(config.get("tunnel_port") or 0) or 45740)),
-                "--target", f"127.0.0.1:{self.target_port}",
-                "--control-plane", config["control_plane"], "--server-id", config["server_id"],
-                "--reflector", ",".join(config.get("reflectors") or [])]
-        if self.udp_target_port:
-            args += ["--udp-target", f"127.0.0.1:{self.udp_target_port}"]
-        env = {**child_env(self.exe), "MUXI_TUNNEL_TOKEN": config["token"], "MUXI_TCP_PUNCH": "1"}
-        if self.log_file is not None:
-            env["MUXI_AGENT_LOG"] = str(self.log_file)
         while True:
             started = time.monotonic()
+            self._id = secrets.token_hex(8)
+            self._ended = asyncio.get_running_loop().create_future()
+            command = {"cmd": "serve", "id": self._id,
+                       "port": _free_port(int(config.get("tunnel_port") or 0) or 45740),
+                       "target": f"127.0.0.1:{self.target_port}", "token": config["token"],
+                       "control_plane": config["control_plane"], "server_id": config["server_id"],
+                       "reflector": ",".join(config.get("reflectors") or [])}
+            if self.udp_target_port:
+                command["udp_target"] = f"127.0.0.1:{self.udp_target_port}"
             try:
-                self.process = await asyncio.create_subprocess_exec(
-                    *args, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT, creationflags=NO_WINDOW)
-                self.status = {"state": "running", "pid": self.process.pid, "since": time.time()}
-                log.info("p2p agent started (pid %s)", self.process.pid)
-                assert self.process.stdout is not None
-                tail: list[str] = []
-                async for raw in self.process.stdout:
-                    line = raw.decode("utf-8", "replace").rstrip()
-                    if line:
-                        log.debug("p2p agent: %s", line)
-                        self.status["last"] = line[-200:]
-                        tail = (tail + [line[-300:]])[-12:]
-                        # Failures to register make the device unreachable directly: say so in
-                        # the manager log (once per 10 minutes per kind), not only in debug output.
-                        if "上报失败" in line or "Unhandled exception" in line:
-                            kind = line.split("：", 1)[-1][:60]
-                            if time.monotonic() - warned.get(kind, -1e9) > 600:
-                                warned[kind] = time.monotonic()
-                                log.warning("p2p agent: %s", line[-300:])
-                code = await self.process.wait()
-                log.warning("p2p agent exited (%s); last output:\n  %s", code, "\n  ".join(tail))
-                self.status = {"state": "exited", "code": code, "last": self.status.get("last")}
-            except asyncio.CancelledError:
-                await self.stop_process()
-                raise
-            except OSError as exc:
-                log.warning("p2p agent could not start: %s", exc)
-                self.status = {"state": "error", "error": str(exc)}
+                await self.daemon.ensure()
+                if not self.daemon.send(command):
+                    raise RuntimeError("直连组件已退出")
+                error = await self._ended
+            except RuntimeError as exc:
+                error = str(exc)
+            log.warning("p2p agent stopped: %s; last output: %s", error, self.status.get("last"))
+            self.status = {"state": "error", "error": error, "last": self.status.get("last")}
             delay = 2.0 if time.monotonic() - started > 60 else min(delay * 2, 120.0)
             await asyncio.sleep(delay)
 
-    async def stop_process(self) -> None:
-        process, self.process = self.process, None
-        if process is not None and process.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                process.terminate()
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(process.wait(), 5)
+    def _on_event(self, event: dict) -> None:
+        kind = event.get("event")
+        if kind == "serve-log":
+            line = str(event.get("text") or "")
+            log.debug("p2p agent: %s", line)
+            self.status["last"] = line[-200:]
+            # Failures to register make the device unreachable directly: say so in the manager log
+            # (once per 10 minutes per kind), not only in debug output.
+            if "上报失败" in line:
+                reason = line.split("：", 1)[-1][:60]
+                if time.monotonic() - self._warned.get(reason, -1e9) > 600:
+                    self._warned[reason] = time.monotonic()
+                    log.warning("p2p agent: %s", line[-300:])
+        elif event.get("id") != self._id:
+            return
+        elif kind == "serving":
+            self.status = {"state": "running", "port": event.get("port"), "since": time.time()}
+            log.info("p2p agent serving on port %s", event.get("port"))
+        elif kind == "serve-ended":
+            self._end(str(event.get("error") or "ended"))
+
+    def _on_exit(self) -> None:
+        self._end("直连组件已退出")
+
+    def _end(self, reason: str) -> None:
+        if self._ended is not None and not self._ended.done():
+            self._ended.set_result(reason)
 
     async def stop(self) -> None:
         if self.task is not None:
             self.task.cancel()
             with contextlib.suppress(BaseException):
                 await self.task
-        await self.stop_process()
+        self.daemon.send({"cmd": "unserve"})
         self.status = {"state": "stopped"}
 
 
 def _udp_bridge(event: dict) -> tuple[int | None, bool]:
-    """The datagram bridge a ready tunnel reports: its loopback port and whether it is plain UDP."""
+    """The datagram bridge a ready tunnel reports: its loopback port and whether it leads into a shared hole
+    (``udp_raw``: past QUIC)."""
     port = event.get("udp_port")
     if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
         return None, False
@@ -254,50 +396,31 @@ def _udp_bridge(event: dict) -> tuple[int | None, bool]:
 
 
 class _Link:
-    def __init__(self, process: asyncio.subprocess.Process | None, port: int, route: str,
-                 udp_port: int | None = None, *, udp_raw: bool = False, daemon: bool = False):
-        self.process, self.port, self.route, self.udp_port = process, port, route, udp_port
-        #: the datagram bridge at udp_port is plain UDP next to QUIC in one hole (both ends 0.8.77 or later)
+    """One target's tunnel inside the daemon."""
+
+    def __init__(self, port: int, route: str, udp_port: int | None = None, *, udp_raw: bool = False):
+        self.port, self.route, self.udp_port = port, route, udp_port
+        #: the datagram bridge at udp_port goes past QUIC, into the hole they share (both ends 0.8.77 or later)
         self.udp_raw = udp_raw and udp_port is not None
-        self.daemon = daemon
         self.used = time.monotonic()
-        self.lost = False
+        self.alive = True
         #: streams using the tunnel now (an open terminal or desktop): never idle meanwhile
         self.streams = 0
 
-    @property
-    def alive(self) -> bool:
-        if self.lost:
-            return False
-        if self.daemon:
-            return True
-        return self.process is not None and self.process.returncode is None
-
-
-def _safe_name(target: str) -> str:
-    """A device id as a file name (ids are already tame; this only guards the path)."""
-    return "".join(c if c.isalnum() or c in "-._" else "_" for c in target)[:80] or "target"
-
 
 class Connector:
-    """P2P tunnel connector: multiplexes all target tunnels inside ONE ``muxi-p2p-agent connect-daemon``
-    process (~35 MB total instead of ~40 MB per target), falling back to legacy per-target ``connect``
-    only if an older binary does not support ``connect-daemon``."""
+    """The connecting half: every target's tunnel, all inside the one :class:`Daemon` process."""
 
-    def __init__(self, exe: str, log_dir: Path | None = None):
-        self.exe = exe
-        #: one file per target (legacy) or ``connect-daemon.log`` (multiplexed) with punch diagnostics.
-        self.log_dir = log_dir
+    def __init__(self, daemon: Daemon):
+        self.daemon = daemon
         self.links: dict[str, _Link] = {}
         self.locks: dict[str, asyncio.Lock] = {}
         #: standing tunnels (relay mesh): never closed for being idle, only when dead
         self.pinned: set[str] = set()
-        self._daemon: asyncio.subprocess.Process | None = None
-        self._daemon_lock: asyncio.Lock | None = None
-        self._daemon_reader: asyncio.Task | None = None
-        self._daemon_supported: bool | None = None  # None: untested, True/False once probed
         self._pending: dict[str, tuple[asyncio.Future, list[str]]] = {}  # req_id -> (fut, [last_progress])
         self._pending_by_target: dict[str, str] = {}  # target -> req_id
+        daemon.on_event.append(self._on_event)
+        daemon.on_exit.append(self._on_exit)
 
     def pin(self, target: str) -> None:
         self.pinned.add(target)
@@ -322,201 +445,59 @@ class Connector:
             self.links[target] = link
             return link.port, link.route
 
-    async def _ensure_daemon(self) -> asyncio.subprocess.Process | None:
-        if self._daemon_supported is False:
-            return None
-        if self._daemon_lock is None:
-            self._daemon_lock = asyncio.Lock()
-        async with self._daemon_lock:
-            if self._daemon is not None and self._daemon.returncode is None:
-                return self._daemon
-            if self._daemon_supported is False:
-                return None
-            env = {**child_env(self.exe), "MUXI_TCP_PUNCH": "1"}
-            stderr = subprocess.DEVNULL
-            if self.log_dir is not None:
-                env["MUXI_LOG_FILE"] = str(self.log_dir / "connect-daemon.log")
-                with contextlib.suppress(OSError):
-                    self.log_dir.mkdir(parents=True, exist_ok=True)
-                    stderr = open(self.log_dir / "connect-daemon.stderr.log", "wb")
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    self.exe, "connect-daemon", env=env,
-                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr,
-                    creationflags=NO_WINDOW)
-            except OSError:
-                return None
-            finally:
-                if stderr is not subprocess.DEVNULL:
-                    stderr.close()
-            assert proc.stdout is not None
-            try:
-                raw = await asyncio.wait_for(proc.stdout.readline(), 5.0)
-                event = json.loads(raw) if raw else {}
-            except Exception:
-                event = {}
-            if event.get("event") != "daemon-ready":
-                # Older muxi-p2p-agent binary without connect-daemon: fall back cleanly to per-target connect.
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                self._daemon_supported = False
-                log.info("p2p: binary does not support connect-daemon; falling back to per-target connect")
-                return None
-            self._daemon_supported = True
-            self._daemon = proc
-            self._daemon_reader = asyncio.ensure_future(self._read_daemon(proc))
-            log.info("p2p connect-daemon started (pid %s)", proc.pid)
-            return proc
+    def _on_event(self, event: dict) -> None:
+        kind = event.get("event")
+        target = str(event.get("target") or "")
+        req_id = str(event.get("id") or "")
+        if kind == "progress" and event.get("text"):
+            text = str(event["text"])[:200]
+            log.info("p2p connect %s: %s", target or "daemon", text)
+            pending = self._pending.get(req_id or self._pending_by_target.get(target, ""))
+            if pending is not None:
+                pending[1][0] = text
+        elif kind == "ready" and req_id in self._pending:
+            fut, _ = self._pending.pop(req_id)
+            if not fut.done():
+                fut.set_result((int(event["port"]), str(event.get("route") or "P2P"), *_udp_bridge(event)))
+        elif kind == "error" and req_id in self._pending:
+            fut, _ = self._pending.pop(req_id)
+            if not fut.done():
+                fut.set_exception(RuntimeError(str(event.get("error") or "打洞失败")))
+        elif kind == "lost" and target in self.links:
+            self.links[target].alive = False
 
-    async def _read_daemon(self, proc: asyncio.subprocess.Process) -> None:
-        assert proc.stdout is not None
-        try:
-            async for raw in proc.stdout:
-                try:
-                    event = json.loads(raw)
-                except ValueError:
-                    continue
-                kind = event.get("event")
-                target = str(event.get("target") or "")
-                req_id = str(event.get("id") or "")
-                if kind == "progress" and event.get("text"):
-                    text = str(event["text"])[:200]
-                    log.info("p2p connect %s: %s", target or "daemon", text)
-                    rid = req_id or self._pending_by_target.get(target, "")
-                    if rid in self._pending:
-                        self._pending[rid][1][0] = text
-                elif kind == "ready" and req_id in self._pending:
-                    fut, _ = self._pending.pop(req_id)
-                    if not fut.done():
-                        fut.set_result((int(event["port"]), str(event.get("route") or "P2P"), *_udp_bridge(event)))
-                elif kind == "error" and req_id in self._pending:
-                    fut, _ = self._pending.pop(req_id)
-                    if not fut.done():
-                        fut.set_exception(RuntimeError(str(event.get("error") or "打洞失败")))
-                elif kind == "lost" and target:
-                    link = self.links.get(target)
-                    if link is not None and link.daemon:
-                        link.lost = True
-        except Exception:
-            pass
-        # Daemon exited: fail any pending opens and mark all daemon-backed links as lost.
-        if self._daemon is proc:
-            self._daemon = None
+    def _on_exit(self) -> None:
         for fut, last in list(self._pending.values()):
             if not fut.done():
                 fut.set_exception(RuntimeError("打洞守护进程退出" + (f"，最后：{last[0]}" if last[0] else "")))
         self._pending.clear()
         self._pending_by_target.clear()
         for link in self.links.values():
-            if link.daemon:
-                link.lost = True
-
-    def _daemon_send(self, payload: dict) -> bool:
-        proc = self._daemon
-        if proc is None or proc.returncode is not None or proc.stdin is None:
-            return False
-        try:
-            proc.stdin.write((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
-            return True
-        except Exception:
-            return False
+            link.alive = False
 
     async def _open(self, config: dict, target: str, headers: dict) -> _Link:
-        proc = await self._ensure_daemon()
-        if proc is not None:
-            return await self._open_via_daemon(proc, config, target, headers)
-        return await self._open_legacy(config, target, headers)
-
-    async def _open_via_daemon(self, proc: asyncio.subprocess.Process, config: dict, target: str, headers: dict) -> _Link:
+        process = await self.daemon.ensure()
         req_id = secrets.token_hex(8)
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         last = [""]
         self._pending[req_id] = (fut, last)
         self._pending_by_target[target] = req_id
-        cmd = {
-            "cmd": "open",
-            "id": req_id,
-            "target": target,
-            "control_plane": config["control_plane"],
-            "reflector": ",".join(config.get("reflectors") or []),
-            "headers": dict(headers),
-        }
         try:
-            if not self._daemon_send(cmd):
+            if not self.daemon.send({
+                    "cmd": "open", "id": req_id, "target": target, "control_plane": config["control_plane"],
+                    "reflector": ",".join(config.get("reflectors") or []), "headers": dict(headers)}):
                 raise RuntimeError("打洞守护进程已退出")
-            assert proc.stdin is not None
-            await proc.stdin.drain()
+            assert process.stdin is not None
+            await process.stdin.drain()
             port, route, udp_port, udp_raw = await asyncio.wait_for(fut, CONNECT_TIMEOUT_S)
-            return _Link(None, port, route, udp_port=udp_port, udp_raw=udp_raw, daemon=True)
+            return _Link(port, route, udp_port=udp_port, udp_raw=udp_raw)
         except asyncio.TimeoutError:
-            self._daemon_send({"cmd": "close", "target": target})
+            self.daemon.send({"cmd": "close", "target": target})
             raise RuntimeError(f"打洞超时（{CONNECT_TIMEOUT_S:.0f} 秒）" + (f"，停在：{last[0]}" if last[0] else "")) from None
         finally:
             self._pending.pop(req_id, None)
             if self._pending_by_target.get(target) == req_id:
                 self._pending_by_target.pop(target, None)
-
-    async def _open_legacy(self, config: dict, target: str, headers: dict) -> _Link:
-        env = {**child_env(self.exe), "MUXI_TCP_PUNCH": "1",
-               "MUXI_CONTROL_PLANE_HEADERS": "\n".join(f"{k}: {v}" for k, v in headers.items())}
-        # the forwarder's own log (MUXI_LOG_FILE), and its stderr next to it: a native abort
-        # (e.g. a crypto library that does not load) writes there and nowhere else
-        stderr = subprocess.DEVNULL
-        if self.log_dir is not None:
-            env["MUXI_LOG_FILE"] = str(self.log_dir / f"{_safe_name(target)}.log")
-            with contextlib.suppress(OSError):
-                self.log_dir.mkdir(parents=True, exist_ok=True)
-                stderr = open(self.log_dir / f"{_safe_name(target)}.stderr.log", "wb")
-        try:
-            process = await asyncio.create_subprocess_exec(
-                self.exe, "connect", "--control-plane", config["control_plane"], "--server-id", target,
-                "--reflector", ",".join(config.get("reflectors") or []), env=env,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr,
-                creationflags=NO_WINDOW)
-        finally:
-            if stderr is not subprocess.DEVNULL:
-                stderr.close()  # the child has its own copy
-        assert process.stdout is not None
-        deadline = time.monotonic() + CONNECT_TIMEOUT_S
-        last = ""  # the forwarder's last progress line: where it was when it gave up
-        try:
-            while True:
-                remaining = deadline - time.monotonic()
-                try:
-                    if remaining <= 0:
-                        raise asyncio.TimeoutError
-                    raw = await asyncio.wait_for(process.stdout.readline(), remaining)
-                except asyncio.TimeoutError:
-                    raise RuntimeError(f"打洞超时（{CONNECT_TIMEOUT_S:.0f} 秒）" + (f"，停在：{last}" if last else "")) from None
-                if not raw:
-                    raise RuntimeError("打洞进程退出" + (f"，最后：{last}" if last else ""))
-                try:
-                    event = json.loads(raw)
-                except ValueError:
-                    continue
-                if event.get("event") == "progress" and event.get("text"):
-                    last = str(event["text"])[:200]
-                    log.info("p2p connect %s: %s", target, last)
-                if event.get("event") == "ready":
-                    udp_port, udp_raw = _udp_bridge(event)
-                    link = _Link(process, int(event["port"]), str(event.get("route") or "P2P"), udp_port=udp_port,
-                                 udp_raw=udp_raw)
-                    asyncio.ensure_future(self._watch(link))
-                    return link
-                if event.get("event") == "error":
-                    raise RuntimeError(str(event.get("error") or "打洞失败"))
-        except BaseException:
-            with contextlib.suppress(ProcessLookupError):
-                process.kill()
-            raise
-
-    async def _watch(self, link: _Link) -> None:
-        assert link.process.stdout is not None
-        with contextlib.suppress(Exception):
-            async for raw in link.process.stdout:
-                if b'"lost"' in raw:
-                    link.lost = True
-        link.lost = True
 
     def reap(self) -> None:
         now = time.monotonic()
@@ -524,22 +505,10 @@ class Connector:
             idle = now - link.used > IDLE_S and target not in self.pinned and link.streams <= 0
             if not link.alive or idle:
                 self.links.pop(target, None)
-                self._close_link(target, link)
+                self._close_link(target)
 
-    def _close_link(self, target: str, link: _Link) -> None:
-        if link.daemon:
-            self._daemon_send({"cmd": "close", "target": target})
-            return
-        self._kill(link)
-
-    @staticmethod
-    def _kill(link: _Link) -> None:
-        if link.process is not None and link.process.returncode is None:
-            with contextlib.suppress(Exception):
-                if link.process.stdin is not None:
-                    link.process.stdin.close()  # the forwarder exits when its stdin closes
-            with contextlib.suppress(ProcessLookupError):
-                link.process.terminate()
+    def _close_link(self, target: str) -> None:
+        self.daemon.send({"cmd": "close", "target": target})
 
     @contextlib.contextmanager
     def hold(self, target: str):
@@ -561,23 +530,15 @@ class Connector:
         return link.udp_port if link is not None and link.alive else None
 
     def udp_bridge_for(self, target: str) -> tuple[int, bool] | None:
-        """The same port, and whether what goes in there travels as plain UDP."""
+        """The same port, and whether what goes in there shares the tunnel's hole with QUIC."""
         port = self.udp_port_for(target)
         return (port, self.links[target].udp_raw) if port is not None else None
 
     def forget(self, target: str) -> None:
-        link = self.links.pop(target, None)
-        if link is not None:
-            self._close_link(target, link)
+        if self.links.pop(target, None) is not None:
+            self._close_link(target)
 
     def close(self) -> None:
-        for target, link in list(self.links.items()):
-            self._close_link(target, link)
+        for target in self.links:
+            self._close_link(target)
         self.links.clear()
-        proc, self._daemon = self._daemon, None
-        if proc is not None and proc.returncode is None:
-            with contextlib.suppress(Exception):
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()

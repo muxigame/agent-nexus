@@ -140,10 +140,10 @@ def test_help_process_owns_logging_lifetime_and_service_early_exit_is_unchanged(
     logger = logging.getLogger(sink.LOGGER)
     before = list(logger.handlers)
     monkeypatch.setattr(session_helper, "WINDOWS", True)
-    monkeypatch.setattr(session_helper, "supported", lambda: True)
+    monkeypatch.setattr(session_helper, "_outside_a_login", lambda: True)
     assert session_helper.main() == 2
     assert not target.parent.exists()
-    monkeypatch.setattr(session_helper, "supported", lambda: False)
+    monkeypatch.setattr(session_helper, "_outside_a_login", lambda: False)
     monkeypatch.setattr(session_helper, "_single_instance", lambda: object())
 
     def run(coroutine):

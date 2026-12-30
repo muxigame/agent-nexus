@@ -120,8 +120,9 @@ def test_release_builds_both_macos_architectures_and_one_feed_for_all():
     assert "TAURI_SIGNING_PRIVATE_KEY" in json.dumps(macos)
     feed = json.dumps(jobs["feed"])
     assert set(jobs["feed"]["needs"]) == {"windows", "macos"}
-    for needle in ("x64-setup.exe", "for arch in aarch64 x64", ".app.tar.gz", "--macos-bundle", "make_latest_json.py"):
+    for needle in ("for arch in aarch64 x64", ".app.tar.gz", "--macos-bundle", "make_latest_json.py"):
         assert needle in feed, needle
+    assert "x64-setup.exe" not in feed  # never offered to an old per-user install (make_latest_json.py)
     assert "make_latest_json.py" not in json.dumps(jobs["windows"])  # one latest.json, from the feed job
     assert set(jobs["promote-release"]["needs"]) == {"windows", "macos", "android", "linux", "feed"}
 
@@ -336,49 +337,48 @@ def minisign_signature() -> str:
 
 
 def test_latest_json_points_at_the_release_asset(tmp_path):
-    setup = tmp_path / "agent-nexus_0.2.0_x64-setup.exe"
-    setup.write_bytes(b"MZ installer")
+    bundle = tmp_path / "agent-nexus_0.2.0_aarch64.app.tar.gz"
+    bundle.write_bytes(b"x")
     signature = minisign_signature()
-    (tmp_path / (setup.name + ".sig")).write_text(signature + "\n", encoding="utf-8")
+    (tmp_path / (bundle.name + ".sig")).write_text(signature + "\n", encoding="utf-8")
     out = tmp_path / "latest.json"
-    assert latest.main(["--setup", str(setup), "--repo", "owner/agent-nexus", "--tag", "v0.2.0", "--out", str(out)]) == 0
+    assert latest.main(["--macos-bundle", str(bundle), "--repo", "owner/agent-nexus", "--tag", "v0.2.0", "--out", str(out)]) == 0
     feed = json.loads(out.read_text(encoding="utf-8"))
     assert feed["version"] == "0.2.0"
-    assert set(feed["platforms"]) == {"windows-x86_64"}
-    entry = feed["platforms"]["windows-x86_64"]
+    entry = feed["platforms"]["darwin-aarch64"]
     assert entry["signature"] == signature
-    assert entry["url"] == "https://github.com/owner/agent-nexus/releases/download/v0.2.0/agent-nexus_0.2.0_x64-setup.exe"
+    assert entry["url"] == "https://github.com/owner/agent-nexus/releases/download/v0.2.0/agent-nexus_0.2.0_aarch64.app.tar.gz"
     assert feed["pub_date"].endswith("Z")
 
 
-def test_latest_json_adds_the_macos_updater_bundles(tmp_path):
-    setup = tmp_path / "agent-nexus_0.2.0_x64-setup.exe"
-    setup.write_bytes(b"MZ installer")
+def test_latest_json_names_the_macos_bundles_and_never_windows(tmp_path):
+    """An old per-user Windows install that found the machine-wide installer here would stop its core and wait
+    behind a UAC prompt; the Windows service updates itself through the gateway."""
     signature = minisign_signature()
     bundles = [tmp_path / "agent-nexus_0.2.0_aarch64.app.tar.gz", tmp_path / "agent-nexus_0.2.0_x64.app.tar.gz"]
-    for path in [setup, *bundles]:
+    for path in bundles:
         path.write_bytes(b"x")
         (tmp_path / (path.name + ".sig")).write_text(signature + "\n", encoding="utf-8")
     out = tmp_path / "latest.json"
     base = "https://example.com/agent-nexus/releases/0.2.0"
-    assert latest.main(["--setup", str(setup), "--macos-bundle", str(bundles[0]), "--macos-bundle", str(bundles[1]),
+    assert latest.main(["--macos-bundle", str(bundles[0]), "--macos-bundle", str(bundles[1]),
                         "--tag", "v0.2.0", "--base-url", base, "--out", str(out)]) == 0
     platforms = json.loads(out.read_text(encoding="utf-8"))["platforms"]
-    assert set(platforms) == {"windows-x86_64", "darwin-aarch64", "darwin-x86_64"}
+    assert set(platforms) == {"darwin-aarch64", "darwin-x86_64"}
     assert platforms["darwin-aarch64"]["url"] == base + "/agent-nexus_0.2.0_aarch64.app.tar.gz"
     assert platforms["darwin-x86_64"]["signature"] == signature
     (tmp_path / (bundles[1].name + ".sig")).unlink()
-    assert latest.main(["--setup", str(setup), "--macos-bundle", str(bundles[1]), "--tag", "v0.2.0",
+    assert latest.main(["--macos-bundle", str(bundles[1]), "--tag", "v0.2.0",
                         "--out", str(tmp_path / "other.json")]) == 2
 
 
 def test_latest_json_rejects_a_missing_or_bogus_signature(tmp_path):
-    setup = tmp_path / "agent-nexus_0.2.0_x64-setup.exe"
-    setup.write_bytes(b"MZ")
+    bundle = tmp_path / "agent-nexus_0.2.0_x64.app.tar.gz"
+    bundle.write_bytes(b"x")
     out = tmp_path / "latest.json"
-    assert latest.main(["--setup", str(setup), "--tag", "v0.2.0", "--out", str(out)]) == 2
-    (tmp_path / (setup.name + ".sig")).write_text("not a signature", encoding="utf-8")
-    assert latest.main(["--setup", str(setup), "--tag", "v0.2.0", "--out", str(out)]) == 2
+    assert latest.main(["--macos-bundle", str(bundle), "--tag", "v0.2.0", "--out", str(out)]) == 2
+    (tmp_path / (bundle.name + ".sig")).write_text("not a signature", encoding="utf-8")
+    assert latest.main(["--macos-bundle", str(bundle), "--tag", "v0.2.0", "--out", str(out)]) == 2
     assert not out.exists()
 
 

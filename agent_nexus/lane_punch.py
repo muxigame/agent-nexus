@@ -49,10 +49,10 @@ REFLECT_TIMEOUT = 1.0
 #: kind -> priority band (higher is tried first and preferred)
 KIND_RANK = {"host": 4000, "host6": 3000, "srflx": 2000, "srflx-sym": 1500, "relay": 1000}
 KINDS = frozenset(KIND_RANK)
-#: the datagram bridge of the peer tunnel (a loopback address) when it is plain UDP next to QUIC in one
-#: punched hole: it works already, one pacer serves the video and everything else -- only the same network is
-#: better. With an older peer every packet there is a reliable, congestion controlled QUIC stream, so loss
-#: turns into delay -- below every direct pair, above a cloud relay
+#: the datagram bridge of the peer tunnel (a loopback address) when the video goes next to QUIC in one punched
+#: hole, under one sliding-window code: it works already, and one pacer serves the video and everything else --
+#: only the same network is better. With an older peer every packet there is a reliable, congestion controlled
+#: QUIC stream, so loss turns into delay -- below every direct pair, above a cloud relay
 RAW_TUNNEL_RANK = KIND_RANK["srflx"] + 500
 TUNNEL_RANK = KIND_RANK["srflx-sym"] - 100
 #: the pair id a keepalive / latency probe on the pair in use carries (not a candidate index)

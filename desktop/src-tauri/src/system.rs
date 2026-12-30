@@ -1,8 +1,8 @@
-//! System mode ("为所有用户安装"): the core is the Windows service `AgentNexus` (LocalSystem),
+//! System mode (what the installer sets up): the core is the Windows service `AgentNexus` (LocalSystem),
 //! its root is `%ProgramData%\AgentNexus`, and this window is a per-user viewer of it -- the same
 //! split as the Ubuntu package (packaging/ubuntu/ubuntu_launcher.py, agent-nexus.service).
 //!
-//! * `--setup-system` (the installer, elevated, after an all-users install or update): move a
+//! * `--setup-system` (the installer, elevated, after an install or update): move a
 //!   per-user root here once, unpack the runtime, register and (re)start the service.
 //!   It also puts the P2P tunnel agent at its stable path and allows it through Windows Firewall
 //!   ([`setup_p2p`], firewall.rs).
@@ -842,22 +842,18 @@ fn configure(root: &Path, exe: &Path) -> Result<(), String> {
     logon_entry(exe, true);
     retire_user_logon_entries();
     retire_user_install();
-    retire_user_firewall_rules();
+    retire_old_firewall_rules(&root);
     secured
 }
 
-/// The per-user installs' inbound rules (`%LOCALAPPDATA%\AgentNexus\tools\p2p\muxi-p2p-agent.exe`,
-/// added through 设置 or by Windows' own dialog): per-user installs are retired on this machine, and
-/// that path stays writable by its user (the data root survives the uninstall), so a rule left on it
-/// would admit whatever is put there later. Only the rules go -- the folder is the user's, and deleting
-/// in it as SYSTEM could be redirected by a junction.
-fn retire_user_firewall_rules() {
-    for root in user_data_dirs() {
-        match crate::firewall::remove(&crate::firewall::program(&root)) {
-            Ok(purged) if !purged.is_empty() => say(&format!("firewall: deleted the per-user rules {} ({})", purged.join(", "), root.display())),
-            Ok(_) => {}
-            Err(error) => say(&format!("firewall: {} ({error})", root.display())),
-        }
+/// The inbound rules of the per-user installs and of older copies of the tunnel agent (firewall.rs): those
+/// paths stay writable by their user, so a rule left on one would admit whatever is put there later. Only
+/// the rules go -- deleting files in a user's folder as SYSTEM could be redirected by a junction.
+fn retire_old_firewall_rules(root: &Path) {
+    match crate::firewall::purge_stale(root) {
+        Ok(0) => {}
+        Ok(count) => say(&format!("firewall: deleted {count} rules of older copies of the p2p agent")),
+        Err(error) => say(&format!("firewall: the rules of older copies stay ({error})")),
     }
 }
 

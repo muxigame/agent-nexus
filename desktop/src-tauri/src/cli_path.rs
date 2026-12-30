@@ -4,7 +4,7 @@
 //!   copies the current runtime's forwarder (`runtime\<tag>\bin\anx.exe`, desktop/anx-forwarder: a small native
 //!   program, not the frozen core, which does not start without its `_internal` folder) into `<install dir>\bin`
 //!   with `anx.root` (the data root it serves) and an extensionless sh `anx` for Git Bash, and appends that folder
-//!   to the PATH of the install scope (HKCU for 仅为我安装, HKLM for 为所有用户安装). The forwarder reads
+//!   to the PATH of the install scope (HKLM; HKCU for a copy outside the machine-wide install). The forwarder reads
 //!   `runtime\current` on every run and starts `runtime\<tag>\core\anx.exe --root <root>`, so an update never
 //!   leaves it naming a pruned runtime. Nothing else goes in the folder, so no other tool is shadowed; the entry
 //!   is appended, never prepended.

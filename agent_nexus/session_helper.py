@@ -42,6 +42,8 @@ PORT_FILE = "session.port"
 SOCKET_NAME = "session.sock"
 MAGIC = b"ANX-SESSION/1 "
 ATTACH_TIMEOUT = 15.0
+#: how long a helper that was just started may take to connect
+HELPER_START_S = 10.0
 #: a login's helper is replaced (another release than the core) at most this often
 REPLACE_INTERVAL_S = 60.0
 
@@ -149,7 +151,7 @@ def active_desktop_session() -> dict | None:
     return active_session()
 
 
-def _launch_windows(root: Path, active: dict) -> bool:
+def _launch_windows(root: Path, active: dict, *, as_user: bool = False) -> bool:
     from . import winsession
     try:
         try:
@@ -158,27 +160,30 @@ def _launch_windows(root: Path, active: dict) -> bool:
             base_env = dict(os.environ)
         env = paths.clean_env(base_env)
         env.update(ANX_ROOT=str(root), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
-        if winsession.is_system():
+        system = winsession.is_system() and not as_user
+        if system:
             try:
                 winsession.spawn_system_in_session(active["uid"], helper_argv(), paths.app_dir(), env,
                                                    flags=winsession.CREATE_NO_WINDOW)
-            except OSError:
-                winsession.spawn(active["uid"], helper_argv(), paths.app_dir(), env,
-                                 flags=winsession.CREATE_NO_WINDOW)
-        else:
+            except OSError as exc:
+                log.warning("no session helper as SYSTEM in session %s (%s): as the user", active["uid"], exc)
+                system = False
+        if not system:
             winsession.spawn(active["uid"], helper_argv(), paths.app_dir(), env,
                              flags=winsession.CREATE_NO_WINDOW)
     except OSError as exc:
         log.warning("could not start the session helper in session %s: %s", active["uid"], exc)
         return False
-    log.info("started a session helper for %s (session %s)", active["user"], active["id"])
+    log.info("started a session helper for %s (session %s%s)", active["user"], active["id"],
+             ", as SYSTEM" if system else "")
     return True
 
 
-def launch_helper(root: Path, active: dict) -> bool:
-    """Start the helper in the active session (when its autostart entry did not run)."""
+def launch_helper(root: Path, active: dict, *, as_user: bool = False) -> bool:
+    """Start the helper in the active session (when its autostart entry did not run). Windows: as LocalSystem
+    in that session, which also sees the lock screen and UAC; ``as_user``: as the person logged in there."""
     if WINDOWS:
-        return _launch_windows(root, active)
+        return _launch_windows(root, active, as_user=as_user)
     import pwd
     env = session_environment(active)
     # From source the helper runs from the root's own venv (the Ubuntu package's program copy); frozen, the
@@ -404,21 +409,31 @@ class SessionRegistry:
         if active and active["uid"] == uid:
             await asyncio.to_thread(self._launch, self.root, active)
 
+    async def _start_helper(self, active: dict) -> _Helper | None:
+        """Launch the active session's helper and wait until it is connected (a second or two). Windows: one
+        that does not come up as LocalSystem is started as the user instead, without the lock screen and UAC."""
+        for as_user in (False, True) if WINDOWS else (False,):
+            if not await asyncio.to_thread(self._launch, self.root, active, as_user=as_user):
+                return None
+            for _ in range(int(HELPER_START_S / 0.25)):
+                await asyncio.sleep(0.25)
+                helper = self._helper_for(active)
+                if helper is not None:
+                    return helper
+            log.warning("the session helper of %s did not connect within %g s%s", active["user"], HELPER_START_S,
+                        "; starting it as the user" if WINDOWS and not as_user else "")
+        return None
+
     async def serve(self, request: dict, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """The remote hub's desktop service: hand the stream to the active session's helper."""
         from . import remote_hub as rh
         active = await asyncio.to_thread(self._active)
         helper = self._helper_for(active) if active else None
-        if helper is None and active and self.root is not None \
-                and await asyncio.to_thread(self._launch, self.root, active):
-            for _ in range(40):  # it connects within a second or two
-                await asyncio.sleep(0.25)
-                helper = self._helper_for(active)
-                if helper is not None:
-                    break
+        if helper is None and active and self.root is not None:
+            helper = await self._start_helper(active)
         if helper is None:
-            why = "没有人登录桌面（锁屏前的登录界面不能共享）" if not active else \
-                f"{active['user']} 的桌面会话里没有运行 agent-nexus 会话助手（重新登录一次桌面即可）"
+            why = "没有人登录桌面" if not active else \
+                f"{active['user']} 的桌面会话里没能启动 agent-nexus 会话助手"
             code = "no_desktop_user" if not active else "no_session_helper"
             writer.write(rh.frame(rh.ERROR, {"error": f"这台设备不能共享桌面：{why}", "code": code}))
             await writer.drain()
@@ -533,9 +548,19 @@ def _single_instance():
     return handle
 
 
+def _outside_a_login() -> bool:
+    """Started by hand as the service account, not in a desktop session. Being LocalSystem alone does not say
+    so: the core starts the helper as LocalSystem *inside* the person's session (the lock screen and UAC
+    are only visible that way); session 0 is the services' own, without a desktop."""
+    if WINDOWS:
+        from . import winsession
+        return winsession.process_session(os.getpid()) == 0
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    if (hasattr(os, "geteuid") and os.geteuid() == 0) or supported():
+    if _outside_a_login():
         print("agent-nexus session: run this in the desktop session (as the logged-in user), not as root/SYSTEM",
               file=sys.stderr)
         return 2

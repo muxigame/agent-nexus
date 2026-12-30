@@ -31,11 +31,14 @@ def release(tmp_path: Path, version="0.2.1", url=None) -> Path:
     setup.write_bytes(b"MZ-installer")
     (dist / (setup.name + ".sig")).write_text(SIGNATURE, encoding="utf-8")
     (dist / "SHA256SUMS").write_text("x  y\n", encoding="utf-8")
-    assert latest.main(["--setup", str(setup), "--tag", f"v{version}", "--base-url", f"{BASE}/releases/{version}",
+    bundle = dist / f"agent-nexus_{version}_aarch64.app.tar.gz"
+    bundle.write_bytes(b"bundle")
+    (dist / (bundle.name + ".sig")).write_text(SIGNATURE, encoding="utf-8")
+    assert latest.main(["--macos-bundle", str(bundle), "--tag", f"v{version}", "--base-url", f"{BASE}/releases/{version}",
                         "--out", str(dist / "latest.json")]) == 0
     if url:
         feed = json.loads((dist / "latest.json").read_text(encoding="utf-8"))
-        feed["platforms"]["windows-x86_64"]["url"] = url
+        feed["platforms"]["darwin-aarch64"]["url"] = url
         (dist / "latest.json").write_text(json.dumps(feed), encoding="utf-8")
     return dist
 
@@ -44,8 +47,8 @@ def test_feed_points_at_the_versioned_oss_folder(tmp_path: Path) -> None:
     dist = release(tmp_path)
     feed = json.loads((dist / "latest.json").read_text(encoding="utf-8"))
     assert feed["version"] == "0.2.1"
-    assert feed["platforms"]["windows-x86_64"]["url"] == f"{BASE}/releases/0.2.1/agent-nexus_0.2.1_x64-setup.exe"
-    assert feed["platforms"]["windows-x86_64"]["signature"] == SIGNATURE
+    assert feed["platforms"]["darwin-aarch64"]["url"] == f"{BASE}/releases/0.2.1/agent-nexus_0.2.1_aarch64.app.tar.gz"
+    assert feed["platforms"]["darwin-aarch64"]["signature"] == SIGNATURE
     with pytest.raises(ValueError):
         latest.base_url_asset("http://insecure.example", "x.exe")
 
@@ -55,7 +58,7 @@ def test_plan_uploads_the_feed_last_into_the_version_folder(tmp_path: Path) -> N
     steps = publish.plan(dist, "0.2.1", "agent-nexus")
     assert [key for _, key in steps][-1] == "agent-nexus/releases/0.2.1/latest.json"
     assert all(key.startswith("agent-nexus/releases/0.2.1/") for _, key in steps)
-    assert len(steps) == 4
+    assert len(steps) == 6
     assert publish.public_url(BASE, steps[0][1], "agent-nexus").startswith(f"{BASE}/releases/0.2.1/")
 
 

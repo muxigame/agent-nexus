@@ -6,10 +6,12 @@ was a new program, so the dialog came back after each one. :func:`launch_path` s
 ``<root>\\tools\\p2p`` instead, copied there from the runtime when the content changed: one path for
 good, the question at most once, and the allow rule (desktop/src-tauri/src/firewall.rs) names it.
 
-* For all users (the core is the ``AgentNexus`` service, SYSTEM) ``--setup-system`` makes that folder
+* Installed (the core is the ``AgentNexus`` service, SYSTEM): ``--setup-system`` makes that folder
   inside the Administrators-only ``tools`` and adds the rule; the folder is used only once it has
-  said so (``HKLM\\Software\\AgentNexus`` ``P2PProtected``), else the runtime's copy as before.
-* Per user the installer is not elevated: 设置 › 允许 P2P 通过防火墙 starts ``agent-nexus.exe
+  said so (``HKLM\\Software\\AgentNexus`` ``P2PProtected``), else the runtime's copy. Before each
+  start of the agent the service itself puts the rule for that very program back when it is missing
+  or a block rule stands against it (:func:`ensure`), so Windows never has to ask.
+* A core its user runs is not elevated: 设置 › 允许 P2P 通过防火墙 starts ``agent-nexus.exe
   --allow-firewall`` through UAC (:func:`request`). Never on its own: only that click asks.
 
 Elsewhere (macOS, Linux, Android) nothing changes.
@@ -159,56 +161,84 @@ def launch_path(exe: str | None, root: Path | None, *, platform: str | None = No
     return str(target)
 
 
-# -- the rule's state and the UAC request (设置 › P2P 防火墙) --
+# -- the rule's state, the service's own repair and the UAC request (设置 › P2P 防火墙) --
 
-_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
-
-
-def ps_literal(text: str) -> str:
-    """A PowerShell single-quoted literal (firewall.rs ``ps_literal``): ``'`` and the four quotes
-    PowerShell also reads as one doubled, so no path ends the string early."""
-    return "'" + "".join(c * 2 if c in _QUOTES else c for c in text) + "'"
+#: The local rules, one string each ("v2.33|Action=Allow|Active=TRUE|Dir=In|App=C:\\...|Name=...|");
+#: every user may read them, and at once (listing them through PowerShell takes seconds).
+RULES_KEY = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
 
 
-def status_script(program: str) -> str:
-    """PowerShell printing, as UTF-8, ``allow`` for an enabled inbound allow rule named
-    :data:`RULE_NAME` for ``program``, and ``block<TAB><name>`` for each enabled inbound block rule
-    on it (the answer 取消 in Windows' own dialog leaves one; a block rule wins over any allow)."""
-    return ("$ErrorActionPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
-            f"$p={ps_literal(program)};$n={ps_literal(RULE_NAME)};"
-            "(New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object { $_.Enabled -and $_.Direction -eq 1 -and "
-            "$_.ApplicationName -and [string]::Equals($_.ApplicationName, $p, [StringComparison]::OrdinalIgnoreCase) } | "
-            "ForEach-Object { if ($_.Action -eq 1) { if ($_.Name -eq $n) { 'allow' } } else { \"block`t$($_.Name)\" } }")
+def read_rules() -> list[str]:
+    import winreg
+    rules = []
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RULES_KEY) as key:
+        for index in range(winreg.QueryInfoKey(key)[1]):
+            value = winreg.EnumValue(key, index)[1]
+            if isinstance(value, str):
+                rules.append(value)
+    return rules
 
 
-def parse_status(output: str) -> tuple[bool, list[str]]:
+def parse_rules(rules: list[str], program: str) -> tuple[bool, list[str]]:
+    """Whether an enabled inbound allow rule named :data:`RULE_NAME` is there for ``program``, and the
+    names of the enabled inbound block rules on it (Windows' own dialog leaves them; a block rule wins
+    over any allow)."""
     allowed, blocked = False, []
-    for line in output.splitlines():
-        line = line.strip()
-        if line == "allow":
-            allowed = True
-        elif line.startswith("block\t"):
-            name = line.split("\t", 1)[1].strip()
-            if name and name not in blocked:
-                blocked.append(name)
+    for rule in rules:
+        fields = dict(part.split("=", 1) for part in rule.split("|") if "=" in part)
+        if (fields.get("Dir") != "In" or fields.get("Active", "").upper() != "TRUE"
+                or os.path.expandvars(fields.get("App", "")).lower() != program.lower()):
+            continue
+        name = fields.get("Name", "")
+        if fields.get("Action") == "Allow":
+            allowed = allowed or name == RULE_NAME
+        elif fields.get("Action") == "Block" and name not in blocked:
+            blocked.append(name)
     return allowed, blocked
 
 
-def status(root: Path) -> dict:
-    """``GET /api/p2p/firewall``."""
+def status(program: Path) -> dict:
+    """``GET /api/p2p/firewall`` for the program the agent runs from."""
     if sys.platform != "win32":
         return {"supported": False}
-    program = stable_dir(root) / EXE
-    system = system_service()
-    view = {"supported": True, "rule": RULE_NAME, "program": str(program), "installed": program.is_file(),
-            "system": system, "can_request": not system, "allowed": None, "blocked": []}
+    view = {"supported": True, "rule": RULE_NAME, "program": str(program), "system": system_service(),
+            "allowed": None, "blocked": []}
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", status_script(str(program))],
-                             capture_output=True, timeout=30, check=False, creationflags=NO_WINDOW)
-        view["allowed"], view["blocked"] = parse_status(out.stdout.decode("utf-8", "replace"))
-    except (OSError, subprocess.SubprocessError) as error:
+        view["allowed"], view["blocked"] = parse_rules(read_rules(), str(program))
+    except OSError as error:
         log.debug("p2p firewall status: %s", error)
     return view
+
+
+def _netsh(*args: str) -> tuple[int, str]:
+    out = subprocess.run(["netsh", "advfirewall", "firewall", *args], capture_output=True, timeout=60,
+                         check=False, creationflags=NO_WINDOW)
+    return out.returncode, (out.stdout + out.stderr).decode("oem" if os.name == "nt" else "utf-8", "replace").strip()
+
+
+def allow(program: Path) -> bool:
+    """The service (SYSTEM) allows its agent: every inbound rule on exactly that program goes, block
+    rules included, then the one allow rule is added (firewall.rs ``add_args``)."""
+    try:
+        _netsh("delete", "rule", "name=all", "dir=in", f"program={program}")  # none yet: exit 1, fine
+        code, output = _netsh("add", "rule", f"name={RULE_NAME}", f"program={program}", "dir=in", "action=allow",
+                              "enable=yes", "profile=any", "edge=no")
+    except (OSError, subprocess.SubprocessError) as error:
+        code, output = 1, str(error)
+    if code != 0:
+        log.warning("p2p: the firewall rule for %s was not added: %s", program, output[-300:])
+        return False
+    log.info("p2p: Windows Firewall allows %s", program)
+    return True
+
+
+def ensure(program: str) -> None:
+    """Before the agent starts: the service puts a missing or blocked rule right (others cannot)."""
+    if sys.platform != "win32" or not system_service():
+        return
+    view = status(Path(program))
+    if view["allowed"] is False or view["blocked"]:
+        allow(Path(program))
 
 
 def verb_args(root: Path, add: bool) -> str:
@@ -256,12 +286,15 @@ def run_elevated(app: Path, parameters: str, timeout_s: float = 120.0) -> int | 
         kernel32.CloseHandle(info.hProcess)
 
 
-def request(root: Path, add: bool) -> dict:
-    """``POST /api/p2p/firewall {action: allow|remove}``: the owner clicked; Windows shows its UAC prompt."""
+def request(root: Path, program: Path, add: bool) -> dict:
+    """``POST /api/p2p/firewall {action: allow|remove}``: the owner clicked. The service does it itself;
+    a core its user runs asks through Windows' UAC prompt."""
     if sys.platform != "win32":
         return {"ok": False, "error": "只有 Windows 需要设置防火墙", "code": "unsupported"}
     if system_service():
-        return {"ok": False, "error": "为所有用户安装时由安装程序添加；规则缺失时请重新运行安装程序", "code": "system"}
+        if not add:
+            return {"ok": False, "error": "系统服务会自动保持这条规则", "code": "system"}
+        return {"ok": True} if allow(program) else {"ok": False, "error": "防火墙规则没有添加成功", "code": "failed"}
     from . import desktop
     app = desktop.desktop_app()
     if app is None:

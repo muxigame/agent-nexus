@@ -133,14 +133,82 @@ def test_an_explicit_agent_is_started_as_given(tmp_path, monkeypatch):
     assert fw.launch_path(stable, tmp_path, platform="win32", system=False) == stable, "already the stable copy"
 
 
-def test_rule_status_script_and_its_answer():
-    script = fw.status_script(r"C:\Users\user\O'Neil\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe")
-    assert r"$p='C:\Users\user\O''Neil\AppData\Local\AgentNexus\tools\p2p\muxi-p2p-agent.exe'" in script
-    assert "$n='Agent Nexus P2P'" in script and "HNetCfg.FwPolicy2" in script
-    assert "$_.Direction -eq 1" in script and "OrdinalIgnoreCase" in script and "UTF8" in script
-    assert fw.parse_status("") == (False, [])
-    assert fw.parse_status("allow\r\n") == (True, [])
-    assert fw.parse_status("block\tmuxi-p2p-agent\nblock\tmuxi-p2p-agent\nallow\n") == (True, ["muxi-p2p-agent"])
+def rule(app, action="Allow", name=fw.RULE_NAME, active="TRUE", direction="In"):
+    return f"v2.33|Action={action}|Active={active}|Dir={direction}|Protocol=17|Profile=Public|App={app}|Name={name}|Desc=x|"
+
+
+def test_the_rules_of_exactly_this_program_count(monkeypatch):
+    program = r"C:\Users\user\李 雷\AgentNexus\tools\p2p\muxi-p2p-agent.exe"
+    assert fw.parse_rules([], program) == (False, [])
+    assert fw.parse_rules([rule(program.upper())], program) == (True, []), "any case"
+    assert fw.parse_rules([rule(program, "Block", "muxi-p2p-agent"), rule(program, "Block", "muxi-p2p-agent"), rule(program)],
+                          program) == (True, ["muxi-p2p-agent"])
+    for other in (rule(program + ".old"), rule(program, active="FALSE"), rule(program, direction="Out"),
+                  rule(program, name="muxi-p2p-agent"), "v2.33|Action=Allow|Active=TRUE|Dir=In|Name=Agent Nexus P2P|", "", "junk"):
+        assert fw.parse_rules([other], program) == (False, []), other
+    monkeypatch.setenv("AnxProg", "D:/x")
+    assert fw.parse_rules([rule("$AnxProg/a.exe")], "D:/x/a.exe") == (True, []), "variables in the rule are expanded"
+
+
+@pytest.fixture
+def windows(monkeypatch):
+    """Windows' rules as a list, changed the way netsh would."""
+    program, rules, calls = r"C:\ProgramData\AgentNexus\tools\p2p\muxi-p2p-agent.exe", [], []
+
+    def run(command, **_):
+        calls.append(command)
+        assert command[:3] == ["netsh", "advfirewall", "firewall"] and f"program={program}" in command and "dir=in" in command
+        if command[3] == "delete":
+            assert "name=all" in command
+            rules[:] = [r for r in rules if f"App={program}|" not in r]
+        else:
+            assert {"action=allow", "enable=yes", "profile=any", "edge=no", f"name={fw.RULE_NAME}"} <= set(command)
+            rules.append(rule(program))
+        return type("Done", (), {"returncode": 0, "stdout": b"Ok.", "stderr": b""})()
+
+    monkeypatch.setattr(fw.sys, "platform", "win32")
+    monkeypatch.setattr(fw, "read_rules", lambda: list(rules))
+    monkeypatch.setattr(fw.subprocess, "run", run)
+    monkeypatch.setattr(fw, "run_elevated", lambda *args: pytest.fail("no UAC from the service"))
+    monkeypatch.setenv("ANX_SYSTEM_SERVICE", "1")
+    return program, rules, calls
+
+
+def test_the_service_puts_its_rule_right_before_the_agent_starts(windows):
+    program, rules, calls = windows
+    other = rule(r"C:\Games\muxi-p2p-agent.exe", "Block", "muxi-p2p-agent")
+    rules += [other, rule(program, "Block", "muxi-p2p-agent")]
+    fw.ensure(program)
+    assert rules == [other, rule(program)], "the block rule went, the allow rule came, another program's rule stayed"
+    calls.clear()
+    fw.ensure(program)
+    assert calls == [], "nothing to do, nothing run"
+
+
+def test_only_the_service_changes_rules_on_its_own(windows, monkeypatch):
+    program, _, calls = windows
+    monkeypatch.delenv("ANX_SYSTEM_SERVICE")
+    fw.ensure(program)
+    monkeypatch.setenv("ANX_SYSTEM_SERVICE", "1")
+    monkeypatch.setattr(fw.sys, "platform", "darwin")
+    fw.ensure(program)
+    assert calls == []
+
+
+def test_rules_that_cannot_be_read_are_left_alone(windows, monkeypatch):
+    program, _, calls = windows
+    def unreadable():
+        raise PermissionError
+    monkeypatch.setattr(fw, "read_rules", unreadable)
+    fw.ensure(program)
+    assert calls == [] and fw.status(program)["allowed"] is None
+
+
+def test_the_button_works_in_the_service_without_uac(windows):
+    program, rules, _ = windows
+    assert fw.request("C:/ProgramData/AgentNexus", program, True) == {"ok": True}
+    assert rules == [rule(program)] and fw.status(program)["allowed"] is True
+    assert fw.request("C:/ProgramData/AgentNexus", program, False)["code"] == "system"
 
 
 def test_the_elevated_command_names_this_root():
@@ -151,22 +219,15 @@ def test_the_elevated_command_names_this_root():
     assert fw.verb_args("D:\\Data\\", True) == '--allow-firewall --root "D:\\Data\\\\"'
 
 
-def test_powershell_literals_double_the_unicode_quotes_too():
-    assert fw.ps_literal("O'Neil") == "'O''Neil'"
-    assert fw.ps_literal("a\u2019b\u2018c\u201ad\u201be") == "'a\u2019\u2019b\u2018\u2018c\u201a\u201ad\u201b\u201be'"
-    script = fw.status_script("C:\\Users\\user\\李\u2019s\\x.exe")
-    assert "$p='C:\\Users\\user\\李\u2019\u2019s\\x.exe';" in script
-
-
 def test_an_elevation_still_running_is_pending_not_failed(monkeypatch):
     from agent_nexus import desktop
     monkeypatch.setattr(fw.sys, "platform", "win32")
     monkeypatch.setattr(desktop, "desktop_app", lambda: "agent-nexus.exe")
     monkeypatch.setattr(fw, "run_elevated", lambda *args: fw.PENDING)
-    answer = fw.request("C:/Users/user/AppData/Local/AgentNexus", True)
+    answer = fw.request("C:/Users/user/AppData/Local/AgentNexus", "agent.exe", True)
     assert answer["code"] == "pending" and not answer["ok"] and "259" not in answer["error"]
     monkeypatch.setattr(fw, "run_elevated", lambda *args: 1)
-    assert fw.request("C:/Users/user/AppData/Local/AgentNexus", True)["code"] == "failed"
+    assert fw.request("C:/Users/user/AppData/Local/AgentNexus", "agent.exe", True)["code"] == "failed"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the non-Windows answer")
@@ -184,10 +245,3 @@ def test_api_elsewhere_says_unsupported_and_never_elevates(tmp_path, monkeypatch
     answer = client.post("/api/p2p/firewall", json={"action": "allow"}, headers=headers)
     assert answer.status_code == 409 and answer.json()["code"] == "unsupported"
     assert asked == []
-
-
-def test_the_service_never_asks_for_uac(monkeypatch):
-    monkeypatch.setattr(fw.sys, "platform", "win32")
-    monkeypatch.setenv("ANX_SYSTEM_SERVICE", "1")
-    monkeypatch.setattr(fw, "run_elevated", lambda *args: pytest.fail("no UAC from the service"))
-    assert fw.request("C:/ProgramData/AgentNexus", True)["code"] == "system"

@@ -4,8 +4,11 @@
     uv run --no-project python scripts/build_p2p_tools.py --rid linux-x64 --out build/p2p
     uv run --no-project python scripts/build_p2p_tools.py --rid osx-arm64 --out build/p2p
 
-* ``muxi-p2p-agent[.exe]``: published from the submodule third_party/muxi-p2p/agent
-  (self-contained, single file; needs the .NET 9 SDK).
+* ``muxi-p2p-agent[.exe]``: published from the submodule third_party/muxi-p2p/agent (needs the .NET 9
+  SDK). Windows and macOS: compiled ahead of time (NativeAOT; needs the C++ build tools / Xcode's
+  command line tools): it runs all the time on every device, and takes a third to a half of the memory the
+  same program takes with the .NET runtime packed into it. Linux: self-contained, single file -- a
+  native build would need the glibc of the machine that built it. ``selftest`` is run on what was built.
 * MsQuic next to it, so QUIC hole punching works where the OS has none (Windows 10, Server 2019,
   Ubuntu without Microsoft's repository): ``msquic.dll`` from the NuGet package
   Microsoft.Native.Quic.MsQuic.OpenSSL, ``libmsquic.so.2`` from Microsoft's Ubuntu package.
@@ -46,6 +49,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import json
 import lzma
 import os
 import shutil
@@ -228,6 +232,22 @@ def build_android(dotnet: str, out: Path) -> None:
         b"MsQuic " + MSQUIC_VERSION.encode() + b" (https://github.com/microsoft/msquic)\n\n" + license_text)
 
 
+def selftest(exe: Path) -> None:
+    """The program with the libraries next to it, on loopback: QUIC, the shared hole, and the packet size
+    really capped (that goes through .NET internals by reflection, which a native build could lose)."""
+    env = {**os.environ, "MUXI_BIND_ADDRESS": "127.0.0.1", "LD_LIBRARY_PATH": str(exe.parent), "DYLD_LIBRARY_PATH": str(exe.parent)}
+    result = subprocess.run([str(exe), "selftest"], env=env, capture_output=True, timeout=120)
+    lines = result.stdout.decode("utf-8", "replace").strip().splitlines()
+    try:
+        report = json.loads(lines[-1])
+    except (IndexError, ValueError):
+        report = {}
+    if result.returncode != 0 or report.get("ok") is not True or report.get("packet") != "1280-1280":
+        raise SystemExit(f"{exe.name} selftest failed ({result.returncode}): {report or lines} "
+                         f"{result.stderr.decode('utf-8', 'replace')[-1000:]}")
+    print("selftest:", report["detail"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rid", choices=sorted([*DOWNLOADS, *MACOS, ANDROID_RID]), required=True)
@@ -245,8 +265,9 @@ def main() -> int:
         for path in sorted(out.iterdir()):
             print(f"{path.name:24} {path.stat().st_size:>10}  {hashlib.sha256(path.read_bytes()).hexdigest()[:16]}")
         return 0
+    native = [] if args.rid.startswith("linux") else ["-p:PublishAot=true", "-p:PublishSingleFile=false"]
     with tempfile.TemporaryDirectory(prefix="anx-p2p-") as scratch:
-        subprocess.run([dotnet, "publish", str(PROJECT), "-c", "Release", "-r", args.rid, "-o", scratch, "-nologo"], check=True)
+        subprocess.run([dotnet, "publish", str(PROJECT), "-c", "Release", "-r", args.rid, "-o", scratch, "-nologo", *native], check=True)
         out.mkdir(parents=True)
         exe = "muxi-p2p-agent.exe" if args.rid.startswith("win") else "muxi-p2p-agent"
         shutil.copy2(Path(scratch) / exe, out / exe)
@@ -257,6 +278,7 @@ def main() -> int:
         name, library, license_text = msquic(args.rid)
         (out / name).write_bytes(library)
         (out / "LICENSE-msquic.txt").write_bytes(b"MsQuic " + MSQUIC_VERSION.encode() + b" (https://github.com/microsoft/msquic)\n\n" + license_text)
+    selftest(out / exe)
     for path in sorted(out.iterdir()):
         print(f"{path.name:24} {path.stat().st_size:>10}  {hashlib.sha256(path.read_bytes()).hexdigest()[:16]}")
     return 0

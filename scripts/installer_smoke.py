@@ -1,16 +1,15 @@
 """Install the built desktop app the way a user gets it and check the program runs frozen (docs/design.md §9.5.1).
 
-Windows (``windows SETUP.exe``): a silent per-user install of the NSIS installer (``/S /CurrentUser``, which runs
-``--prepare-runtime``: unpack, then ``core\\anx.exe self-check``), then:
+Windows (``windows SETUP.exe``, elevated, on a throwaway machine: ``ANX_EPHEMERAL_INSTALLER_SMOKE=1``): a silent
+install of the NSIS installer (``/S``; machine-wide, its ``--setup-system`` unpacks the runtime and registers the
+service), then:
 
-* ``<root>\\runtime\\<current>\\core\\anx.exe`` exists, and nothing under the root is a Python environment
-  (``.venv``, ``pyvenv.cfg``, ``uv-cache``, ``tools\\python``): no app builds one;
-* the root's ``agent-nexus.json`` is the runtime's ``default-config.json`` (the installer's first configuration);
-* the installed app (``agent-nexus.exe``, its bootstrap as a user's double-click runs it) starts the core from that
-  runtime until ``/api/ping`` answers from a frozen core whose process is ``runtime\\<tag>\\core\\anx.exe``;
-* that core serves the root until ``/api/ping`` answers from a frozen core, and the ``anx`` forwarder the installer
-  put in ``<install dir>\\bin`` reaches it (``anx status``);
-* the uninstaller removes the install folder.
+* ``agent-nexus.exe`` is in Program Files and nothing was installed for the user alone;
+* ``%ProgramData%\\AgentNexus\\runtime\\<current>\\core\\anx.exe`` exists, and nothing under the root is a Python
+  environment (``.venv``, ``pyvenv.cfg``, ``uv-cache``, ``tools\\python``): no app builds one;
+* the service ``AgentNexus`` answers ``/api/ping`` as a system service, from that frozen core and that root;
+* the ``anx`` forwarder the installer put in ``<install dir>\\bin`` reaches it (``anx status``);
+* the uninstaller removes the install folder and the service.
 
 macOS (``macos APP``): an unsigned/ad hoc ``.app`` carries the frozen core in ``Contents/Resources/runtime`` (and no
 Python environment); the app itself (``Contents/MacOS``, ``ANX_ROOT`` a temporary root) starts that core in place
@@ -231,91 +230,120 @@ def where_installed(local: Path) -> str:
     return "found: " + ("; ".join(found) if found else "nothing")
 
 
-def installed_dir(local: Path) -> Path | None:
-    """The per-user install folder: the uninstall registration's (HKCU, where a per-user NSIS install writes it;
-    MultiUser picks the folder), else the usual per-user folders."""
-    try:
-        import winreg
-        key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as uninstall:
-            for index in range(winreg.QueryInfoKey(uninstall)[0]):
-                with winreg.OpenKey(uninstall, winreg.EnumKey(uninstall, index)) as entry:
-                    try:
-                        if "Agent Nexus" not in str(winreg.QueryValueEx(entry, "DisplayName")[0]):
-                            continue
-                        command = str(winreg.QueryValueEx(entry, "UninstallString")[0]).strip()
-                    except OSError:
-                        continue
-                    uninstaller = Path(command.split('"')[1] if command.startswith('"') else command.split(" /")[0])
-                    if (uninstaller.parent / "agent-nexus.exe").is_file():
-                        return uninstaller.parent
-    except (ImportError, OSError):
-        pass
-    for folder in (local / "Agent Nexus", local / "Programs" / "Agent Nexus"):
-        if (folder / "agent-nexus.exe").is_file():
-            return folder
-    return None
+def service_state(name: str = "AgentNexus") -> str:
+    """The service's state as ``sc query`` names it (``RUNNING``); empty when it is not registered."""
+    done = subprocess.run(["sc.exe", "query", name], capture_output=True, text=True, timeout=30, check=False)
+    line = next((line for line in done.stdout.splitlines() if "STATE" in line), "")
+    return line.split()[-1] if done.returncode == 0 and line else ""
+
+
+def _block(program: Path) -> None:
+    """The rule Windows' own dialog leaves when nobody with rights answers it."""
+    subprocess.run(["netsh", "advfirewall", "firewall", "add", "rule", "name=muxi-p2p-agent.exe", "dir=in",
+                    "action=block", "enable=yes", f"program={program}"], check=True, capture_output=True, timeout=60)
+
+
+def firewall_rules(p2p_firewall, program: Path, old: Path, foreign: Path) -> None:
+    """The installer allowed the tunnel agent and cleared the rules of an older copy, not another product's;
+    and the service's own repair (it runs before the agent starts) works with the real netsh."""
+    def state(path: Path):
+        return p2p_firewall.parse_rules(p2p_firewall.read_rules(), str(path))
+
+    for path, wanted, what in ((program, (True, []), "the tunnel agent is not simply allowed"),
+                               (old, (False, []), "an older copy's block rule was left"),
+                               (foreign, (False, ["muxi-p2p-agent.exe"]), "another product's rule was touched")):
+        if state(path) != wanted:
+            raise SmokeError(f"firewall: {what}: {path} {state(path)}")
+    _block(program)
+    if state(program) != (True, ["muxi-p2p-agent.exe"]) or not p2p_firewall.allow(program) or state(program) != (True, []):
+        raise SmokeError(f"firewall: the repair left {state(program)} on {program}")
+    if state(foreign) != (False, ["muxi-p2p-agent.exe"]):
+        raise SmokeError("firewall: the repair touched another product's rule")
 
 
 def windows(setup: Path, timeout: float) -> dict:
+    if os.environ.get("ANX_EPHEMERAL_INSTALLER_SMOKE") != "1":
+        raise SmokeError("this installs and removes the system service: only on a throwaway machine "
+                         "(ANX_EPHEMERAL_INSTALLER_SMOKE=1)")
     local = Path(os.environ["LOCALAPPDATA"])
-    root = Path(os.environ.get("ANX_DATA_HOME") or local) / "AgentNexus"
+    install = Path(os.environ["ProgramW6432"]) / "Agent Nexus"
+    root = Path(os.environ["ProgramData"]) / "AgentNexus"
+    setup_log = root / ".anx" / "logs" / "setup-system.log"
+    if service_state() or install.exists() or root.exists():
+        raise SmokeError(f"Agent Nexus is already on this machine; {where_installed(local)}")
     report: dict = {"setup": str(setup)}
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from agent_nexus import p2p_firewall
+    old = local / "AgentNexus" / "runtime" / "0.8.1-old" / "tools" / p2p_firewall.EXE  # the rule only: no file needed
+    foreign = Path(os.environ["SystemDrive"] + "\\") / "Games" / p2p_firewall.EXE
+    _block(old)
+    _block(foreign)
     started = time.monotonic()
-    result = subprocess.run([str(setup), "/S", "/CurrentUser"], timeout=900, check=False)
+    result = subprocess.run([str(setup), "/S"], timeout=900, check=False)
     report["install_s"] = round(time.monotonic() - started, 1)
     if result.returncode != 0:
         raise SmokeError(f"the installer exited with {result.returncode}")
-    install = installed_dir(local)
-    if install is None or not (install / "agent-nexus.exe").is_file():
-        raise SmokeError(f"no per-user agent-nexus.exe after the silent install; {where_installed(local)}")
+    if not (install / "agent-nexus.exe").is_file():
+        raise SmokeError(f"no agent-nexus.exe in {install} after the silent install; {where_installed(local)}")
+    if (local / "Agent Nexus").exists() or (local / "AgentNexus").exists():
+        raise SmokeError(f"something was installed for the user alone; {where_installed(local)}")
     report["install"] = str(install)
     current = root / "runtime" / "current"
     if not current.is_file():
-        raise SmokeError(f"--prepare-runtime left no {current}")
+        raise SmokeError(f"--setup-system left no {current}\n" + tail(setup_log))
     tag = current.read_text(encoding="utf-8").strip()
     core = root / "runtime" / tag / "core" / "anx.exe"
     if not core.is_file():
         raise SmokeError(f"the installed runtime has no frozen core: {core}")
     if not (root / "runtime" / tag / ".anx-runtime-complete").is_file():
         raise SmokeError(f"runtime {tag} is not marked complete")
-    no_environment(root)
     report.update(root=str(root), runtime=tag)
-    # the installer's first configuration: the runtime's own, copied by --prepare-runtime (never a bare one)
     config = root / "agent-nexus.json"
-    shipped = next((root / "runtime" / tag / name for name in ("default-config.json", "agent-nexus.json")
-                    if (root / "runtime" / tag / name).is_file()), None)
-    if shipped is None or not config.is_file() or config.read_bytes() != shipped.read_bytes():
-        raise SmokeError(f"{config} is not the runtime's first configuration ({shipped})")
-    # the app itself: its bootstrap finds the installed runtime and starts that core (no source, no environment)
-    set_port(root, free_port())
-    started = time.monotonic()
-    start_app([str(install / "agent-nexus.exe")], root, core, timeout)
-    report["app_ping_s"] = round(time.monotonic() - started, 1)
-    no_environment(root, skip=(".anx", "plugins"))
-    forwarder = install / "bin" / "anx.exe"
+    if not config.is_file():
+        raise SmokeError(f"no first configuration {config}")
+    port = (json.loads(config.read_text(encoding="utf-8-sig")).get("manager") or {}).get("port", 8399)
+    ping: dict = {}
 
-    def forwarded(_port: int) -> None:
-        if not forwarder.is_file():
-            raise SmokeError(f"--install-cli left no forwarder at {forwarder}")
-        status = subprocess.run([str(forwarder), "status"], capture_output=True, text=True, timeout=60, check=False,
-                                env={key: value for key, value in os.environ.items() if key != "ANX_ROOT"})
-        if status.returncode != 0:
-            raise SmokeError(f"anx status through the forwarder exited {status.returncode}: "
-                             f"{status.stdout[-500:]!r} {status.stderr[-500:]!r}")
-        report["forwarder_status"] = True
+    def answered() -> bool:
+        nonlocal ping
+        ping = get(f"http://127.0.0.1:{port}/api/ping") or {}
+        return ping.get("frozen") is True
 
     started = time.monotonic()
-    serve(core, root, timeout, check=forwarded)
+    if not wait(answered, timeout):
+        raise SmokeError(f"the service ({service_state() or 'not registered'}) did not answer /api/ping within "
+                         f"{timeout:.0f}s (last: {ping})\n" + tail(setup_log)
+                         + "\n" + tail(root / ".anx" / "logs" / "startup.log"))
     report["ping_s"] = round(time.monotonic() - started, 1)
-    no_environment(root, skip=(".anx", "plugins"))  # nor after the first start (uv's own dirs for user plugins aside)
+    if service_state() != "RUNNING" or ping.get("system_service") is not True:
+        raise SmokeError(f"the core is not the system service: {service_state()!r}, {ping}")
+    if Path(ping.get("root", "")).resolve() != root.resolve():
+        raise SmokeError(f"the service answered for another root: {ping.get('root')}")
+    running = process_command(int(ping.get("pid") or 0))
+    if str(core).lower() not in running.lower():
+        raise SmokeError(f"the service's core is not {core}: {running!r}")
+    no_environment(root, skip=(".anx", "plugins"))  # uv's own dirs for user plugins aside
+    forwarder = install / "bin" / "anx.exe"
+    if not forwarder.is_file():
+        raise SmokeError(f"--install-cli left no forwarder at {forwarder}")
+    status = subprocess.run([str(forwarder), "status"], capture_output=True, text=True, timeout=60, check=False,
+                            env={key: value for key, value in os.environ.items() if key != "ANX_ROOT"})
+    if status.returncode != 0:
+        raise SmokeError(f"anx status through the forwarder exited {status.returncode}: "
+                         f"{status.stdout[-500:]!r} {status.stderr[-500:]!r}")
+    report["forwarder_status"] = True
+    agent = p2p_firewall.stable_dir(root) / p2p_firewall.EXE
+    firewall_rules(p2p_firewall, agent, old, foreign)
+    report["firewall"] = True
     uninstaller = install / "uninstall.exe"
     if not uninstaller.is_file():
         raise SmokeError(f"no {uninstaller}")
     subprocess.run([str(uninstaller), "/S"], timeout=300, check=False)
     # the NSIS uninstaller re-runs itself from %TEMP% and returns at once: wait for it to finish
-    if not wait(lambda: not (install / "agent-nexus.exe").exists(), 180, 1):
-        raise SmokeError(f"the uninstaller left {install / 'agent-nexus.exe'}")
+    if not wait(lambda: not (install / "agent-nexus.exe").exists() and not service_state(), 180, 1):
+        raise SmokeError(f"the uninstaller left {install / 'agent-nexus.exe'} or the service ({service_state()!r})")
+    if any(p2p_firewall.parse_rules(p2p_firewall.read_rules(), str(agent))):
+        raise SmokeError(f"the uninstaller left a firewall rule on {agent}")
     report["uninstalled"] = True
     return report
 

@@ -1,0 +1,167 @@
+"""Windows, on a throwaway machine only (CI): the core's desktop helper really starts as LocalSystem inside the
+login at the screen, connects back and sends a picture.
+
+The unit tests stand in for Windows here, and that hid a whole broken path: from 0.8.72 to 0.8.77 the helper refused
+to run as SYSTEM, so no service installation could share its desktop. This does what the service does -- a one-off
+SYSTEM task (session 0) runs ``SessionRegistry``, a viewer connects to it, and the first picture must arrive from a
+helper in another session, started once, as SYSTEM::
+
+    uv run python scripts/session_helper_smoke.py            # CI: creates, runs and deletes the task
+    python scripts/session_helper_smoke.py --inner OUT.json  # what the task runs
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TASK = "AnxSessionHelperSmoke"
+WAIT_S = 90
+
+
+async def first_picture(reader, writer) -> dict:
+    """The least an RFB viewer does: READY, the handshake, one full raw update. The sizes, never the pixels."""
+    from agent_nexus import remote_hub as rh
+    kind, body = await rh.read_frame(reader)
+    if kind != rh.READY:
+        raise RuntimeError(f"the desktop was refused: {body!r}")
+    version = await reader.readexactly(12)
+    writer.write(version)
+    kinds = await reader.readexactly((await reader.readexactly(1))[0])
+    if 1 not in kinds:
+        raise RuntimeError(f"no security type None in {list(kinds)}")
+    writer.write(b"\x01")
+    if struct.unpack(">I", await reader.readexactly(4))[0]:
+        raise RuntimeError("the handshake was refused")
+    writer.write(b"\x01")  # shared
+    width, height = struct.unpack(">HH", await reader.readexactly(4))
+    await reader.readexactly(16)
+    await reader.readexactly(struct.unpack(">I", await reader.readexactly(4))[0])
+    writer.write(struct.pack(">BxHi", 2, 1, 0))  # SetEncodings: raw
+    writer.write(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))
+    while (message := (await reader.readexactly(1))[0]) != 0:
+        if message == 2:  # bell
+            continue
+        if message != 3:
+            raise RuntimeError(f"unexpected server message {message}")
+        await reader.readexactly(3)
+        await reader.readexactly(struct.unpack(">I", await reader.readexactly(4))[0])
+    await reader.readexactly(1)
+    rects = struct.unpack(">H", await reader.readexactly(2))[0]
+    _x, _y, w, h, encoding = struct.unpack(">HHHHi", await reader.readexactly(12))
+    got = len(await reader.readexactly(w * h * 4)) if encoding == 0 else 0
+    return {"rfb": version.decode("ascii").strip(), "screen": [width, height], "rects": rects, "first": [w, h, encoding],
+            "pixel_bytes": got}
+
+
+async def inner(launch=None) -> dict:
+    """The service's half: a registry of our own, and a viewer's stream handed to it."""
+    from agent_nexus import session_helper, winsession
+    starts = []
+
+    def start(root, active, as_user=False):
+        starts.append("user" if as_user else "system")
+        return (launch or session_helper.launch_helper)(root, active, as_user=as_user)
+
+    root = Path(tempfile.mkdtemp(prefix="anx-helper-smoke-"))
+    registry = session_helper.SessionRegistry(root=root, launch=start)
+    await registry.start()
+    accepted: asyncio.Queue = asyncio.Queue()
+    server = await asyncio.start_server(lambda r, w: accepted.put_nowait((r, w)), "127.0.0.1", 0)
+    try:
+        viewer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+        serving = asyncio.create_task(registry.serve({}, *await accepted.get()))
+        try:
+            picture = await asyncio.wait_for(first_picture(*viewer), WAIT_S - 20)
+        finally:
+            viewer[1].close()
+            serving.cancel()
+        pids = [int(helper.hello["pid"]) for helper in registry.helpers]
+        report = {"active": session_helper.active_desktop_session(), "service_session": winsession.process_session(os.getpid()),
+                  "system": winsession.is_system(), "starts": starts, "picture": picture,
+                  "helper_sessions": [winsession.process_session(pid) for pid in pids]}
+        for helper in registry.helpers:
+            helper.writer.write(json.dumps({"exit": True}).encode() + b"\n")
+        await asyncio.sleep(1)
+        return report
+    finally:
+        server.close()
+        await registry.stop()
+
+
+def check(report: dict) -> list[str]:
+    """What is wrong with the task's report; [] when the helper did its work."""
+    if report.get("error"):
+        return [report["error"]]
+    problems = []
+    if report["system"] is not True or report["service_session"] != 0:
+        problems.append("the registry did not run as SYSTEM in session 0")
+    if report["starts"] != ["system"]:
+        problems.append(f"the helper did not come up as SYSTEM at the first try: {report['starts']}")
+    if not report["helper_sessions"] or 0 in report["helper_sessions"]:
+        problems.append(f"no helper in the login's session: {report['helper_sessions']}")
+    if min(report["picture"]["screen"]) < 1 or not report["picture"]["rects"]:
+        problems.append(f"no picture: {report['picture']}")
+    return problems
+
+
+def run_task(out: Path) -> dict:
+    command = out.with_suffix(".cmd")
+    command.write_text(f'@cd /d "{ROOT}"\r\n@"{sys.executable}" "{Path(__file__).resolve()}" --inner "{out}" > "{out}.log" 2>&1\r\n',
+                       encoding="utf-8")
+    subprocess.run(["schtasks", "/Create", "/TN", TASK, "/TR", f'"{command}"', "/SC", "ONCE", "/ST", "00:00",
+                    "/RU", "SYSTEM", "/RL", "HIGHEST", "/F"], check=True)
+    try:
+        subprocess.run(["schtasks", "/Run", "/TN", TASK], check=True)
+        deadline = time.monotonic() + WAIT_S
+        while time.monotonic() < deadline and not out.is_file():
+            time.sleep(0.5)
+    finally:
+        subprocess.run(["schtasks", "/End", "/TN", TASK], check=False, capture_output=True)
+        subprocess.run(["schtasks", "/Delete", "/TN", TASK, "/F"], check=False)
+        log = Path(f"{out}.log")
+        if log.is_file():
+            print(log.read_text(encoding="utf-8", errors="replace")[-6000:])
+    if not out.is_file():
+        return {"error": f"the SYSTEM task left no report within {WAIT_S}s"}
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--inner", type=Path, metavar="OUT")
+    args = parser.parse_args(argv)
+    if args.inner:
+        import logging
+        logging.basicConfig(level=logging.INFO)
+        sys.path.insert(0, str(ROOT))
+        try:
+            report = asyncio.run(inner())
+        except Exception as error:
+            logging.exception("inner")
+            report = {"error": f"{type(error).__name__}: {error}"}
+        temporary = args.inner.with_suffix(".tmp")
+        temporary.write_text(json.dumps(report), encoding="utf-8")
+        temporary.replace(args.inner)
+        return 0
+    if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
+        print("only on a throwaway Windows machine: it creates a task that runs as SYSTEM", file=sys.stderr)
+        return 2
+    report = run_task(Path(tempfile.mkdtemp(prefix="anx-helper-")) / "report.json")
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    problems = check(report)
+    for problem in problems:
+        print(f"::error::{problem}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

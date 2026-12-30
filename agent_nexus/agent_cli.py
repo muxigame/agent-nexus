@@ -37,7 +37,7 @@ _cache: tuple[float, object, dict[str, dict]] | None = None  # (when, whose view
 
 def user_env(root=None) -> dict[str, str]:
     """This process's environment, or (as a system service) the environment of the user chats run as:
-    on Windows the screen user's; on Linux, only when ``root`` is given, the 执行账户 of that root (a root core).
+    on Windows the logged-on user's (winsession.user_session); on Linux, only when ``root`` is given, the 执行账户 of that root (a root core).
 
     Without ``root`` Linux keeps this process's environment: the hub and the MCP link fall back to this for a
     process that runs as the core itself, and must never get another user's HOME (root would write root-owned
@@ -50,7 +50,7 @@ def user_env(root=None) -> dict[str, str]:
         try:
             from . import winsession
             if winsession.is_system():
-                session = winsession.active_session()
+                session = winsession.user_session()
                 if session:
                     return winsession.environment(int(session["uid"]))
         except Exception:

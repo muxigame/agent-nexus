@@ -199,7 +199,7 @@ patch_file 就是补丁本身，按 `---` / `+++` 头每个文件一条（路径
 
 进程一律以执行账户启动（`accounts.effective(root, "terminal")` 的 `popen_args` / env），工作目录必须存在且在允许范围内（§7）。
 
-**Ubuntu 系统服务（root 核心）里找 CLI**：和 Windows「为所有用户安装」（SYSTEM 服务按当前登录用户运行）是同一个模型——对话、终端都以执行账户
+**Ubuntu 系统服务（root 核心）里找 CLI**：和 Windows（SYSTEM 服务按当前登录用户运行）是同一个模型——对话、终端都以执行账户
 （`accounts.default`，安装时写成桌面用户）运行，env 是执行账户的（`HOME`、`USER`、`/run/user/<uid>`），PATH 仍是 systemd 给核心的 PATH，
 不含用户 `~/.profile` 里加的目录。所以：
 - `registry.locate` / `agent_cli.find` 先查这个 PATH（同一个 CLI 装了好几份时 Codex 用版本最高的那份，见 §16.7「用哪个 Codex」），再查安装器常放、但不在 PATH 上的位置（`agent_cli.candidates`）：`~/.local/bin`
@@ -215,7 +215,7 @@ patch_file 就是补丁本身，按 `---` / `+++` 头每个文件一条（路径
   `~/.claude` 里写 root 所有的文件）。终端页的工具按钮（`terminal.detect_clis(account)`）用终端账户的 env 找，`--version` 以终端账户运行：
   用户 HOME 里的程序不会被 root 执行。以前它们按 root 的 HOME 找，Ubuntu 上一律显示 Claude / Codex 未安装。`agent_cli.runtimes` 的
   十分钟缓存按「谁的视角」（本进程 / 某个 root 的执行账户 / 某个 env 的 HOME+PATH）分开存，一个视角的结果不会顶替另一个。
-- Windows「为所有用户安装」不变：终端按钮仍用 `winsession.environment`（屏幕用户的 env）查找，`--version` 仍以 SYSTEM 带用户 env 运行
+- Windows 系统服务不变：终端按钮仍用 `winsession.environment`（屏幕用户的 env）查找，`--version` 仍以 SYSTEM 带用户 env 运行
   （原有行为，没有改成以用户运行）。
 
 **运行环境里的 `anx`**（`agents/anx_shim.py`，`Runs._env(..., path_first)`）：安装包从不把 `anx` 放进 PATH（Windows、macOS 直接用运行时

@@ -323,7 +323,7 @@ def test_windows_system_update_picks_the_installer_and_schedules_it(tmp_path, mo
     assert result == {"installed": True, "version": "99.0.0", "restart": "system"}
     create = next(c for c in calls if "/Create" in c)
     assert create[create.index("/RU") + 1] == "SYSTEM"
-    assert "/S /AllUsers /UPDATE" in create[create.index("/TR") + 1]
+    assert "/S /UPDATE" in create[create.index("/TR") + 1]
     assert any("/Run" in c for c in calls)
 
 

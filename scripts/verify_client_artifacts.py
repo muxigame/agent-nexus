@@ -37,6 +37,7 @@ NVENC_LICENSE = "LICENSE-nvEncodeAPI.txt"
 # shell's frontendDist. These modules jointly define the inline FBU contract.
 DESKTOP_VIEWER_ASSETS = (
     "local/app.js", "local/desktop.js", "local/desktop-rfb.js", "local/desktop-h264.js",
+    "local/desktop-sps.js",
     "vendor/novnc/core/rfb.js", "vendor/novnc/core/display.js",
     "vendor/novnc/core/websock.js", "vendor/novnc/core/decoders/h264.js",
 )

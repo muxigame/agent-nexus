@@ -2,9 +2,11 @@
 
 The Windows counterpart of what the Ubuntu system service does with setuid and loginctl:
 
-* :func:`is_system` -- this process is LocalSystem (the "为所有用户安装" service);
+* :func:`is_system` -- this process is LocalSystem (the installed service);
 * :func:`active_session` -- the session in front of the screen (the console, else an active
   remote desktop session) and its user;
+* :func:`user_session` -- whose account runs commands: that user, else one whose session is only
+  disconnected (their Remote Desktop window was closed);
 * :func:`spawn` -- start a process as that user, in that session (``WTSQueryUserToken`` +
   ``CreateProcessAsUserW``): the device plugin's screenshots, mouse and UI automation work
   there and nowhere else;
@@ -12,7 +14,7 @@ The Windows counterpart of what the Ubuntu system service does with setuid and l
 * :func:`peer_session` -- which session a loopback TCP client belongs to (the session helper's
   identity; Windows has no SO_PEERCRED).
 
-Without a user logged in there is no token: callers fall back to LocalSystem.
+Without any user logged in there is no token: callers fall back to LocalSystem.
 """
 from __future__ import annotations
 
@@ -47,6 +49,7 @@ if WINDOWS:
     WTSActive = 0
     WTSConnectState = 8  # WTS_INFO_CLASS: the session's WTS_CONNECTSTATE_CLASS (an INT)
     WTSDisconnected = 4
+    WTSSessionInfo = 24  # WTS_INFO_CLASS: a WTSINFOW, with the session's times
     EXTENDED_STARTUPINFO_PRESENT = 0x0008_0000
     CREATE_UNICODE_ENVIRONMENT = 0x0000_0400
     CREATE_NO_WINDOW = 0x0800_0000
@@ -74,6 +77,13 @@ if WINDOWS:
 
     class _SessionInfo(ctypes.Structure):
         _fields_ = [("SessionId", wintypes.DWORD), ("pWinStationName", wintypes.LPWSTR), ("State", ctypes.c_int)]
+
+    class _WtsInfo(ctypes.Structure):  # WTSINFOW
+        _fields_ = [("State", ctypes.c_int), ("SessionId", wintypes.DWORD), ("Counters", wintypes.DWORD * 6),
+                    ("WinStationName", wintypes.WCHAR * 32), ("Domain", wintypes.WCHAR * 17),
+                    ("UserName", wintypes.WCHAR * 21), ("ConnectTime", ctypes.c_int64),
+                    ("DisconnectTime", ctypes.c_int64), ("LastInputTime", ctypes.c_int64),
+                    ("LogonTime", ctypes.c_int64), ("CurrentTime", ctypes.c_int64)]
 
     class _Coord(ctypes.Structure):
         _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
@@ -240,7 +250,7 @@ def active_logon_scope() -> tuple[str, int, int, int] | None:
     """Only the existing trusted SYSTEM token can independently prove WTS identity."""
     if not WINDOWS or not is_system():
         return None
-    active = active_session()
+    active = user_session()
     if active is None:
         return None
     return session_logon_scope(active["uid"])
@@ -288,6 +298,48 @@ def session_user(session: int) -> tuple[str, str]:
     return _session_text(session, WTSDomainName), _session_text(session, WTSUserName)
 
 
+def _sessions() -> list[tuple[int, int]]:
+    """Every session of this machine: (id, WTS_CONNECTSTATE_CLASS)."""
+    pointer, count = ctypes.POINTER(_SessionInfo)(), wintypes.DWORD()
+    if not _wts.WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, ctypes.byref(pointer), ctypes.byref(count)):
+        return []
+    try:
+        return [(int(pointer[index].SessionId), int(pointer[index].State)) for index in range(count.value)]
+    finally:
+        _wts.WTSFreeMemory(pointer)
+
+
+def _disconnected_at(session: int) -> int:
+    """When a session was disconnected (a FILETIME); 0 when Windows does not say."""
+    buffer, size = wintypes.LPWSTR(), wintypes.DWORD()
+    if not _wts.WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session, WTSSessionInfo,
+                                            ctypes.byref(buffer), ctypes.byref(size)):
+        return 0
+    try:
+        address = ctypes.cast(buffer, ctypes.c_void_p).value
+        if not address or size.value < ctypes.sizeof(_WtsInfo):
+            return 0
+        return int(_WtsInfo.from_address(address).DisconnectTime)
+    finally:
+        _wts.WTSFreeMemory(buffer)
+
+
+def user_session() -> dict | None:
+    """The logged-on user whose account runs the commands, terminals and plugins: the one at the screen, else
+    the one whose session was disconnected last (the Remote Desktop window was closed, or the screen shows
+    "switch user"). They are still logged on and their programs run on: falling back to LocalSystem then would
+    hand their commands to another account. The remote desktop does not use this (nothing is drawn there)."""
+    found = active_session()
+    if found is not None or not WINDOWS:
+        return found
+    left = [session for session, state in _sessions() if state == WTSDisconnected and session]
+    for session in sorted(left, key=_disconnected_at, reverse=True):
+        domain, user = session_user(session)
+        if user:
+            return {"id": str(session), "uid": session, "user": user, "domain": domain, "type": "disconnected"}
+    return None
+
+
 def active_session() -> dict | None:
     """The session in front of the screen with a user in it: {id, uid (= session id), user, domain, type}."""
     if not WINDOWS:
@@ -296,15 +348,7 @@ def active_session() -> dict | None:
     console = _k32.WTSGetActiveConsoleSessionId()
     if console != NO_SESSION:
         candidates.append(int(console))
-    pointer, count = ctypes.POINTER(_SessionInfo)(), wintypes.DWORD()
-    if _wts.WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, ctypes.byref(pointer), ctypes.byref(count)):
-        try:
-            for index in range(count.value):
-                item = pointer[index]
-                if item.State == WTSActive and item.SessionId not in candidates:
-                    candidates.append(int(item.SessionId))
-        finally:
-            _wts.WTSFreeMemory(pointer)
+    candidates += [session for session, state in _sessions() if state == WTSActive and session not in candidates]
     for session in candidates:
         domain, user = session_user(session)
         if user:

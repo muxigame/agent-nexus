@@ -101,34 +101,12 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !uninstfinalize '${UNINSTALLERSIGNCOMMAND}'
 !endif
 
-; Handle install mode, `perUser`, `perMachine` or `both`
+; Handle install mode, `perUser` or `perMachine` (ours: hooks.nsh)
 !if "${INSTALLMODE}" == "perMachine"
   RequestExecutionLevel admin
 !endif
 
 !if "${INSTALLMODE}" == "currentUser"
-  RequestExecutionLevel user
-!endif
-
-!if "${INSTALLMODE}" == "both"
-  !define MULTIUSER_MUI
-  !define MULTIUSER_INSTALLMODE_INSTDIR "${PRODUCTNAME}"
-  !define MULTIUSER_INSTALLMODE_COMMANDLINE
-  !if "${ARCH}" == "x64"
-    !define MULTIUSER_USE_PROGRAMFILES64
-  !else if "${ARCH}" == "arm64"
-    !define MULTIUSER_USE_PROGRAMFILES64
-  !endif
-  !define MULTIUSER_INSTALLMODE_DEFAULT_REGISTRY_KEY "${UNINSTKEY}"
-  !define MULTIUSER_INSTALLMODE_DEFAULT_REGISTRY_VALUENAME "CurrentUser"
-  !define MULTIUSER_INSTALLMODEPAGE_SHOWUSERNAME
-  !define MULTIUSER_INSTALLMODE_FUNCTION RestorePreviousInstallLocation
-  ; Agent Nexus: never ask for elevation by itself -- a per-user install updates silently with no UAC.
-  ; For all users, start the installer as administrator (the system service updates itself as SYSTEM).
-  !define MULTIUSER_EXECUTIONLEVEL Highest
-  !include MultiUser.nsh
-  ; ...but the manifest asks for no elevation (MultiUser.nsh asked for "highest"): the all-users
-  ; choice appears when the installer is started as administrator.
   RequestExecutionLevel user
 !endif
 
@@ -178,12 +156,6 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !if "${LICENSE}" != ""
   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
   !insertmacro MUI_PAGE_LICENSE "${LICENSE}"
-!endif
-
-; 3. Install mode (if it is set to `both`)
-!if "${INSTALLMODE}" == "both"
-  !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-  !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !endif
 
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
@@ -523,19 +495,6 @@ Function .onInit
   ${EndIf}
 
 
-  !if "${INSTALLMODE}" == "both"
-    !insertmacro MULTIUSER_INIT
-    ; Desktop Tauri updates (including older clients) pass /UPDATE without
-    ; /AllUsers. Never inherit a machine scope from the other installation,
-    ; even if the launching user happens to be an administrator.
-    ${If} $UpdateMode = 1
-      ClearErrors
-      ${GetOptions} $CMDLINE "/AllUsers" $R9
-      ${If} ${Errors}
-        Call MultiUser.InstallMode.CurrentUser
-      ${EndIf}
-    ${EndIf}
-  !endif
 FunctionEnd
 
 
@@ -696,12 +655,6 @@ Section Install
   ; Save $INSTDIR in registry for future installations
   WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
 
-  !if "${INSTALLMODE}" == "both"
-    ; Save install mode to be selected by default for the next installation such as updating
-    ; or when uninstalling
-    WriteRegStr SHCTX "${UNINSTKEY}" $MultiUser.InstallMode 1
-  !endif
-
   ; Remove old main binary if it doesn't match new main binary name
   ReadRegStr $OldMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
   ${If} $OldMainBinaryName != ""
@@ -718,12 +671,7 @@ Section Install
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr SHCTX "${UNINSTKEY}" "Publisher" "${MANUFACTURER}"
   WriteRegStr SHCTX "${UNINSTKEY}" "InstallLocation" "$\"$INSTDIR$\""
-  ; Agent Nexus: an all-users installation is removed for all users (the uninstaller asks for rights).
-  ${If} $MultiUser.InstallMode == "AllUsers"
-    WriteRegStr SHCTX "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\" /AllUsers"
-  ${Else}
-    WriteRegStr SHCTX "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
-  ${EndIf}
+  WriteRegStr SHCTX "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoModify" "1"
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" "1"
 
@@ -774,24 +722,7 @@ Function .onInstSuccess
 FunctionEnd
 
 Function un.onInit
-  ; Agent Nexus: the installer runs without elevation (RequestExecutionLevel user, so a per-user
-  ; install updates with no UAC). Removing an all-users installation needs administrator rights:
-  ; ask for them once and hand over to an elevated uninstaller.
-  ClearErrors
-  ${GetOptions} $CMDLINE "/AllUsers" $R9
-  ${IfNot} ${Errors}
-    UserInfo::GetAccountType
-    Pop $R9
-    ${If} $R9 != "Admin"
-      ExecShell "runas" "$INSTDIR\uninstall.exe" "/AllUsers"
-      Quit
-    ${EndIf}
-  ${EndIf}
   !insertmacro SetContext
-
-  !if "${INSTALLMODE}" == "both"
-    !insertmacro MULTIUSER_UNINIT
-  !endif
 
   !insertmacro MUI_UNGETLANGUAGE
 
@@ -882,9 +813,7 @@ Section Uninstall
   ${EndIf}
 
   ; Remove registry information for add/remove programs
-  !if "${INSTALLMODE}" == "both"
-    DeleteRegKey SHCTX "${UNINSTKEY}"
-  !else if "${INSTALLMODE}" == "perMachine"
+  !if "${INSTALLMODE}" == "perMachine"
     DeleteRegKey HKLM "${UNINSTKEY}"
   !else
     DeleteRegKey HKCU "${UNINSTKEY}"

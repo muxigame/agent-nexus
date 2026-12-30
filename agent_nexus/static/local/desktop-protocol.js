@@ -151,11 +151,11 @@ export const REFUSALS = {
   no_desktop: { title: "这台设备现在没有可共享的桌面", hint: "Windows 的交互桌面不可用（服务模式或没有人登录）。" },
   session_disconnected: {
     transient: true,
-    title: "这台电脑的桌面会话已断开（远程桌面 RDP 断开后没有画面）",
-    hint: "在那台电脑上登录的远程桌面（mstsc）连接已关闭，Windows 不再画出这个会话的画面。重新用远程桌面连上它一次，或在那台电脑前登录，然后重试；会话重新连上后这里会自动恢复。",
+    title: "这台电脑的桌面会话已断开（远程桌面已关闭）",
+    hint: "那台电脑上的 Agent Nexus 只装给了当前用户，只能取到他登录的那个桌面，而他的远程桌面（mstsc）已经关闭。在那台电脑上卸载后重新安装新版（装成系统服务），就能直接看到登录界面并登录进去。",
   },
-  no_desktop_user: { title: "这台设备现在没有人登录桌面", hint: "登录界面和锁屏前的画面不能共享：在那台设备上登录桌面后重试。" },
-  no_session_helper: { title: "桌面会话里没有运行会话助手", hint: "在那台设备上注销并重新登录一次桌面，然后重试。" },
+  no_desktop_user: { title: "这台设备现在没有人登录桌面", hint: "没有可以共享的屏幕：在那台设备上登录桌面后重试。" },
+  no_session_helper: { title: "桌面会话里没有运行会话助手", hint: "那台设备没能启动会话助手。稍后重试；一直这样就在那台设备上更新或重启 Agent Nexus。" },
   session_helper_timeout: { transient: true, title: "那台设备的会话助手没有响应", hint: "稍后重试；一直这样就在那台设备上重新登录一次桌面。" },
   missing_dependency: { title: "那台设备缺少远程桌面组件", hint: "在那台设备上更新或重新安装 Agent Nexus。" },
 };

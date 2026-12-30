@@ -132,3 +132,10 @@ def test_the_app_must_start_the_expected_core(tmp_path):
     with pytest.raises(smoke.SmokeError, match="is not"):
         (root / "stop").unlink()
         smoke.start_app([str(app)], root, other, timeout=30)
+
+
+def test_windows_only_installs_the_service_on_a_throwaway_machine(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANX_EPHEMERAL_INSTALLER_SMOKE", raising=False)
+    monkeypatch.setattr(smoke.subprocess, "run", lambda *a, **k: pytest.fail("ran something"))
+    with pytest.raises(smoke.SmokeError, match="throwaway"):
+        smoke.windows(tmp_path / "setup.exe", timeout=1)
