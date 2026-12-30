@@ -26,7 +26,7 @@ const STARTUP_LOG: &str = ".anx/logs/startup.log";
 /// Portable layouts: the client folder next to the executable.
 const SIBLING_ROOTS: [&str; 2] = ["agent-nexus-client", "mcpmanager-client"];
 /// Tauri `identifier`; the shell's own data folder under %LOCALAPPDATA% is named after it.
-const IDENTIFIER: &str = "io.github.muxigame.agentnexus";
+pub(crate) const IDENTIFIER: &str = "io.github.muxigame.agentnexus";
 /// Versioned runtimes (section 9.5): `<root>/runtime/<version>-<hash8>/`, the one
 /// in use named by `runtime/current`, the one before it by `runtime/previous`.
 const RUNTIME_DIR: &str = "runtime";

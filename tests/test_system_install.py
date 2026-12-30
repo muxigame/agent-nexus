@@ -13,8 +13,11 @@ from agent_nexus import p2p_firewall, system_install
 def root(tmp_path, monkeypatch):
     monkeypatch.setattr(system_install.sys, "platform", "win32")
     monkeypatch.delenv("ANX_SYSTEM_SERVICE", raising=False)
-    (tmp_path / system_install.SETUP).write_bytes(b"MZ")
-    return tmp_path
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    kept = tmp_path / system_install.SETUP
+    kept.parent.mkdir()
+    kept.write_bytes(b"MZ")
+    return tmp_path / "Desktop" / "client"  # the data folder may be anywhere
 
 
 def offer(root, answer=None, present=True, **kwargs):
@@ -45,5 +48,7 @@ def test_only_a_per_user_core_with_the_installer_asks(root, monkeypatch):
     monkeypatch.setattr(system_install.sys, "platform", "darwin")
     assert offer(root) == (False, [])
     monkeypatch.setattr(system_install.sys, "platform", "win32")
-    (root / system_install.SETUP).unlink()
+    system_install.kept_setup().unlink()
+    assert offer(root) == (False, [])
+    monkeypatch.delenv("LOCALAPPDATA")
     assert offer(root) == (False, [])

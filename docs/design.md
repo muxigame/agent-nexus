@@ -1395,9 +1395,9 @@ for job in due(state=queued, next_at<=now):
 旧的用户级安装自己转成系统服务，最多出现一次 UAC，没有别的提示：
 
 1. 旧版本的更新器照常在没人看着的时候运行新的安装程序（`/S /R /UPDATE`）。安装程序的清单不要求提权（`RequestExecutionLevel user`），由 `.onInit` 决定：没有管理员权限、是更新、并且 `HKCU` 里登记着这个用户自己的安装，就原地更新（`$ForUser`），设备马上重新在线；其他情况用 `runas` 重新启动自己。清单里要求管理员不行：旧更新器会先停掉核心，再卡在没人点的 UAC 上，设备从此离线。
-2. 原地更新时 `NSIS_HOOK_POSTINSTALL` 把安装程序自己留在 `%LOCALAPPDATA%\AgentNexus\system-setup.exe`（数据目录在别处的安装不留，也就不转）。
+2. 原地更新时 `NSIS_HOOK_POSTINSTALL` 把安装程序自己留在 `%LOCALAPPDATA%\AgentNexus\system-setup.exe`，数据目录在别处的安装也一样。
 3. 新核心（`agent_nexus/system_install.py`，由自动更新的循环每分钟看一次）在设备不忙、有人在用（一分钟内有键鼠输入，没锁屏，没有全屏程序）时，用 `ShellExecuteEx runas` 启动它，屏幕上只有 UAC 窗口。拒绝或没人理就继续按用户级安装运行和更新，24 小时后再问一次。核心不等安装程序结束：安装程序要等核心退出。
-4. 安装程序这时有管理员权限：装到 Program Files，`--setup-system` 停掉用户级核心、把配置、`secrets`、插件搬到 `%ProgramData%\AgentNexus`、注册服务、删掉用户级安装和它的登录启动项，最后以用户身份打开窗口，窗口删掉留下的 `system-setup.exe`。原来的数据目录保留。`%ProgramData%` 里若有以前卸载系统安装后留下的数据（没有 `.system` 标记），而用户级核心在那之后还用过并且已接入网关，就把旧数据移到 `replaced-<秒>`，用用户级的。
+4. 安装程序这时有管理员权限：装到 Program Files，`--setup-system` 停掉用户级核心（每个用户的数据目录以窗口登记的 `active-root` 为准，没有登记才是 `%LOCALAPPDATA%\AgentNexus`：最早的安装把数据放在别处，默认目录里可能是很久以前的一份）、把配置、`secrets`、插件搬到 `%ProgramData%\AgentNexus`、注册服务、删掉用户级安装和它的登录启动项，最后以用户身份打开窗口，窗口删掉留下的 `system-setup.exe`。原来的数据目录保留。`%ProgramData%` 里若有以前卸载系统安装后留下的数据（没有 `.system` 标记），而用户级核心在那之后还用过并且已接入网关，就把旧数据移到 `replaced-<秒>`，用用户级的。
 
 本来就有管理员权限的（关掉了 UAC，或内置 Administrator 登录）在第 1 步直接变成系统安装，没有任何窗口。
 

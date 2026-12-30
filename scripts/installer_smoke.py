@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -409,7 +410,8 @@ def upgrade(setup: Path, previous: Path, timeout: float) -> dict:
     """A per-user installation of the ``previous`` version becomes the system service (see the module's text)."""
     from agent_nexus import __version__, system_install
     local, machine = Path(os.environ["LOCALAPPDATA"]), Path(os.environ["ProgramData"]) / "AgentNexus"
-    install, root = local / "Programs" / "Agent Nexus", local / "AgentNexus"
+    # The data is where the user once put it (``--root``), and the usual folder holds an old copy of it.
+    install, usual, root = local / "Programs" / "Agent Nexus", local / "AgentNexus", local.parent / "anx smoke client"
     app = install / "agent-nexus.exe"
     uninstall, run = (rf"Software\Microsoft\Windows\CurrentVersion\{name}" for name in (r"Uninstall\Agent Nexus", "Run"))
     report: dict = {"previous": str(previous)}
@@ -418,14 +420,18 @@ def upgrade(setup: Path, previous: Path, timeout: float) -> dict:
         raise SmokeError(f"{previous.name} was not installed for the user ({code}); {where_installed(local)}")
     # What a joined device has; its core neither connects nor updates here.
     port = free_port()
+    root.mkdir()
+    shutil.copy2(usual / "agent-nexus.json", root)
     set_port(root, port)
     config = json.loads((root / "agent-nexus.json").read_text(encoding="utf-8-sig"))
     config.setdefault("cloud", {})["enabled"] = False
     config.setdefault("desktop", {})["update"] = {"mode": "off"}
     (root / "agent-nexus.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     token = Path("secrets") / "cloud" / "device-token"
-    (root / token).parent.mkdir(parents=True, exist_ok=True)
-    (root / token).write_text("smoke", encoding="utf-8")
+    for where, text in ((usual, "left behind"), (root, "in use")):
+        (where / token).parent.mkdir(parents=True, exist_ok=True)
+        (where / token).write_text(text, encoding="utf-8")
+    start = ["--autostart", "--root", str(root)]
 
     def answering(version: str, where: Path, service: bool) -> dict:
         ping: dict = {}
@@ -443,17 +449,17 @@ def upgrade(setup: Path, previous: Path, timeout: float) -> dict:
         return ping
 
     old = previous.name.split("_")[1]
-    run_restricted([str(app), "--autostart"], None)
+    run_restricted([str(app), *start], None)
     answering(old, root, False)
 
     # The updater of that version: its core stopped, the new installer started with the window's own arguments.
     started = time.monotonic()
-    code = run_restricted([str(setup), "/S", "/R", "/UPDATE", "/ARGS", "--autostart"], 600)
+    code = run_restricted([str(setup), "/S", "/R", "/UPDATE", "/ARGS", *start], 600)
     if code != 0:
         raise SmokeError(f"the update of the per-user installation exited with {code}; {where_installed(local)}")
     answering(__version__, root, False)
     report["update_s"] = round(time.monotonic() - started, 1)
-    kept = root / system_install.SETUP
+    kept = local / system_install.SETUP
     if service_state() or registry_value("HKEY_LOCAL_MACHINE", uninstall, "DisplayVersion"):
         raise SmokeError(f"an update without administrator rights went machine-wide; {where_installed(local)}")
     if registry_value("HKEY_CURRENT_USER", uninstall, "DisplayVersion") != __version__ or not kept.is_file() \
@@ -469,7 +475,7 @@ def upgrade(setup: Path, previous: Path, timeout: float) -> dict:
     answering(__version__, machine, True)
     report["convert_s"] = round(time.monotonic() - started, 1)
     setup_log = machine / ".anx" / "logs" / "setup-system.log"
-    if service_state() != "RUNNING" or not (machine / token).is_file():
+    if service_state() != "RUNNING" or (machine / token).read_text(encoding="utf-8") != "in use":
         raise SmokeError(f"the service ({service_state()!r}) has not taken over the user's data\n" + tail(setup_log))
     # The installer starts the service whatever became of --setup-system, so ask that itself.
     said = setup_log.read_text(encoding="utf-8", errors="replace")

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::bootstrap::{has_config, http, ping, quiet, CONFIG_NAMES};
+use crate::bootstrap::{has_config, http, ping, quiet, CONFIG_NAMES, IDENTIFIER};
 
 pub const SERVICE: &str = "AgentNexus";
 const MARKER: &str = ".system";
@@ -118,12 +118,30 @@ fn reparse_point(path: &Path) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// Per-user roots on this machine: `C:\Users\*\AppData\Local\AgentNexus` with a configuration.
+/// The configured root of every user on this machine who has one.
 fn user_roots() -> Vec<PathBuf> {
-    user_data_dirs().into_iter().filter(|p| has_config(p)).collect()
+    let users = env::var_os("SystemDrive").map(|d| PathBuf::from(format!("{}\\Users", d.to_string_lossy())))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
+    let Ok(entries) = fs::read_dir(users) else { return Vec::new(); };
+    entries.flatten().filter_map(|user| root_in_use(&user.path().join("AppData").join("Local"))).collect()
 }
 
-fn joined(root: &Path) -> bool { root.join(r"secrets\cloud\device-token").is_file() }
+/// The root a user's core runs from: the one their window recorded (`--root`: the first installations kept their
+/// data anywhere), else `AgentNexus` in `local`, which such a user may have left there long ago. A record of the
+/// service's root is this window's own; one on another computer is not followed (this may run as SYSTEM).
+fn root_in_use(local: &Path) -> Option<PathBuf> {
+    let recorded = fs::read_to_string(local.join(IDENTIFIER).join("active-root")).ok().map(|text| text.trim().to_string())
+        .filter(|text| !text.starts_with(r"\\") && Path::new(text).is_absolute()).map(PathBuf::from)
+        .filter(|root| *root != system_root());
+    recorded.into_iter().chain([local.join("AgentNexus")]).find(|root| has_config(root))
+}
+
+/// Whether the core of `root` has a gateway's token (the file its configuration names).
+fn joined(root: &Path) -> bool {
+    let named = crate::bootstrap::config(root).ok()
+        .and_then(|config| config.pointer("/cloud/token_secret").and_then(Value::as_str).map(str::to_string));
+    root.join("secrets").join(named.as_deref().unwrap_or("cloud/device-token")).is_file()
+}
 
 /// When a core last ran from `root`: its newest log (the one `--setup-system` itself writes aside) or configuration.
 fn last_used(root: &Path) -> std::time::SystemTime {
@@ -896,14 +914,6 @@ fn retire_old_firewall_rules(root: &Path) {
     }
 }
 
-/// Every `C:\Users\*\AppData\Local\AgentNexus` on this machine, configured or not.
-fn user_data_dirs() -> Vec<PathBuf> {
-    let users = env::var_os("SystemDrive").map(|d| PathBuf::from(format!("{}\\Users", d.to_string_lossy())))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
-    let Ok(entries) = fs::read_dir(users) else { return Vec::new(); };
-    entries.flatten().map(|e| e.path().join(r"AppData\Local\AgentNexus")).filter(|p| p.is_dir()).collect()
-}
-
 /// `--remove-system`: the uninstaller removes the service; the data stays in %ProgramData%.
 pub fn remove() {
     let _ = stop_service();
@@ -942,6 +952,34 @@ mod tests {
     }
 
     #[test]
+    fn the_recorded_root_is_the_users_not_the_usual_folder_left_behind() {
+        let base = env::temp_dir().join(format!("anx-in-use-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (local, elsewhere) = (base.join("local"), base.join("Desktop").join("client"));
+        let usual = local.join("AgentNexus");
+        for root in [&usual, &elsewhere] { fs::create_dir_all(root.join("secrets").join("cloud")).unwrap(); }
+        assert_eq!(root_in_use(&local), None);
+        fs::write(usual.join(CONFIG_NAMES[0]), "{}").unwrap();
+        fs::write(usual.join("secrets").join("cloud").join("device-token"), "x").unwrap();
+        assert_eq!(root_in_use(&local), Some(usual.clone()));
+        assert!(joined(&usual));
+        let record = local.join(IDENTIFIER).join("active-root");
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        fs::write(&record, format!("{}\n", elsewhere.display())).unwrap();
+        assert_eq!(root_in_use(&local), Some(usual.clone()), "nothing is configured there");
+        fs::write(elsewhere.join(CONFIG_NAMES[1]), r#"{"cloud": {"token_secret": "cloud/agent-token"}}"#).unwrap();
+        assert_eq!(root_in_use(&local), Some(elsewhere.clone()));
+        assert!(!joined(&elsewhere));
+        fs::write(elsewhere.join("secrets").join("cloud").join("agent-token"), "x").unwrap();
+        assert!(joined(&elsewhere));
+        for not_followed in [system_root().display().to_string(), r"\\server\share".to_string(), "client".to_string()] {
+            fs::write(&record, not_followed).unwrap();
+            assert_eq!(root_in_use(&local), Some(usual.clone()));
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn data_of_a_removed_system_installation_gives_way_to_the_core_used_since() {
         let base = env::temp_dir().join(format!("anx-superseded-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -956,7 +994,7 @@ mod tests {
         fs::write(system.join(".anx").join("logs").join("setup-system.log"), "this very setup").unwrap();
         assert!(!superseded(&system, &user), "it never joined a gateway");
         fs::create_dir_all(user.join("secrets").join("cloud")).unwrap();
-        fs::write(user.join(r"secrets\cloud\device-token"), "x").unwrap();
+        fs::write(user.join("secrets").join("cloud").join("device-token"), "x").unwrap();
         assert!(superseded(&system, &user));
         fs::write(system.join(MARKER), "1").unwrap();
         assert!(!superseded(&system, &user), "installed: its data stays");
@@ -1094,8 +1132,8 @@ mod tests {
         let base = env::temp_dir().join(format!("anx-pick-{}", std::process::id()));
         let (a, b) = (base.join("a"), base.join("b"));
         for root in [&a, &b] { fs::create_dir_all(root).unwrap(); fs::write(root.join("agent-nexus.json"), "{}").unwrap(); }
-        fs::create_dir_all(b.join(r"secrets\cloud")).unwrap();
-        fs::write(b.join(r"secrets\cloud\device-token"), "x").unwrap();
+        fs::create_dir_all(b.join("secrets").join("cloud")).unwrap();
+        fs::write(b.join("secrets").join("cloud").join("device-token"), "x").unwrap();
         thread::sleep(Duration::from_millis(20));
         fs::write(a.join("agent-nexus.json"), "{ }").unwrap(); // a is newer, b joined
         assert_eq!(pick(&[a.clone(), b.clone()]), Some(b.clone()));

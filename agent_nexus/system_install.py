@@ -1,10 +1,11 @@
 """A per-user Windows installation turns itself into the system service (docs/design.md 9.7).
 
 Up to 0.8.77 Agent Nexus could be installed for one user. The update to a later version keeps its own
-installer as ``<root>\\system-setup.exe`` (desktop/src-tauri/nsis/hooks.nsh). This core starts it through
-UAC when that disturbs least and is likely to be answered: nothing is running here, and somebody is
-using the computer. The prompt is all there is to see. Declined or left alone, it is not shown again for
-:data:`ASK_AGAIN_S`, and the per-user installation goes on running and updating.
+installer as ``%LOCALAPPDATA%\\AgentNexus\\system-setup.exe``, wherever the data folder is
+(desktop/src-tauri/nsis/hooks.nsh). This core starts it through UAC when that disturbs least and is likely
+to be answered: nothing is running here, and somebody is using the computer. The prompt is all there is to
+see. Declined or left alone, it is not shown again for :data:`ASK_AGAIN_S`, and the per-user installation
+goes on running and updating.
 
 The core stays up while the prompt is open. The installer then stops it, moves its data into the service's root
 and removes the per-user installation (``--setup-system``, system.rs): nothing here may wait for the installer,
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 import threading
 import time
@@ -23,7 +25,7 @@ from typing import Callable
 from . import p2p_firewall
 
 log = logging.getLogger(__name__)
-SETUP = "system-setup.exe"
+SETUP = Path("AgentNexus") / "system-setup.exe"
 ARGUMENTS = "/S /UPDATE /R"
 #: when the prompt was last shown (the file's time)
 ASKED_FILE = ".anx/system-setup.asked"
@@ -32,12 +34,13 @@ ASK_AGAIN_S = 24 * 3600
 PRESENT_S = 60
 
 
-def setup_of(root: Path) -> Path | None:
+def kept_setup() -> Path | None:
     """The installer to run, when this core is one its user runs and the update left it here."""
     if sys.platform != "win32" or p2p_firewall.system_service():
         return None
-    setup = Path(root) / SETUP
-    return setup if setup.is_file() else None
+    base = os.environ.get("LOCALAPPDATA")
+    setup = Path(base) / SETUP if base else None
+    return setup if setup and setup.is_file() else None
 
 
 def asked_lately(root: Path, now: float) -> bool:
@@ -69,7 +72,7 @@ def somebody_there() -> bool:
 async def offer(root: Path, *, wall: Callable[[], float] = time.time, present: Callable[[], bool] = somebody_there,
                 run: Callable = p2p_firewall.run_elevated) -> bool:
     """One look, by the update loop while the device is idle; whether the prompt was shown."""
-    setup = setup_of(root)
+    setup = kept_setup()
     if setup is None or asked_lately(root, wall()) or not present():
         return False
     asked = Path(root) / ASKED_FILE

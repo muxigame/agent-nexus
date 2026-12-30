@@ -78,11 +78,10 @@ Var AnxServiceStopped
     nsExec::ExecToLog '"$INSTDIR\agent-nexus.exe" --prepare-runtime'
     Pop $0
     ; complete or not there at all: the core runs what it finds under that name
-    ${If} ${FileExists} "$LOCALAPPDATA\AgentNexus\*.json"
-      CopyFiles /SILENT /FILESONLY "$EXEPATH" "$LOCALAPPDATA\AgentNexus\system-setup.new"
-      Delete "$LOCALAPPDATA\AgentNexus\system-setup.exe"
-      Rename "$LOCALAPPDATA\AgentNexus\system-setup.new" "$LOCALAPPDATA\AgentNexus\system-setup.exe"
-    ${EndIf}
+    CreateDirectory "$LOCALAPPDATA\AgentNexus"
+    CopyFiles /SILENT /FILESONLY "$EXEPATH" "$LOCALAPPDATA\AgentNexus\system-setup.new"
+    Delete "$LOCALAPPDATA\AgentNexus\system-setup.exe"
+    Rename "$LOCALAPPDATA\AgentNexus\system-setup.new" "$LOCALAPPDATA\AgentNexus\system-setup.exe"
   ${Else}
     DetailPrint "正在设置 Agent Nexus 系统服务（准备运行环境），请稍候..."
     nsExec::ExecToLog '"$INSTDIR\agent-nexus.exe" --setup-system'
