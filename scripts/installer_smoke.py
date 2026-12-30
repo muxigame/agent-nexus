@@ -335,6 +335,9 @@ def windows(setup: Path, timeout: float) -> dict:
                          f"{status.stdout[-500:]!r} {status.stderr[-500:]!r}")
     report["forwarder_status"] = True
     agent = p2p_firewall.stable_dir(root) / p2p_firewall.EXE
+    report["p2p_agent"] = agent.is_file()
+    if (root / "runtime" / tag / "tools" / p2p_firewall.EXE).is_file() and not agent.is_file():
+        raise SmokeError(f"--setup-system did not put the runtime's tunnel agent at {agent}\n" + tail(setup_log))
     firewall_rules(p2p_firewall, agent, old, foreign)
     report["firewall"] = True
     uninstaller = install / "uninstall.exe"

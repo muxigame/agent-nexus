@@ -285,4 +285,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")  # the selftest reports in Chinese; a build machine's console may be cp1252
     sys.exit(main())

@@ -293,6 +293,15 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo install tauri-cli --version "2.11.5" --locked
       - run: uv sync --frozen
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: "9.0.x"
+      # as in release.yml: the native tunnel agent is built, tested and installed before a tag, not first by it
+      - name: P2P tunnel tools (muxi-p2p-agent + MsQuic)
+        if: runner.os == 'Windows'
+        timeout-minutes: 15
+        run: uv run --no-project python scripts/build_p2p_tools.py --rid win-x64 --out build/p2p
       - name: Build the optional DXGI NVENC DLL (pinned public headers)
         if: runner.os == 'Windows'
         timeout-minutes: 10
@@ -345,6 +354,7 @@ jobs:
         run: |
           set -eu
           unset TAURI_SIGNING_PRIVATE_KEY APPLE_SIGNING_IDENTITY
+          if [ "$RUNNER_OS" = "Windows" ]; then export ANX_P2P_TOOLS=build/p2p; fi
           uv run python scripts/build_desktop.py --out artifacts --frozen build/frozen
       - name: Verify the optional Windows media DLL in the bundled runtime
         if: runner.os == 'Windows'
@@ -355,7 +365,9 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 20
         shell: pwsh
-        run: ./scripts/defender_scan.ps1 build/frozen artifacts/agent-nexus.exe
+        run: >-
+          ./scripts/defender_scan.ps1 build/frozen artifacts/agent-nexus.exe
+          (Get-Item artifacts/agent-nexus_*_x64-setup.exe).FullName
       - name: Desktop helper as SYSTEM in the login at the screen
         if: runner.os == 'Windows'
         timeout-minutes: 5
