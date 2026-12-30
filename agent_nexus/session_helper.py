@@ -558,6 +558,15 @@ def _outside_a_login() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
+def _cadence_log():
+    """The media diagnostics' log: in the service's root as LocalSystem (it never writes to the person's folders)."""
+    from . import winsession
+    if winsession.is_system():
+        root = paths.env_root()
+        return helper_cadence_log(enabled=root is not None, service_root=root)
+    return helper_cadence_log(enabled=WINDOWS)
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     if _outside_a_login():
@@ -567,7 +576,7 @@ def main() -> int:
     lock = _single_instance()
     if lock is None:
         return 0  # this session already has its helper
-    with helper_cadence_log(enabled=WINDOWS):
+    with _cadence_log():
         try:
             asyncio.run(run_helper())
         except KeyboardInterrupt:

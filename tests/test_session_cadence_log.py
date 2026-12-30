@@ -154,3 +154,26 @@ def test_help_process_owns_logging_lifetime_and_service_early_exit_is_unchanged(
     monkeypatch.setattr(session_helper.asyncio, "run", run)
     assert session_helper.main() == 0
     assert logger.handlers == before
+
+
+def test_the_service_helper_logs_in_the_service_root_never_in_the_persons_folders(user_profile, tmp_path, monkeypatch, caplog):
+    """As LocalSystem it carries the environment of the person at the screen (0.8.78 CI: the folder it made there
+    looked like an installation for that user alone)."""
+    from agent_nexus import winsession
+    _, local, _ = user_profile
+    root = tmp_path / "ProgramData" / "AgentNexus"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(session_helper, "WINDOWS", True)
+    monkeypatch.setattr(winsession, "is_system", lambda: True)
+    monkeypatch.setenv("ANX_ROOT", str(root))
+    session = vnc.Session(None, None, "local")
+    session.stats.frame(10, 1 / 60, now=0)
+    session.stats.cadence.observed(True, now=0.1)
+    with caplog.at_level(logging.INFO, logger=sink.LOGGER), session_helper._cadence_log():
+        session._log_cadence(2.0)
+    assert "cadence: " in (root / ".anx" / "logs" / sink.FILENAME).read_text(encoding="utf-8")
+    monkeypatch.delenv("ANX_ROOT")
+    # no root known: no log, and still not the person's
+    with caplog.at_level(logging.INFO, logger=sink.LOGGER), session_helper._cadence_log():
+        session._log_cadence(3.0)
+    assert list(local.iterdir()) == []

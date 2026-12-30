@@ -26,7 +26,7 @@ def test_the_helper_runs_as_system_in_a_login_but_not_in_the_services_session(wi
     ran = []
     monkeypatch.setattr(winsession, "process_session", lambda _pid: session)
     monkeypatch.setattr(session_helper, "_single_instance", lambda: object())
-    monkeypatch.setattr(session_helper, "helper_cadence_log", lambda enabled: contextlib.nullcontext())
+    monkeypatch.setattr(session_helper, "helper_cadence_log", lambda **_: contextlib.nullcontext())
     monkeypatch.setattr(session_helper.asyncio, "run", lambda coroutine: (coroutine.close(), ran.append(1)))
     assert session_helper.main() == code
     assert len(ran) == (code == 0)

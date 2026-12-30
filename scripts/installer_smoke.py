@@ -227,6 +227,8 @@ def where_installed(local: Path) -> str:
                   Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Agent Nexus",
                   Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "AgentNexus", local / "AgentNexus"]
     found += [f"{path} exists" for path in candidates if path.exists()]
+    own = sorted(str(path.relative_to(local)) for path in (local / "AgentNexus").rglob("*") if path.is_file())
+    found += [f"files of the user alone: {own[:20]}"] if own else []
     return "found: " + ("; ".join(found) if found else "nothing")
 
 

@@ -1,4 +1,5 @@
-"""Keep only the helper's fixed-size media diagnostics in its Windows user's log."""
+"""Keep only the helper's fixed-size media diagnostics in one small log file: the service's when it runs as
+LocalSystem, else its Windows user's."""
 
 from __future__ import annotations
 
@@ -101,7 +102,15 @@ def _log_file(home: Path, configured: str) -> Path | None:
         private = profile / "AppData" / "Local"
         if not private.is_dir() or Path(configured).resolve(strict=True) != private or private.resolve() != private:
             return None
-        target = private / "AgentNexus" / ".anx" / "logs" / FILENAME
+        return _checked(private / "AgentNexus")
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _checked(root: Path) -> Path | None:
+    """The log under ``root``, its folder made; None when a link leads it (or its backup) elsewhere."""
+    try:
+        target = root / ".anx" / "logs" / FILENAME
         backup = target.with_name(target.name + ".1")
         for file in (target, backup):
             if file.resolve() != file or (file.exists() and (not file.is_file() or file.stat().st_nlink != 1)):
@@ -128,12 +137,16 @@ class _BriefFileHandler(RotatingFileHandler):
 
 
 @contextlib.contextmanager
-def helper_cadence_log(*, enabled: bool):
-    """The session helper can have no stderr; logging failure must not prevent it from serving."""
+def helper_cadence_log(*, enabled: bool, service_root: Path | None = None):
+    """The session helper can have no stderr; logging failure must not prevent it from serving.
+
+    ``service_root``: the helper runs as LocalSystem and logs there. It has the environment of the person at the
+    screen, and a folder that person can change is no place for writes of LocalSystem."""
     target = None
     if enabled:
         with contextlib.suppress(OSError, RuntimeError):
-            target = _log_file(Path.home(), os.environ.get("LOCALAPPDATA", ""))
+            target = (_checked(service_root.resolve(strict=True)) if service_root is not None
+                      else _log_file(Path.home(), os.environ.get("LOCALAPPDATA", "")))
     if target is None:
         yield
         return
