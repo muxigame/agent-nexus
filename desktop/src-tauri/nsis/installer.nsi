@@ -751,6 +751,18 @@ Section Install
   ${EndIf}
 SectionEnd
 
+; Agent Nexus: RunAsUser starts a program through the user's Explorer and does nothing (result 1) where it cannot
+; open that one; an update of a per-user installation, which runs as that user, then starts it itself, or the
+; device would stay offline.
+!macro ANX_START_APP PROGRAM ARGUMENTS
+  nsis_tauri_utils::RunAsUser "${PROGRAM}" "${ARGUMENTS}"
+  Pop $R9
+  ${If} $R9 != 0
+  ${AndIf} $ForUser = 1
+    Exec '"${PROGRAM}" ${ARGUMENTS}'
+  ${EndIf}
+!macroend
+
 Function .onInstSuccess
   ; Check for `/R` flag only in silent and passive installers because
   ; GUI installer has a toggle for the user to (re)start the app
@@ -762,7 +774,7 @@ Function .onInstSuccess
       ; the service, in the tray
       StrCpy $R0 "--autostart"
       ${IfThen} $ForUser = 1 ${|} ${GetOptions} $CMDLINE "/ARGS" $R0 ${|}
-      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
+      !insertmacro ANX_START_APP "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
     ${EndIf}
   ${EndIf}
 FunctionEnd
@@ -779,7 +791,7 @@ Function .onInstFailed
     ReadRegStr $R0 HKCU "${MANUPRODUCTKEY}" ""
     ${If} $R0 != ""
     ${AndIf} ${FileExists} "$R0\${MAINBINARYNAME}.exe"
-      nsis_tauri_utils::RunAsUser "$R0\${MAINBINARYNAME}.exe" "--autostart"
+      !insertmacro ANX_START_APP "$R0\${MAINBINARYNAME}.exe" "--autostart"
     ${EndIf}
   ${EndIf}
 FunctionEnd
