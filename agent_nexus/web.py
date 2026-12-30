@@ -1489,17 +1489,22 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 direct_task(device_id)
         return JSONResponse({"warming": True})
 
+    def tunnel_ends(device_id: str, path: Any) -> list[str] | None:
+        """[this machine's, the peer's] address and port of the tunnel ``path`` leaves through (to the first
+        relay when it is relayed), for the desktop page."""
+        connector = p2p_state["connector"]
+        link = connector.links.get(path.relay_id if path.relayed else device_id) if connector is not None else None
+        return list(link.ends) if link is not None and link.alive and link.ends else None
+
     async def remote_desktop_route(request: Request) -> JSONResponse:
-        """The route a device's streams use now (route_seen): the desktop page asks while connected, so its
-        route badge follows a session that moved from a relay to the direct tunnel (resume/1)."""
+        """The route a device's desktop sessions use now: the page asks while connected, so its route badge
+        follows a session that moved from a relay to the direct tunnel (resume/1)."""
         device_id = request.path_params["device_id"]
-        seen = route_seen.get(device_id) or {}
-        sessions = desktop_live.get(device_id) or ()
-        if not sessions:
-            return JSONResponse({"route": seen.get("route", ""), "relayed": None})
-        relayed = any(session.path.relayed for session in sessions)
-        route = seen.get("route", "") if (seen.get("kind") == "direct") != relayed else ""
-        return JSONResponse({"route": route or ("中转" if relayed else "P2P 直连"), "relayed": relayed})
+        paths = [session.path for session in desktop_live.get(device_id) or ()]
+        path = next((path for path in paths if path.relayed), paths[0] if paths else None)
+        if path is None:
+            return JSONResponse({"relayed": None})
+        return JSONResponse({"relayed": path.relayed, "tunnel": tunnel_ends(device_id, path)})
 
     def preview_binding(binding: str | None) -> None:
         lock.require_unlocked()
@@ -1565,7 +1570,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             if binding is not None:
                 preview_binding(binding)
             warm_tickets.stash(device_id, "desktop", ticket, ticket_binding)
-            return JSONResponse({"route": route, "relayed": path.relayed})
+            return JSONResponse({"route": route, "relayed": path.relayed, "tunnel": tunnel_ends(device_id, path)})
         except LockError as exc:
             return lock_error(exc)
         except remote.RemoteError as exc:

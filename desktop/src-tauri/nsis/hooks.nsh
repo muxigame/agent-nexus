@@ -6,12 +6,18 @@
 ; screen of a PC whose Remote Desktop session was closed. `--setup-system` prepares the runtime and (re)starts
 ; the service; the window is a per-user viewer started at logon. The core updates itself (agent_nexus/linux_update.py).
 ;
+; Per-user installations of 0.8.77 and older turn into that by themselves, with one UAC prompt and nothing else:
+; their updater runs this installer without rights ($ForUser, installer.nsi .onInit), which updates them where they
+; are and keeps a copy of itself as %LOCALAPPDATA%\AgentNexus\system-setup.exe. The new core starts that copy
+; through UAC once somebody is at the computer (agent_nexus/system_install.py); `--setup-system` then moves their
+; data and removes them. Until then, and when nobody agrees, they go on running and updating as before.
+;
 ; The data root is kept unless the user ticks the uninstaller's "delete application data".
 
 !include WinMessages.nsh  ; WM_SETTINGCHANGE: open Explorer windows pick up the PATH that --install-cli changed
-!include LogicLib.nsh     ; .onInstFailed below is compiled here, before the template's own includes are used
+!include LogicLib.nsh
 
-; 1 once ANX_STOP_SYSTEM stopped the service: a failed install starts it again (.onInstFailed).
+; 1 once ANX_STOP_SYSTEM stopped the service: a failed install starts it again (installer.nsi .onInstFailed).
 Var AnxServiceStopped
 
 ; The service (it holds agent-nexus.exe) and every user's window.
@@ -48,32 +54,46 @@ Var AnxServiceStopped
   Pop $0
 !macroend
 
-; An install that fails after the pre-install step stopped the service (files in use, disk full)
-; leaves the old version in place: start its service again rather than leave the machine without a
-; core. Only when this installer stopped it.
-Function .onInstFailed
-  ${If} $AnxServiceStopped == 1
-    !insertmacro ANX_START_SYSTEM
+; The core, plugins and window a user runs from their own installation: the same clean stop the updater uses.
+!macro ANX_SHUTDOWN_MANAGER
+  ${If} ${FileExists} "$INSTDIR\agent-nexus.exe"
+    DetailPrint "Stopping Agent Nexus..."
+    ExecWait '"$INSTDIR\agent-nexus.exe" --shutdown-manager --timeout 20'
   ${EndIf}
-FunctionEnd
+!macroend
 
 !macro NSIS_HOOK_PREINSTALL
-  !insertmacro ANX_STOP_SYSTEM
+  ${If} $ForUser = 1
+    !insertmacro ANX_SHUTDOWN_MANAGER
+  ${Else}
+    !insertmacro ANX_STOP_SYSTEM
+  ${EndIf}
 !macroend
 
 ; Unpack the frozen runtime (runtime\<tag>\core\anx.exe and the frozen builtins: no Python environment is
 ; built and nothing is downloaded) and run its core's self-check, so the first start after an install or update
 ; needs no preparation (9.7).
 !macro NSIS_HOOK_POSTINSTALL
-  DetailPrint "正在设置 Agent Nexus 系统服务（准备运行环境），请稍候..."
-  nsExec::ExecToLog '"$INSTDIR\agent-nexus.exe" --setup-system'
-  Pop $0
-  ${If} $0 != 0
-    DetailPrint "系统服务没有设置好（$0，详见 %ProgramData%\AgentNexus\.anx\logs\setup-system.log）：请以管理员身份运行 agent-nexus.exe --setup-system"
+  ${If} $ForUser = 1
+    nsExec::ExecToLog '"$INSTDIR\agent-nexus.exe" --prepare-runtime'
+    Pop $0
+    ; complete or not there at all: the core runs what it finds under that name
+    ${If} ${FileExists} "$LOCALAPPDATA\AgentNexus\*.json"
+      CopyFiles /SILENT /FILESONLY "$EXEPATH" "$LOCALAPPDATA\AgentNexus\system-setup.new"
+      Delete "$LOCALAPPDATA\AgentNexus\system-setup.exe"
+      Rename "$LOCALAPPDATA\AgentNexus\system-setup.new" "$LOCALAPPDATA\AgentNexus\system-setup.exe"
+    ${EndIf}
+  ${Else}
+    DetailPrint "正在设置 Agent Nexus 系统服务（准备运行环境），请稍候..."
+    nsExec::ExecToLog '"$INSTDIR\agent-nexus.exe" --setup-system'
+    Pop $0
+    ${If} $0 != 0
+      DetailPrint "系统服务没有设置好（$0，详见 %ProgramData%\AgentNexus\.anx\logs\setup-system.log）：请以管理员身份运行 agent-nexus.exe --setup-system"
+    ${EndIf}
+    ; Whatever --setup-system reported, the service the pre-install step stopped runs again (it
+    ; starts the service itself on success, and even after most failures; this covers the rest).
+    !insertmacro ANX_START_SYSTEM
   ${EndIf}
-  ; Whatever --setup-system reported, the service the pre-install step stopped runs again (it
-  ; starts the service itself on success, and even after most failures; this covers the rest).
-  !insertmacro ANX_START_SYSTEM
   ; anx for the owner's own terminals: $INSTDIR\bin (the native forwarder anx.exe, its anx.root and the Git Bash
   ; anx) appended to this install scope's PATH (cli_path.rs; also refreshes the copy after an update). Terminals
   ; opened from now on find it.
@@ -99,12 +119,16 @@ FunctionEnd
     ${EndIf}
     SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
   ${EndIf}
-  ${If} $UpdateMode <> 1
-    DetailPrint "Removing the Agent Nexus service..."
-    nsExec::Exec '"$INSTDIR\agent-nexus.exe" --remove-system'
-    Pop $0
+  ${If} $ForUser = 1
+    !insertmacro ANX_SHUTDOWN_MANAGER
+  ${Else}
+    ${If} $UpdateMode <> 1
+      DetailPrint "Removing the Agent Nexus service..."
+      nsExec::Exec '"$INSTDIR\agent-nexus.exe" --remove-system'
+      Pop $0
+    ${EndIf}
+    !insertmacro ANX_STOP_SYSTEM
   ${EndIf}
-  !insertmacro ANX_STOP_SYSTEM
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
@@ -122,7 +146,12 @@ FunctionEnd
   ${EndIf}
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
-    SetShellVarContext all
-    RmDir /r "$APPDATA\AgentNexus"
+    ${If} $ForUser = 1
+      SetShellVarContext current
+      RmDir /r "$LOCALAPPDATA\AgentNexus"
+    ${Else}
+      SetShellVarContext all
+      RmDir /r "$APPDATA\AgentNexus"
+    ${EndIf}
   ${EndIf}
 !macroend

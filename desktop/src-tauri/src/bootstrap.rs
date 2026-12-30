@@ -1508,6 +1508,8 @@ pub fn run() {
             // Installed for all users, the core updates the installation itself (linux_update.py).
             if !crate::system::system_mode() {
                 if let Ok(root) = resolve_root() { updates::schedule(app.handle().clone(), root); }
+            } else {
+                crate::system::drop_setup_copy();
             }
             launch(app.handle(), &args, true);
             Ok(())

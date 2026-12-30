@@ -34,8 +34,8 @@ def release(tmp_path: Path, version="0.2.1", url=None) -> Path:
     bundle = dist / f"agent-nexus_{version}_aarch64.app.tar.gz"
     bundle.write_bytes(b"bundle")
     (dist / (bundle.name + ".sig")).write_text(SIGNATURE, encoding="utf-8")
-    assert latest.main(["--macos-bundle", str(bundle), "--tag", f"v{version}", "--base-url", f"{BASE}/releases/{version}",
-                        "--out", str(dist / "latest.json")]) == 0
+    assert latest.main(["--setup", str(setup), "--macos-bundle", str(bundle), "--tag", f"v{version}",
+                        "--base-url", f"{BASE}/releases/{version}", "--out", str(dist / "latest.json")]) == 0
     if url:
         feed = json.loads((dist / "latest.json").read_text(encoding="utf-8"))
         feed["platforms"]["darwin-aarch64"]["url"] = url

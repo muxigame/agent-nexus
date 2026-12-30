@@ -374,14 +374,19 @@ jobs:
         run: uv run python scripts/session_helper_smoke.py
       - name: Install, start, uninstall
         if: runner.os != 'Linux'
-        timeout-minutes: 20
+        timeout-minutes: 30
         env:
           ANX_EPHEMERAL_INSTALLER_SMOKE: "1"
         run: |
           set -eu
           py="$(uv python find "$PYTHON_VERSION")"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            "$py" scripts/installer_smoke.py windows "$(ls artifacts/agent-nexus_*_x64-setup.exe | head -n 1)"
+            # the last version that installs for one user: updated by the new installer, then made the service of
+            curl -sSfL --retry 3 -o agent-nexus_0.8.77_x64-setup.exe \
+              https://github.com/muxigame/agent-nexus/releases/download/v0.8.77/agent-nexus_0.8.77_x64-setup.exe
+            echo "b9925f83101b8a523facd8330a8cb31064d41f8caec64d41bbf46ae6240f20a6  agent-nexus_0.8.77_x64-setup.exe" | sha256sum -c -
+            "$py" scripts/installer_smoke.py windows "$(ls artifacts/agent-nexus_*_x64-setup.exe | head -n 1)" \
+              --previous agent-nexus_0.8.77_x64-setup.exe
           else
             "$py" scripts/installer_smoke.py macos "$(ls -d desktop/src-tauri/target/release/bundle/macos/*.app | head -n 1)"
           fi

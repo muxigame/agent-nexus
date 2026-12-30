@@ -693,7 +693,7 @@ def test_ext_hello_offers_the_video_features_and_takes_feedback_and_chroma(monke
         writer.write(struct.pack(">BxH", 2, len(encodings)) + struct.pack(f">{len(encodings)}i", *encodings))
         seen = await _server_messages(reader, lambda k, p: k == 251 and p["t"] == "screens")
         hello = seen[0][1]
-        assert hello["video"] == ["feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1"]
+        assert hello["video"] == ["feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1", "ping"]
         assert hello["features"] == ["screens", "clip-text", "clip-image", "clip-files"]
         writer.write(_ext({"t": "fb", "rx": 250000, "q": 4, "rq": 1, "dec": 7.5, "drop": 0, "skip": 2, "fps": 58}))
         writer.write(_ext({"t": "fb", "rx": "lots"}))  # not a report: ignored
@@ -706,6 +706,9 @@ def test_ext_hello_offers_the_video_features_and_takes_feedback_and_chroma(monke
         assert session.feedback.reports == 1 and session.feedback.rx == 250000 and session.feedback.q == 4
         assert session.feedback.fresh() and session.feedback.behind(1 / 60)
         assert session.chroma == "444"  # (the next _pace reopens the encoder: _apply_rate)
+        writer.write(_ext({"t": "ping", "id": 7}))
+        pong = await _server_messages(reader, lambda k, p: k == 251 and p["t"] == "pong")
+        assert pong[-1][1]["id"] == 7
         writer.close()
         server.close()
 

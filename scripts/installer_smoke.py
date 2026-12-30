@@ -11,6 +11,12 @@ service), then:
 * the ``anx`` forwarder the installer put in ``<install dir>\\bin`` reaches it (``anx status``);
 * the uninstaller removes the install folder and the service.
 
+With ``--previous OLD-SETUP.exe`` (0.8.77, the last one that installs for one user) it then goes the way of such an
+installation, over the data the first part left in ``%ProgramData%``: the old version installed and running without
+administrator rights; its updater's run of the new installer, without them too, which updates it in place with no
+prompt; the installer that update kept, run with them, which leaves the service with the user's data and nothing of
+the per-user installation.
+
 macOS (``macos APP``): an unsigned/ad hoc ``.app`` carries the frozen core in ``Contents/Resources/runtime`` (and no
 Python environment); the app itself (``Contents/MacOS``, ``ANX_ROOT`` a temporary root) starts that core in place
 until ``/api/ping`` answers from a frozen core whose process is inside the bundle, and nothing is unpacked into the
@@ -239,6 +245,52 @@ def service_state(name: str = "AgentNexus") -> str:
     return line.split()[-1] if done.returncode == 0 and line else ""
 
 
+def run_restricted(command: list[str], timeout: float | None) -> int | None:
+    """``command`` as a program its user starts without administrator rights (a Safer "normal user" token: the CI
+    machines have no UAC, so every process there is elevated); its exit code, None without ``timeout``: not waited."""
+    import ctypes
+    from ctypes import wintypes
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+                    ("lpTitle", wintypes.LPWSTR), ("numbers", wintypes.DWORD * 8), ("wShowWindow", wintypes.WORD),
+                    ("cbReserved2", wintypes.WORD), ("lpReserved2", ctypes.c_void_p), ("handles", wintypes.HANDLE * 3)]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE), ("dwProcessId", wintypes.DWORD),
+                    ("dwThreadId", wintypes.DWORD)]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN = 2, 0x20000, 1
+    level, token, process = wintypes.HANDLE(), wintypes.HANDLE(), PROCESS_INFORMATION()
+    startup = STARTUPINFOW(cb=ctypes.sizeof(STARTUPINFOW))
+    line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+    if not (advapi32.SaferCreateLevel(SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN,
+                                      ctypes.byref(level), None)
+            and advapi32.SaferComputeTokenFromLevel(level, None, ctypes.byref(token), 0, None)
+            and advapi32.CreateProcessAsUserW(token, None, line, None, None, False, 0, None, None,
+                                              ctypes.byref(startup), ctypes.byref(process))):
+        raise SmokeError(f"{command[0]} did not start without administrator rights: "
+                         f"{ctypes.WinError(ctypes.get_last_error())}")
+    if timeout is None:
+        return None
+    if kernel32.WaitForSingleObject(process.hProcess, int(timeout * 1000)):
+        raise SmokeError(f"still running after {timeout:.0f}s: {command}")
+    code = wintypes.DWORD()
+    kernel32.GetExitCodeProcess(process.hProcess, ctypes.byref(code))
+    return code.value
+
+
+def registry_value(hive: str, key: str, name: str) -> str | None:
+    import winreg
+    try:
+        with winreg.OpenKey(getattr(winreg, hive), key) as opened:
+            return str(winreg.QueryValueEx(opened, name)[0])
+    except OSError:
+        return None
+
+
 def _block(program: Path) -> None:
     """The rule Windows' own dialog leaves when nobody with rights answers it."""
     subprocess.run(["netsh", "advfirewall", "firewall", "add", "rule", "name=muxi-p2p-agent.exe", "dir=in",
@@ -287,7 +339,7 @@ def windows(setup: Path, timeout: float) -> dict:
         raise SmokeError(f"the installer exited with {result.returncode}")
     if not (install / "agent-nexus.exe").is_file():
         raise SmokeError(f"no agent-nexus.exe in {install} after the silent install; {where_installed(local)}")
-    if (local / "Agent Nexus").exists() or (local / "AgentNexus").exists():
+    if any((local / name).exists() for name in ("Agent Nexus", "Programs/Agent Nexus", "AgentNexus")):
         raise SmokeError(f"something was installed for the user alone; {where_installed(local)}")
     report["install"] = str(install)
     current = root / "runtime" / "current"
@@ -350,6 +402,85 @@ def windows(setup: Path, timeout: float) -> dict:
     if any(p2p_firewall.parse_rules(p2p_firewall.read_rules(), str(agent))):
         raise SmokeError(f"the uninstaller left a firewall rule on {agent}")
     report["uninstalled"] = True
+    return report
+
+
+def upgrade(setup: Path, previous: Path, timeout: float) -> dict:
+    """A per-user installation of the ``previous`` version becomes the system service (see the module's text)."""
+    from agent_nexus import __version__, system_install
+    local, machine = Path(os.environ["LOCALAPPDATA"]), Path(os.environ["ProgramData"]) / "AgentNexus"
+    install, root = local / "Programs" / "Agent Nexus", local / "AgentNexus"
+    app = install / "agent-nexus.exe"
+    uninstall, run = (rf"Software\Microsoft\Windows\CurrentVersion\{name}" for name in (r"Uninstall\Agent Nexus", "Run"))
+    report: dict = {"previous": str(previous)}
+    code = run_restricted([str(previous), "/S", "/CurrentUser"], 600)
+    if code != 0 or not app.is_file():
+        raise SmokeError(f"{previous.name} was not installed for the user ({code}); {where_installed(local)}")
+    # What a joined device has; its core neither connects nor updates here.
+    port = free_port()
+    set_port(root, port)
+    config = json.loads((root / "agent-nexus.json").read_text(encoding="utf-8-sig"))
+    config.setdefault("cloud", {})["enabled"] = False
+    config.setdefault("desktop", {})["update"] = {"mode": "off"}
+    (root / "agent-nexus.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+    token = Path("secrets") / "cloud" / "device-token"
+    (root / token).parent.mkdir(parents=True, exist_ok=True)
+    (root / token).write_text("smoke", encoding="utf-8")
+
+    def answering(version: str, where: Path, service: bool) -> dict:
+        ping: dict = {}
+
+        def answered() -> bool:
+            nonlocal ping
+            ping = get(f"http://127.0.0.1:{port}/api/ping") or {}
+            return ping.get("anx") == version and ping.get("root", "").lower() == str(where).lower()
+
+        if not wait(answered, timeout) or (ping.get("system_service") is True) is not service:
+            raise SmokeError(f"no core {version} for {where} on port {port} (last: {ping}); service "
+                             f"{service_state()!r}; {where_installed(local)}\n"
+                             + "\n".join(tail(base / ".anx" / "logs" / name) for base in (root, machine)
+                                         for name in ("startup.log", "setup-system.log")))
+        return ping
+
+    old = previous.name.split("_")[1]
+    run_restricted([str(app), "--autostart"], None)
+    answering(old, root, False)
+
+    # The updater of that version: its core stopped, the new installer started with the window's own arguments.
+    started = time.monotonic()
+    code = run_restricted([str(setup), "/S", "/R", "/UPDATE", "/ARGS", "--autostart"], 600)
+    if code != 0:
+        raise SmokeError(f"the update of the per-user installation exited with {code}; {where_installed(local)}")
+    answering(__version__, root, False)
+    report["update_s"] = round(time.monotonic() - started, 1)
+    kept = root / system_install.SETUP
+    if service_state() or registry_value("HKEY_LOCAL_MACHINE", uninstall, "DisplayVersion"):
+        raise SmokeError(f"an update without administrator rights went machine-wide; {where_installed(local)}")
+    if registry_value("HKEY_CURRENT_USER", uninstall, "DisplayVersion") != __version__ or not kept.is_file() \
+            or kept.stat().st_size != setup.stat().st_size:
+        raise SmokeError(f"the per-user installation was not updated in place, or {kept} was not kept; "
+                         f"{where_installed(local)}")
+
+    # What the core then starts through UAC (system_install.offer); it goes on answering until it is told to stop.
+    started = time.monotonic()
+    result = subprocess.run(f'"{kept}" {system_install.ARGUMENTS}', timeout=900, check=False)
+    if result.returncode != 0:
+        raise SmokeError(f"{kept} exited with {result.returncode}; {where_installed(local)}")
+    answering(__version__, machine, True)
+    report["convert_s"] = round(time.monotonic() - started, 1)
+    if service_state() != "RUNNING" or not (machine / token).is_file():
+        raise SmokeError(f"the service ({service_state()!r}) has not taken over the user's data\n"
+                         + tail(machine / ".anx" / "logs" / "setup-system.log"))
+    left = {"app": app.exists(), "uninstall": registry_value("HKEY_CURRENT_USER", uninstall, "UninstallString"),
+            "autostart": registry_value("HKEY_CURRENT_USER", run, "Agent Nexus"),
+            "PATH": str(install).lower() in (registry_value("HKEY_CURRENT_USER", "Environment", "Path") or "").lower()}
+    if any(left.values()):
+        raise SmokeError(f"the per-user installation is still there: {left}")
+    shortcut = Path(os.environ["ProgramData"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    if not registry_value("HKEY_LOCAL_MACHINE", run, "Agent Nexus") or not list(shortcut.rglob("Agent Nexus.lnk")):
+        raise SmokeError(f"no machine-wide start entry or shortcut below {shortcut}")
+    # The window the installer started last removes the kept installer (it needs a desktop to start on).
+    report["package_removed"] = wait(lambda: not kept.exists(), 60, 1)
     return report
 
 
@@ -485,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("platform", choices=["windows", "macos", "ubuntu"])
     parser.add_argument("path", type=Path, nargs="?", help="windows: the NSIS setup exe; macos: the .app; ubuntu: the "
                                                            "installed program folder (default /usr/lib/agent-nexus)")
+    parser.add_argument("--previous", type=Path, help="windows: the setup exe of 0.8.77, to upgrade from as well")
     parser.add_argument("--timeout", type=float, default=180, help="seconds to wait for /api/ping")
     args = parser.parse_args(argv)
     try:
@@ -494,6 +626,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("the installer or app is required")
         else:
             report = (windows if args.platform == "windows" else macos)(args.path.resolve(), args.timeout)
+            if args.previous:
+                report["upgrade"] = upgrade(args.path.resolve(), args.previous.resolve(), args.timeout)
     except (SmokeError, OSError, subprocess.SubprocessError) as error:
         print(f"installer smoke failed: {error}", file=sys.stderr)
         return 1

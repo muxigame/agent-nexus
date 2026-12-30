@@ -216,8 +216,7 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # latest.json names the macOS updates (Windows updates itself through the gateway, make_latest_json.py says why);
-  # written once every platform was built
+  # latest.json names every platform's signed update, so it is written once all of them exist
   feed:
     needs: [windows, macos]
     if: ${{ !cancelled() && needs.windows.result == 'success' && needs.macos.result == 'success' }}
@@ -246,6 +245,7 @@ jobs:
             macos+=(--macos-bundle "$bundle")
           done
           python3 scripts/make_latest_json.py \
+            --setup "release/agent-nexus_${version}_x64-setup.exe" \
             "${macos[@]}" \
             --tag "${GITHUB_REF_NAME}" --base-url "${OSS_PUBLIC_BASE}/releases/${version}" \
             --notes "Agent Nexus ${GITHUB_REF_NAME}" --out feed/latest.json

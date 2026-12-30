@@ -75,8 +75,14 @@ mod windows {
     const USER_ENV: &str = "Environment";
     const MACHINE_ENV: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
+    /// The machine-wide installation (its service is there); not a per-user copy it is just replacing.
+    fn machine() -> bool {
+        crate::system::system_mode()
+            && !env::current_exe().is_ok_and(|exe| exe.to_string_lossy().to_ascii_lowercase().contains(r"\appdata\local\"))
+    }
+
     fn scope() -> (RegKey, &'static str) {
-        if crate::system::system_mode() {
+        if machine() {
             (RegKey::predef(HKEY_LOCAL_MACHINE), MACHINE_ENV)
         } else {
             (RegKey::predef(HKEY_CURRENT_USER), USER_ENV)
@@ -84,7 +90,7 @@ mod windows {
     }
 
     fn owner_hive() -> RegKey {
-        if crate::system::system_mode() { RegKey::predef(HKEY_LOCAL_MACHINE) } else { RegKey::predef(HKEY_CURRENT_USER) }
+        if machine() { RegKey::predef(HKEY_LOCAL_MACHINE) } else { RegKey::predef(HKEY_CURRENT_USER) }
     }
 
     fn bin_dir() -> Result<PathBuf, String> {

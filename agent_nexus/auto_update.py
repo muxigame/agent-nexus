@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import desktop, linux_update, paths
+from . import desktop, linux_update, paths, system_install
 
 log = logging.getLogger(__name__)
 MODES = ("auto", "notify", "off")
@@ -470,6 +470,11 @@ async def loop(root: Path, busy: Callable[[], object] | None = None,
         await asyncio.sleep(TICK_S)
         state.sample(_sample(busy))
         now = clock()
+        if not state.reasons and not state.manual:
+            try:
+                await system_install.offer(Path(root))
+            except Exception as exc:
+                log.warning("system install: %s", exc)
         if mode(root) != "auto":
             state.clear()
             continue

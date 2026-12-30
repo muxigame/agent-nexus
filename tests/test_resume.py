@@ -488,7 +488,7 @@ class Tunnels:
     def __init__(self, punch_s: float):
         from types import SimpleNamespace
         self.ports: dict[str, int] = {}
-        self.links = {"cloud-1": SimpleNamespace(alive=True, port=0, route="P2P 直连", used=0.0)}
+        self.links = {"cloud-1": SimpleNamespace(alive=True, port=0, route="P2P 直连", used=0.0, ends=("192.0.2.4:1", "192.0.2.9:1"))}
         self.punch_s = punch_s
         self.builds: list[str] = []
         self.pinned: set[str] = set()
@@ -502,7 +502,8 @@ class Tunnels:
         await asyncio.sleep(self.punch_s)
         if target not in self.ports:
             raise RuntimeError("打洞未成功")
-        self.links[target] = SimpleNamespace(alive=True, port=self.ports[target], route="P2P 直连", used=0.0)
+        self.links[target] = SimpleNamespace(alive=True, port=self.ports[target], route="P2P 直连", used=0.0,
+                                             ends=("192.0.2.4:2", "198.51.100.7:2"))
         return self.ports[target], "P2P 直连"
 
     def forget(self, target):
@@ -657,6 +658,8 @@ def test_the_console_moves_a_relayed_desktop_to_the_direct_tunnel_when_the_punch
                 time.sleep(0.02)
         assert bytes(got) == _pattern(size)
         assert bytes(desktop.up) == b"still-here"
+        assert routes == [{"relayed": True, "tunnel": ["192.0.2.4:1", "192.0.2.9:1"]},
+                          {"relayed": False, "tunnel": ["192.0.2.4:2", "198.51.100.7:2"]}]
         assert desktop.sessions == 1, "one session: no reconnect"
         assert ("remote_ticket", "cloud-1", "relay") in calls
         assert len([c for c in calls if c == ("remote_ticket", "pc-b", "desktop")]) >= 2  # a fresh ticket to move
@@ -664,7 +667,6 @@ def test_the_console_moves_a_relayed_desktop_to_the_direct_tunnel_when_the_punch
         while hubs["T"].sessions and time.monotonic() < deadline:
             time.sleep(0.02)
         assert hubs["T"].sessions == {}  # ended with the socket (END: no wait for a resume)
-        assert routes[0]["relayed"] is True and routes[1]["relayed"] is False
 
 
 def test_fast_relay_setting_is_unset_true_or_false(tmp_path):

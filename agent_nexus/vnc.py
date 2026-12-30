@@ -236,8 +236,9 @@ WARM_QUALITY = 8
 #: takes ``{"t":"chroma","mode":"444"}`` and answers with the chroma it encodes
 #: ``kf`` -- it takes ``{"t":"kf"}`` (a key frame now: a viewer that skipped deltas behind a decoder backlog;
 #: at most one per KF_GAP, one asked for sooner put off to then); ``stats`` -- it takes ``{"t":"stats"}`` (decode_q, render_lag ms, decoded,
-#: dropped: a viewer more than STATS_QUEUE pictures or STATS_LAG behind gets at most STATS_FPS and no raise)
-VIDEO_FEATURES = ("feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1")
+#: dropped: a viewer more than STATS_QUEUE pictures or STATS_LAG behind gets at most STATS_FPS and no raise);
+#: ``ping`` -- it answers ``{"t":"ping","id"}`` with ``{"t":"pong","id"}`` (the viewer's round-trip time)
+VIDEO_FEATURES = ("feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1", "ping")
 KF_GAP = 0.3
 #: capture failing: the first retry after this long, doubling up to RECAPTURE_MAX (a lock screen or UAC prompt
 #: comes back within that; a capture that cannot work is not reopened twice a second for hours)
@@ -1837,6 +1838,8 @@ class Session:
             self._key_frame_asked()
         elif kind == "stats":
             self._stats_message(message)
+        elif kind == "ping" and isinstance(message.get("id"), int):
+            self._spawn(self._ext_send({"t": "pong", "id": message["id"]}))
         elif isinstance(kind, str) and kind.startswith("lane-"):
             if self.lane_config is not None:  # offered in the hello only then; otherwise ignored
                 self._spawn(self._lane_message(message))

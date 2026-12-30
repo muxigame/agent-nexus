@@ -122,7 +122,7 @@ class FakeConnector:
     """Live tunnels to the relays; the punch to the target takes ``punch_s`` and fails."""
 
     def __init__(self, live: dict[str, int], punch_s: float):
-        self.links = {target: SimpleNamespace(alive=True, port=port, route="P2P 直连", used=0.0)
+        self.links = {target: SimpleNamespace(alive=True, port=port, route="P2P 直连", used=0.0, ends=None)
                       for target, port in live.items()}
         self.punch_s = punch_s
         self.builds: list[str] = []

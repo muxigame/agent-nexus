@@ -75,6 +75,9 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+; Agent Nexus: 1 when this run updates (or removes) a per-user installation of 0.8.77 or older, or one such an
+; update left behind; else everything is machine-wide (hooks.nsh).
+Var ForUser
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -101,9 +104,11 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !uninstfinalize '${UNINSTALLERSIGNCOMMAND}'
 !endif
 
-; Handle install mode, `perUser` or `perMachine` (ours: hooks.nsh)
+; Handle install mode, `perUser` or `perMachine` (ours; hooks.nsh)
 !if "${INSTALLMODE}" == "perMachine"
-  RequestExecutionLevel admin
+  ; Agent Nexus: .onInit asks for administrator rights itself. The updater of a per-user installation starts this
+  ; installer with nobody watching: that run must go through without a prompt.
+  RequestExecutionLevel user
 !endif
 
 !if "${INSTALLMODE}" == "currentUser"
@@ -397,6 +402,17 @@ Function RunMainBinary
   nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
 FunctionEnd
 
+; Agent Nexus: the window (and a core the hooks did not stop). A per-user run ends only its own user's.
+!macro ANX_CLOSE_APP
+  ${If} $ForUser = 1
+    nsis_tauri_utils::KillProcessCurrentUser "${MAINBINARYNAME}.exe"
+    Pop $R0
+    Sleep 500
+  ${Else}
+    !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ${EndIf}
+!macroend
+
 ; Uninstaller Pages
 ; 1. Confirm uninstall page
 Var DeleteAppDataCheckbox
@@ -472,6 +488,33 @@ Function .onInit
   !endif
 
   !insertmacro SetContext
+
+  ; Agent Nexus: without administrator rights, a silent update of this user's own installation goes on as it is
+  ; (hooks.nsh keeps this installer there, and the new core makes the system service of it later); anything else
+  ; starts again as administrator.
+  UserInfo::GetAccountType
+  Pop $R9
+  ${If} $R9 != "Admin"
+    ReadRegStr $R8 HKCU "${MANUPRODUCTKEY}" ""
+    ${If} $UpdateMode = 1
+    ${AndIf} $R8 != ""
+    ${AndIf} ${FileExists} "$R8\${MAINBINARYNAME}.exe"
+      StrCpy $ForUser 1
+      SetShellVarContext current
+      StrCpy $INSTDIR $R8
+      Return
+    ${EndIf}
+    ${GetParameters} $R9
+    ClearErrors
+    ExecShell "runas" "$EXEPATH" "$R9"
+    ${IfThen} ${Errors} ${|} SetErrorLevel 1223 ${|} ; ERROR_CANCELLED
+    Quit
+  ${EndIf}
+  ; An update that finds no machine-wide installation sets one up (the per-user one is retired): with its shortcuts.
+  ReadRegStr $R8 HKLM "${MANUPRODUCTKEY}" ""
+  ${IfNot} ${FileExists} "$R8\${MAINBINARYNAME}.exe"
+    StrCpy $UpdateMode 0
+  ${EndIf}
 
   ${If} $INSTDIR == "${PLACEHOLDER_INSTALL_DIR}"
     ; Set default install location
@@ -616,7 +659,7 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro ANX_CLOSE_APP
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -715,14 +758,50 @@ Function .onInstSuccess
   ${OrIf} ${Silent}
     ${GetOptions} $CMDLINE "/R" $R0
     ${IfNot} ${Errors}
-      ${GetOptions} $CMDLINE "/ARGS" $R0
+      ; Agent Nexus: the arguments of a per-user window name its own data folder; the machine-wide one shows
+      ; the service, in the tray
+      StrCpy $R0 "--autostart"
+      ${IfThen} $ForUser = 1 ${|} ${GetOptions} $CMDLINE "/ARGS" $R0 ${|}
       nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+; Agent Nexus: an install that fails after the pre-install step stopped the core (files in use, disk full) leaves
+; the old version in place: it runs again, rather than leave the machine without a core.
+Function .onInstFailed
+  ${If} $AnxServiceStopped = 1
+    !insertmacro ANX_START_SYSTEM
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $CMDLINE "/R" $R0
+  ${IfNot} ${Errors}
+    ReadRegStr $R0 HKCU "${MANUPRODUCTKEY}" ""
+    ${If} $R0 != ""
+    ${AndIf} ${FileExists} "$R0\${MAINBINARYNAME}.exe"
+      nsis_tauri_utils::RunAsUser "$R0\${MAINBINARYNAME}.exe" "--autostart"
     ${EndIf}
   ${EndIf}
 FunctionEnd
 
 Function un.onInit
   !insertmacro SetContext
+
+  ; Agent Nexus: a per-user installation is removed as its user (--setup-system also runs this, elevated, maybe as
+  ; another account); the machine-wide one needs an administrator.
+  ReadRegStr $R8 HKLM "${MANUPRODUCTKEY}" ""
+  ${If} $R8 != $INSTDIR
+    StrCpy $ForUser 1
+    SetShellVarContext current
+  ${Else}
+    UserInfo::GetAccountType
+    Pop $R9
+    ${If} $R9 != "Admin"
+      ${GetParameters} $R9
+      ExecShell "runas" "$INSTDIR\uninstall.exe" "$R9"
+      Quit
+    ${EndIf}
+  ${EndIf}
 
   !insertmacro MUI_UNGETLANGUAGE
 
@@ -743,7 +822,7 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro ANX_CLOSE_APP
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
@@ -813,11 +892,7 @@ Section Uninstall
   ${EndIf}
 
   ; Remove registry information for add/remove programs
-  !if "${INSTALLMODE}" == "perMachine"
-    DeleteRegKey HKLM "${UNINSTKEY}"
-  !else
-    DeleteRegKey HKCU "${UNINSTKEY}"
-  !endif
+  DeleteRegKey SHCTX "${UNINSTKEY}"
 
   ; Removes the Autostart entry for ${PRODUCTNAME} from the HKCU Run key if it exists.
   ; This ensures the program does not launch automatically after uninstallation if it exists.

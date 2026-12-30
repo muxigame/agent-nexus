@@ -23,8 +23,9 @@ export const FEATURES = ["screens", "clip-text", "clip-image", "clip-files"];
  *  it {"t":"fb"} reports; "yuv444" -- it takes {"t":"chroma","mode":"444"}. A host without the list (older)
  *  is sent neither. "kf": it takes {"t":"kf"} (a key frame now, throttled), so the decoder may skip deltas
  *  behind a backlog (SteadyH264Decoder.skipBacklog); "stats": it takes {"t":"stats"} (the fb report's
- *  newer name: this viewer keeps sending fb, which such a host takes too). */
-export const VIDEO_FEATURES = ["feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1"];
+ *  newer name: this viewer keeps sending fb, which such a host takes too); "ping": it answers {"t":"ping","id"}
+ *  with {"t":"pong","id"} (the bar's round-trip time). */
+export const VIDEO_FEATURES = ["feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1", "ping"];
 /** how often the viewer reports to a host that takes feedback (ms) */
 export const FEEDBACK_MS = 250;
 
@@ -109,6 +110,7 @@ export class ExtState {
           virtualScreen: Boolean(message.virtual_screen) };
         return [{ do: "hello" }];
       }
+      case "pong": return [{ do: "pong", id: message.id }];
       case "chroma": return [{ do: "chroma", mode: message.mode === "444" ? "444" : "420" }];
       case "screens": {
         if (!Array.isArray(message.screens)) return [];
@@ -167,14 +169,15 @@ export function h264444Codec(width, height) {
 }
 
 /** The bar's status, a few characters (the tooltip has the rest):
- *  connecting "连接中…", reconnecting "重连中…", online "直连 · 60fps" / "中转 · 静止", else the label. */
-export function shortStatus({ state, relayed = null, fps = null, label = "" }) {
+ *  connecting "连接中…", reconnecting "重连中…", online "直连 · 60fps · 32ms" / "中转 · 静止 · 80ms", else the label.
+ *  ``rtt``: the round trip to the host in ms, null while it is not known (an older host never answers). */
+export function shortStatus({ state, relayed = null, fps = null, rtt = null, label = "" }) {
   if (state === "connecting") return label || "连接中…";
   if (state === "reconnecting") return "重连中…";
   if (state === "online") {
     const route = relayed === null ? "已连接" : relayed ? "中转" : "直连";
-    if (fps === null || fps === undefined) return route;
-    return `${route} · ${fps > 0 ? `${fps}fps` : "静止"}`;
+    return [route, fps === null ? "" : fps > 0 ? `${fps}fps` : "静止", rtt === null ? "" : `${Math.max(1, Math.round(rtt))}ms`]
+      .filter(Boolean).join(" · ");
   }
   return label;
 }

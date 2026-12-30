@@ -12,7 +12,8 @@
 //!    `runtime\<tag>\builtins\device\bin\anx-device.exe`) are under `runtime`;
 //!    on macOS they run from the app bundle, which is searched too.
 //! 4. `taskkill /T /F` what is left, check again; exit code 3 with the list
-//!    when something survives.
+//!    when something survives. A core that started this very run (the installer it
+//!    launched through UAC is its child) goes without its children.
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -27,12 +28,13 @@ pub const EXIT_RESIDUE: i32 = 3;
 pub const PROGRAM_DIRS: [&str; 5] = [".venv", "runtime", "plugins", "builtins", "tools"];
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Residue { pub pid: u32, pub name: String }
+pub struct Residue { pub pid: u32, pub name: String, pub above: bool }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn ps_quote(text: &str) -> String { format!("'{}'", text.replace('\'', "''")) }
 
-/// PowerShell that prints `pid<TAB>name` for every process belonging to `root`.
+/// PowerShell that prints `pid<TAB>name<TAB>above` for every process belonging to `root`; `above`: `me` descends
+/// from it.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn residue_script(root: &Path, exe: &Path, me: u32) -> String {
     let base = root.display().to_string();
@@ -41,21 +43,23 @@ pub fn residue_script(root: &Path, exe: &Path, me: u32) -> String {
     format!(concat!(
         "$ErrorActionPreference='SilentlyContinue';",
         "$dirs=@({dirs});$exe={exe};$me={me};",
-        "Get-CimInstance Win32_Process | Where-Object {{",
+        "$all=@(Get-CimInstance Win32_Process);$parent=@{{}};foreach ($p in $all) {{ $parent[$p.ProcessId]=$p.ParentProcessId }};",
+        "$above=@();$at=$parent[[uint32]$me];while ($at -and $above -notcontains $at) {{ $above+=$at;$at=$parent[$at] }};",
+        "$all | Where-Object {{",
         "$p=$_; if ($p.ProcessId -eq $me -or $p.ProcessId -eq $PID) {{ return $false }};",
         "if ($p.ExecutablePath -and $p.ExecutablePath -ieq $exe) {{ return $true }};",
         "foreach ($d in $dirs) {{",
         "if ($p.ExecutablePath -and $p.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase)) {{ return $true }};",
         "if ($p.CommandLine -and $p.CommandLine.IndexOf($d, [StringComparison]::OrdinalIgnoreCase) -ge 0) {{ return $true }} }};",
-        "$false }} | ForEach-Object {{ \"$($_.ProcessId)`t$($_.Name)\" }}"),
+        "$false }} | ForEach-Object {{ \"$($_.ProcessId)`t$($_.Name)`t$([int]($above -contains $_.ProcessId))\" }}"),
         dirs = dirs.join(","), exe = ps_quote(&exe.display().to_string()), me = me)
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn parse_residue(text: &str) -> Vec<Residue> {
     text.lines().filter_map(|line| {
-        let (pid, name) = line.trim().split_once('\t')?;
-        Some(Residue { pid: pid.trim().parse().ok()?, name: name.trim().to_string() })
+        let mut columns = line.trim().split('\t');
+        Some(Residue { pid: columns.next()?.parse().ok()?, name: columns.next()?.to_string(), above: columns.next() == Some("1") })
     }).collect()
 }
 
@@ -79,18 +83,24 @@ fn residue(root: &Path) -> Vec<Residue> {
         let pattern = pattern.display().to_string();
         if let Ok(out) = Command::new("pgrep").args(["-f", &pattern]).output() {
             for pid in String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
-                if pid != std::process::id() { found.push(Residue { pid, name: pattern.clone() }); }
+                if pid != std::process::id() { found.push(Residue { pid, name: pattern.clone(), above: false }); }
             }
         }
     }
     found
 }
 
-fn kill_tree(pid: u32) {
+fn kill(process: &Residue) {
+    let pid = process.pid.to_string();
     #[cfg(target_os = "windows")]
-    let mut command = { let mut c = Command::new("taskkill"); c.args(["/T", "/F", "/PID", &pid.to_string()]); c };
+    let mut command = {
+        let mut c = Command::new("taskkill");
+        c.args(["/F", "/PID", &pid]);
+        if !process.above { c.arg("/T"); }
+        c
+    };
     #[cfg(not(target_os = "windows"))]
-    let mut command = { let mut c = Command::new("kill"); c.args(["-9", &pid.to_string()]); c };
+    let mut command = { let mut c = Command::new("kill"); c.args(["-9", &pid]); c };
     quiet(&mut command);
     let _ = command.output();
 }
@@ -138,7 +148,7 @@ pub fn run(root: &Path, timeout: Duration) -> i32 {
     if !left.is_empty() {
         for process in &left {
             log(&format!("shutdown-manager: stopping leftover {} (pid {})", process.name, process.pid));
-            kill_tree(process.pid);
+            kill(process);
         }
         thread::sleep(Duration::from_secs(1));
         left = residue(root);
@@ -172,8 +182,8 @@ mod tests {
         assert!(script.contains("$me=42"));
         // The root itself is not a program folder: a shell opened in it is not residue.
         assert!(!script.contains(r"'D:\Data\O''Neil\AgentNexus\'"));
-        assert_eq!(parse_residue("123\tanx.exe\r\n\nbad\n7\tanx-device.exe\n"),
-            vec![Residue { pid: 123, name: "anx.exe".into() }, Residue { pid: 7, name: "anx-device.exe".into() }]);
+        assert_eq!(parse_residue("123\tanx.exe\t1\r\n\nbad\n7\tanx-device.exe\t0\n"),
+            vec![Residue { pid: 123, name: "anx.exe".into(), above: true }, Residue { pid: 7, name: "anx-device.exe".into(), above: false }]);
     }
 
     #[test]

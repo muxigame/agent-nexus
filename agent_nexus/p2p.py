@@ -398,14 +398,25 @@ def _udp_bridge(event: dict) -> tuple[int | None, bool]:
 class _Link:
     """One target's tunnel inside the daemon."""
 
-    def __init__(self, port: int, route: str, udp_port: int | None = None, *, udp_raw: bool = False):
+    def __init__(self, port: int, route: str, udp_port: int | None = None, *, udp_raw: bool = False,
+                 ends: tuple[str, str] | None = None):
         self.port, self.route, self.udp_port = port, route, udp_port
+        #: (this machine's, the peer's) address and port of the connection under the tunnel
+        self.ends = ends
         #: the datagram bridge at udp_port goes past QUIC, into the hole they share (both ends 0.8.77 or later)
         self.udp_raw = udp_raw and udp_port is not None
         self.used = time.monotonic()
         self.alive = True
         #: streams using the tunnel now (an open terminal or desktop): never idle meanwhile
         self.streams = 0
+
+
+def _link(event: dict) -> _Link:
+    """The tunnel a ready event reports."""
+    udp_port, udp_raw = _udp_bridge(event)
+    local, peer = event.get("local"), event.get("peer")
+    return _Link(int(event["port"]), str(event.get("route") or "P2P"), udp_port, udp_raw=udp_raw,
+                 ends=(str(local), str(peer)) if local and peer else None)
 
 
 class Connector:
@@ -458,7 +469,7 @@ class Connector:
         elif kind == "ready" and req_id in self._pending:
             fut, _ = self._pending.pop(req_id)
             if not fut.done():
-                fut.set_result((int(event["port"]), str(event.get("route") or "P2P"), *_udp_bridge(event)))
+                fut.set_result(_link(event))
         elif kind == "error" and req_id in self._pending:
             fut, _ = self._pending.pop(req_id)
             if not fut.done():
@@ -489,8 +500,7 @@ class Connector:
                 raise RuntimeError("打洞守护进程已退出")
             assert process.stdin is not None
             await process.stdin.drain()
-            port, route, udp_port, udp_raw = await asyncio.wait_for(fut, CONNECT_TIMEOUT_S)
-            return _Link(port, route, udp_port=udp_port, udp_raw=udp_raw)
+            return await asyncio.wait_for(fut, CONNECT_TIMEOUT_S)
         except asyncio.TimeoutError:
             self.daemon.send({"cmd": "close", "target": target})
             raise RuntimeError(f"打洞超时（{CONNECT_TIMEOUT_S:.0f} 秒）" + (f"，停在：{last[0]}" if last[0] else "")) from None

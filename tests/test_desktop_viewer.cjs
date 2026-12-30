@@ -148,20 +148,11 @@ test("a corrupt payload does not throw into noVNC", async () => {
   assert.equal(events.software, 0);
 });
 
-test("bit rates read like the bar shows them", async () => {
-  const { bitrateLabel } = await load("local/desktop.js").catch(() => ({}));
-  if (!bitrateLabel) return;  // the page module needs the browser
-  assert.equal(bitrateLabel(2_400_000), "2.4 Mbps");
-  assert.equal(bitrateLabel(860_000), "860 kbps");
-  assert.equal(bitrateLabel(12_000_000), "12 Mbps");
-});
-
 // -- desktop/3: the 帧率 setting, heartbeats, the pointer rate, 静止, and a host's refusal codes
 // (agent_nexus/static/local/desktop-protocol.js; the host side is vnc.py, docs/design.md §22)
 
 const fs = require("node:fs");
 const PY = path.join(__dirname, "../agent_nexus");
-const label = (bits) => `${Math.round(bits / 1000)} kbps`;
 
 test("the pseudo-encodings are the host's (vnc.ANX_FPS_BASE, ANX_FPS_MAX, ANX_KEEPALIVE)", async () => {
   const p = await load("local/desktop-protocol.js");
@@ -224,15 +215,6 @@ test("pointer moves keep up with the frame rate above 60", async () => {
   assert.equal(mouseDelay(90), 11);
   assert.equal(mouseDelay(144), 6);
   assert.equal(mouseDelay(240), 4);
-});
-
-test("a still screen reads 静止, not 0 fps; 连接中断？ only when heartbeats stopped", async () => {
-  const { statsText, SILENT_MS } = await load("local/desktop-protocol.js");
-  assert.equal(statsText({ codec: "H.264", fps: 58, bits: 8_000_000 }, label), "H.264 · 58 fps · 8000 kbps");
-  assert.equal(statsText({ codec: "H.264", fps: 0, bits: 900, heartbeats: true, silentMs: 200 }, label), "H.264 · 静止 · 1 kbps");
-  assert.equal(statsText({ codec: "JPEG", fps: 0, bits: 0, heartbeats: false, silentMs: 60_000 }, label), "JPEG · 静止 · 0 kbps",
-    "an older host sends nothing while still: that is normal");
-  assert.equal(statsText({ codec: "H.264", fps: 0, bits: 0, heartbeats: true, silentMs: SILENT_MS }, label), "H.264 · 连接中断？");
 });
 
 test("a refusal's close reason becomes Chinese guidance; every host code has words", async () => {
@@ -366,7 +348,7 @@ test("a host's refusal stops the reconnects; the local core's 4404s and plain te
   assert.equal(closeOutcome(null, 0), null);
   const page = fs.readFileSync(path.join(STATIC, "local/desktop.js"), "utf8");
   assert.match(page, /const outcome = closeOutcome\(session\.anxClose, attempts\);/);
-  assert.match(page, /prefs = \{ quality: DEFAULT_QUALITY, fps: 0, fit: true, clip: true, \.\.\.loadPrefs\(deviceId\) \}/);
+  assert.match(page, /prefs = \{ quality: DEFAULT_QUALITY, fps: 0, fit: true, \.\.\.loadPrefs\(deviceId\) \}/);
 });
 
 test("the close reason the host builds parses back (remote.desktop_close_reason)", async () => {
@@ -396,7 +378,7 @@ test("a Mac's missing permissions (desktop_mac_permissions) read as tags and the
   assert.match(devices, /gaps\.map\(\(gap\) => el\("button"/, "one 打开设置 per missing pane");
 });
 
-test("the decoder's window: queue length, longest gap while moving, dropped pictures", async () => {
+test("the decoder counts what waits in it and what never came out", async () => {
   const { decoder, rect, tick } = await setup();
   rect(KEY, 1);
   rect(DELTA);
@@ -405,26 +387,17 @@ test("the decoder's window: queue length, longest gap while moving, dropped pict
   assert.equal(decoder.queueLength(), 3);
   tick(16);
   live.emit(live.chunks[0].timestamp);
-  tick(120);
   live.emit(live.chunks[2].timestamp);  // the second never came out: dropped
-  let window = decoder.takeWindow();
-  assert.deepEqual(window, { queue: 0, queueMax: 3, gapMax: 120, dropped: 1, outputP95: 136 });
-  tick(5000);  // a still screen: no gap counted
-  rect(DELTA);
-  live.emit(live.chunks[3].timestamp);
-  window = decoder.takeWindow();
-  assert.deepEqual(window, { queue: 0, queueMax: 1, gapMax: 0, dropped: 1, outputP95: 0 });
+  assert.equal(decoder.queueLength(), 0);
+  assert.equal(decoder.dropped, 1);
 });
 
-test("linkStuck: only a desktop/3 host silent for STUCK_MS in a visible tab; the tooltip carries the viewer's numbers", async () => {
-  const { linkStuck, STUCK_MS, SILENT_MS, statsTitle } = await load("local/desktop-protocol.js");
-  assert.ok(STUCK_MS > SILENT_MS, "连接中断？ shows first");
+test("linkStuck: only a desktop/3 host silent for STUCK_MS in a visible tab", async () => {
+  const { linkStuck, STUCK_MS } = await load("local/desktop-protocol.js");
   assert.equal(linkStuck({ silentMs: STUCK_MS, heartbeats: true }), true);
   assert.equal(linkStuck({ silentMs: STUCK_MS - 1, heartbeats: true }), false);
   assert.equal(linkStuck({ silentMs: 60_000, heartbeats: false }), false, "an older host is silent while still");
   assert.equal(linkStuck({ silentMs: 60_000, heartbeats: true, visible: false }), false, "not in a hidden tab");
-  assert.match(statsTitle({ queue: 1, queueMax: 4, gapMax: 120, dropped: 2 }), /解码队列 1（最长 4）· 最长帧间隔 120 ms · 丢帧 2/);
-  assert.equal(statsTitle(null), "画面帧率与码率（每秒刷新）");
 });
 
 test("a wedged session is dropped through the back-off; the host beats on while its capture fails", () => {
@@ -513,20 +486,19 @@ test("bad Annex B is not a GPU failure; repeated corrupt streams still have a JP
   assert.equal(events.giveUp, 1);
 });
 
-test("the active source and measured output delay are distinct from the browser's decode preference", async () => {
-  const { displayDecoder, codecLabel, statsTitle } = await load("local/desktop-protocol.js");
+test("控制中心's details: the decoder of the source that draws, the encoding, the tunnel's two ends", async () => {
+  const { displayDecoder, connectionFacts } = await load("local/desktop-protocol.js");
   const { decoder } = await setup();
-  const lane = { lastDrawn: null, decoder: { software: true, fallbackReason: "出帧超时" } };
-  assert.equal(codecLabel(true, displayDecoder(decoder, lane)), "H.264 · 自动解码");
+  const lane = { lastDrawn: null, decoder: { software: true } };
+  const facts = (over) => connectionFacts({ h264: true, hardware: true, decoder: displayDecoder(decoder, lane), tunnel: null, ...over });
+  assert.deepEqual(facts(), [["解码方式", "硬件解码"], ["编码", "H.264"]]);
+  assert.deepEqual(facts({ tunnel: ["192.0.2.4:41000", "198.51.100.7:52000"] })[2], ["隧道", "192.0.2.4:41000 → 198.51.100.7:52000"]);
   lane.lastDrawn = 0;
-  assert.equal(codecLabel(true, displayDecoder(decoder, lane)), "H.264 · 软解优先（出帧超时）");
+  assert.equal(facts()[0][1], "软件解码", "the lane draws, and its decoder fell back");
   lane.lastDrawn = null;
   assert.equal(displayDecoder(decoder, lane), decoder);
-  assert.equal(codecLabel(false, lane.decoder), "JPEG");
-  for (let n = 1; n <= 20; n++) decoder.residence(n);
-  assert.match(statsTitle(decoder.takeWindow()), /出帧 P95 19 ms/);
-  assert.equal(decoder.takeWindow().outputP95, null, "do not recycle an old measurement on an idle screen");
-  assert.deepEqual(decoder.feedbackWindow().dec, 0, "do not count held time as decoder service time");
+  assert.equal(facts({ hardware: false })[0][1], "软件解码", "no hardware decoder here");
+  assert.deepEqual(facts({ h264: false }), [["解码方式", "软件解码"], ["编码", "JPEG"]]);
 });
 
 test("only a real draw for the current session uncovers the viewer; JPEG keeps the polling fallback", async () => {

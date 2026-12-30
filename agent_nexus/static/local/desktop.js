@@ -1,7 +1,7 @@
 // The client's 远程桌面: noVNC over the P2P tunnel to another device's built-in VNC (agent_nexus/vnc.py).
 // One view of a window of remote tabs (ui/tab-window.js), which has the bar, the strip and the dragging: here are the
-// remote screen, a few words of status and the 控制中心 button, which holds every control (画质, 帧率, view, keys,
-// 剪贴板同步, the connection's details, 重连). A dropped connection reconnects by itself; a host that refuses
+// remote screen, a few words of status and the 控制中心 button, which holds every control (画质, 帧率, view, the
+// connection's details, 重连). A dropped connection reconnects by itself; a host that refuses
 // (4404 + "code:<x>", e.g. a Mac without the screen-recording permission) gets its guidance and a 重试 button
 // instead (desktop-protocol.js).
 //
@@ -16,11 +16,12 @@ import { tabWindow } from "/ui/tab-window.js";
 import { el, mount, icon, fetchJSON, cachedJSON, toast, pill } from "/ui/ui.js";
 import { InlineCommitGaps } from "/local/desktop-commit-gaps.js";
 import { ENCODING_H264, armFirstPicture, withH264 } from "/local/desktop-rfb.js";
-import { closeOutcome, codecLabel, displayDecoder, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, statsText, statsTitle, STUCK_MS } from "/local/desktop-protocol.js";
+import { closeOutcome, connectionFacts, displayDecoder, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, STUCK_MS } from "/local/desktop-protocol.js";
 import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath,
   feedbackMessage, filesChipText, h264444Codec, isPasteKey, pasteChord, shortStatus } from "/local/desktop-ext.js";
 import { laneVideoSid, openLaneVideo, videoSocketURL } from "/local/desktop-video.js";
-/** how often a relayed session asks whether it moved to the direct tunnel (ms) */
+/** how often the page asks the host for the round-trip time, and the core for the route in use (ms) */
+const PING_MS = 2000;
 const ROUTE_POLL_MS = 2000;
 
 export { ENCODING_H264 };
@@ -39,15 +40,15 @@ const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 15000];
  *  decodes a tiny test frame, which Windows' hardware decoders often refuse -- and then every
  *  session fell back to JPEG -- so the configuration check is what decides. */
 export async function canDecodeH264() {
-  if (!("VideoDecoder" in window)) return false;
+  if (!("VideoDecoder" in window)) return "";
   for (const hardwareAcceleration of ["prefer-hardware", "no-preference"]) {
     try {
       const result = await VideoDecoder.isConfigSupported({ codec: "avc1.42401f", codedWidth: 1920, codedHeight: 1080,
         optimizeForLatency: true, hardwareAcceleration });
-      if (result.supported) return true;
+      if (result.supported) return hardwareAcceleration === "prefer-hardware" ? "hardware" : "software";
     } catch { /* try the next */ }
   }
-  return false;
+  return "";
 }
 
 /** WebCodecs can decode H.264 High 4:4:4 Predictive (profile_idc 244: "avc1.f4...") here -- full-color text
@@ -82,12 +83,6 @@ export function desktopSocketURL(deviceId, loc = location, screen = null, passiv
   if (Number.isInteger(screen) && screen >= 0) params.set("screen", String(screen));
   const query = params.size ? `?${params}` : "";
   return `${scheme}://${loc.host}/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/${passive ? "passive/" : ""}ws${query}`;
-}
-
-/** "2.4 Mbps" / "860 kbps" */
-export function bitrateLabel(bitsPerSecond) {
-  if (!(bitsPerSecond > 0)) return "0 kbps";
-  return bitsPerSecond >= 1e6 ? `${(bitsPerSecond / 1e6).toFixed(bitsPerSecond >= 1e7 ? 0 : 1)} Mbps` : `${Math.round(bitsPerSecond / 1e3)} kbps`;
 }
 
 const prefKey = (deviceId) => `anx.desktop.${deviceId}`;
@@ -157,7 +152,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       headers: gateway ? { "X-ANX-Gateway": gateway } : {} })
     .catch((error) => ({ failed: error }));
   const h264Check = canDecodeH264();
-  const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, clip: true, ...loadPrefs(deviceId) };
+  const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, ...loadPrefs(deviceId) };
   /** 文字锐利 (4:4:4): asked only when this browser decodes it (canDecodeH264444) and the host offers it */
   let decode444 = null;
   /** 自动 (8) needs a device of this release (desktop/2: flow control, adaptive rate, scaling); an older
@@ -188,6 +183,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     onclick: () => { failed = leaving = false; attempts = 0; connect(); } }, icon("refresh-cw", { size: 14 }), label);
 
   let h264 = false;
+  let hardware = false;  // this browser has a hardware H.264 decoder (canDecodeH264)
   let jpegOnly = false;  // H.264 gave up on this page: JPEG from now on
   let connected = false;
   let rfb = null;
@@ -206,11 +202,10 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   /** a tab clicked, until the host's screens message says it switched */
   let pendingScreen = null;
   const pending = new PendingClips();
-  /** the route ({ relayed, route }) and the live numbers, for the status and 控制中心's details */
+  /** the route ({ relayed, tunnel }) and the live numbers, for the status and 控制中心's details */
   let link = null;
   let liveFps = null;
-  let statsLine = "";
-  let decodeLine = "";
+  let rtt = null;
   let statusState = "connecting";
   let statusLabel = "连接中…";
 
@@ -269,16 +264,6 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   } });
   const fullButton = el("button", { class: "desktop-btn", type: "button",
     onclick: () => { closePanel(); return win.toggleFullscreen(); } });
-  const keys = el("div", { class: "desk-cc-keys" },
-    keyItem("Ctrl+Alt+Del", "Ctrl + Alt + Del", () => rfb?.sendCtrlAltDel()),
-    keyItem("Win", "Win（开始菜单）", () => tap(0xFFEB, "MetaLeft")),
-    keyItem("Alt+Tab", "Alt + Tab", () => combo([[0xFFE9, "AltLeft"], [0xFF09, "Tab"]])),
-    keyItem("Win+D", "Win + D（显示桌面）", () => combo([[0xFFEB, "MetaLeft"], [0x0064, "KeyD"]])),
-    keyItem("PrtSc", "PrintScreen", () => tap(0xFF61, "PrintScreen")));
-  function keyItem(label, title, run) {
-    return el("button", { class: "desktop-btn", type: "button", title, onclick: () => { run(); closePanel(); rfb?.focus(); } }, label);
-  }
-  function tap(keysym, code) { rfb?.sendKey(keysym, code, true); rfb?.sendKey(keysym, code, false); }
   function combo(chord) {
     for (const [keysym, code] of chord) rfb?.sendKey(keysym, code, true);
     for (const [keysym, code] of [...chord].reverse()) rfb?.sendKey(keysym, code, false);
@@ -291,13 +276,10 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   let probedSize = "";  // the picture size decode444 was probed at
   const chromaSwitch = el("input", { type: "checkbox", role: "switch", checked: prefs.yuv444 === true,
     onchange: () => { prefs.yuv444 = chromaSwitch.checked; savePrefs(deviceId, prefs); sendChroma(); drawChroma(); } });
-  const chromaHint = el("div", { class: "desk-cc-hint" });
+  const chromaHint = el("span", { class: "desk-cc-hint" });
   function drawChroma() {
-    chromaHint.textContent = !prefs.yuv444 ? "全彩色度（4:4:4）：彩色文字更锐利，码率约高三分之一，多数电脑只能软解"
-      : decode444 === false ? "这台电脑的浏览器解不了 4:4:4，仍为 4:2:0"
-        : connected && ext.hello && !ext.has("yuv444") ? "对方版本较旧，不支持 4:4:4"
-          : chromaMode === "420" ? "对方的编码器不支持 4:4:4，仍为 4:2:0"
-            : chromaMode === "444" ? "已启用 4:4:4" : "连接后启用";
+    chromaHint.textContent = !prefs.yuv444 ? "" : decode444 === false ? "这台电脑不支持"
+      : (connected && ext.hello && !ext.has("yuv444")) || chromaMode === "420" ? "对方不支持" : "";
   }
   drawChroma();
   /** Tell the host the chroma to encode: 4:4:4 when switched on, this browser decodes it (probed at the
@@ -320,17 +302,6 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     if (mode === "420") chromaMode = null;
   }
 
-  const clipSwitch = el("input", { type: "checkbox", role: "switch", checked: prefs.clip !== false,
-    onchange: () => { prefs.clip = clipSwitch.checked; savePrefs(deviceId, prefs); drawClip(); } });
-  const clipHint = el("div", { class: "desk-cc-hint" });
-  function drawClip() {
-    const features = ["clip-text", "clip-image", "clip-files"].filter((f) => ext.has(f));
-    clipHint.textContent = !ext.hello ? (connected ? "对方版本较旧，不支持剪贴板同步" : "连接后可用")
-      : !features.length ? "对方没有可用的剪贴板（Linux 需要 wl-clipboard 或 xclip）"
-        : !clipSwitch.checked ? "已关闭：Ctrl+V 只发送按键"
-          : `在远程画面里粘贴会先同步本机的${["文字", "图片", "文件"].filter((_, i) => ext.has(["clip-text", "clip-image", "clip-files"][i])).join("、")}；远程复制的内容同步到本机`;
-  }
-
   const details = el("div", { class: "desk-cc-details mono" });
   const reconnectButton = el("button", { class: "desktop-btn", type: "button", onclick: () => { closePanel(); attempts = 0; connect(); } },
     icon("refresh-cw", { size: 14 }), "重新连接");
@@ -342,16 +313,13 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   const panel = el("div", { class: "desk-cc", id: `desk-cc-${deviceId}`, role: "dialog", "aria-label": "控制中心", hidden: true,
     onkeydown: (event) => { if (event.key === "Escape") { event.stopPropagation(); closePanel(true); } } },
   group("画面", row("画质", quality), row("帧率", fpsSelect), el("div", { class: "desk-cc-row" }, el("span", { class: "desk-cc-label" }, "视图"), fitButton, fullButton),
-    el("label", { class: "desk-cc-row desk-cc-switch" }, chromaSwitch, el("span", {}, "文字锐利（4:4:4）")), chromaHint),
-  group("发送按键", keys),
-  group("剪贴板", el("label", { class: "desk-cc-row desk-cc-switch" }, clipSwitch, el("span", {}, "剪贴板同步")), clipHint),
+    el("label", { class: "desk-cc-row desk-cc-switch" }, chromaSwitch, el("span", {}, "文字锐利（4:4:4）"), chromaHint)),
   group("连接", details, el("div", { class: "desk-cc-row desk-cc-actions" }, reconnectButton, exitButton)));
   const ccButton = el("button", { class: "tw-btn", type: "button", title: "控制中心", "aria-label": "控制中心",
     "aria-haspopup": "dialog", "aria-expanded": "false", "aria-controls": panel.id,
     onclick: (event) => { event.stopPropagation(); if (panel.hidden) openPanel(); else closePanel(true); } }, icon("sliders-horizontal", { size: 15 }));
   function openPanel() {
     drawDetails();
-    drawClip();
     drawChroma();
     panel.hidden = false;
     ccButton.setAttribute("aria-expanded", "true");
@@ -481,68 +449,51 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     const changed = state !== statusState;
     statusState = state;
     statusLabel = label;
-    if (state !== "online") liveFps = null;
+    if (state !== "online") liveFps = rtt = null;
     drawStatus();
     if (changed) drawTabs();
   }
-  function routeText() {
-    if (!link) return "";
-    if (peer) return "去中心化网络 · 端到端加密，不经过网关";
-    return link.relayed ? `中转 · ${link.route}（端到端加密）` : `直连 · ${link.route}（不经过网关）`;
-  }
   function drawStatus() {
-    const short = statusState === "online" ? shortStatus({ state: "online", relayed: link ? link.relayed : null, fps: liveFps })
+    const short = statusState === "online" ? shortStatus({ state: "online", relayed: link ? link.relayed : null, fps: liveFps, rtt })
       : shortStatus({ state: statusState === "connecting" && attempts ? "reconnecting" : statusState, label: statusLabel });
     mount(status, pill(statusState, short));
-    status.title = [routeText(), statsLine, decodeLine, ext.current !== null && ext.screens.length > 1 ? `屏幕 ${ext.current + 1}` : ""]
-      .filter(Boolean).join("\n") || statusLabel;
     if (!panel.hidden) drawDetails();
   }
+  let factsShown = "";
   function drawDetails() {
-    const current = ext.screens.find((s) => s.index === ext.current);
-    mount(details, [
-      ["状态", statusState === "online" ? "已连接" : statusLabel],
-      ["线路", routeText() || "—"],
-      ["画面", statsLine || "—"],
-      ["解码", decodeLine || "—"],
-      current ? ["屏幕", `${current.name} · ${current.width}×${current.height}`] : null,
-    ].filter(Boolean).map(([k, v]) => el("div", { class: "desk-cc-detail" }, el("span", {}, k), el("span", { class: "truncate", title: v }, v))));
+    const facts = connected ? connectionFacts({ h264, hardware, tunnel: link?.tunnel, decoder: displayDecoder(rfb?.anxDecoder, laneVideo?.video) }) : [];
+    if (factsShown === String(facts)) return;  // left alone, so an address can be selected
+    factsShown = String(facts);
+    mount(details, facts.map(([name, value]) => el("div", { class: "desk-cc-detail" }, el("span", {}, name), el("span", {}, value))));
   }
 
-  // -- live numbers: updates per second and bits per second, from the socket and the decoder
+  // -- live numbers: pictures a second, from the socket and the decoder
   let sample = null;
-  let windowAt = 0;
+  /** the ping the host has not answered yet: { id, at } */
+  let pinged = null;
+  let pingId = 0;
+  let pingedAt = -Infinity;
+  function measureRtt(session) {
+    const now = performance.now();
+    if (pinged) {
+      if (rtt !== null) rtt = Math.max(rtt, now - pinged.at);  // held up right now
+    } else if (ext.has("ping") && now - pingedAt >= PING_MS) {
+      pingedAt = now;
+      pinged = { id: ++pingId, at: now };
+      session.anxSendExt({ t: "ping", id: pinged.id });
+    }
+  }
   function readStats() {
     if (!rfb || !connected) return;
     const now = performance.now();
-    const bytes = rfb.anxBytes || 0;
     const updates = rfb.anxStats.updates;
     const decoded = (rfb.anxDecoder?.decoded ?? 0) + (laneVideo?.video.decoder.decoded ?? 0);
     const session = rfb;
     session.anxDecoder?.watch(session._flushing === true);
     if (rfb !== session) return;  // giving up can synchronously start a JPEG reconnect
     laneVideo?.video.watch();
-    const lane = laneVideo?.video;
-    const decoder = displayDecoder(rfb.anxDecoder, lane);
-    if (sample) {
-      const seconds = (now - sample.at) / 1000;
-      const fps = Math.round(((h264 ? decoded - sample.decoded : updates - sample.updates)) / seconds);
-      const bits = ((bytes - sample.bytes) * 8) / seconds;
-      // a still screen is 静止 (heartbeats keep the bit rate above 0); 连接中断？ only when a host that
-      // sends heartbeats (desktop/3) sent nothing at all for a while
-      statsLine = statsText({ codec: codecLabel(h264, decoder), fps, bits,
-        silentMs: now - (rfb.anxLastByte || now), heartbeats: Boolean(device?.desktop_fps) }, bitrateLabel);
-      liveFps = fps;
-    }
-    // the viewer's side (decode queue, longest gap, dropped pictures), once a second
-    if (h264 && decoder && now - windowAt >= 1000) {
-      windowAt = now;
-      const inlineWindow = rfb.anxDecoder.takeWindow();
-      const laneWindow = lane?.decoder.takeWindow();
-      const current = decoder === rfb.anxDecoder ? inlineWindow : laneWindow;
-      decodeLine = (decoder === rfb.anxDecoder ? "RFB" : "独立视频") + " · " + statsTitle(current).split("\n")[1];
-    }
-    sample = { at: now, bytes, updates, decoded };
+    if (sample) liveFps = Math.round((h264 ? decoded - sample.decoded : updates - sample.updates) / ((now - sample.at) / 1000));
+    sample = { at: now, updates, decoded };
     drawStatus();
     // a host that sends heartbeats went silent while the socket still looks open: the session is wedged
     // (the picture would stay as it is and take no clicks) -- drop it and reconnect with the usual
@@ -671,10 +622,11 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
           session._display._anxCommitObserver = new InlineCommitGaps();
           commitBoundary();
         }
-        drawClip(); sendChroma();
+        sendChroma();
         if (session.anxDecoder) session.anxDecoder.skipBacklog = ext.has("kf");
         startLaneVideo(session);
       }
+      else if (action.do === "pong") { if (action.id === pinged?.id) { rtt = performance.now() - pinged.at; pinged = null; drawStatus(); } }
       else if (action.do === "chroma") { chromaMode = action.mode; drawChroma(); }
       else if (action.do === "screens") {
         // Ignore stale in-flight screens notifications from the old monitor while a switch is pending.
@@ -693,12 +645,12 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
           toast(action.error || "无法创建远程虚拟屏", { type: "warn", timeout: 8000 });
         }
       } else if (action.do === "clip-done") pending.settle(action.id, action.ok, action.error);
-      else if (action.do === "host-clip" && !passive && prefs.clip !== false) hostCopied(session, action.clip);
+      else if (action.do === "host-clip" && !passive) hostCopied(session, action.clip);
     }
   }
 
   // -- paste: this clipboard to the host's, then the paste chord (Ctrl+V; Cmd+V on a Mac host)
-  const clipOn = () => Boolean(!passive && rfb && connected && prefs.clip !== false
+  const clipOn = () => Boolean(!passive && rfb && connected
     && (ext.has("clip-text") || ext.has("clip-image") || ext.has("clip-files")));
   /** the text the host copied last: pasting it back needs no clip message */
   let lastHostText = null;
@@ -898,9 +850,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     closeLaneVideo();
     pending.fail("连接已断开");
     connected = false;
-    sample = null;
-    statsLine = "";
-    decodeLine = "";
+    sample = pinged = null;
     mount(screen);
     setStatus("connecting", attempts ? "重连中…" : "连接中…");
     showOverlay(attempts ? `正在重连（第 ${attempts} 次）…` : peer ? "正在连接独立设备…" : "正在建立直连…",
@@ -916,9 +866,12 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       preparing = null;  // a reconnect prepares again
       if (prepared.failed) throw prepared.failed;
       if (passive && prepared.passive_desktop !== true) throw new Error("Passive desktop unavailable");
-      link = { relayed: peer ? null : Boolean(prepared.relayed), route: prepared.route || "" };
+      link = { relayed: peer ? null : Boolean(prepared.relayed), tunnel: prepared.tunnel || null };
       drawStatus();
-      [RFB, h264] = await Promise.all([loadNoVNC(), h264Check.then((ok) => ok && !jpegOnly)]);
+      [RFB, h264] = await Promise.all([loadNoVNC(), h264Check.then((how) => {
+        hardware = how === "hardware";
+        return Boolean(how) && !jpegOnly;
+      })]);
     } catch (error) {
       if (leaving || turn !== connecting) return;
       if (attempts > 0) { scheduleRetry(error.message); return; }  // reconnecting: keep trying by itself
@@ -986,17 +939,18 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       });
       let reported = null;
       let laneWasActive = false;
-      let routeAsked = performance.now();
+      let routeAsked = -Infinity;
       statsTimer = setInterval(() => {
         readStats();
+        if (session === rfb) measureRtt(session);
         // a session that moves from a relay to the direct tunnel (resume/1) keeps its socket: the route
-        // badge follows what the core says the device's streams use now
-        if (session === rfb && link.relayed && performance.now() - routeAsked >= ROUTE_POLL_MS) {
+        // badge follows what the core says the device's streams use now, and so do the details while they show
+        if (session === rfb && (link.relayed || !panel.hidden) && performance.now() - routeAsked >= ROUTE_POLL_MS) {
           routeAsked = performance.now();
           fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/route`, { quiet: true }).then((now) => {
-            if (session !== rfb || !now || now.relayed !== false || !now.route) return;
-            commitBoundary();
-            link = { relayed: false, route: now.route };
+            if (session !== rfb || !now || now.relayed === null) return;
+            if (now.relayed !== link.relayed) commitBoundary();
+            link = { relayed: now.relayed, tunnel: now.tunnel };
             drawStatus();
           }).catch(() => {});
         }

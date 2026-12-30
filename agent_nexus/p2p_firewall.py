@@ -255,10 +255,11 @@ def verb_args(root: Path, add: bool) -> str:
 PENDING = "pending"
 
 
-def run_elevated(app: Path, parameters: str, timeout_s: float = 120.0) -> int | str | None:
+def run_elevated(app: Path, parameters: str, timeout_s: float = 120.0, foreground: bool = False) -> int | str | None:
     """``app parameters`` through UAC (ShellExecuteEx ``runas``), waited for: its exit code, ``None``
     when the person declined (ERROR_CANCELLED) or it could not start, :data:`PENDING` when it is still
-    running after ``timeout_s`` (its exit code would read STILL_ACTIVE, 259)."""
+    running after ``timeout_s`` (its exit code would read STILL_ACTIVE, 259). ``foreground``: the prompt opens in
+    front even though no window of this process is (Windows otherwise only blinks a taskbar button)."""
     import ctypes
     from ctypes import wintypes
 
@@ -273,6 +274,9 @@ def run_elevated(app: Path, parameters: str, timeout_s: float = 120.0) -> int | 
     info = SHELLEXECUTEINFOW(cbSize=ctypes.sizeof(SHELLEXECUTEINFOW), fMask=SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NO_CONSOLE,
                              lpVerb="runas", lpFile=str(app), lpParameters=parameters, nShow=0)
     shell32, kernel32 = ctypes.windll.shell32, ctypes.windll.kernel32
+    if foreground:
+        ctypes.windll.user32.GetForegroundWindow.restype = wintypes.HWND
+        info.hwnd = ctypes.windll.user32.GetForegroundWindow()
     if not shell32.ShellExecuteExW(ctypes.byref(info)) or not info.hProcess:
         return None
     try:

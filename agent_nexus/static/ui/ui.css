@@ -872,8 +872,9 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .desk-cc-switch input { width: 16px; height: 16px; accent-color: var(--accent); }
 .desk-cc-hint { margin: 0; color: var(--desk-dim); font-size: 11.5px; line-height: 1.5; text-wrap: pretty; }
 .desk-cc-details { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
-.desk-cc-detail { display: flex; gap: 8px; min-width: 0; }
-.desk-cc-detail > span:first-child { flex: none; width: 34px; color: var(--desk-dim); font-family: var(--font-sans, inherit); }
+.desk-cc-detail { display: flex; gap: 8px; min-width: 0; line-height: 1.5; }
+.desk-cc-detail > span:first-child { flex: none; width: 50px; color: var(--desk-dim); font-family: var(--font-sans, inherit); }
+.desk-cc-detail > span:last-child { min-width: 0; overflow-wrap: anywhere; user-select: text; }
 .desk-cc-actions { justify-content: space-between; }
 
 @media (max-width: 768px) {

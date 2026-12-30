@@ -52,7 +52,7 @@ def console(monkeypatch, tmp_path):
         return {"server_id": state.target, "ticket": f"fake-{state.calls.count(op)}", "features": []}
 
     class Connector:
-        links = {"pc-b": SimpleNamespace(alive=True)}
+        links = {"pc-b": SimpleNamespace(alive=True, ends=None)}
 
         async def port_for(self, config, device_id, headers):
             assert device_id == "pc-b"
@@ -124,7 +124,7 @@ def test_prepare_scoped_to_listing_and_does_not_take_warm_ticket(console):
     assert "remote_ticket" not in console.calls
     # Normal viewer remains unmodified; its warm ticket isn't borrowed by either preview.
     normal = console.client.post(URL + "prepare", headers={"X-ANX": "1"})
-    assert normal.json() == {"route": "fixture", "relayed": False}
+    assert normal.json() == {"route": "fixture", "relayed": False, "tunnel": None}
     for _ in range(2):
         with console.open() as ws:
             assert ws.receive_bytes() == b"synthetic"

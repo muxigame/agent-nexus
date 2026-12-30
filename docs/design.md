@@ -1316,7 +1316,7 @@ for job in due(state=queued, next_at<=now):
 - 策略 `desktop.update.mode`：`notify`（默认）或 `off`。原来的 `auto` 取消；配置里写 `auto` 时按 `notify` 处理并给 warning。私有版构建固定为 `off`。
 - 不做 Authenticode 代码签名（决策 D5）。minisign 签名只用于 updater 校验更新包的完整性，与代码签名无关，照常保留。
 - 测试时可以用 `ANX_UPDATER_ENDPOINT` 覆盖更新地址，只有 debug 构建或带特定标记时才生效。
-- 后来恢复了 `auto`（现在是默认）：由 manager 的 `agent_nexus/auto_update.py` 驱动，启动 2 分钟后、之后每 5 分钟检查一次，发现新版本就安装——macOS 经桌面外壳（`--check-update` / `--apply-update`，上面的 Tauri updater），Windows 系统服务和 Ubuntu `.deb` 经 `linux_update.py`（计划任务 / apt），Android 交给系统安装器（总要用户确认，不推迟）。Rust 外壳本身仍只按 `notify` 行事。`latest.json` 从 0.8.78 起只有 macOS：安装程序要管理员权限，旧的“仅为我安装”如果从这里拿到它，会先停掉自己的核心，再卡在没人点的 UAC 窗口上，从此离线；没有 Windows 条目，它就停在 0.8.77、照常在线，直到用户卸载重装。
+- 后来恢复了 `auto`（现在是默认）：由 manager 的 `agent_nexus/auto_update.py` 驱动，启动 2 分钟后、之后每 5 分钟检查一次，发现新版本就安装——macOS 经桌面外壳（`--check-update` / `--apply-update`，上面的 Tauri updater），Windows 系统服务和 Ubuntu `.deb` 经 `linux_update.py`（计划任务 / apt），Android 交给系统安装器（总要用户确认，不推迟）。Rust 外壳本身仍只按 `notify` 行事。`latest.json` 里的 Windows 条目只给旧的“仅为我安装”（0.8.77 及更早，以及还没转成系统服务的）用：它们从这里拿到安装程序，静默原地更新，新版本再把自己转成系统服务（§9.7）。0.8.78、0.8.79 没有这个条目，那两版里旧安装停在 0.8.77。
 
 #### 忙时推迟（auto 模式）
 
@@ -1390,7 +1390,16 @@ for job in due(state=queued, next_at<=now):
 
 ### 9.7 NSIS hooks（`nsis/hooks.nsh`）
 
-从 0.8.78 起只有一种安装方式（`installMode: "perMachine"`，要管理员）：核心是系统服务。“仅为我安装”取消了：装在某个用户登录里的核心只能取到那一个登录的桌面，远程桌面（RDP）一断开就没有画面，也看不到锁屏、UAC 和登录界面。没有升级入口，也不迁移：旧的用户级安装由用户卸载后重新安装。下文的“为所有用户安装”就是现在的安装方式。
+从 0.8.78 起只有一种安装方式（`installMode: "perMachine"`，要管理员）：核心是系统服务。“仅为我安装”取消了：装在某个用户登录里的核心只能取到那一个登录的桌面，远程桌面（RDP）一断开就没有画面，也看不到锁屏、UAC 和登录界面。下文的“为所有用户安装”就是现在的安装方式。
+
+旧的用户级安装自己转成系统服务，最多出现一次 UAC，没有别的提示：
+
+1. 旧版本的更新器照常在没人看着的时候运行新的安装程序（`/S /R /UPDATE`）。安装程序的清单不要求提权（`RequestExecutionLevel user`），由 `.onInit` 决定：没有管理员权限、是更新、并且 `HKCU` 里登记着这个用户自己的安装，就原地更新（`$ForUser`），设备马上重新在线；其他情况用 `runas` 重新启动自己。清单里要求管理员不行：旧更新器会先停掉核心，再卡在没人点的 UAC 上，设备从此离线。
+2. 原地更新时 `NSIS_HOOK_POSTINSTALL` 把安装程序自己留在 `%LOCALAPPDATA%\AgentNexus\system-setup.exe`（数据目录在别处的安装不留，也就不转）。
+3. 新核心（`agent_nexus/system_install.py`，由自动更新的循环每分钟看一次）在设备不忙、有人在用（一分钟内有键鼠输入，没锁屏，没有全屏程序）时，用 `ShellExecuteEx runas` 启动它，屏幕上只有 UAC 窗口。拒绝或没人理就继续按用户级安装运行和更新，24 小时后再问一次。核心不等安装程序结束：安装程序要等核心退出。
+4. 安装程序这时有管理员权限：装到 Program Files，`--setup-system` 停掉用户级核心、把配置、`secrets`、插件搬到 `%ProgramData%\AgentNexus`、注册服务、删掉用户级安装和它的登录启动项，最后以用户身份打开窗口，窗口删掉留下的 `system-setup.exe`。原来的数据目录保留。`%ProgramData%` 里若有以前卸载系统安装后留下的数据（没有 `.system` 标记），而用户级核心在那之后还用过并且已接入网关，就把旧数据移到 `replaced-<秒>`，用用户级的。
+
+本来就有管理员权限的（关掉了 UAC，或内置 Administrator 登录）在第 1 步直接变成系统安装，没有任何窗口。
 
 - `NSIS_HOOK_PREINSTALL` 和 `NSIS_HOOK_PREUNINSTALL`：停掉服务和各用户的窗口（`ANX_STOP_SYSTEM`，见下）。
 - `NSIS_HOOK_POSTINSTALL`：执行 `nsExec::ExecToLog '"$INSTDIR\agent-nexus.exe" --setup-system'`，在安装器里完成原本首次启动才做的事——把内嵌的冻结运行包释放到 `runtime/<版本>-<hash8>/`（§9.5），再运行 `core\anx.exe self-check` 确认它能起来（§9.5.1）。不再建 Python 环境：P3 之前这里用随包的 Python 和 uv 缓存离线 `uv sync --frozen --no-dev --compile-bytecode`，写 `.anx-env-ready`，这些都已删除。进度显示在安装器的详细信息里；失败不中断安装，首次启动照旧补全。更新走同一个安装器，所以更新后打开也不用等。
@@ -2126,7 +2135,7 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 
 - **帧率**：控制中心（§22.7）的“画面”一组在“画质”下面有“帧率”（自动/15/30/60/90/120/144），和画质一样按设备存在 localStorage `anx.desktop.<id>` 的 `fps`（0 = 自动，默认）。90 以上只对 `desktop_fps`（`desktop/3`）的主机提供；旧主机最多 60，而且什么都不发（它的循环本来就是 60）。设备列表还没回来时也什么都不发，回来后再发一次。发送的是 SetEncodings 末尾追加的 `ANX_FPS_BASE - fps`（自动不发）和 `ANX_KEEPALIVE`；改设置时调用 `rfb._sendEncodings()` 立即生效，不重连（和画质一样）。
 - **指针频率**：noVNC 的 `MOUSE_MOVE_DELAY = 17` 是模块常量，子类重写 `_handleMouseMove`（与 vendor 的 rfb.js 同逻辑，只把 17 换成 `anxMouseDelay`）：≤60 fps 为 17 ms，以上为 `max(4, floor(1000/fps))`。升级 noVNC 时 `tests/test_desktop_viewer.cjs` 会检查这几个内部名还在。
-- **静止**：帧率为 0 时统计显示“静止 · 码率”而不是“0 fps”（心跳让码率不为 0；旧主机静止时什么都不发，也是静止）。只有发心跳的主机（`desktop/3`）连续 3 秒一个字节都没有时才显示“连接中断？”。
+- **静止**：帧率为 0 时状态写“静止”而不是“0fps”（旧主机静止时什么都不发，也是静止）。
 - **拒绝指引**：子类重写 `_socketClose` 记下关闭码和 reason，`closeOutcome(close, attempts)` 决定怎么办。4404 不只是主机的拒绝：本机核心自己的隧道 / 网关失败（`web.py remote_desktop_socket`：`p2p_failed` 无法直连、`timeout`、`gateway_unreachable`、`no_relay`、`routing`）也用 4404，而且恰好发生在断网后的重连里。所以只有 `REFUSALS` 里的码才算拒绝：不再自动重连（重连只会再被拒），按 `code:` 显示中文标题、说明、步骤和“重试”按钮：`mac_screen_permission`、`mac_accessibility_permission`（系统设置 → 隐私与安全性 → 屏幕录制 / 辅助功能，必须本人在那台 Mac 前操作；未签名版本更新后要用“−”删掉再“+”加回）以及 `no_display`、`no_desktop`、`no_desktop_user`、`no_session_helper`、`session_helper_timeout`、`missing_dependency`。其中 `session_helper_timeout` 是一时的：首次连接显示指引，重连中则继续退避重连。其他码和纯文本 reason（旧核心、旧主机）：重连中照常退避重连（5 次，提示里是原文）；首次连接显示中性的“无法连接这台设备的桌面”+ 原文 +“重试”，不说“拒绝”。状态胶囊：可授权的为“需要授权”，其余拒绝为“无法共享”，连接失败为“无法直连”。本机核心这几处的 reason 也改用 `remote.desktop_close_reason(exc.message, exc.code)`：带上码，并按 UTF-8 字节截到 123 以内——以前按字符截 120 个，中文的“无法直连：…”可到 360 字节，关闭帧被拒，查看端只看到 1006 没有原因。
 - **Mac 权限（设备列表的 `desktop_mac_permissions`，Track A）**：设备页里其他 Mac 缺权限时，名字旁有“需要屏幕录制权限”/“只能查看”标签（悬停是步骤）；本机是 Mac 且缺权限时，本机卡片有“授予…权限”（`POST /api/desktop/permissions {"action": "request"}`，经桌面 App 让 macOS 弹窗）和每个缺的权限各一个“打开…设置”（`open_screen` / `open_accessibility`；只缺一个时就叫“打开设置”）——只放在本机卡片上，因为授权只能在那台 Mac 前做。本机卡片的权限来自网关的在线信息，客户端随目录约 30 秒才报一次；所以缺权限时设备页每次刷新（10 秒，点按钮后立即）另取 `GET /api/desktop/permissions` 的本机实况，授权后很快消失。查看端的栏在缺“辅助功能”时显示“只能查看”（缺屏幕录制时“未授权录屏”）。
 - **主机上限**：主机在设备块里报 `desktop_hz`（`vnc.capture_hz()`：Windows `GetDeviceCaps` 的刷新率、macOS 主显示器模式的刷新率、其余 60；不开采集，随目录每 30 秒刷新），设备列表规范成 `desktop_hz`（1 < hz ≤ 1000 的整数，否则 None）。帧率选项高于它时写成“帧率 · 144 · 主机上限 60”（窄屏“144 fps（≤60）”），悬停说明（`fpsTitle`）写“主机上限 N fps（对方显示器刷新率）”：选高了不会多出画面，只降低延迟；自动在 ≥ 90 Hz 的主机上说明网络一直很好时能到 N。旧主机不报，就不显示。
@@ -2222,12 +2231,11 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **机制已复现（构造的卡住，主机上还没看到）：卡住的线程或链路让会话永远停在一张画面上**。以前采集、编码、指针形状查询的结果和 `writer.drain()` 都没有时限：采集线程（驱动、桌面切换）或编码线程（硬件编码器）不回来、隧道的流不再收数据时，发送端永远等着，查看端的 socket 还开着，只是画面不动、点了也看不到反应。现在：
   - 采集、编码、指针形状查询都要在 `WORK_TIMEOUT` = 15 秒内回来（`_bounded`），否则记日志、结束会话（`_Stuck`，是一种 `ConnectionError`；不再在卡住的采集线程上排一次重开，关闭屏幕也不等它），查看端重连，新会话用新的线程。
   - 每次写都最多等 `STALL_TIMEOUT` = 20 秒让链路收走（`_drain`），否则结束会话。
-  - 查看端：desktop/3 的主机静止时每 200 ms 也有心跳，页面可见时 `STUCK_MS` = 10 秒一个字节都没收到（先显示 3 秒的“连接中断？”），就断开这个会话（`dropStuck`，先摘掉它的 disconnect 处理）并按 `RECONNECT_DELAYS` 退避重连（`desktop-protocol.js` 的 `linkStuck`），连续 5 次不成就停在“连接中断”和“重新连接”按钮，不再等 socket 关闭，也不会每 10 秒无限重连。
+  - 查看端：desktop/3 的主机静止时每 200 ms 也有心跳，页面可见时 `STUCK_MS` = 10 秒一个字节都没收到，就断开这个会话（`dropStuck`，先摘掉它的 disconnect 处理）并按 `RECONNECT_DELAYS` 退避重连（`desktop-protocol.js` 的 `linkStuck`），连续 5 次不成就停在“连接中断”和“重新连接”按钮，不再等 socket 关闭，也不会每 10 秒无限重连。
   - 采集失败时（锁屏、UAC、桌面切换）`_grab` 在 `_recapture` 里每 0.5 秒重开一次采集，这期间以前什么都不发——查看端会把锁屏当成卡死、每 10 秒重连一次。现在 `_recapture` 在等待前后都发心跳（`_heartbeat`，只对提供 `ANX_KEEPALIVE` 的查看端），查看端显示“静止”，会话不断。
 - **已排除（Linux 回环）**：10 分钟连续拖动（36000 帧）没有变慢、没有长卡顿（p95 18.8 ms，最长 58 ms，没有 > 100 ms 的间隔），进程内存 99 → 101 MB；查看端 noVNC 画完每个 `VideoFrame` 都 `close()`，解码器丢的、失败的图都会落定（`desktop-h264.js`），没有找到会无限增长的东西。
 - **怀疑、还没有数据**（下次反馈时看新的统计行）：GDI 截屏偶尔 50-110 ms 的尖峰（统计里的 capture max）；硬件编码器个别帧特别慢（encode max）；经中转（日志里 `(end-to-end, relayed)`）的链路抖动（fence RTT recent 比 min 高很多、window full 秒数）；核心进程里别的工作或 GC 让事件循环停顿（loop lag max）；SendInput 本身慢（input p95 / max，merged）。
 - **每个会话的统计**（`SessionStats`）：有帧的每 `STATS_INTERVAL` = 60 秒一行 `remote desktop stats: …`，会话结束时一行 `remote desktop session ended (<原因>): <时长>, <帧数>, <MB>, <卡顿次数>, longest gap while moving …; last …`。内容：帧数和动的时候的帧率；帧间隔 p50 / p95 / max（超过 `MOTION_GAP` = 1 秒的间隔算静止，不算）和卡顿次数（动的时候超过 max(`HITCH` = 100 ms, 3 个帧间隔)）；采集、编码耗时 p95 / max；Fence 往返 min / recent；在途的更新数和字节最大值、字节窗口满的秒数；发出的码率和编码器码率；输入事件数、注入耗时 p95 / max、队列最长、合并、丢弃；事件循环最长迟到（每 0.1 秒量一次）。结束原因：`the viewer left`、`the viewer stopped answering`、`the link took nothing for 20 s`、`the screen capture is stuck` 等。
-- **查看端统计**：帧率码率标签的提示里加上解码队列（现在 / 这一秒最长）、这一秒里两张图之间最长的间隔（超过 1 秒算静止）、累计丢帧（解码器没吐出、出错、换关键帧时作废的图）——`SteadyH264Decoder.takeWindow()`，每秒取一次。
 - 测试：`tests/test_desktop_stall.py`——每次注入 30 ms、或第一次注入卡 2 秒，拖动时画面仍约 30 fps、最长间隔 < 300 ms，卡住时的移动被合并；队列合并规则（按下的位置不被后面的移动改掉、不跨按键、满了丢移动并计数、松开挤掉最旧的移动）；队列满了也不丢松开（按住的键自动重复填满队列，松开仍进队列；注入卡 1 秒期间按住 100 次自动重复，恢复后最后注入的是松开）；会话结束时还按着的键和按钮被松开；采集一直失败时查看端照样收到心跳 Fence；采集线程卡住时会话在 `WORK_TIMEOUT` 后结束，不等采集回来；链路不收数据时 `_send` 在 `STALL_TIMEOUT` 后报错；统计行的数字和窗口重置；会话定时和结束时写统计。`tests/test_desktop_viewer.cjs`——解码队列、动的时候最长间隔、丢帧；`linkStuck` 只对有心跳的主机、页面可见时、10 秒后为真；desktop.js 静默时走 `dropStuck` → `scheduleRetry`（源码检查，不是立刻 `connect()`），`_recapture` 里有心跳。
 - 尚未做：在两台 Windows 主机上看新的统计行（这次它们都离线）；如果 capture max 证实 GDI 尖峰，考虑把 DXGI 设为默认（§22.3）；如果 loop lag 证实核心进程的停顿，考虑把远程桌面放进单独的进程（全员服务模式已经在会话助手里）。
 
@@ -2253,11 +2261,11 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 
 主人要求：原来一整排控件单独做成“控制中心”，点开再操作；连接状态不要那么长，几个字就够；一个屏幕一个标签页；本机复制的文本、图片、文件能粘贴到远程（`static/local/desktop.js`，纯函数在 `desktop-ext.js`，noVNC 子类在 `desktop-rfb.js`）。
 
-- **栏**是远程窗口的标签栏（§22.10）：右边是 Mac 缺权限的标签、状态、控制中心按钮。状态是一个圆点加几个字（`shortStatus`，最多约 12 个字）：“连接中…”“重连中…”“直连 · 60fps”“中转 · 静止”“连接中断”“需要授权”等；线路、编码与码率、解码队列和当前屏幕在悬停提示和控制中心里。状态不是 live region（帧率每秒都变）：连接状态变了才由一个只给读屏的节点念一次。
-- **控制中心**（滑块图标，`role="dialog"`）：画面（画质、帧率、视图：适应窗口 / 原始大小、全屏）、屏幕（每块屏幕一个“在新窗口打开”）、发送按键（Ctrl+Alt+Del、Win、Alt+Tab、Win+D、PrtSc）、剪贴板（“剪贴板同步”开关，默认开，按设备存在 `anx.desktop.<id>` 的 `clip`；下面一行说明对方支持什么）、连接（状态、线路、画面、解码、屏幕，以及“重新连接”“退出”）。打开时焦点进面板，Esc 或点面板外关闭，Esc 关闭后焦点回到按钮。原来的功能（Mac 权限指引、拒绝码的说明和“重试”、断线重连）都不变。
+- **栏**是远程窗口的标签栏（§22.10）：右边是 Mac 缺权限的标签、状态、控制中心按钮。状态是一个圆点加几个字（`shortStatus`）：“连接中…”“重连中…”“直连 · 60fps · 32ms”“中转 · 静止 · 80ms”“连接中断”“需要授权”等，没有悬停说明。最后一项是到主机的往返延迟：hello 的 `video` 有 `ping` 的主机，查看端每 2 秒发一次 `{"t":"ping","id"}`，主机回 `{"t":"pong","id"}`；走的是会话自己的那条流，所以中转时也是全程的延迟。旧主机没有这一项。状态不是 live region（帧率每秒都变）：连接状态变了才由一个只给读屏的节点念一次。
+- **控制中心**（滑块图标，`role="dialog"`）：画面（画质、帧率、视图：适应窗口 / 原始大小、全屏、文字锐利）、连接（解码方式、编码、隧道，以及“重新连接”“断开”）。连接的三行只有值（`connectionFacts`）：`解码方式 硬件解码`、`编码 H.264`、`隧道 <本机 ip:端口> → <对方 ip:端口>`；隧道的两端由 muxi-p2p 的 `ready` 事件给出（`local`、`peer`），中转时是到中转的那条。剪贴板同步一直开着，没有开关，也没有“发送按键”。打开时焦点进面板，Esc 或点面板外关闭，Esc 关闭后焦点回到按钮。
 - **屏幕标签页**：hello 的 `features` 有 `screens` 且 `screens` 消息里多于一块时，每块一个标签页“设备名 屏幕 N”（按系统顺序）。一个窗口里同一台设备只有一条连接：点标签页在同一条连接上发 `{"t":"screen","index":n}`（不再打一次洞，比每个标签页一条连接省得多），标签页先高亮，主机的 `screens` 到了以它为准（8 秒没到就恢复）。选的屏幕按设备存在 `screen`，重连时用 `?screen=n` 直接打开那块；主机从别的屏幕开始（转发不了查询参数的旧核心）时查看端补发一次 `screen` 消息。拖出去的屏幕在新窗口里有自己的一条连接，拖回来就并回原来那条。
 - **拖出、合并、新窗口**：见 §22.10。
-- **粘贴（本机 → 远程）**：剪贴板同步开着、对方支持时，远程画面上的 Ctrl/Cmd+V（`isPasteKey`）在捕获阶段被拦下（不给 noVNC，也不阻止默认动作），等浏览器的 `paste` 事件读 `clipboardData`（`classifyPaste`）：有非图片文件或多个文件 → 逐个 `POST /api/remote/devices/{id}/files/upload?dir=<clip_dir>&name=<名字>&size=<字节>`（请求头 `X-ANX: 1`、`Content-Type: application/octet-stream`，回答里的 `path` 就是主机上的路径，否则 `clip_dir` + 名字）后发 `{"t":"clip","kind":"files","paths":[...]}`；有文本 → `kind:"text"`（从文档复制时文本优先）；只有一张 PNG/JPEG 且不超过 16 MiB → `kind:"image"`（base64），超过就当文件。等 `clip-ok`（20 秒，`PendingClips`）后再按主机发粘贴键：Mac 主机 Cmd+V，其他 Ctrl+V。`clip-error` 或超时提示“粘贴失败：…”，不按键；连接断了等待中的粘贴都算失败。300 ms 内没有 `paste` 事件（Safari 之类）就只发按键。刚从主机同步来的文本再粘贴回去不发 clip，只按键；本窗口往主机粘贴过之后（文字、图片、文件）这个记录换成刚粘贴成功的文字或清空，不会拿旧文字少发一次 clip。
+- **粘贴（本机 → 远程）**：对方支持时，远程画面上的 Ctrl/Cmd+V（`isPasteKey`）在捕获阶段被拦下（不给 noVNC，也不阻止默认动作），等浏览器的 `paste` 事件读 `clipboardData`（`classifyPaste`）：有非图片文件或多个文件 → 逐个 `POST /api/remote/devices/{id}/files/upload?dir=<clip_dir>&name=<名字>&size=<字节>`（请求头 `X-ANX: 1`、`Content-Type: application/octet-stream`，回答里的 `path` 就是主机上的路径，否则 `clip_dir` + 名字）后发 `{"t":"clip","kind":"files","paths":[...]}`；有文本 → `kind:"text"`（从文档复制时文本优先）；只有一张 PNG/JPEG 且不超过 16 MiB → `kind:"image"`（base64），超过就当文件。等 `clip-ok`（20 秒，`PendingClips`）后再按主机发粘贴键：Mac 主机 Cmd+V，其他 Ctrl+V。`clip-error` 或超时提示“粘贴失败：…”，不按键；连接断了等待中的粘贴都算失败。300 ms 内没有 `paste` 事件（Safari 之类）就只发按键。刚从主机同步来的文本再粘贴回去不发 clip，只按键；本窗口往主机粘贴过之后（文字、图片、文件）这个记录换成刚粘贴成功的文字或清空，不会拿旧文字少发一次 clip。
 - **复制（远程 → 本机）**：主机的 `clip` 到了：文本 `navigator.clipboard.writeText`，图片 `navigator.clipboard.write(ClipboardItem)`；页面没有焦点时等下一次获得焦点再写；浏览器拒绝时画面右上角出现“远程复制了文字/图片 · 复制到本机”（点一下是用户手势，剪贴板就肯了）。文件：“远程复制了 N 个文件 · 下载”，点下载对每个文件走 `GET /api/remote/devices/{id}/files/download?path=<路径>`（流式，不限大小，间隔 400 ms 逐个触发）；文件夹提示去“文件”里下载。文字或图片太大（`omitted`）提示“远程复制的文字/图片太大（N MB），没有同步”。
 - **协议这一侧**：`desktop-rfb.js` 在 SetEncodings 末尾加 `ANX_EXT`（`anxExt = false` 不加），覆盖 `_normalMsg`：不在帧更新中间、第一个字节是 251 时由 `readExt` 读整条（不完整就等，一个字节都不取；超过 24 MiB 是协议错误），交给 `anxEvents.ext`；`anxSendExt` 用 `encodeExt` 写进 noVNC 的发送队列，只在已连接且带了 `ANX_EXT` 时发。`ExtState.receive` 把 hello、screens、clip-ok / clip-error、clip 变成页面的动作。
 - 测试：`tests/test_desktop_ext.cjs`（用 noVNC 自己的 Websock 做帧的往返、半条消息、超长；子类取走 251 而把别的留给 noVNC、帧更新中间的 251 是画面数据；`ExtState`、状态长度、粘贴分类与路径、按键、`PendingClips` 超时；常量与 `vnc.py` 一致）；`tests/test_desktop_viewer.cjs`（SetEncodings 带 `ANX_EXT`）。

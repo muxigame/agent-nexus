@@ -125,16 +125,49 @@ fn user_roots() -> Vec<PathBuf> {
 
 fn joined(root: &Path) -> bool { root.join(r"secrets\cloud\device-token").is_file() }
 
-fn config_time(root: &Path) -> std::time::SystemTime {
-    CONFIG_NAMES.iter().filter_map(|n| fs::metadata(root.join(n)).and_then(|m| m.modified()).ok()).max()
-        .unwrap_or(std::time::UNIX_EPOCH)
+/// When a core last ran from `root`: its newest log (the one `--setup-system` itself writes aside) or configuration.
+fn last_used(root: &Path) -> std::time::SystemTime {
+    let logs = fs::read_dir(root.join(r".anx").join("logs")).into_iter().flatten().flatten()
+        .filter(|entry| !SETUP_LOG.ends_with(&*entry.file_name().to_string_lossy())).map(|entry| entry.path());
+    CONFIG_NAMES.iter().map(|name| root.join(name)).chain(logs)
+        .filter_map(|path| fs::metadata(path).and_then(|m| m.modified()).ok()).max().unwrap_or(std::time::UNIX_EPOCH)
 }
 
-/// The root to move: one that joined a gateway, else the newest.
+/// The root to move: one that joined a gateway, else the one used last.
 fn pick(roots: &[PathBuf]) -> Option<PathBuf> {
     let mut ranked = roots.to_vec();
-    ranked.sort_by_key(|root| (joined(root), config_time(root)));
+    ranked.sort_by_key(|root| (joined(root), last_used(root)));
     ranked.pop()
+}
+
+/// Whether what a removed system installation left in `root` is out of date: the core `user` has run since is the
+/// one the gateway knows. (The marker goes with the uninstall; an installed service's data always stays.)
+fn superseded(root: &Path, user: &Path) -> bool {
+    !root.join(MARKER).exists() && joined(user) && last_used(user) > last_used(root)
+}
+
+/// Move the data a removed system installation left out of the way (kept in `<root>\replaced-<seconds>`).
+fn set_aside(root: &Path) -> Result<(), String> {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let aside = root.join(format!("replaced-{seconds}"));
+    fs::create_dir_all(&aside).map_err(|e| format!("{}: {e}", aside.display()))?;
+    protect(&aside);  // it takes the secrets
+    for name in MIGRATED {
+        if root.join(name).exists() { fs::rename(root.join(name), aside.join(name)).map_err(|e| format!("{name}: {e}"))?; }
+    }
+    say(&format!("the data of an earlier system installation is in {}", aside.display()));
+    Ok(())
+}
+
+/// The installer a per-user installation kept to become this one (nsis/hooks.nsh). It starts this window last, so
+/// it may still be running.
+pub fn drop_setup_copy() {
+    let Some(copy) = env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join(r"AgentNexus\system-setup.exe")) else { return; };
+    if !copy.is_file() { return; }
+    thread::spawn(move || for _ in 0..60 {
+        if fs::remove_file(&copy).is_ok() { return; }
+        thread::sleep(Duration::from_secs(2));
+    });
 }
 
 /// Ask a per-user manager to stop (it would hold the port the service needs).
@@ -804,8 +837,9 @@ fn configure(root: &Path, exe: &Path) -> Result<(), String> {
     fs::create_dir_all(&root).map_err(|e| format!("无法创建 {}：{e}", root.display()))?;
     let users = user_roots();
     for user_root in &users { stop_user_manager(user_root); }
-    if !has_config(&root) {
-        if let Some(from) = pick(&users) { migrate(&from, &root)?; }
+    if let Some(from) = pick(&users) {
+        if has_config(&root) && superseded(&root, &from) { set_aside(&root)?; }
+        if !has_config(&root) { migrate(&from, &root)?; }
     }
     crate::bootstrap::set_root(root.clone());
     // Owner-only before anything else is written into them (the setup log included); files created
@@ -900,6 +934,33 @@ mod tests {
             assert!(reparse_point(&dir.join("link")));
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_of_a_removed_system_installation_gives_way_to_the_core_used_since() {
+        let base = env::temp_dir().join(format!("anx-superseded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (system, user) = (base.join("system"), base.join("user"));
+        for root in [&system, &user] {
+            fs::create_dir_all(root.join(".anx").join("logs")).unwrap();
+            fs::write(root.join(CONFIG_NAMES[0]), "{}").unwrap();
+        }
+        thread::sleep(Duration::from_millis(20));
+        fs::write(user.join(".anx").join("logs").join("anx.log"), "x").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        fs::write(system.join(".anx").join("logs").join("setup-system.log"), "this very setup").unwrap();
+        assert!(!superseded(&system, &user), "it never joined a gateway");
+        fs::create_dir_all(user.join("secrets").join("cloud")).unwrap();
+        fs::write(user.join(r"secrets\cloud\device-token"), "x").unwrap();
+        assert!(superseded(&system, &user));
+        fs::write(system.join(MARKER), "1").unwrap();
+        assert!(!superseded(&system, &user), "installed: its data stays");
+        fs::remove_file(system.join(MARKER)).unwrap();
+        set_aside(&system).unwrap();
+        assert!(!has_config(&system));
+        let aside = fs::read_dir(&system).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("replaced-")).unwrap();
+        assert!(aside.path().join(CONFIG_NAMES[0]).is_file() && aside.path().join(".anx").is_dir());
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

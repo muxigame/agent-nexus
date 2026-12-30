@@ -94,7 +94,7 @@ test("the {t:fb} report: the receive rate from the socket's bytes, numbers only"
 
 test("the hello's video list gates feedback and 4:4:4; an older host offers neither; chroma answers", async () => {
   const { ExtState, VIDEO_FEATURES } = await load("local/desktop-ext.js");
-  assert.deepEqual(VIDEO_FEATURES, ["feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1"]);
+  assert.deepEqual(VIDEO_FEATURES, ["feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1", "ping"]);
   const fresh = new ExtState();
   fresh.receive({ t: "hello", v: 1, features: ["screens"], video: ["feedback", "yuv444", "nonsense"], host_os: "win32" });
   assert.ok(fresh.has("feedback") && fresh.has("yuv444") && !fresh.has("nonsense") && fresh.has("screens"));

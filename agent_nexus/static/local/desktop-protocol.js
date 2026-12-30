@@ -24,8 +24,6 @@ export const LEGACY_FPS_MAX = 60;
 export const MOUSE_MOVE_DELAY = 17;
 /** the WebSocket close code of a refused desktop (remote.p2p_desktop) */
 export const CLOSE_REFUSED = 4404;
-/** heartbeats come every 200 ms while still: this long without a byte means the link is gone */
-export const SILENT_MS = 3000;
 
 /** The 帧率 choices this device can take: 90 and above only from a desktop/3 host. */
 export function fpsChoices(device) {
@@ -73,15 +71,6 @@ export function mouseDelay(fps) {
   return fps > LEGACY_FPS_MAX ? Math.max(4, Math.floor(1000 / fps)) : MOUSE_MOVE_DELAY;
 }
 
-/** The stats chip: "H.264 · 60 fps · 8.2 Mbps". A still screen is 静止, not 0 fps: heartbeats (or an
- *  old host's silence) are normal there. Only a desktop/3 host that sent nothing at all for SILENT_MS
- *  reads as 连接中断 -- it would have sent a heartbeat. */
-export function statsText({ codec, fps, bits, silentMs = 0, heartbeats = false }, bitrateLabel) {
-  if (fps > 0) return `${codec} · ${fps} fps · ${bitrateLabel(bits)}`;
-  if (heartbeats && silentMs >= SILENT_MS) return `${codec} · 连接中断？`;
-  return `${codec} · 静止 · ${bitrateLabel(bits)}`;
-}
-
 /** A desktop/3 host sends a heartbeat every 200 ms even on a still screen: nothing at all for this long
  *  while the page is visible means the session is wedged (the socket still looks open) -- the page
  *  reconnects by itself instead of showing one picture that takes no clicks. */
@@ -98,18 +87,14 @@ export function displayDecoder(inline, lane) {
   return lane?.lastDrawn != null ? lane.decoder : inline;
 }
 
-export function codecLabel(h264, decoder) {
-  if (!h264) return "JPEG";
-  return decoder?.software ? `H.264 · 软解优先（${decoder.fallbackReason || "回退"}）` : "H.264 · 自动解码";
-}
-
-/** The stats chip's tooltip: the viewer's own side of the picture (desktop-h264.js takeWindow) -- the
- *  decode queue, the longest gap between two pictures while the screen moved, dropped pictures. */
-export function statsTitle(window) {
-  const base = "画面帧率与码率（每秒刷新）";
-  if (!window) return base;
-  const delay = window.outputP95 == null ? "" : `送解到出帧 P95 ${window.outputP95} ms · `;
-  return `${base}\n${delay}解码队列 ${window.queue}（最长 ${window.queueMax}）· 最长帧间隔 ${window.gapMax} ms · 丢帧 ${window.dropped}`;
+/** 控制中心's details, [[name, value], ...]. ``hardware``: this browser has a hardware H.264 decoder;
+ *  ``tunnel``: [this machine's, the peer's] address and port, or null when the core does not say. */
+export function connectionFacts({ h264, hardware, decoder, tunnel }) {
+  return [
+    ["解码方式", h264 && hardware && !decoder?.software ? "硬件解码" : "软件解码"],
+    ["编码", h264 ? "H.264" : "JPEG"],
+    ...(tunnel ? [["隧道", tunnel.join(" → ")]] : []),
+  ];
 }
 
 /** "code:mac_screen_permission 这台设备…" ->{ code: "mac_screen_permission", text: "这台设备…" }; a reason

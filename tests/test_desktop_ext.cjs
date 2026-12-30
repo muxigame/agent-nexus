@@ -158,6 +158,8 @@ test("the bar's status is a few words", async () => {
   const { shortStatus } = await load("local/desktop-ext.js");
   assert.equal(shortStatus({ state: "online", relayed: false, fps: 60 }), "直连 · 60fps");
   assert.equal(shortStatus({ state: "online", relayed: true, fps: 0 }), "中转 · 静止");
+  assert.equal(shortStatus({ state: "online", relayed: false, fps: 60, rtt: 32.4 }), "直连 · 60fps · 32ms");
+  assert.equal(shortStatus({ state: "online", relayed: false, fps: 60, rtt: 0.3 }), "直连 · 60fps · 1ms");
   assert.equal(shortStatus({ state: "online", relayed: null, fps: null }), "已连接");
   assert.equal(shortStatus({ state: "reconnecting" }), "重连中…");
   assert.equal(shortStatus({ state: "connecting" }), "连接中…");
@@ -236,7 +238,7 @@ test("the page wires it: ?screen= on the socket, the paste key held back, 控制
   assert.match(page, /screen\.addEventListener\("paste", onPaste\)/);
   assert.match(page, /\$\{filesBase\}\/upload\?/);
   assert.match(page, /\$\{filesBase\}\/download\?path=/);
-  for (const control of ["画质", "帧率", "视图", "发送按键", "剪贴板同步", "重新连接", "全屏", "控制中心"]) assert.ok(page.includes(`"${control}"`), control);
+  for (const control of ["画质", "帧率", "视图", "重新连接", "全屏", "控制中心"]) assert.ok(page.includes(`"${control}"`), control);
   // web.py forwards the monitor to the host
   const web = fs.readFileSync(path.join(PY, "web.py"), "utf8");
   assert.match(web, /socket\.query_params\.get\("screen"/);

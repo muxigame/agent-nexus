@@ -39,3 +39,9 @@ def test_holding_a_target_without_a_tunnel_is_harmless(monkeypatch):
     with connector.hold("relayed-only"):
         pass
     assert connector.links == {}
+
+
+def test_a_ready_event_says_where_the_tunnel_runs():
+    link = p2p._link({"event": "ready", "port": 41000, "route": "P2P 直连", "local": "192.0.2.4:50000", "peer": "198.51.100.7:52000"})
+    assert (link.port, link.ends) == (41000, ("192.0.2.4:50000", "198.51.100.7:52000"))
+    assert p2p._link({"event": "ready", "port": 41000}).ends is None  # an older component
