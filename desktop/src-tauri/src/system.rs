@@ -785,22 +785,27 @@ fn retire_user_logon_entries() {
 fn retire_user_install() {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         use winreg::{enums::HKEY_CURRENT_USER, RegKey};
         let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Agent Nexus") else { return; };
         let Ok(command) = key.get_value::<String, _>("UninstallString") else { return; };
-        let uninstaller = PathBuf::from(command.trim().trim_matches('"').split("\" ").next().unwrap_or("").trim_matches('"'));
-        let Some(dir) = uninstaller.parent().map(Path::to_path_buf) else { return; };
-        if !dir.display().to_string().to_ascii_lowercase().contains(r"\appdata\local\") || !uninstaller.is_file() { return; }
-        if env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) == Some(dir.clone()) { return; }
+        let theirs = PathBuf::from(command.trim().trim_matches('"').split("\" ").next().unwrap_or("").trim_matches('"'));
+        let Some(dir) = theirs.parent() else { return; };
+        if !dir.display().to_string().to_ascii_lowercase().contains(r"\appdata\local\") || !theirs.is_file() { return; }
+        let Some(own) = env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) else { return; };
+        if own == dir { return; }
         say(&format!("removing the per-user installation in {}", dir.display()));
-        // `_?=` runs the uninstaller in place, so this waits for it; the data root stays.
-        let mut command = Command::new(&uninstaller);
-        command.arg("/S").arg(format!("_?={}", dir.display()));
+        // This version's uninstaller, told to work there: theirs may be of an older version, which ends every
+        // agent-nexus.exe of the user, this process included. `_?=` also makes it run in place, so this waits
+        // for it: a moment later the service answers where the per-user core did, and would be asked to remove
+        // its entries from the CLIs and to stop. NSIS wants that argument last and without quotes. The data
+        // root stays.
+        let mut command = Command::new(own.join("uninstall.exe"));
+        command.raw_arg(format!("/S _?={}", dir.display()));
         quiet(&mut command);
-        let _ = command.status();
-        let _ = fs::remove_file(&uninstaller);
-        let _ = fs::remove_dir(&dir);
+        if let Err(error) = command.status() { say(&format!("the per-user installation stays: {error}")); }
+        let _ = fs::remove_dir(dir);
     }
 }
 

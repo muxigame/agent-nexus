@@ -468,9 +468,13 @@ def upgrade(setup: Path, previous: Path, timeout: float) -> dict:
         raise SmokeError(f"{kept} exited with {result.returncode}; {where_installed(local)}")
     answering(__version__, machine, True)
     report["convert_s"] = round(time.monotonic() - started, 1)
+    setup_log = machine / ".anx" / "logs" / "setup-system.log"
     if service_state() != "RUNNING" or not (machine / token).is_file():
-        raise SmokeError(f"the service ({service_state()!r}) has not taken over the user's data\n"
-                         + tail(machine / ".anx" / "logs" / "setup-system.log"))
+        raise SmokeError(f"the service ({service_state()!r}) has not taken over the user's data\n" + tail(setup_log))
+    # The installer starts the service whatever became of --setup-system, so ask that itself.
+    said = setup_log.read_text(encoding="utf-8", errors="replace")
+    if not 0 <= said.rfind("removing the per-user installation") < said.rfind("is running (root"):
+        raise SmokeError(f"--setup-system did not get to its end\n{tail(setup_log)}")
     left = {"app": app.exists(), "uninstall": registry_value("HKEY_CURRENT_USER", uninstall, "UninstallString"),
             "autostart": registry_value("HKEY_CURRENT_USER", run, "Agent Nexus"),
             "PATH": str(install).lower() in (registry_value("HKEY_CURRENT_USER", "Environment", "Path") or "").lower()}

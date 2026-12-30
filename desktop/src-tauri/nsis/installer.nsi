@@ -402,17 +402,6 @@ Function RunMainBinary
   nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
 FunctionEnd
 
-; Agent Nexus: the window (and a core the hooks did not stop). A per-user run ends only its own user's.
-!macro ANX_CLOSE_APP
-  ${If} $ForUser = 1
-    nsis_tauri_utils::KillProcessCurrentUser "${MAINBINARYNAME}.exe"
-    Pop $R0
-    Sleep 500
-  ${Else}
-    !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
-  ${EndIf}
-!macroend
-
 ; Uninstaller Pages
 ; 1. Confirm uninstall page
 Var DeleteAppDataCheckbox
@@ -659,7 +648,14 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  !insertmacro ANX_CLOSE_APP
+  ; Agent Nexus: the window (and a core the hooks did not stop); a per-user update ends only its own user's
+  ${If} $ForUser = 1
+    nsis_tauri_utils::KillProcessCurrentUser "${MAINBINARYNAME}.exe"
+    Pop $R0
+    Sleep 500
+  ${Else}
+    !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ${EndIf}
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -834,7 +830,11 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro ANX_CLOSE_APP
+  ; Agent Nexus: a per-user installation's window ended with its core, in the hook above; ending every
+  ; ${MAINBINARYNAME}.exe of the user would take the --setup-system that waits for this uninstaller with it
+  ${If} $ForUser <> 1
+    !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ${EndIf}
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
