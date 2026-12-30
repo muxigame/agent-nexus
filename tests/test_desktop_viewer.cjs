@@ -148,6 +148,11 @@ test("a corrupt payload does not throw into noVNC", async () => {
   assert.equal(events.software, 0);
 });
 
+test("bit rates read as Mbps or kbps", async () => {
+  const { bitrateLabel } = await load("local/desktop-protocol.js");
+  assert.deepEqual([0, 860_000, 2_400_000, 12_000_000].map(bitrateLabel), ["0 kbps", "860 kbps", "2.4 Mbps", "12 Mbps"]);
+});
+
 // -- desktop/3: the 帧率 setting, heartbeats, the pointer rate, 静止, and a host's refusal codes
 // (agent_nexus/static/local/desktop-protocol.js; the host side is vnc.py, docs/design.md §22)
 
@@ -378,7 +383,7 @@ test("a Mac's missing permissions (desktop_mac_permissions) read as tags and the
   assert.match(devices, /gaps\.map\(\(gap\) => el\("button"/, "one 打开设置 per missing pane");
 });
 
-test("the decoder counts what waits in it and what never came out", async () => {
+test("the decoder's window: queue length, longest gap while moving, dropped pictures", async () => {
   const { decoder, rect, tick } = await setup();
   rect(KEY, 1);
   rect(DELTA);
@@ -387,9 +392,15 @@ test("the decoder counts what waits in it and what never came out", async () => 
   assert.equal(decoder.queueLength(), 3);
   tick(16);
   live.emit(live.chunks[0].timestamp);
+  tick(120);
   live.emit(live.chunks[2].timestamp);  // the second never came out: dropped
-  assert.equal(decoder.queueLength(), 0);
-  assert.equal(decoder.dropped, 1);
+  let window = decoder.takeWindow();
+  assert.deepEqual(window, { queue: 0, queueMax: 3, gapMax: 120, dropped: 1, outputP95: 136 });
+  tick(5000);  // a still screen: no gap counted
+  rect(DELTA);
+  live.emit(live.chunks[3].timestamp);
+  window = decoder.takeWindow();
+  assert.deepEqual(window, { queue: 0, queueMax: 1, gapMax: 0, dropped: 1, outputP95: 0 });
 });
 
 test("linkStuck: only a desktop/3 host silent for STUCK_MS in a visible tab", async () => {
@@ -486,19 +497,32 @@ test("bad Annex B is not a GPU failure; repeated corrupt streams still have a JP
   assert.equal(events.giveUp, 1);
 });
 
-test("控制中心's details: the decoder of the source that draws, the encoding, the tunnel's two ends", async () => {
-  const { displayDecoder, connectionFacts } = await load("local/desktop-protocol.js");
+test("控制中心's details: names and values only, the decoder of the source that draws", async () => {
+  const { displayDecoder, connectionFacts, SILENT_MS, STUCK_MS } = await load("local/desktop-protocol.js");
   const { decoder } = await setup();
   const lane = { lastDrawn: null, decoder: { software: true } };
-  const facts = (over) => connectionFacts({ h264: true, hardware: true, decoder: displayDecoder(decoder, lane), tunnel: null, ...over });
-  assert.deepEqual(facts(), [["解码方式", "硬件解码"], ["编码", "H.264"]]);
-  assert.deepEqual(facts({ tunnel: ["192.0.2.4:41000", "198.51.100.7:52000"] })[2], ["隧道", "192.0.2.4:41000 → 198.51.100.7:52000"]);
+  const base = { relayed: false, tunnel: null, rtt: null, screen: { width: 1920, height: 1080 }, h264: true, hardware: true, fps: null, bits: null };
+  const facts = (over) => Object.fromEntries(connectionFacts({ ...base, decoder: displayDecoder(decoder, lane), window: null, lane: false, ...over }));
+  assert.deepEqual(facts(), { 状态: "已连接", 线路: "直连", 延迟: "—", 屏幕: "1920×1080", 编码: "H.264", 帧率: "—", 码率: "—",
+    解码方式: "硬件解码", 视频通道: "RFB", 解码延迟: "—", 解码队列: "—", 最长间隔: "—", 丢帧: "—" }, "nothing measured yet");
+  for (let n = 1; n <= 20; n++) decoder.residence(n);
+  assert.deepEqual(facts({ relayed: true, tunnel: ["192.0.2.4:41000", "198.51.100.7:52000"], rtt: 57.6, fps: 58, bits: 8_200_000, lane: true,
+    screen: { name: "显示器 1", width: 2560, height: 1440 }, window: { ...decoder.takeWindow(), queue: 1, queueMax: 4, gapMax: 120, dropped: 2 } }),
+  { 状态: "已连接", 线路: "中转", 隧道: "192.0.2.4:41000 → 198.51.100.7:52000", 延迟: "58 ms", 屏幕: "显示器 1 2560×1440", 编码: "H.264",
+    帧率: "58 fps", 码率: "8.2 Mbps", 解码方式: "硬件解码", 视频通道: "独立", 解码延迟: "19 ms", 解码队列: "1，最长 4", 最长间隔: "120 ms", 丢帧: "2" });
+  assert.equal(decoder.takeWindow().outputP95, null, "do not recycle an old measurement on an idle screen");
+  assert.deepEqual(decoder.feedbackWindow().dec, 0, "do not count held time as decoder service time");
+  assert.equal(facts({ fps: 0 }).帧率, "静止");
+  assert.equal(facts({ relayed: null }).线路, "去中心化网络");
+  assert.equal(facts({ silentMs: SILENT_MS }).状态, "无响应");
+  assert.ok(STUCK_MS > SILENT_MS, "无响应 shows before the session is dropped");
   lane.lastDrawn = 0;
-  assert.equal(facts()[0][1], "软件解码", "the lane draws, and its decoder fell back");
+  assert.equal(facts().解码方式, "软件解码", "the lane draws, and its decoder fell back");
   lane.lastDrawn = null;
   assert.equal(displayDecoder(decoder, lane), decoder);
-  assert.equal(facts({ hardware: false })[0][1], "软件解码", "no hardware decoder here");
-  assert.deepEqual(facts({ h264: false }), [["解码方式", "软件解码"], ["编码", "JPEG"]]);
+  assert.equal(facts({ hardware: false }).解码方式, "软件解码", "no hardware decoder here");
+  const jpeg = facts({ h264: false });
+  assert.deepEqual([jpeg.编码, jpeg.解码方式, "解码队列" in jpeg], ["JPEG", "软件解码", false]);
 });
 
 test("only a real draw for the current session uncovers the viewer; JPEG keeps the polling fallback", async () => {

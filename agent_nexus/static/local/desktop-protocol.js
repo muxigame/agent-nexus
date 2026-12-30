@@ -87,13 +87,39 @@ export function displayDecoder(inline, lane) {
   return lane?.lastDrawn != null ? lane.decoder : inline;
 }
 
-/** 控制中心's details, [[name, value], ...]. ``hardware``: this browser has a hardware H.264 decoder;
- *  ``tunnel``: [this machine's, the peer's] address and port, or null when the core does not say. */
-export function connectionFacts({ h264, hardware, decoder, tunnel }) {
+/** heartbeats come every 200 ms while still: this long without a byte means the link is gone */
+export const SILENT_MS = 3000;
+
+/** "2.4 Mbps" / "860 kbps" */
+export function bitrateLabel(bitsPerSecond) {
+  if (!(bitsPerSecond > 0)) return "0 kbps";
+  return bitsPerSecond >= 1e6 ? `${(bitsPerSecond / 1e6).toFixed(bitsPerSecond >= 1e7 ? 0 : 1)} Mbps` : `${Math.round(bitsPerSecond / 1e3)} kbps`;
+}
+
+/** 控制中心's details while connected, [[name, value], ...]: names and values only, "—" while not known.
+ *  ``silentMs``: since the host's last byte, when it is one that sends heartbeats; ``relayed``: null in a mesh;
+ *  ``tunnel``: [this machine's, the peer's] address and port, null when the core does not say; ``screen``:
+ *  { name, width, height }; ``hardware``: this browser has a hardware H.264 decoder; ``decoder``: the one that
+ *  draws, ``window`` its takeWindow, ``lane`` whether that is the video socket's. */
+export function connectionFacts({ silentMs = 0, relayed, tunnel, rtt, screen, h264, hardware, fps, bits, decoder, window, lane }) {
+  const ms = (value) => (value == null ? "—" : `${Math.max(1, Math.round(value))} ms`);
   return [
-    ["解码方式", h264 && hardware && !decoder?.software ? "硬件解码" : "软件解码"],
-    ["编码", h264 ? "H.264" : "JPEG"],
+    ["状态", silentMs >= SILENT_MS ? "无响应" : "已连接"],
+    ["线路", relayed === null ? "去中心化网络" : relayed ? "中转" : "直连"],
     ...(tunnel ? [["隧道", tunnel.join(" → ")]] : []),
+    ["延迟", ms(rtt)],
+    ["屏幕", [screen.name, `${screen.width}×${screen.height}`].filter(Boolean).join(" ")],
+    ["编码", h264 ? "H.264" : "JPEG"],
+    ["帧率", fps == null ? "—" : fps > 0 ? `${fps} fps` : "静止"],
+    ["码率", bits == null ? "—" : bitrateLabel(bits)],
+    ["解码方式", h264 && hardware && !decoder?.software ? "硬件解码" : "软件解码"],
+    ...(h264 ? [
+      ["视频通道", lane ? "独立" : "RFB"],
+      ["解码延迟", ms(window?.outputP95)],
+      ["解码队列", window ? `${window.queue}，最长 ${window.queueMax}` : "—"],
+      ["最长间隔", window ? `${window.gapMax} ms` : "—"],
+      ["丢帧", window ? String(window.dropped) : "—"],
+    ] : []),
   ];
 }
 

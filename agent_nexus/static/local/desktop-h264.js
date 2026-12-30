@@ -49,6 +49,8 @@ export const BLOCKED_FIRST_MS = 1500;
 export const FAILURE_WINDOW_MS = 30000;
 export const SOFTWARE_AFTER = 2;
 export const GIVE_UP_AFTER = 6;
+/** a gap between two decoded pictures longer than this is a still screen, not a hitch (vnc.MOTION_GAP) */
+export const MOTION_GAP_MS = 1000;
 
 /** What the render queue draws for a picture that never came: one transparent pixel, which leaves
  *  the last picture as it was. */
@@ -214,7 +216,7 @@ class Context {
     pending.promise = new Promise((resolve) => { pending.resolve = resolve; });
     this.pending.set(timestamp, pending);
     if (mediaWire) pending.anxMediaWire = mediaWire;
-    this.owner.sampleQueue();
+    this.owner.queued();
     try {
       mediaWire?.probe.submit(mediaWire.row);
       this.decoder.decode(new this.owner.api.EncodedVideoChunk({ timestamp, type: key ? "key" : "delta", data: payload }));
@@ -278,6 +280,7 @@ export class SteadyH264Decoder {
     this.software = false;
     this.fallbackReason = "";
     this.failures = [];
+    this.residenceMs = [];
     this.decoded = 0;
     this.received = 0;
     this.bytes = 0;
@@ -287,8 +290,12 @@ export class SteadyH264Decoder {
     this.cadencePicture = null;
     this.cadenceWidth = this.cadenceHeight = null;
     this.cadence = { outGapMs: 0, residenceMs: 0, decodeTimeouts: 0, firstBlocked: 0, keyRequests: 0 };
-    /** pictures that never came out (dropped or failed: drawn as nothing) */
+    /** pictures that never came out (dropped or failed: drawn as nothing); the stats window's longest
+     *  decode queue and longest gap between two pictures while the screen moved (takeWindow) */
     this.dropped = 0;
+    this.queueMax = 0;
+    this.gapMax = 0;
+    this.lastPicture = null;
     /** decoded pictures not drawn because a newer one was ready (pruneRenderQueue); decode time in the
      *  feedback window (sum, count) and the counters at its start */
     this.skipped = 0;
@@ -357,17 +364,22 @@ export class SteadyH264Decoder {
     return length;
   }
 
+  queued() { this.queueMax = Math.max(this.queueMax, this.queueLength()); this.sampleQueue(); }
+
   picture() {
     const now = this.now();
+    if (this.lastPicture !== null && now - this.lastPicture < MOTION_GAP_MS) this.gapMax = Math.max(this.gapMax, now - this.lastPicture);
     if (this.cadencePicture !== null && now - this.cadencePicture >= 1000) {
       this.cadence.outGapMs = Math.max(this.cadence.outGapMs, Math.min(600000, Math.round(now - this.cadencePicture)));
     }
-    this.cadencePicture = now;
+    this.cadencePicture = this.lastPicture = now;
   }
 
   /** Wall time from submission to output, including any time held for reordering. Keep it separate
    *  from the host's service-time feedback. Bound the window even when a tab's timers are suspended. */
   residence(ms) {
+    if (this.residenceMs.length >= 256) this.residenceMs.shift();
+    this.residenceMs.push(ms);
     if (Number.isFinite(ms) && ms >= 0) {
       this.cadence.residenceMs = Math.max(this.cadence.residenceMs, Math.min(600000, Math.round(ms)));
     }
@@ -386,6 +398,16 @@ export class SteadyH264Decoder {
     const snapshot = this.cadence;
     this.cadence = { outGapMs: 0, residenceMs: 0, decodeTimeouts: 0, firstBlocked: 0, keyRequests: 0 };
     return snapshot;
+  }
+
+  takeWindow() {
+    const samples = this.residenceMs.sort((a, b) => a - b);
+    const outputP95 = samples.length ? Math.round(samples[Math.ceil(samples.length * 0.95) - 1] * 10) / 10 : null;
+    this.residenceMs = [];
+    const window = { queue: this.queueLength(), queueMax: this.queueMax, gapMax: Math.round(this.gapMax), dropped: this.dropped, outputP95 };
+    this.queueMax = window.queue;
+    this.gapMax = 0;
+    return window;
   }
 
   needKeyFrame() {

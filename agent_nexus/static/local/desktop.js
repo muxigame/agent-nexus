@@ -205,7 +205,10 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   /** the route ({ relayed, tunnel }) and the live numbers, for the status and 控制中心's details */
   let link = null;
   let liveFps = null;
+  let liveBits = null;
   let rtt = null;
+  /** the drawing decoder's last second (SteadyH264Decoder.takeWindow) */
+  let decodeWindow = null;
   let statusState = "connecting";
   let statusLabel = "连接中…";
 
@@ -449,7 +452,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     const changed = state !== statusState;
     statusState = state;
     statusLabel = label;
-    if (state !== "online") liveFps = rtt = null;
+    if (state !== "online") liveFps = liveBits = rtt = decodeWindow = null;
     drawStatus();
     if (changed) drawTabs();
   }
@@ -459,16 +462,28 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     mount(status, pill(statusState, short));
     if (!panel.hidden) drawDetails();
   }
-  let factsShown = "";
+  /** name -> the element of its value: only what changed is written, so an address can be selected */
+  let factRows = new Map();
   function drawDetails() {
-    const facts = connected ? connectionFacts({ h264, hardware, tunnel: link?.tunnel, decoder: displayDecoder(rfb?.anxDecoder, laneVideo?.video) }) : [];
-    if (factsShown === String(facts)) return;  // left alone, so an address can be selected
-    factsShown = String(facts);
-    mount(details, facts.map(([name, value]) => el("div", { class: "desk-cc-detail" }, el("span", {}, name), el("span", {}, value))));
+    const facts = rfb && connected && link ? connectedFacts() : [["状态", statusLabel]];
+    if (String([...factRows.keys()]) !== String(facts.map(([name]) => name))) {
+      factRows = new Map(facts.map(([name]) => [name, el("span")]));
+      mount(details, [...factRows].map(([name, value]) => el("div", { class: "desk-cc-detail" }, el("span", {}, name), value)));
+    }
+    for (const [name, value] of facts) if (factRows.get(name).textContent !== value) factRows.get(name).textContent = value;
+  }
+  function connectedFacts() {
+    const decoder = displayDecoder(rfb.anxDecoder, laneVideo?.video);
+    return connectionFacts({
+      silentMs: device?.desktop_fps ? performance.now() - (rfb.anxLastByte || performance.now()) : 0,
+      relayed: link.relayed, tunnel: link.tunnel, rtt,
+      screen: ext.screens.find((s) => s.index === ext.current) || { width: rfb._fbWidth, height: rfb._fbHeight },
+      h264, hardware, fps: liveFps, bits: liveBits, decoder, window: decodeWindow, lane: decoder !== rfb.anxDecoder });
   }
 
-  // -- live numbers: pictures a second, from the socket and the decoder
+  // -- live numbers: pictures and bits a second, from the socket and the decoder
   let sample = null;
+  let windowAt = 0;
   /** the ping the host has not answered yet: { id, at } */
   let pinged = null;
   let pingId = 0;
@@ -486,14 +501,27 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   function readStats() {
     if (!rfb || !connected) return;
     const now = performance.now();
+    const bytes = rfb.anxBytes || 0;
     const updates = rfb.anxStats.updates;
     const decoded = (rfb.anxDecoder?.decoded ?? 0) + (laneVideo?.video.decoder.decoded ?? 0);
     const session = rfb;
     session.anxDecoder?.watch(session._flushing === true);
     if (rfb !== session) return;  // giving up can synchronously start a JPEG reconnect
     laneVideo?.video.watch();
-    if (sample) liveFps = Math.round((h264 ? decoded - sample.decoded : updates - sample.updates) / ((now - sample.at) / 1000));
-    sample = { at: now, updates, decoded };
+    if (sample) {
+      const seconds = (now - sample.at) / 1000;
+      liveFps = Math.round((h264 ? decoded - sample.decoded : updates - sample.updates) / seconds);
+      liveBits = ((bytes - sample.bytes) * 8) / seconds;
+    }
+    sample = { at: now, bytes, updates, decoded };
+    // the viewer's side (decode queue, longest gap, dropped pictures), once a second
+    if (h264 && rfb.anxDecoder && now - windowAt >= 1000) {
+      windowAt = now;
+      const lane = laneVideo?.video;
+      const inline = rfb.anxDecoder.takeWindow();
+      const separate = lane?.decoder.takeWindow();
+      decodeWindow = displayDecoder(rfb.anxDecoder, lane) === rfb.anxDecoder ? inline : separate;
+    }
     drawStatus();
     // a host that sends heartbeats went silent while the socket still looks open: the session is wedged
     // (the picture would stay as it is and take no clicks) -- drop it and reconnect with the usual
