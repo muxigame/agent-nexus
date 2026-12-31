@@ -66,22 +66,23 @@ def entries(raw: bytes) -> list[dict]:
 @op("fs.list")
 async def _list(call: Call, args: dict) -> dict:
     path = absolute(call, args.get("path"))
+    call.desk.seen(path)
+    changed = call.desk.changed([path])[path]  # before it is read: what happens meanwhile counts as new
     result = await call.run("find", "-H", path, "-mindepth", "1", "-maxdepth", "1", "-printf", FIELDS, root=bool(args.get("root")), check=False)
     if result.code != 0 and not result.out:
         raise failure(result)
     rows = entries(result.out)
     rows.sort(key=lambda row: (not row["dir"], row["name"].lower()))
-    return {"path": path, "home": call.home, "entries": rows[:MAX_ENTRIES], "truncated": len(rows) > MAX_ENTRIES or result.cut}
+    return {"path": path, "home": call.home, "entries": rows[:MAX_ENTRIES], "truncated": len(rows) > MAX_ENTRIES or result.cut,
+            "changed": changed}
 
 
 @op("fs.make", changes=True)
 async def _make(call: Call, args: dict) -> dict:
     path = posixpath.join(absolute(call, args.get("path")), plain_name(args.get("name")))
     root = bool(args.get("root"))
-    if args.get("dir"):
-        await call.run("mkdir", "--", path, root=root)
-    else:
-        await call.sh('set -C; : > "$1"', path, root=root)
+    make = 'mkdir -- "$1"' if args.get("dir") else 'set -C; : > "$1"'
+    await call.sh('[ -d "$2" ] || mkdir -p -- "$2" || exit 1; ' + make, path, posixpath.dirname(path), root=root)  # a desktop never used is not there yet
     return {"path": path}
 
 
@@ -95,29 +96,49 @@ async def _rename(call: Call, args: dict) -> dict:
 
 
 #: copy or move without ever writing over something: a taken name gets " (2)"
-_PLACE = """how=$1; to=$2; shift 2
+_PLACE = """how=$1; to=$2; shift 2; [ -d "$to" ] || mkdir -p -- "$to" || exit 1
 for p in "$@"; do
   b=$(basename -- "$p"); t="$to/$b"; n=2
   while [ -e "$t" ] || [ -L "$t" ]; do
     case "$b" in ?*.*) t="$to/${b%.*} ($n).${b##*.}";; *) t="$to/$b ($n)";; esac; n=$((n+1)); done
-  if [ "$how" = move ]; then mv -T -- "$p" "$t"; else cp -a -T -- "$p" "$t"; fi || exit 1
+  case "$how" in move) mv -T -- "$p" "$t";; link) ln -s -T -- "$p" "$t";; *) cp -a -T -- "$p" "$t";; esac || exit 1
   printf '%s\\n' "$t"
 done"""
 
 
 @op("fs.place", changes=True)
 async def _place(call: Call, args: dict) -> dict:
-    """Copy or move ``paths`` into the folder ``to``."""
+    """Copy, move or link ``paths`` into the folder ``to`` (made when it is not there, like a desktop never used)."""
     paths, target = many(call, args), absolute(call, args.get("to"))
-    move = bool(args.get("move"))
-    if any(target == path or target.startswith(path + "/") for path in paths):
+    move, link = bool(args.get("move")), bool(args.get("link"))
+    if not link and any(target == path or target.startswith(path + "/") for path in paths):
         raise OpError("不能把文件夹放进它自己里面")
     if move:
         paths = [path for path in paths if posixpath.dirname(path) != target]
         if not paths:
             return {}
-    title = f"{'移动' if move else '复制'} {len(paths)} 项到 {target}"
-    return await call.job(title, "sh", "-c", _PLACE, "sh", "move" if move else "copy", target, *paths, root=bool(args.get("root")))
+    title = f"{'移动' if move else '链接' if link else '复制'} {len(paths)} 项到 {target}"
+    return await call.job(title, "sh", "-c", _PLACE, "sh", "move" if move else "link" if link else "copy", target, *paths,
+                          root=bool(args.get("root")))
+
+
+@op("fs.tree", changes=True)
+async def _tree(call: Call, args: dict) -> dict:
+    """The folders of an upload, before its files: ``dirs`` are lists of names under ``path``, which is made when it is not
+    there. A top folder whose name is taken gets " (2)"; ``tops`` says what each became."""
+    path, dirs = absolute(call, args.get("path")), args.get("dirs")
+    if not isinstance(dirs, list) or len(dirs) > 20000 or not all(isinstance(rel, list) and 0 < len(rel) <= 100 for rel in dirs):
+        raise OpError("文件夹列表无效")
+    rels = [[name for name in rel if plain_name(name)] for rel in dirs]  # as they are: a name may end in a space
+    tops = list(dict.fromkeys(rel[0] for rel in rels))
+    made = (await call.sh('[ -d "$1" ] || mkdir -p -- "$1" || exit 1; cd -- "$1" || exit 1; shift; for b in "$@"; do t=$b; n=2; '
+                          'while [ -e "$t" ] || [ -L "$t" ]; do t="$b ($n)"; n=$((n+1)); done; mkdir -- "$t" || exit 1; '
+                          "printf '%s\\0' \"$t\"; done", path, *tops)).text.split("\0")
+    names = dict(zip(tops, made))
+    under = ["/".join([names[rel[0]], *rel[1:]]) for rel in rels if len(rel) > 1]
+    for start in range(0, len(under), 500):
+        await call.run("mkdir", "-p", "--", *(posixpath.join(path, rel) for rel in under[start:start + 500]))
+    return {"tops": names}
 
 
 # -- the bin (freedesktop.org trash, the one desktops and `gio trash` use)

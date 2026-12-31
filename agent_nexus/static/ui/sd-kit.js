@@ -211,15 +211,15 @@ export function sidebar(win, sections, onPick) {
   function pick(id) { mark(id); onPick(id); }
   draw();
   mount(win.body, el("div", { class: "sd-split" }, nav, main));
-  return { main, draw, mark, pick, get current() { return current; } };
+  return { main, draw, mark, pick, idOf: (node) => [...buttons].find(([, n]) => n === node)?.[0], get current() { return current; } };
 }
 
 // ---------------------------------------------------------------- table
 
 /** A list of any length: only what can be seen is in the document. ``columns``: { key, label, width, align, render(row),
  *  sort(row), from } -- ``from``: shown only when the table is at least that wide. */
-export function table({ columns, id = (row) => row.id, sort = null, multi = false, onOpen = null, onSelect = null, menu: rowMenu = null, empty = "没有内容", rowClass = null, height = 0, drop = null }) {
-  let rows = [], shown = [], visible = columns, order = sort || { key: "", down: false }, anchor = null, frame = 0, rowH = height || 32;
+export function table({ columns, id = (row) => row.id, sort = null, multi = false, onOpen = null, onSelect = null, menu: rowMenu = null, empty = "没有内容", rowClass = null, height = 0, onDrag = null }) {
+  let rows = [], shown = [], visible = columns, order = sort || { key: "", down: false }, anchor = null, single = null, frame = 0, rowH = height || 32;
   const selected = new Set(), nodes = new Map();
   const head = el("div", { class: "sd-thead", role: "row" }), space = el("div", { class: "sd-tspace" }), view = el("div", { class: "sd-tview", tabindex: "0", role: "grid", onscroll: () => { frame ||= requestAnimationFrame(paint); } }, space);
   const note = el("div", { class: "sd-tempty" }, empty);
@@ -264,6 +264,7 @@ export function table({ columns, id = (row) => row.id, sort = null, multi = fals
         const cells = visible.map((c) => el("div", { class: `sd-td ${c.align || ""}`, role: "gridcell" }));
         entry = { cells, last: [], node: el("div", { class: "sd-tr", role: "row" }, cells) };
         entry.node.dataset.key = key;
+        entry.node.draggable = !!onDrag;
         nodes.set(key, entry);
         space.append(entry.node);
       }
@@ -295,9 +296,12 @@ export function table({ columns, id = (row) => row.id, sort = null, multi = fals
     const key = real(keyAt(event));
     if (key === undefined) { if (selected.size && event.target.closest(".sd-tview") && !event.target.closest("button, input")) { selected.clear(); told(); } return; }
     if (event.target.closest("button, input, .switch")) return;
-    if (event.button === 2 && selected.has(key)) return;
+    single = null;
+    if (selected.has(key) && (event.button === 2 || (onDrag && !event.shiftKey && !event.ctrlKey && !event.metaKey))) { if (event.button === 0) single = key; return; }  // perhaps all of them are about to be dragged
     choose(key, event);
   });
+  view.addEventListener("click", (event) => { if (single !== null && selected.size > 1 && real(keyAt(event)) === single) choose(single); single = null; });
+  view.addEventListener("dragstart", (event) => { if (picked().length) onDrag?.(event, picked()); });
   view.addEventListener("dblclick", (event) => { const key = real(keyAt(event)); if (key !== undefined && !event.target.closest("button, input, .switch")) onOpen?.(shown.find((row) => id(row) === key)); });
   view.addEventListener("contextmenu", (event) => { if (!rowMenu) return; event.preventDefault(); const items = rowMenu(real(keyAt(event)) === undefined ? [] : picked()); if (items?.length) menu(event.clientX, event.clientY, items); });
   view.addEventListener("keydown", (event) => {

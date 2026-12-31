@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import json
 import os
+import posixpath
 import re
 import signal
 import time
@@ -121,7 +122,20 @@ def stats() -> dict:
 
 @op("sys.stats")
 async def _stats(call: Call, args: dict) -> dict:
-    return await asyncio.to_thread(stats)
+    """The counters, and when the folders in ``watch`` last changed (a file window that shows one looks again)."""
+    found = await asyncio.to_thread(stats)
+    if args.get("watch"):
+        found["folders"] = await asyncio.to_thread(call.desk.changed, args["watch"])
+    return found
+
+
+async def _desktop(call: Call) -> str:
+    """The account's own desktop folder: where a desktop environment here would look (xdg-user-dirs), else ``~/Desktop``."""
+    named = ""
+    with contextlib.suppress(OpError):
+        named = await call.text("sed", "-n", 's/^XDG_DESKTOP_DIR="\\(.*\\)"$/\\1/p', posixpath.join(call.home, ".config/user-dirs.dirs"), check=False)
+    path = posixpath.normpath(named.strip().split("\n")[-1].replace("$HOME", call.home, 1) or "/")
+    return path if path.startswith("/") and path not in ("/", posixpath.normpath(call.home)) else posixpath.join(call.home, "Desktop")
 
 
 def os_release(text: str) -> dict[str, str]:
@@ -163,8 +177,10 @@ async def _hello(call: Call, args: dict) -> dict:
             addresses += [{"name": link["ifname"], "address": a["local"], "family": a["family"]}
                           for a in link.get("addr_info", []) if a.get("scope") == "global"]
     virtual = (await call.run("systemd-detect-virt", check=False)).text.strip()
+    desktop = await _desktop(call)
+    call.desk.seen(desktop)
     return {**facts, "addresses": addresses, "virtual": "" if virtual == "none" else virtual, "user": call.user,
-            "home": call.home, "admin": "root" if call.uid == 0 else "sudo" if groups & {"sudo", "wheel", "admin"} else "none",
+            "home": call.home, "desktop": desktop, "admin": "root" if call.uid == 0 else "sudo" if groups & {"sudo", "wheel", "admin"} else "none",
             "programs": [name for name in PROGRAMS if call.has(name)]}
 
 

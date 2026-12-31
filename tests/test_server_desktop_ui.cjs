@@ -57,6 +57,63 @@ test("a schedule reads as a sentence, and as itself when it has none", () => {
   for (const [when, words] of Object.entries(cases)) assert.equal(spoken(when), words);
 });
 
+test("a paste means the computer's files, what was copied on the server, or nothing", () => {
+  const { meaning, brought } = take("sd-clip.js", "meaning", "brought");
+  const clip = { device: "a", paths: ["/srv/a.txt", "/srv/dir"], sizes: [["a.txt", 3], ["dir", null]], text: "/srv/a.txt\n/srv/dir", wrote: true };
+  const got = (files = [], text = "") => ({ files: files.map(([name, size]) => ({ name, size })), trees: null, text });
+  assert.equal(meaning(null, got([["x", 1]])), "files");
+  assert.equal(meaning(clip, got([["x", 1]])), "files", "copied on the computer since");
+  assert.equal(meaning(clip, got([["dir", 4096], ["a.txt", 3]])), "clip", "its own files, fetched onto the computer's clipboard");
+  assert.equal(meaning(clip, got([["dir", 4096], ["a.txt", 4]])), "files", "a file of that name with other contents");
+  assert.equal(meaning(clip, got([], "/srv/a.txt\r\n/srv/dir")), "clip", "Windows ends lines its own way");
+  assert.equal(meaning(clip, got([], "words")), "", "a text was copied since");
+  assert.equal(meaning({ ...clip, wrote: false }, got([], "words")), "clip", "the browser kept the page off the clipboard: no telling");
+  assert.equal(meaning(clip, null), "clip", "the browser would not say");
+  assert.equal(meaning(null, null), "");
+  assert.equal(meaning(null, got([], "words")), "");
+  const picture = { name: "image.png", type: "image/png" }, now = new Date(2026, 11, 31, 9, 5, 7);
+  globalThis.File ??= class { constructor(parts, name) { this.name = name; } };
+  assert.equal(brought({ files: [picture], items: [], getData: () => "" }, now).files[0].name, "图片 2026-12-31 09.05.07.png");
+  assert.equal(brought({ files: [{ name: "a.png" }], items: [], getData: () => "t" }, now).files[0].name, "a.png");
+  const entry = (isDirectory) => ({ kind: "file", webkitGetAsEntry: () => ({ isDirectory }) });
+  assert.equal(brought({ files: [], items: [entry(false)] }).trees, null, "plain files need no folders made");
+  assert.equal(brought({ files: [], items: [entry(false), { kind: "string" }, entry(true)] }).trees.length, 2);
+});
+
+test("a folder that is brought is read to its end, empty folders too", async () => {
+  const { unfold } = take("sd-clip.js", "unfold");
+  const file = (name) => ({ name, isDirectory: false, file: (done) => done({ name }) });
+  const folder = (name, ...rounds) => ({ name, isDirectory: true, createReader: () => ({ readEntries: (done) => done(rounds.shift() || []) }) });
+  const found = await unfold([folder("d", [file("1"), folder("empty")], [file("2")]), file("top")]);
+  assert.deepEqual(found.dirs, [["d"], ["d", "empty"]]);
+  assert.deepEqual(found.files.map((one) => [...one.rel, one.file.name].join("/")), ["d/1", "d/2", "top"]);
+});
+
+test("a folder on the page is read again when it changed there, and only then", async () => {
+  const { connectDesk } = take("sd-desk.js", "connectDesk");
+  const asked = [], answers = [{ "/d": 5 }, { "/d": 5 }, { "/d": 6 }];
+  globalThis.document ??= { hidden: false, addEventListener() {}, removeEventListener() {} };
+  globalThis.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.op === "sys.stats") asked.push(body.args.watch);
+    return { ok: true, status: 200, json: async () => ({ ok: { at: asked.length, time: asked.length, cpu: [[1, 2]], memory: { total: 1, available: 1, swap_total: 0, swap_free: 0 }, net: {}, disk: {}, folders: answers[asked.length - 1] || { "/d": 6 } } }) };
+  };
+  const desk = connectDesk("a", "/api/remote/devices");
+  let looked = 0;
+  const stop = desk.watch("/d", () => { looked += 1; });
+  desk.listed("/d", 5);
+  const end = desk.stats(() => {}, 5);
+  for (let i = 0; i < 200 && asked.length < 5; i += 1) await new Promise((done) => setTimeout(done, 5));
+  assert.equal(looked, 1);
+  assert.deepEqual(asked[0], ["/d"]);
+  assert.equal(desk.touched(["/d", "/other"]).size, 1);
+  assert.equal(looked, 2);
+  stop();
+  assert.equal(desk.touched(["/d"]).size, 0);
+  end();
+  desk.close();
+});
+
 test("the window of a device without a screen is a tab like the others", async () => {
   const { cleanSpec, tabKey } = await import(require("node:url").pathToFileURL(path.join(UI, "tab-layout.js")).href);
   assert.deepEqual(cleanSpec({ kind: "server", device: "box", gateway: "g", name: "Box", screen: 1, session: "a".repeat(32) }), { kind: "server", device: "box", gateway: "g", name: "Box" });

@@ -40,6 +40,38 @@ export function clampRect(area, r, min = [320, 220]) {
   return { w, h, x: Math.max(area.x - w + 120, Math.min(area.x + area.w - 80, r.x)), y: Math.max(area.y, Math.min(area.y + area.h - 40, r.y)) };
 }
 
+/** Dialogs over ``host`` (a window, the desktop); ``touched``: one was clicked. */
+export function sheetsOver(host, touched = () => {}) {
+  let open = null;
+  /** A dialog over the content. ``onClose`` gets what ``done(value)`` was called with (null: dismissed). */
+  function sheet(content, { wide = false, onClose = null } = {}) {
+    open?.done(null);
+    const panel = el("div", { class: `sd-sheet ${wide ? "wide" : ""}`, role: "alertdialog", "aria-modal": "true" }, content);
+    const scrim = el("div", { class: "sd-scrim", onpointerdown: (e) => { e.stopPropagation(); touched(); } }, panel);
+    const before = document.activeElement;
+    let over = false;
+    const mine = { panel, done(value = null) {
+      if (over) return;
+      over = true;
+      if (open === mine) open = null;
+      const out = lookNow() === "pure" ? { transform: "translateY(-24px)", opacity: 0 } : { transform: "scale(.94)", opacity: 0 };
+      animate(panel, [{ transform: "none", opacity: 1 }, out], [130, "ease-in"], { fill: "forwards" });
+      animate(scrim, [{ opacity: 1 }, { opacity: 0 }], [140, "ease-in"], { fill: "forwards" }).then(() => scrim.remove());
+      if (scrim.contains(document.activeElement)) before?.focus?.({ preventScroll: true });
+      onClose?.(value);
+    } };
+    open = mine;
+    scrim.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); mine.done(null); } });
+    host.append(scrim);
+    const motion = MOTION[lookNow()];
+    animate(scrim, [{ opacity: 0 }, { opacity: 1 }], [160, "ease-out"]);
+    animate(panel, [lookNow() === "pure" ? { transform: "translateY(-32px)", opacity: 0 } : lookNow() === "mica" ? { transform: "scale(1.05)", opacity: 0 } : { transform: "translateY(24px) scale(.96)", opacity: 0 }, { transform: "none", opacity: 1 }], motion.open);
+    (panel.querySelector("[autofocus], input:not([type=checkbox]), textarea, select") || panel.querySelector(".btn-primary, button"))?.focus({ preventScroll: true });
+    return mine;
+  }
+  return { sheet, get open() { return open; } };
+}
+
 export function windowManager(stage, { area, dockAt, changed }) {
   const windows = [];
   const ghost = el("div", { class: "sd-ghost", hidden: true });
@@ -66,6 +98,8 @@ export function windowManager(stage, { area, dockAt, changed }) {
       changed();
     }
   }
+  /** The desktop itself was clicked: no window is in front any more. */
+  function blur() { if (active) { active.el.classList.remove("active"); active = null; changed(); } }
   function next() {
     const rest = windows.filter((w) => !w.hidden && !w.closing).sort((a, b) => b.el.style.zIndex - a.el.style.zIndex);
     active?.el.classList.remove("active");
@@ -261,8 +295,10 @@ export function windowManager(stage, { area, dockAt, changed }) {
 
     // what an application gets
     const cleanups = [], loops = [], listeners = { shown: [], hidden: [], resized: [] };
-    let sheet = null;
+    const sheets = sheetsOver(win.el, () => focus(win));
+    Object.defineProperty(win, "dialog", { get: () => sheets.open });
     Object.assign(win, {
+      sheet: sheets.sheet,
       body,
       title(text, sub = "") { mount(title, el("b", {}, text), sub ? el("span", {}, sub) : null); win.name = text; win.el.setAttribute("aria-label", text); changed(); },
       tools(start = [], end = []) { mount(lead, start); mount(trail, end); win.el.classList.toggle("has-tools", start.length + end.length > 0); },
@@ -290,32 +326,6 @@ export function windowManager(stage, { area, dockAt, changed }) {
       resized() { for (const fn of listeners.resized) fn(); },
       dispose() { for (const fn of cleanups.splice(0)) { try { fn(); } catch { /* the others still run */ } } },
       close: () => close(win), focus: () => focus(win), hide: () => hide(win), snap: (name) => snap(win, name), toggleMax: () => toggleMax(win),
-      /** A dialog in this window, over its content. ``onClose`` gets what ``done(value)`` was called with (null: dismissed). */
-      sheet(content, { wide = false, onClose = null } = {}) {
-        sheet?.done(null);
-        const panel = el("div", { class: `sd-sheet ${wide ? "wide" : ""}`, role: "alertdialog", "aria-modal": "true" }, content);
-        const scrim = el("div", { class: "sd-scrim", onpointerdown: (e) => { e.stopPropagation(); focus(win); } }, panel);
-        let over = false;
-        const mine = { panel, done(value = null) {
-          if (over) return;
-          over = true;
-          if (sheet === mine) sheet = null;
-          const out = lookNow() === "pure" ? { transform: "translateY(-24px)", opacity: 0 } : { transform: "scale(.94)", opacity: 0 };
-          animate(panel, [{ transform: "none", opacity: 1 }, out], [130, "ease-in"], { fill: "forwards" });
-          animate(scrim, [{ opacity: 1 }, { opacity: 0 }], [140, "ease-in"], { fill: "forwards" }).then(() => scrim.remove());
-          win.el.querySelector(".sd-body")?.removeAttribute("inert");
-          onClose?.(value);
-        } };
-        sheet = mine;
-        scrim.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); mine.done(null); } });
-        win.el.append(scrim);
-        const motion = MOTION[lookNow()];
-        animate(scrim, [{ opacity: 0 }, { opacity: 1 }], [160, "ease-out"]);
-        animate(panel, [lookNow() === "pure" ? { transform: "translateY(-32px)", opacity: 0 } : lookNow() === "mica" ? { transform: "scale(1.05)", opacity: 0 } : { transform: "translateY(24px) scale(.96)", opacity: 0 }, { transform: "none", opacity: 1 }], motion.open);
-        (panel.querySelector("[autofocus], input:not([type=checkbox]), textarea, select") || panel.querySelector(".btn-primary, button"))?.focus({ preventScroll: true });
-        return mine;
-      },
-      get dialog() { return sheet; },
     });
     title.append(el("b", {}, app.name));
     win.name = app.name;
@@ -352,7 +362,7 @@ export function windowManager(stage, { area, dockAt, changed }) {
   }
 
   return {
-    open, focus, close, hide, show, refit, snap, unsnap, windows,
+    open, focus, blur, close, hide, show, refit, snap, unsnap, windows,
     get active() { return active; },
     /** A click on an application's icon in the dock. */
     toggle(list) {

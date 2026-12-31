@@ -1,11 +1,16 @@
 // The server desktop's line to its device (agent_nexus/sysdesk): one operation, one answer, over whichever way there is
 // (the tunnel, a relay device, the gateway). It asks for the administrator's password when the device wants one, keeps
 // the counters the whole desktop looks at, and carries files.
+import { unfold } from "/ui/sd-clip.js";
 import { bytes } from "/ui/ui.js";
 
 /** the password typed for sudo stays in this page's memory, for this long after its last use */
 const SUDO_MS = 15 * 60 * 1000;
 const STATS_KEPT = 90;
+/** folders on the page are asked about at least this often */
+const FOLDERS_MS = 3000;
+/** files of one upload under way at once */
+const UPLOADS = 4;
 
 export class DeskError extends Error {
   constructor(body) {
@@ -88,20 +93,42 @@ export function connectDesk(deviceId, base) {
   const lookers = new Map();   // fn -> milliseconds
   const samples = [];
   let timer = 0, polling = false;
+  /** folders shown somewhere: path -> { at: when it last changed, fns } */
+  const folders = new Map();
+  function watch(path, fn) {
+    const folder = folders.get(path) || { at: null, fns: new Set() };
+    folders.set(path, folder);
+    folder.fns.add(fn);
+    return () => { folder.fns.delete(fn); if (!folder.fns.size && folders.get(path) === folder) folders.delete(path); };
+  }
+  /** ``path`` was just listed, as it was at that moment. */
+  function listed(path, at) { const folder = folders.get(path); if (folder && at !== undefined) folder.at = at; }
+  /** These folders changed: whoever shows one looks again. The functions called. */
+  function touched(paths) {
+    const fns = new Set(paths.flatMap((path) => [...(folders.get(path)?.fns || [])]));
+    for (const fn of fns) fn();
+    return fns;
+  }
+  function compare(now = {}) {
+    const other = Object.entries(now).filter(([path, at]) => { const folder = folders.get(path), was = folder?.at; if (folder) folder.at = at; return folder && was !== null && was !== at; });
+    if (other.length) touched(other.map(([path]) => path));
+  }
+  const pace = () => Math.min(...lookers.values(), folders.size ? FOLDERS_MS : Infinity);
   async function poll() {
     timer = 0;
     if (closed || polling || !lookers.size) return;
     if (!document.hidden) {
       polling = true;
       try {
-        const now = await call("sys.stats", {}, { quiet: true });
+        const now = await call("sys.stats", folders.size ? { watch: [...folders.keys()] } : {}, { quiet: true });
+        compare(now.folders);
         samples.push({ ...rates(samples.at(-1)?.raw, now), raw: now });
         if (samples.length > STATS_KEPT) samples.shift();
         for (const fn of lookers.keys()) fn(samples);
       } catch { /* the bar says that the connection is lost */ }
       polling = false;
     }
-    if (!closed && lookers.size && !timer) timer = setTimeout(poll, samples.length === 1 ? 700 : state === "live" ? Math.min(...lookers.values()) : 3000);  // the second look makes the first rates
+    if (!closed && lookers.size && !timer) timer = setTimeout(poll, samples.length === 1 ? 700 : state === "live" ? pace() : 3000);  // the second look makes the first rates
   }
   /** Look at the counters every ``ms``; the function that stops looking. */
   function stats(fn, ms = 3000) {
@@ -119,24 +146,78 @@ export function connectDesk(deviceId, base) {
   const transferWatchers = new Set();
   const told = () => { for (const fn of transferWatchers) fn(transfers); };
 
-  function upload(file, dir) {
-    const item = { name: file.name, size: file.size, moved: 0, state: "running", dir, error: "" };
+  /** A row of the transfer list while ``work(item)`` runs. */
+  async function transfer(item, work) {
+    Object.assign(item, { moved: 0, state: "running", error: "" });
     transfers.unshift(item);
     transfers.splice(60);
     told();
-    const done = client ? uploadThroughClient(file, dir, item) : uploadThroughGateway(file, dir, item);
-    return done.then(() => { item.state = "done"; item.moved = item.size; }, (error) => { item.state = "failed"; item.error = error.message; throw error; })
-      .finally(told);
+    try { const done = await work(item); item.state = "done"; item.moved = item.size; return done; } catch (error) { item.state = "failed"; item.error = error.message; throw error; } finally { told(); }
+  }
+  const send = (file, dir, moved) => (client ? uploadThroughClient : uploadThroughGateway)(file, dir, moved);
+  const upload = (file, dir) => transfer({ name: file.name, size: file.size }, (item) => send(file, dir, (n) => { item.moved = n; told(); }));
+
+  /** What a paste or a drop brought (sd-clip.js ``brought``) into ``dir``: { done, bad: [errors] }. */
+  async function uploadAll({ files, trees }, dir) {
+    if (!trees) {
+      if (folders.get(dir)?.at === 0) await call("fs.tree", { path: dir, dirs: [] });
+      const all = await Promise.allSettled(files.map((file) => upload(file, dir))), bad = all.filter((one) => one.status === "rejected").map((one) => one.reason);
+      return { done: all.length - bad.length, bad };
+    }
+    const found = await unfold(trees), bad = [];
+    const { tops } = await call("fs.tree", { path: dir, dirs: found.dirs });
+    const names = new Set(trees.map((entry) => entry.name)), size = found.files.reduce((sum, one) => sum + one.file.size, 0);
+    let done = 0, over = 0;
+    await transfer({ name: names.size === 1 ? [...names][0] : `${names.size} 项`, size, dir: true }, async (item) => {
+      const queue = found.files.values(), running = new Map();
+      const tell = () => { item.moved = over + [...running.values()].reduce((sum, n) => sum + n, 0); told(); };
+      await Promise.all(Array.from({ length: UPLOADS }, async () => {
+        for (const { file, rel } of queue) {
+          const into = rel.length ? `${dir === "/" ? "" : dir}/${[tops[rel[0]], ...rel.slice(1)].join("/")}` : dir;
+          try { await send(file, into, (n) => { running.set(file, n); tell(); }); done += 1; } catch (error) { bad.push(error); }
+          running.delete(file);
+          over += file.size;
+          tell();
+        }
+      }));
+      if (bad.length) throw bad[0];
+    }).catch(() => {});
+    return { done, bad };
   }
 
-  function uploadThroughClient(file, dir, item) {
+  /** From a server into another one's folder or onto this computer's clipboard (server_copies.py); what it came to.
+   *  ``name``: how the transfer list calls it, without one it is not listed. */
+  function carry(body, name = "") {
+    const roads = base.replace(/devices$/, "copies");
+    const ask = async (path, options) => {
+      const response = await fetch(`${roads}${path}`, { credentials: "same-origin", ...options });
+      const answer = await response.json().catch(() => ({}));
+      if (!response.ok) throw new DeskError({ error: answer.error || `复制失败（${response.status}）`, code: answer.code });
+      return answer;
+    };
+    const work = async (item) => {
+      let now = await ask("", { method: "POST", headers: { "Content-Type": "application/json", "X-ANX": "1" }, body: JSON.stringify(body) });
+      item.stop = () => ask(`/${now.id}`, { method: "DELETE", headers: { "X-ANX": "1" } }).catch(() => {});
+      while (now.state === "running") {
+        now = await ask(`/${now.id}?wait=700`);
+        Object.assign(item, { size: now.total, moved: now.bytes });
+        told();
+      }
+      item.stop = null;
+      if (now.state !== "done") throw new DeskError({ error: now.message || "复制中断", code: now.state === "stopped" ? "cancelled" : "failed" });
+      return now;
+    };
+    return name ? transfer({ name, size: 0, down: body.to === "clipboard" ? "已放到本机剪贴板" : "已复制" }, work) : work({});
+  }
+
+  function uploadThroughClient(file, dir, moved) {
     return new Promise((resolve, reject) => {
       const request = new XMLHttpRequest();
       const query = new URLSearchParams({ dir, name: file.name, size: String(file.size) });
       request.open("POST", `${root}/files/upload?${query}`);
       request.setRequestHeader("X-ANX", "1");
       request.setRequestHeader("Content-Type", "application/octet-stream");
-      request.upload.onprogress = (event) => { item.moved = event.loaded; told(); };
+      request.upload.onprogress = (event) => moved(event.loaded);
       request.onerror = () => reject(new Error("上传中断"));
       request.onload = () => {
         let body = null;
@@ -147,7 +228,7 @@ export function connectDesk(deviceId, base) {
     });
   }
 
-  async function uploadThroughGateway(file, dir, item) {
+  async function uploadThroughGateway(file, dir, moved) {
     const ask = async (path, options) => {
       const response = await fetch(`${root}/files/put/${path}`, { method: "POST", credentials: "same-origin", ...options });
       const body = await response.json().catch(() => ({}));
@@ -159,25 +240,20 @@ export function connectDesk(deviceId, base) {
     for (let offset = 0; offset < file.size; offset += begin.chunk) {
       await ask(`write?${new URLSearchParams({ id: begin.id, offset: String(offset) })}`,
         { headers: { "X-ANX": "1" }, body: file.slice(offset, offset + begin.chunk) });
-      item.moved = Math.min(file.size, offset + begin.chunk);
-      told();
+      moved(Math.min(file.size, offset + begin.chunk));
     }
     return ask("end", json({ id: begin.id }));
   }
 
-  /** Where a file can be shown from (a picture, sound, a PDF); "" when only a download can bring it. */
-  const link = (path) => (client ? `${root}/files/download?${new URLSearchParams({ path, inline: "1" })}` : "");
+  /** Where a file can be shown from (a picture, sound, a PDF) or fetched; "" when only ``download`` can bring it. */
+  const link = (path, shown = true) => (client ? `${root}/files/download?${new URLSearchParams({ path, ...(shown ? { inline: "1" } : {}) })}` : "");
 
   async function download(path) {
     if (client) {
-      const link = Object.assign(document.createElement("a"), { href: `${root}/files/download?${new URLSearchParams({ path })}`, download: path.split("/").pop() });
-      link.click();
+      Object.assign(document.createElement("a"), { href: link(path, false), download: path.split("/").pop() }).click();
       return;
     }
-    const item = { name: path.split("/").pop(), size: 0, moved: 0, state: "running", dir: "", down: true, error: "" };
-    transfers.unshift(item);
-    told();
-    try {
+    await transfer({ name: path.split("/").pop(), size: 0, down: "已下载" }, async (item) => {
       const parts = [];
       for (let offset = 0, eof = false; !eof;) {
         const response = await fetch(`${root}/files/read?${new URLSearchParams({ path, offset: String(offset) })}`, { credentials: "same-origin" });
@@ -194,15 +270,11 @@ export function connectDesk(deviceId, base) {
       const url = URL.createObjectURL(new Blob(parts));
       Object.assign(document.createElement("a"), { href: url, download: item.name }).click();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
-      item.state = "done";
-    } catch (error) {
-      item.state = "failed"; item.error = error.message;
-      throw error;
-    } finally { told(); }
+    });
   }
 
   return {
-    id: deviceId, call, stats, upload, download, link, transfers,
+    id: deviceId, client, call, stats, watch, listed, touched, uploadAll, carry, download, link, transfers,
     get route() { return route; },
     get state() { return state; },
     get hasSudo() { return !!sudo; },
@@ -211,7 +283,7 @@ export function connectDesk(deviceId, base) {
     set askPassword(fn) { askPassword = fn; },
     onState(fn) { watchers.add(fn); return () => watchers.delete(fn); },
     onTransfers(fn) { transferWatchers.add(fn); return () => transferWatchers.delete(fn); },
-    close() { closed = true; sudo = null; clearTimeout(timer); document.removeEventListener("visibilitychange", wake); lookers.clear(); },
+    close() { closed = true; sudo = null; clearTimeout(timer); document.removeEventListener("visibilitychange", wake); lookers.clear(); folders.clear(); },
   };
 }
 

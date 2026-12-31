@@ -4,7 +4,8 @@ login at the screen, connects back and sends a picture.
 The unit tests stand in for Windows here, and that hid a whole broken path: from 0.8.72 to 0.8.77 the helper refused
 to run as SYSTEM, so no service installation could share its desktop. This does what the service does -- a one-off
 SYSTEM task (session 0) runs ``SessionRegistry``, a viewer connects to it, and the first picture must arrive from a
-helper in another session, started once, as SYSTEM. Then the same through the process the core has for it
+helper in another session, started once, as SYSTEM. Then a file goes onto that login's clipboard (server_copies.py),
+where the login itself must be able to read it, and the picture once more through the process the core has for it
 (``anx __desktop``), as a tunnel's stream reaches it::
 
     uv run python scripts/session_helper_smoke.py            # CI: creates, runs and deletes the task
@@ -64,6 +65,22 @@ async def first_picture(reader, writer) -> dict:
             "pixel_bytes": got}
 
 
+def rights(path: Path) -> str:
+    return subprocess.run(["icacls", str(path)], capture_output=True, text=True, errors="replace").stdout
+
+
+async def clipboard(registry) -> dict:
+    """A file the service brings to the login at the screen: on its clipboard, and its to read."""
+    from agent_nexus import winsession
+    folder = (await registry.clip("folder", {})).get("ok")
+    if not folder:
+        return {"put": "no folder", "readable": False}
+    path = Path(folder) / "smoke.txt"
+    path.write_text("x", encoding="ascii")
+    _domain, user = winsession.session_user(winsession.process_session(int(registry.helpers[0].hello["pid"])))
+    return {"put": (await registry.clip("put", {"folder": folder})).get("ok"), "readable": bool(user) and f"\\{user}:".lower() in rights(path).lower()}
+
+
 async def inner(launch=None) -> dict:
     """The service's half: a registry of our own, and a viewer's stream handed to it."""
     from agent_nexus import session_helper, winsession
@@ -89,7 +106,7 @@ async def inner(launch=None) -> dict:
         pids = [int(helper.hello["pid"]) for helper in registry.helpers]
         report = {"active": session_helper.active_desktop_session(), "service_session": winsession.process_session(os.getpid()),
                   "system": winsession.is_system(), "starts": starts, "picture": picture,
-                  "helper_sessions": [winsession.process_session(pid) for pid in pids]}
+                  "helper_sessions": [winsession.process_session(pid) for pid in pids], "clipboard": await clipboard(registry)}
         for helper in registry.helpers:
             helper.writer.write(json.dumps({"exit": True}).encode() + b"\n")
         await asyncio.sleep(1)
@@ -134,6 +151,8 @@ def check(report: dict) -> list[str]:
         problems.append(f"no helper in the login's session: {report['helper_sessions']}")
     if min(report["picture"]["screen"]) < 1 or not report["picture"]["rects"]:
         problems.append(f"no picture: {report['picture']}")
+    if report.get("clipboard") != {"put": {}, "readable": True}:
+        problems.append(f"a file for the login's clipboard did not get there: {report.get('clipboard')}")
     through = (report.get("process") or {}).get("picture") or {}
     if not through.get("rects") or through["screen"] != report["picture"]["screen"]:
         problems.append(f"no picture through the remote desktop process: {report.get('process')}")

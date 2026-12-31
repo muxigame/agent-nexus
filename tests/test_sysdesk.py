@@ -247,6 +247,61 @@ async def test_files_are_listed_changed_and_brought_back(desk, tmp_path):
     assert (await desk.call({"op": "fs.delete", "args": {"paths": ["/"]}}))["code"] == "failed"
 
 
+@pytest.fixture
+def home(desk, tmp_path):
+    folder = tmp_path / "home"
+    folder.mkdir()
+    desk.account = lambda: types.SimpleNamespace(uid=os.geteuid(), home=str(folder), name="me", env=lambda: dict(os.environ), popen_args=lambda: {})
+    return folder
+
+
+@gnu
+async def test_the_desktop_is_a_folder_of_the_account_made_when_something_goes_there(desk, home):
+    desktop = (await ok(desk, "sys.hello"))["desktop"]
+    assert desktop == str(home / "Desktop") and not (home / "Desktop").exists(), "looking changes nothing"
+    assert (await desk.call({"op": "fs.list", "args": {"path": desktop}}))["code"] == "missing_path"
+    (home / "a.txt").write_text("a")
+    await finished(desk, await ok(desk, "fs.place", paths=[str(home / "a.txt")], to=desktop))
+    await finished(desk, await ok(desk, "fs.place", paths=[str(home / "a.txt")], to=desktop, link=True))
+    assert (home / "Desktop" / "a.txt").read_text() == "a" and os.readlink(home / "Desktop" / "a (2).txt") == str(home / "a.txt")
+    (home / ".config").mkdir()
+    (home / ".config" / "user-dirs.dirs").write_text('# made by xdg-user-dirs\nXDG_DESKTOP_DIR="$HOME/桌面"\nXDG_MUSIC_DIR="$HOME/音乐"\n')
+    desktop = (await ok(desk, "sys.hello"))["desktop"]
+    assert desktop == str(home / "桌面")
+    await ok(desk, "fs.make", path=desktop, name="新建.txt")
+    assert (home / "桌面" / "新建.txt").exists()
+    for nothing in ('XDG_DESKTOP_DIR="$HOME/"', 'XDG_DESKTOP_DIR="$HOME"', 'XDG_DESKTOP_DIR=""', "XDG_MUSIC_DIR=x"):
+        (home / ".config" / "user-dirs.dirs").write_text(nothing + "\n")
+        assert (await ok(desk, "sys.hello"))["desktop"] == str(home / "Desktop"), nothing
+
+
+@gnu
+async def test_a_folder_on_the_page_is_told_to_have_changed_and_no_other(desk, home):
+    before = (await ok(desk, "fs.list", path="~"))["changed"]
+    now = (await ok(desk, "sys.stats", watch=[str(home), "/etc", 7]))["folders"]
+    assert now == {str(home): before} and before > 0
+    os.utime(home, ns=(before * 1000, before * 1000 + 5_000_000))
+    assert (await ok(desk, "sys.stats", watch=[str(home)]))["folders"][str(home)] == before + 5000
+    assert "folders" not in await ok(desk, "sys.stats")
+    home.rename(home.with_name("gone"))
+    assert (await ok(desk, "sys.stats", watch=[str(home)]))["folders"] == {str(home): 0}
+
+
+@posix
+async def test_the_folders_of_an_upload_go_beside_what_is_there(desk, home):
+    into = home / "Desktop"
+    assert await ok(desk, "fs.tree", path=str(into), dirs=[]) == {"tops": {}}
+    (into / "资料").mkdir()
+    (into / "资料" / "own.txt").write_text("own")
+    (into / "-rf").write_text("a file")
+    made = await ok(desk, "fs.tree", path=str(into), dirs=[["资料"], ["资料", "a b"], ["资料", "a b", "$(x)"], ["-rf"], ["new\nline", "d"], [" b ", "c "]])
+    assert made["tops"] == {"资料": "资料 (2)", "-rf": "-rf (2)", "new\nline": "new\nline", " b ": " b "}
+    assert (into / "资料 (2)" / "a b" / "$(x)").is_dir() and (into / "new\nline" / "d").is_dir() and (into / "-rf (2)").is_dir() and (into / " b " / "c ").is_dir()
+    assert os.listdir(into / "资料") == ["own.txt"]
+    for bad in ([[".."]], [["a", ".."]], [["a/b"]], [[]], ["a"], "a"):
+        assert (await desk.call({"op": "fs.tree", "args": {"path": str(into), "dirs": bad}}))["code"] == "failed", bad
+
+
 # -- both ways to a device
 
 class Slow:

@@ -300,6 +300,7 @@ class ClipDir:
             with self._lock:
                 self.open_dirs.discard(path)
             raise
+        _let_login_read(path)
         self.path = Path(path)
         return self.path
 
@@ -337,6 +338,22 @@ class ClipDir:
         if not os.path.exists(target):
             raise ClipError("文件不存在（上传未完成？）")
         return target
+
+
+def _let_login_read(path: str) -> None:
+    """A folder LocalSystem made in someone's session is closed to them (mode 0700 there: SYSTEM and administrators),
+    and it is their file manager that copies the files out: they may read it."""
+    if sys.platform != "win32":
+        return
+    from . import winsession
+    if not winsession.is_system():
+        return
+    try:
+        domain, user = winsession.session_user(winsession.process_session(os.getpid()))
+        if user:
+            _run(["icacls", path, "/grant", f"{domain}\\{user}:(OI)(CI)RX" if domain else f"{user}:(OI)(CI)RX"], timeout=15)
+    except (OSError, ClipError, subprocess.SubprocessError) as exc:
+        log.warning("remote desktop: the login may not be able to read pasted files (%s)", exc)
 
 
 def _remove(path: str) -> None:
@@ -914,3 +931,56 @@ class ClipBridge:
         except RuntimeError:
             finish()
         self.thread.shutdown(wait=False)
+
+
+def text_sha256(text: str) -> str:
+    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8", "replace")).hexdigest()
+
+
+class FetchedFiles:
+    """Files another device's desktop brought to this login (server_copies.py): a folder for them, then its clipboard."""
+
+    def __init__(self, bridge: ClipBridge | None = None):
+        self.bridge = bridge or ClipBridge()
+        self.folders: list[str] = []
+
+    async def folder(self) -> str:
+        """An empty folder for the next files. The one before stays (a paste may still read it), older ones go."""
+        kept = self.bridge.clip_dir
+        if self.bridge.dir_ok and not (kept and kept.path and kept.path.is_dir()):
+            self.bridge.dir_ok = False  # the system cleaned its temporary files
+        await self.bridge.start()
+        if self.bridge.backend is None or not self.bridge.dir_ok:
+            raise ClipError("这台电脑的剪贴板放不了文件")
+        path = os.path.join(str(self.bridge.clip_dir.path), secrets.token_hex(4))
+        os.mkdir(path)  # it inherits who may read the session's folder
+        self.folders.append(path)
+        while len(self.folders) > 2:
+            await asyncio.to_thread(_remove, self.folders.pop(0))
+        return path
+
+    async def put(self, folder: str, expect: str = "") -> dict:
+        """What lies in ``folder`` (one of :meth:`folder`) on the clipboard. ``expect``: only while it holds the text with
+        that SHA-256 -- not over something the person copied while the files were on their way (``{"kept": true}``)."""
+        if folder not in self.folders:
+            raise ClipError("路径无效")
+        paths = [os.path.join(folder, name) for name in sorted(await asyncio.to_thread(os.listdir, folder))]
+        if expect and self.bridge.backend is not None:
+            with contextlib.suppress(Exception):
+                now = await self.bridge._call(self.bridge.backend.read)
+                if now and (now.get("kind") != "text" or text_sha256(now.get("text") or "") != expect):
+                    return {"kept": True}
+        answer = await self.bridge.apply({"kind": "files", "paths": paths})
+        if answer["t"] != "clip-ok":
+            raise ClipError(answer["error"])
+        return {}
+
+    async def ask(self, do: str, args: dict) -> dict:
+        """``folder`` or ``put`` as a message carries them: ``{"ok": …}`` or ``{"error": …}``."""
+        try:
+            return {"ok": await self.folder() if do == "folder" else await self.put(str(args.get("folder")), str(args.get("expect") or ""))}
+        except (ClipError, OSError) as exc:
+            return {"error": str(exc)}
+
+    def close(self) -> None:
+        self.bridge.close()

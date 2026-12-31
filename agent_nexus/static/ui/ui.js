@@ -36,6 +36,15 @@ function append(node, children) {
   }
 }
 
+// a file dropped where nothing takes it: without this the browser leaves the page to open the file
+for (const name of ["dragover", "drop"]) {
+  globalThis.addEventListener?.(name, (event) => {
+    if (event.defaultPrevented || !event.dataTransfer?.types.includes("Files") || event.target.closest?.("input[type=file]")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "none";
+  });
+}
+
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 

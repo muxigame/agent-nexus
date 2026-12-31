@@ -1,11 +1,12 @@
 // The server desktop (服务器桌面): a real desktop for a Linux device without a screen, drawn here and answered by the device's
 // sysdesk (docs/design.md §4.8). The console's three styles are three desktops: 纯净白 has macOS's menu bar and dock,
 // Win11 云母 the taskbar and the Start menu, Ubuntu GNOME's top bar, side dock and overview.
-import { bytes, cachedJSON, crossfade, fetchJSON, el, icon, mount, setStyle, setTheme, styleMode, themeMode, STYLES, THEMES, toast } from "/ui/ui.js";
+import { bytes, cachedJSON, crossfade, fetchJSON, el, icon, mount, setStyle, setTheme, themeMode, STYLES, THEMES, toast } from "/ui/ui.js";
 import { connectDesk } from "/ui/sd-desk.js";
 import { appIcon, fileIcon, MARKS } from "/ui/sd-icons.js";
 import { animate, lookNow, MOTION, windowManager } from "/ui/sd-windows.js";
-import { button, closeMenu, form, menu, meter, percent, rate, segmented, setZone, span } from "/ui/sd-kit.js";
+import { desktopField } from "/ui/sd-desktop.js";
+import { button, closeMenu, form, menu, meter, percent, rate, segmented, setZone, span, tool } from "/ui/sd-kit.js";
 
 /** ``needs``: a program the device must have to list it in the dock from the start; ``dock``: there from the start;
  *  ``words``: what else a search finds it by; ``one``: a second opening goes to the first window. */
@@ -40,15 +41,14 @@ export function mountDesktop(root, { device, name = "", base, terminalApi, embed
   const desk = connectDesk(device, base);
   const storeKey = `anx.server-desktop.${device}`;
   const saved = (() => { try { return JSON.parse(localStorage.getItem(storeKey)) || {}; } catch { return {}; } })();
-  const prefs = { wallpaper: "", dock: null, shortcuts: [], ...saved.prefs };
+  const prefs = { wallpaper: "", dock: null, pins: [], ...saved.prefs };
   let facts = null, gone = false, look = lookNow(), saveTimer = 0, launcher = null, told = false;
 
   const wall = el("div", { class: "sd-wall", "aria-hidden": "true" });
-  const icons = el("div", { class: "sd-shortcuts" });
   const stage = el("div", { class: "sd-stage" });
   const bar = el("header", { class: "sd-bar" }), dock = el("nav", { class: "sd-dock", "aria-label": "应用" });
   const veil = el("div", { class: "sd-veil", hidden: true });
-  const frame = el("div", { class: "sd", tabindex: "-1" }, wall, icons, stage, veil, dock, bar);
+  const frame = el("div", { class: "sd", tabindex: "-1" }, wall, stage, veil, dock, bar);
   mount(root, frame);
 
   /** The space windows may take: what the bars leave. */
@@ -89,10 +89,9 @@ export function mountDesktop(root, { device, name = "", base, terminalApi, embed
     get facts() { return facts || { programs: [], cores: 1, user: "", home: "~", admin: "none" }; },
     has: (program) => !facts || facts.programs.includes(program),
     refreshFacts: loadFacts,
-    setPrefs(change) { Object.assign(prefs, change); drawWall(); drawShortcuts(); drawDock(); keep(); },
+    setPrefs(change) { Object.assign(prefs, change); drawWall(); drawDock(); keep(); },
     /** A file opens by what it is. */
     openFile(path, { root = false } = {}) { open("editor", { path, root }); },
-    addShortcut(entry) { if (!prefs.shortcuts.some((s) => s.path === entry.path)) this.setPrefs({ shortcuts: [...prefs.shortcuts, { path: entry.path, dir: !!entry.dir }].slice(-60) }); },
     onLook(fn) { lookers.add(fn); return () => lookers.delete(fn); },
   };
   const lookers = new Set();
@@ -210,7 +209,7 @@ export function mountDesktop(root, { device, name = "", base, terminalApi, embed
 
   async function power(action) {
     const words = action === "reboot" ? ["重新启动这台服务器？", "上面运行的服务会中断，直到它重新启动完成。这个桌面会自动重新连接。", "重新启动"] : ["关闭这台服务器？", "关机后无法从这里再把它打开，需要在云服务商的控制台或机器旁边开机。", "关机"];
-    const host = wm.active && !wm.active.hidden ? wm.active : open("settings");
+    const host = front();
     const { confirm, attempt } = await import("/ui/sd-kit.js");
     if (await confirm(host, { title: words[0], text: words[1], ok: words[2], danger: true, command: `systemctl ${action === "reboot" ? "reboot" : "poweroff"}` })) {
       await attempt(() => desk.call("sys.power", { action }), action === "reboot" ? "正在重新启动，完成后自动连接" : "正在关机");
@@ -246,7 +245,7 @@ export function mountDesktop(root, { device, name = "", base, terminalApi, embed
 
   function showTransfers(at) {
     const r = at.getBoundingClientRect(), list = el("div", { class: "sd-transfers" });
-    const draw = () => mount(list, el("h4", {}, "文件传输"), desk.transfers.length ? desk.transfers.slice(0, 12).map((t) => el("div", {}, fileIcon({ name: t.name }, 22), el("span", {}, el("b", { class: "truncate" }, t.name), el("small", { class: t.state === "failed" ? "error-text" : "" }, t.state === "failed" ? t.error : t.state === "done" ? `${t.down ? "已下载" : "已上传"} · ${bytes(t.size)}` : `${bytes(t.moved)} / ${bytes(t.size)}`)), t.state === "running" ? meter(t.size ? 100 * t.moved / t.size : 0) : icon(t.state === "done" ? "circle-check" : "circle-alert", { size: 16 }))) : el("p", {}, "没有传输"));
+    const draw = () => mount(list, el("h4", {}, "文件传输"), desk.transfers.length ? desk.transfers.slice(0, 12).map((t) => el("div", {}, fileIcon({ name: t.name, dir: t.dir }, 22), el("span", {}, el("b", { class: "truncate" }, t.name), el("small", { class: t.state === "failed" ? "error-text" : "" }, t.state === "failed" ? t.error : t.state === "done" ? `${t.down || "已上传"} · ${bytes(t.size)}` : `${bytes(t.moved)} / ${bytes(t.size)}`)), t.state === "running" ? [meter(t.size ? 100 * t.moved / t.size : 0), t.stop ? tool("停止", "x", (event) => { event.stopPropagation(); t.stop(); }) : null] : icon(t.state === "done" ? "circle-check" : "circle-alert", { size: 16 }))) : el("p", {}, "没有传输"));
     draw();
     const stop = desk.onTransfers(draw);
     menu(r.left, look === "mica" ? r.top - 8 : r.bottom + 4, [list], { cls: "transfers", above: look === "mica" });
@@ -335,35 +334,21 @@ export function mountDesktop(root, { device, name = "", base, terminalApi, embed
   }
 
   // -- the desktop itself
-  function drawShortcuts() {
-    const fixed = look === "mica" ? [{ app: "files", name: "此电脑" }, { app: "bin", name: "回收站" }] : [];
-    const item = (glyph, label, act, extra = null) => el("button", { type: "button", class: "sd-shortcut", ondblclick: act, onkeydown: (event) => { if (event.key === "Enter") act(); }, onclick: (event) => { if (event.pointerType === "touch") act(); }, oncontextmenu: (event) => { event.preventDefault(); event.stopPropagation(); menu(event.clientX, event.clientY, [{ label: "打开", run: act }, ...(extra || [])]); } }, glyph, el("span", {}, label));
-    mount(icons, fixed.map((f) => item(appIcon(f.app, 42), f.name, () => open(f.app))),
-      prefs.shortcuts.map((s) => { const title = s.path.split("/").pop() || "/"; return item(fileIcon({ name: title, dir: s.dir, link: true }, 46), title, () => (s.dir ? open("files", { path: s.path }) : shell.openFile(s.path)),
-        [{ label: "从桌面移除", icon: "x", run: () => shell.setPrefs({ shortcuts: prefs.shortcuts.filter((other) => other.path !== s.path) }) }]); }));
-  }
+  const field = desktopField(frame, shell, {
+    fixed: () => (look === "mica" ? [["files", "此电脑"], ["bin", "回收站"]] : []),
+    blankMenu: () => [{ label: "打开终端", icon: "terminal", run: () => open("terminal", field.there ? { cwd: facts.desktop } : {}) }, { label: "更换壁纸…", icon: "image", run: () => open("settings", { page: "look" }) }, { label: "设置", icon: "settings", run: () => open("settings") }],
+  });
+  stage.prepend(field.el);
+  /** What a question of the whole desktop's is asked over: the window in front, else the desktop. */
+  const front = () => (wm.active && !wm.active.hidden && !field.host.dialog ? wm.active : field.host);
   function drawWall() {
     const own = prefs.wallpaper === "own" ? (() => { try { return localStorage.getItem(`${storeKey}.wall`); } catch { return ""; } })() : "";
     wall.dataset.wall = own ? "own" : prefs.wallpaper || look;
     wall.style.backgroundImage = own ? `url("${own}")` : "";
   }
   shell.wallKey = `${storeKey}.wall`;
-  wall.addEventListener("contextmenu", desktopMenu);
-  icons.addEventListener("contextmenu", desktopMenu);
-  stage.addEventListener("contextmenu", (event) => { if (event.target === stage) desktopMenu(event); });
-  function desktopMenu(event) {
-    event.preventDefault();
-    menu(event.clientX, event.clientY, [{ label: "打开终端", icon: "terminal", run: () => open("terminal") }, { label: "打开文件", icon: "folder", run: () => open("files") }, "-", { label: "更换壁纸…", icon: "image", run: () => open("settings", { page: "look" }) }, { label: "设置", icon: "settings", run: () => open("settings") }]);
-  }
-  stage.addEventListener("pointerdown", (event) => { if (event.target === stage) shutQuick(); });
+  field.el.addEventListener("pointerdown", () => { shutQuick(); wm.blur(); });
   frame.addEventListener("pointerdown", (event) => { if (quick && !quick.contains(event.target) && !event.target.closest(".sd-tray")) shutQuick(); }, true);
-  // files dropped on the desktop go to the home folder; without this the browser would open them
-  frame.addEventListener("dragover", (event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); });
-  frame.addEventListener("drop", (event) => {
-    if (!event.dataTransfer?.files.length || event.defaultPrevented) return;
-    event.preventDefault();
-    for (const file of event.dataTransfer.files) desk.upload(file, facts?.home || "").then(() => toast(`${file.name} 已上传到主目录`), (error) => toast(error.message, { type: "bad" }));
-  });
   frame.addEventListener("keydown", (event) => {
     if (event.ctrlKey && event.key === "`") { event.preventDefault(); wm.cycle(); }
     else if (event.key === "Escape") { if (launcher) shutLauncher(); else shutQuick(); }
@@ -371,7 +356,7 @@ export function mountDesktop(root, { device, name = "", base, terminalApi, embed
 
   // -- the administrator's password
   desk.askPassword = ({ user, wrong }) => new Promise((resolve) => {
-    const host = wm.active && !wm.active.hidden ? wm.active : open("settings");
+    const host = front();
     form(host, { title: "需要管理员密码", text: `这一步要用 sudo 执行。密码只留在这个窗口里，15 分钟不用就忘记。`, ok: "继续",
       fields: [{ name: "password", label: wrong ? "密码不正确，请重新输入" : `${user} 的密码`, type: "password", required: true }] }).then((values) => resolve(values ? values.password : null));
   });
@@ -383,7 +368,7 @@ export function mountDesktop(root, { device, name = "", base, terminalApi, embed
   desk.onState((state) => {
     clearTimeout(lostTimer);
     if (state === "lost") lostTimer = setTimeout(() => { banner.hidden = false; }, 1500);
-    else { banner.hidden = true; for (const win of wm.windows) win.told("shown"); if (!facts) loadFacts(); }
+    else { banner.hidden = true; for (const win of wm.windows) win.told("shown"); if (facts) field.load(); else loadFacts(); }
     mount(link, icon(state === "live" ? "wifi" : "wifi-off", { size: 14 }));
     link.title = state === "live" ? desk.route || "已连接" : "连接已断开";
   });
@@ -396,7 +381,7 @@ export function mountDesktop(root, { device, name = "", base, terminalApi, embed
       if (!told) { told = true; desk.call("job.list", {}, { quiet: true }).then(({ jobs }) => { const job = jobs.find((j) => j.state === "running"); if (job) toast(`还在进行：${job.title}`, { type: "info", action: { label: "查看", onClick: () => open("history") }, timeout: 9000 }); }).catch(() => {}); }
       setZone(facts.timezone);
       onName?.(facts);
-      drawDock(); tick();
+      drawDock(); tick(); field.load();
       link.title = desk.route || "已连接";
       for (const win of wm.windows) win.facts?.();
     } catch (error) {
@@ -412,7 +397,7 @@ export function mountDesktop(root, { device, name = "", base, terminalApi, embed
     frame.toggleAttribute("data-dark", document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : night.matches);
     shutQuick(); closeMenu();
     if (launcher) shutLauncher();
-    drawBar(); drawDock(); drawWall(); drawShortcuts(); tick();
+    drawBar(); drawDock(); drawWall(); field.draw(); tick();
     wm.refit();
     for (const fn of lookers) fn(look);
   }
@@ -438,6 +423,7 @@ export function mountDesktop(root, { device, name = "", base, terminalApi, embed
       gone = true;
       clearInterval(ticking); stopStats(); styleWatch.disconnect(); night.removeEventListener("change", redraw); sizeWatch.disconnect(); closeMenu();
       for (const win of [...wm.windows]) win.dispose();
+      field.dispose();
       desk.close();
     },
   };

@@ -44,9 +44,10 @@ class DesktopPart:
     def __init__(self) -> None:
         self.link: Any = None  # the core (child.Link)
         self.handlers = {"start": self.start, "lane": self.lane, "ticket": self.ticket, "tunnel": self.tunnel,
-                         "report": TELEMETRY.report}
+                         "report": TELEMETRY.report, "clip": self.clip}
         self.hub: RemoteHub | None = None
         self.helpers: Any = None
+        self.fetched: Any = None
         self.server: Any = None
         self.serving: asyncio.Task | None = None
         #: the viewers running now: the token the core gave the page -> its session
@@ -109,6 +110,15 @@ class DesktopPart:
         if self.hub is None:
             return {"error": "this device does not offer desktop"}
         return await self.hub.issue(params)
+
+    async def clip(self, *, do: str, args: dict) -> dict:
+        """Files for this computer's clipboard (server_copies.py): here, or in the login's session helper."""
+        if self.helpers is not None:
+            return await self.helpers.clip(do, args)
+        if self.fetched is None:
+            from .desktop_clipboard import FetchedFiles
+            self.fetched = FetchedFiles()
+        return await self.fetched.ask(do, args)
 
     # -- another device's screen for a page of this console
     async def _listen(self, host: str, console_port: int) -> int:
@@ -234,6 +244,8 @@ class DesktopPart:
     async def stop(self) -> None:
         if self.server is not None:
             self.server.should_exit = self.server.force_exit = True
+        if self.fetched is not None:
+            self.fetched.close()
         if self.helpers is not None:
             await self.helpers.stop()
         if self.hub is not None:

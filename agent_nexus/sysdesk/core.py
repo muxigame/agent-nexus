@@ -35,6 +35,7 @@ JOB_OUTPUT = 512 * 1024
 #: a sudo password that worked is not checked again for this long (only its salted digest is remembered)
 SUDO_CHECKED_S = 900.0
 HISTORY_MAX = 1024 * 1024
+FOLDERS_WATCHED = 200
 PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
 
 
@@ -133,6 +134,25 @@ class ServerDesktop:
         self._salt = secrets.token_bytes(16)
         #: (uid, digest of the password) -> when it was last found right; (uid,) -> sudo needs no password
         self._sudo: dict[tuple, float] = {}
+        #: folders the account has listed: only of these does ``sys.stats`` say when they last changed
+        self._listed: dict[str, None] = {}
+
+    def seen(self, path: str) -> None:
+        self._listed.pop(path, None)
+        self._listed[path] = None
+        if len(self._listed) > FOLDERS_WATCHED:
+            del self._listed[next(iter(self._listed))]
+
+    def changed(self, paths: Any) -> dict[str, int]:
+        """When each of the folders on the page last changed (microseconds; 0: it is not there)."""
+        found = {}
+        for path in paths[:40] if isinstance(paths, list) else ():
+            if isinstance(path, str) and path in self._listed:
+                try:
+                    found[path] = os.stat(path).st_mtime_ns // 1000
+                except OSError:
+                    found[path] = 0
+        return found
 
     async def call(self, params: Any, caller: str = "") -> dict:
         """One operation: ``{"op", "args", "sudo"}`` -> ``{"ok": …}`` or ``{"error", "code"}``."""

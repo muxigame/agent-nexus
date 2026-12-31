@@ -236,7 +236,7 @@ fn build(app: &AppHandle, size: LogicalSize<f64>) -> Result<WebviewWindow, Strin
     let (origin, closer, own) = (url.clone(), app.clone(), label.clone());
     let (opener, opener_origin, parent) = (app.clone(), url.clone(), label.clone());
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
-        .title("Agent Nexus").visible(false).background_color(BACKGROUND)
+        .title("Agent Nexus").visible(false).background_color(BACKGROUND).disable_drag_drop_handler()
         .inner_size(size.width.clamp(420.0, 4000.0), size.height.clamp(280.0, 3000.0)).min_inner_size(420.0, 280.0)
         .initialization_script(POPUP_CLOSE_SCRIPT).initialization_script(script(state.fallback))
         .on_new_window(move |next, features| {

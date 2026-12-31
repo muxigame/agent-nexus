@@ -197,7 +197,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         return auto_update.busy_reasons(agents=agents_state.get("hub"), remote=p2p_state.get("hub"),
                                         terminals=terminals, copies=copy_jobs, pulls=getattr(hub, "local_copy_pull", None),
                                         share=file_share, system=server_desktop,
-                                        transfers=lambda: file_moves["n"], mcp_local=local_mcp,
+                                        transfers=lambda: file_moves["n"] + server_copies.running(), mcp_local=local_mcp,
                                         mcp_gateway=hub.update_mcp_activity, strict=strict)
 
     @asynccontextmanager
@@ -230,6 +230,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             for task in tasks:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+            await server_copies.close()
             if copy_jobs is not None:
                 with contextlib.suppress(Exception):
                     await copy_jobs.close()  # running copies end as "interrupted" (re-running resumes them)
@@ -1798,6 +1799,23 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return files_error(exc)
         return JSONResponse(answer)
 
+    async def remote_copies(request: Request) -> JSONResponse:
+        """A server desktop's copies between devices and onto this computer's clipboard (server_copies.py)."""
+        ident = request.path_params.get("copy_id", "")
+        try:
+            if request.method == "POST":
+                lock.require_unlocked()
+                return JSONResponse(server_copies.start(await json_body(request) or {}))
+            if request.method == "DELETE":
+                return JSONResponse({"stopped": server_copies.stop(ident)})
+            wait = request.query_params.get("wait", "")
+            found = await server_copies.status(ident, int(wait) / 1000 if wait.isdigit() else 0)
+            return JSONResponse(found or {"error": "没有这个复制任务"}, status_code=200 if found else 404)
+        except Exception as exc:
+            if isinstance(exc, CopyError):
+                return JSONResponse({"error": str(exc), "code": exc.code}, status_code=400)
+            return files_error(exc)
+
     #: downloads / uploads this console runs to another device right now (auto_update: not while busy)
     file_moves = {"n": 0}
 
@@ -2329,23 +2347,29 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         hub.extra_features = (*hub.extra_features, anx_file_share.FEATURE, anx_file_share.FEATURE_V2)
 
     # -- copy jobs (fxjob/1, docs/design.md §18): file_copy runs here, the bytes go straight to the other device --
+    from .file_copy_device import CopyJobs, FEATURE as FXJOB_FEATURE, Links
+
+    def copy_hold(device_id: str):
+        connector = p2p_state["connector"]
+        return connector.hold(device_id) if connector is not None else contextlib.nullcontext()
+
+    async def copy_link(device_id: str):
+        """The 文件 page's route choice: a direct tunnel or a relay device, else None (the gateway relays)."""
+        if p2p_state["connector"] is None:
+            return None, "网关中转（这台设备没有直连组件）"
+        if not await hub.wait_available(HUB_RECONNECT_WAIT_S):
+            return None, "网关中转（与网关的连接正在重连）"
+        return await files_link(device_id)
+
+    copy_links = Links(copy_link, files_drop, copy_hold)
+    # -- a server desktop's page: files from its server onto this computer's clipboard, or into another server
+    from .file_copy import CopyError
+    from .server_copies import ServerCopies
+    server_copies = ServerCopies(copy_links, lambda device_id: file_transfer.RelayClient(sup.cfg.root, device_id),
+                                 lambda do, **args: screens.clip(do, **args))
     copy_jobs = None
     if file_share is not None and getattr(sup.cfg, "files_jobs", True):
-        from .file_copy_device import CopyJobs, FEATURE as FXJOB_FEATURE, Links
-
-        def copy_hold(device_id: str):
-            connector = p2p_state["connector"]
-            return connector.hold(device_id) if connector is not None else contextlib.nullcontext()
-
-        async def copy_link(device_id: str):
-            """The 文件 page's route choice: a direct tunnel or a relay device, else None (the gateway relays)."""
-            if p2p_state["connector"] is None:
-                return None, "网关中转（这台设备没有直连组件）"
-            if not await hub.wait_available(HUB_RECONNECT_WAIT_S):
-                return None, "网关中转（与网关的连接正在重连）"
-            return await files_link(device_id)
-
-        copy_jobs = CopyJobs(sup.cfg.root, file_share, links=Links(copy_link, files_drop, copy_hold),
+        copy_jobs = CopyJobs(sup.cfg.root, file_share, links=copy_links,
                              me=lambda: joining.cloud_config(sup.cfg.root).get("agent_id") or "", lock=lock)
         hub.handlers.update(copy_jobs.handlers())
         hub.workspace_copy_routes = copy_jobs
@@ -3545,6 +3569,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/remote/devices/{device_id}/desktop/route", remote_desktop_route),
         Route("/api/remote/devices/{device_id}/warm", remote_warm, methods=["POST"]),
         Route("/api/remote/devices/{device_id}/system", remote_system, methods=["POST"]),
+        Route("/api/remote/copies", remote_copies, methods=["POST"]),
+        Route("/api/remote/copies/{copy_id}", remote_copies, methods=["GET", "DELETE"]),
         Route("/api/remote/devices/{device_id}/files", remote_files_list),
         Route("/api/remote/devices/{device_id}/files/download", remote_files_download),
         Route("/api/remote/devices/{device_id}/files/upload", remote_files_upload, methods=["POST"]),

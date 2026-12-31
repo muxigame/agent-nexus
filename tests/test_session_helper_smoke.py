@@ -12,6 +12,7 @@ import psutil  # noqa: F401  (for this platform, before the test names another)
 import pytest
 
 from agent_nexus import desktop_clipboard, join, session_helper, vnc, winsession
+from test_desktop_ext import FakeClipboard
 
 SPEC = importlib.util.spec_from_file_location(
     "session_helper_smoke", Path(__file__).resolve().parents[1] / "scripts" / "session_helper_smoke.py")
@@ -56,7 +57,10 @@ def test_the_first_picture_comes_from_the_real_desktop_server(monkeypatch, tmp_p
     monkeypatch.setattr(vnc, "make_input", lambda screen: None)
     monkeypatch.setattr(vnc, "h264_available", lambda: (False, "test"))
     monkeypatch.setattr(vnc, "list_screens", lambda platform=None: [])
-    monkeypatch.setattr(desktop_clipboard, "open_clipboard", lambda platform=None: None)
+    monkeypatch.setattr(desktop_clipboard, "open_clipboard", lambda platform=None: FakeClipboard())
+    monkeypatch.setattr(smoke.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(winsession, "session_user", lambda session: ("PC", "me"))
+    monkeypatch.setattr(smoke, "rights", lambda path: f"{path} PC\\me:(I)(RX)" if path.is_file() else "")
     monkeypatch.setattr(join, "local_hostname", lambda: "host")
     monkeypatch.setattr(vnc.sys, "platform", "linux")  # everywhere: no backend of the machine running the test
 
@@ -75,14 +79,14 @@ def test_the_first_picture_comes_from_the_real_desktop_server(monkeypatch, tmp_p
         return {**report, "process": await asyncio.wait_for(smoke.through_the_process(), 20)}
 
     report = asyncio.run(scenario())
-    assert report["process"]["picture"] == report["picture"]
+    assert report["process"]["picture"] == report["picture"] and report["clipboard"] == {"put": {}, "readable": True}
     assert report["picture"]["screen"] == [64, 48] and report["picture"]["rects"] >= 1
     assert report["picture"]["pixel_bytes"] > 0
     assert report["starts"] == ["system"] and report["helper_sessions"] == [1]
 
 
 GOOD = {"active": {"uid": 1}, "service_session": 0, "system": True, "starts": ["system"], "helper_sessions": [1],
-        "picture": {"rfb": "RFB 003.008", "screen": [1024, 768], "rects": 1, "first": [1024, 768, 0], "pixel_bytes": 1}}
+        "clipboard": {"put": {}, "readable": True}, "picture": {"rfb": "RFB 003.008", "screen": [1024, 768], "rects": 1, "first": [1024, 768, 0], "pixel_bytes": 1}}
 GOOD["process"] = {"pid": 1, "picture": GOOD["picture"]}
 
 
@@ -97,6 +101,7 @@ def test_a_working_helper_passes():
     {"system": False},
     {"picture": {**GOOD["picture"], "rects": 0}},
     {"process": None},
+    {"clipboard": {"put": {}, "readable": False}},  # what a folder LocalSystem makes is like until 0.8.80
     {"error": "IncompleteReadError"},
 ])
 def test_anything_less_fails(change):

@@ -240,7 +240,7 @@ fn open_popup(app: AppHandle, url: Url, size: Option<LogicalSize<f64>>) {
     let console = url.clone();
     let (closer, own) = (app.clone(), label.clone());
     let mut builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url))
-        .title("Agent Nexus")
+        .title("Agent Nexus").disable_drag_drop_handler()
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .inner_size(size.width.min(4000.0), size.height.min(3000.0))
         .min_inner_size(400.0, 300.0)
@@ -389,6 +389,8 @@ fn create_window(app: AppHandle, generation: u64) {
         .title(if profile.is_some() { "Agent Nexus · 隔离验证" } else { "Agent Nexus" })
         .inner_size(geometry.size.width, geometry.size.height)
         .min_inner_size(720.0, 520.0).visible(false)
+        // Tauri's own handler takes every drag on Windows: files dropped on a page, and what a page itself drags
+        .disable_drag_drop_handler()
         .on_page_load(|window, load| {
             sync_visibility(&window);
             sync_chrome(&window);

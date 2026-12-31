@@ -310,7 +310,7 @@ anx migrate [--from <old_root>] [--to <new_root>] [--in-place] [--port-offset N]
 
 没有显示环境的 Linux 服务器没有画面可远控。这里不装 Xfce、不起虚拟屏幕，而是由页面自己画一个桌面，服务器只回答“列目录”“重启这个服务”这样的操作。第一版支持 Ubuntu 和 Debian（有 systemd 的其他发行版能打开，软件安装等依赖 apt 的页面会说明不支持）。
 
-- **设备一侧**（`agent_nexus/sysdesk/`，在主进程里）：一张操作表 `core.OPS`，84 个操作，其中 40 个会改动系统。没有桌面打开时没有进程、没有定时器。设备在能提供时声明 `system/1`，网关的设备列表据此给 `server_desktop`。
+- **设备一侧**（`agent_nexus/sysdesk/`，在主进程里）：一张操作表 `core.OPS`，85 个操作，其中 41 个会改动系统。没有桌面打开时没有进程、没有定时器。设备在能提供时声明 `system/1`，网关的设备列表据此给 `server_desktop`。
 - **谁能用、用什么身份**：和远程终端完全一样的准入；命令以终端登录的那个账户执行（`accounts.terminal`）。需要管理员的操作走 `sudo`：系统允许免密就直接用，否则页面弹窗要密码（`code: "sudo"`），密码只经标准输入交给 `sudo`，设备上不存、不进日志、不进命令行参数；页面只在内存里记着，最后一次使用后 15 分钟忘掉。
 - **命令怎么拼**：一律参数数组，不经 shell；名字、路径、端口先按各自的规则检查；同时最多 8 个命令，单个命令输出最多留 2 MiB。
 - **长时间的操作**（安装、更新、拉镜像、Compose）是“任务”（`job.*`）：和页面的连接无关，页面关了继续跑，重新打开能接着看输出或停止；有任务在跑时自动更新会等。
@@ -318,9 +318,16 @@ anx migrate [--from <old_root>] [--to <new_root>] [--in-place] [--port-offset N]
 - **怎么到达**（`sysdesk/link.py`、`system_bridge.py`）：页面 → 本机 `POST /api/remote/devices/{id}/system` → 直连隧道上的一条 `system` 流（多个请求共用，压缩）→ 设备；没有直连或中转时走网关的反向 RPC `sys_call`。网关网页用 `POST /api/devices/{id}/system`。终端、上传下载用原有的通道。
 - **页面**（`static/ui/sd-*.js`、`sd.css`）：`sd-shell.js` 是桌面本身（顶栏或任务栏、程序坞、启动器、壁纸），`sd-windows.js` 是窗口管理，每个应用一个文件，第一次打开才加载；`sd-desk.js` 是到设备的唯一出口。外观见 ui-spec.md §1.9。窗口的位置和打开的内容记在浏览器里，断线、刷新后还原。
 - **应用**：文件、回收站、编辑器、终端、系统监视器、服务、日志、计划任务、Docker（容器、Compose、镜像、卷、网络）、网站（Nginx、证书）、防火墙（ufw）、SSH、应用中心（apt）、数据库（MySQL、PostgreSQL、Redis）、Git、磁盘、设置（时间、网络与 DNS、交换空间、电源、壁纸）、操作记录。
+- **桌面就是服务器上的文件夹**（`sd-desktop.js`）：图标是执行账户自己的桌面文件夹（`~/.config/user-dirs.dirs` 里的 `XDG_DESKTOP_DIR`，没有就是 `~/Desktop`）里的东西，`sys.hello` 的 `desktop` 给出路径。没有这个文件夹时显示为空，第一次往里放东西才建，只是打开桌面不会改动服务器。“在桌面上放链接”建的是软链接。服务器上别的程序改了正在显示的文件夹，页面约 3 秒内自己刷新：`fs.list` 带文件夹的修改时间 `changed`，`sys.stats` 的 `watch` 只回答这个账户列过的文件夹。
+- **复制粘贴**（`sd-clip.js` 决定粘贴的是什么，`sd-filekit.js` 是文件窗口和桌面共用的操作）：
+  - 所有服务器桌面共用一个剪贴板（浏览器的 `localStorage`），复制时同时把路径写进本机剪贴板；粘贴时本机剪贴板里是别的文字，就说明后来又复制过别的东西，不再粘贴旧的。
+  - 本机 → 服务器：Ctrl/Cmd+V 或拖进来，文件和整个文件夹（先用 `fs.tree` 建好目录，空文件夹也建，再同时传 4 个文件），重名的加“ (2)”；复制的图片存成“图片 日期 时间.png”。浏览器只在按键粘贴时交出文件，右键菜单的“粘贴”拿不到，会提示用快捷键。
+  - 服务器 → 本机（要用客户端）：复制的文件一共不超过 20 MB 时自动取到本机剪贴板，更大的和文件夹在提示里点“放到本机剪贴板”；期间本机又复制了别的就不覆盖。把同一批文件再粘贴回服务器时在服务器上直接复制，不重新上传。
+  - 服务器 → 另一台服务器（要用客户端）：在另一个桌面里粘贴即可，经这台电脑转发，剪切也只复制。
+  - 本机主进程的接口（`server_copies.py`）：`POST /api/remote/copies`，`{"from":{"device","paths"},"to":{"device","path"}|"clipboard","expect"}`；`GET /api/remote/copies/{id}?wait=毫秒` 看进度，`DELETE` 停止。用 §18 的复制引擎，直连、中转、网关依次尝试。放到剪贴板时由远程桌面进程（系统服务则是会话助手，消息 `clip`）给出文件夹、最后写剪贴板，见 `desktop_clipboard.FetchedFiles`。
 - **断线时终端不丢**：直连的终端现在也是可续接的会话（relay-mesh.md“可续接的会话”），连接断了设备保留 shell 和它的输出 5 分钟，页面显示“正在重连…”，续上后一个字节不多不少。只有设备上的主进程本身重启（例如更新）、或者走的是网关中转时，断线仍会结束 shell。
 - 实测（Ubuntu 22.04，32 线程主机；两台真实主进程之间的直连隧道）：打开桌面后主进程多用 4.4 MB 内存，关着时 0.3 MB（代码）；监视器开着占一个核的 0.4 %；桌面空闲时每秒 0.22 KB；窗口 32 ms 内出现；断开隧道 0.6 秒后续上，终端里正在跑的命令没断；安装包增加约 155 KB。
-- 测试：`tests/test_sysdesk.py`、`tests/test_server_desktop_ui.cjs`、`tests/test_resume.py`（终端部分）。
+- 测试：`tests/test_sysdesk.py`、`tests/test_server_copies.py`、`tests/test_server_desktop_ui.cjs`、`tests/test_resume.py`（终端部分）；发布时 CI 在 Windows 上以 LocalSystem 验证文件能到登录用户的剪贴板并且读得到（`scripts/session_helper_smoke.py`）。
 
 ---
 
@@ -2304,6 +2311,7 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **线程**：剪贴板的一切（打开后端、读写、每 `POLL_S` = 0.5 秒看一次计数；Linux 每秒一次）都在会话自己的剪贴板线程（`anx-vnc-clip`）上，读 RFB 消息的循环只把消息交给任务，慢的剪贴板 API 不会挡画面和 Fence 回应。
 - **各系统**：Windows 用 ctypes：`CF_UNICODETEXT`（`\n` 换成 `\r\n`），图片放注册格式 `PNG` 加 `CF_DIB`（读时 `PNG` 优先，截掉 `IEND` 之后的填充；否则 `CF_DIB` 优先于 `CF_DIBV5` 转 PNG，32 位位图的 alpha 全是 0 时当不透明），文件放 `CF_HDROP`（`DROPFILES`：20 字节头、`fWide`=1、UTF-16 路径各以 NUL 结尾、最后再一个 NUL）加 `Preferred DropEffect` = 复制；写剪贴板时临时建一个 message-only 窗口当所有者，`CloseClipboard` 后马上销毁（剪贴板线程不处理消息，留着它会让之后清空剪贴板的程序等 `WM_DESTROYCLIPBOARD`）；读用不带窗口的 `OpenClipboard`。`OpenClipboard` 被别的程序占着时重试 20 次、每次 25 ms；读失败（复制的程序还占着）时这次变化不算看过，下次轮询再读，最多 5 次。服务模式下桌面会话在会话助手进程里（用户的桌面会话），剪贴板 API 可用。macOS 用 pyobjc 的 `NSPasteboard`（PNG 加 TIFF、文件写 `NSURL`）；没有 pyobjc 时 pbcopy/pbpaste 和 osascript（«class PNGf»、POSIX file），只能读回文本。Linux：有 `DISPLAY` 和 xclip 时用 xclip（Wayland 下经 XWayland：GNOME 这类没有 data-control 协议的合成器上 wl-paste 每次都要焦点，轮询会让主机上的窗口闪），否则 wl-copy/wl-paste；文件在 GNOME 下写 `x-special/gnome-copied-files`，其余写 `text/uri-list`（xclip 一次只能提供一种类型：GNOME 下读 `text/uri-list` 的程序拿不到文件，已知限制）。
 - **粘贴文件夹** `ClipDir`：`<系统临时目录>/agent-nexus-clip[-<uid>]/<pid>-<随机>`（Windows 是 `%LOCALAPPDATA%\Temp\agent-nexus-clip`；落在所有用户都能建文件夹的 `<Windows 目录>\Temp`（以 LocalSystem 运行、没有用户配置）时不建，不提供 `clip-files`），每个会话一个，会话结束删掉；新会话建自己的之前先删掉旧会话留下的（进程已经不在了，或者是本进程已经不用的；判断和删除都在锁里，本进程别的会话的文件夹建之前就登记，不会被当成旧的删掉）。基础目录是符号链接、或者属于别的用户就不建（这时不提供 `clip-files`）。删除时链接只删链接本身，不跟随。Linux 服务模式下核心（root）上传的文件夹里可能有删不掉的子目录，下次再清。
+  会话助手以 LocalSystem 运行时建的文件夹默认只有系统和管理员能读，资源管理器就粘贴不出来，所以再给登录用户加上读权限（`_let_login_read`）。
 - **旧查看端**：没带 `ANX_EXT` 的查看端发的 ClientCutText（RFB 规定 Latin-1）照样放进主机剪贴板（以前读了就丢）；带了 `ANX_EXT` 的查看端的 ClientCutText 忽略，剪贴板走 clip 消息。
 - 测试：`tests/test_desktop_ext.py`——端到端会话（hello、screens、粘贴后回 clip-ok 且不回声、clip_dir 外的路径被拒、主机复制送到查看端、切到左上为负的第二块屏幕：DesktopSize、`current=1`、输入落在那块屏幕上、会话结束删掉 clip_dir）；没带 `ANX_EXT` 发 251、超过上限都是协议错误；`ANX_EXT_ALT`；旧 ClientCutText；`DROPFILES`、DIB 的构造和解析；路径检查（`..`、链接、别的会话的文件夹）；有计数和只有指纹两种后端的防回声；读失败的复制下次再读；alpha 全 0 的 DIB 当不透明、PNG 截掉填充；太长的文字 `omitted`；屏幕监视按原点认采集的屏幕；`screen_index`、hello 带 `screen`；`pick_output` 按矩形选；`open_screen` 把屏幕交给每个后端；`MacScreen(index=...)` 与 `list_displays`。
 

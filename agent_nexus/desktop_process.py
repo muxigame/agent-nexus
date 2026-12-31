@@ -126,6 +126,14 @@ class DesktopProcess:
         await self.child.up()
         return await self.child.call("ticket", params=params)
 
+    async def clip(self, do: str, **args) -> Any:
+        """``folder`` / ``put`` of the clipboard of whoever is at this computer (desktop_clipboard.FetchedFiles)."""
+        await self.child.up()
+        answer = await self.child.call("clip", do=do, args=args)
+        if "ok" not in answer:
+            raise LinkError(answer.get("error") or "剪贴板没有回应")
+        return answer["ok"]
+
     async def serve(self, request: dict, reader, writer) -> None:
         """The ``desktop`` service for a stream that ends in the core (an independent network's, peer_streams.py)."""
         issued = await self.ticket({"service": "desktop"})

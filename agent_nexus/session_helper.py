@@ -8,6 +8,8 @@ to the core's socket::
     core   -> helper {"open": "<id>", "request": {...}}\\n          (one per desktop viewer)
     helper -> core   ANX-SESSION/1 {"attach": "<id>"}\\n            (a new connection)
                      ... then the remote hub's desktop stream (READY/ERROR frames, RFB) ...
+    core   -> helper {"clip": <n>, "do": "folder" | "put", "args": {...}}\n   (desktop_clipboard.FetchedFiles)
+    helper -> core   {"clip": <n>, "ok": ...} or {"clip": <n>, "error": "..."}\n
 
 The core finds the helper of the *active* session (loginctl: Active=yes, x11/wayland, local) by
 the uid the kernel reports for the connection (SO_PEERCRED), and only pipes bytes: capture and
@@ -20,6 +22,7 @@ plays the uid's part, and the active session is the console's (else an active re
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -381,8 +384,12 @@ class SessionRegistry:
                 log.warning("the new session helper of %s still runs %s; keeping it", uid,
                             helper.hello.get("version") or "an older release")
         try:
-            while await reader.readline():  # the helper says nothing more; EOF = gone
-                pass
+            while line := await reader.readline():  # answers to _clip; EOF = gone
+                with contextlib.suppress(ValueError, AttributeError):
+                    answer = json.loads(line)
+                    future = helper.pending.get(f"clip-{answer.get('clip')}")
+                    if future is not None and not future.done():
+                        future.set_result(answer)
         except (ConnectionError, OSError):
             pass
         finally:
@@ -431,6 +438,25 @@ class SessionRegistry:
             log.warning("the session helper of %s did not connect within %g s%s", active["user"], HELPER_START_S,
                         "; starting it as the user" if WINDOWS and not as_user else "")
         return None
+
+    async def clip(self, do: str, args: dict) -> dict:
+        """Something for the clipboard of the login at the screen (``FetchedFiles.ask``)."""
+        active = await asyncio.to_thread(self._active)
+        helper = self._helper_for(active) if active else None
+        if helper is None and active and self.root is not None:
+            helper = await self._start_helper(active)
+        if helper is None:
+            return {"error": "没有人登录这台电脑的桌面"}
+        number = secrets.randbits(48)
+        future = helper.pending[f"clip-{number}"] = asyncio.get_running_loop().create_future()
+        try:
+            helper.writer.write(json.dumps({"clip": number, "do": do, "args": args}).encode() + b"\n")
+            await helper.writer.drain()
+            return await asyncio.wait_for(future, ATTACH_TIMEOUT)
+        except (asyncio.TimeoutError, asyncio.CancelledError, ConnectionError):
+            return {"error": "会话助手没有响应"}
+        finally:
+            helper.pending.pop(f"clip-{number}", None)
 
     async def serve(self, request: dict, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """The remote hub's desktop service: hand the stream to the active session's helper."""
@@ -514,6 +540,19 @@ async def run_helper() -> None:
              "wayland": os.environ.get("WAYLAND_DISPLAY", ""), "pid": os.getpid(), "version": __version__,
              "udp": await _media_port()}
     tasks: set[asyncio.Task] = set()
+    from .desktop_clipboard import FetchedFiles
+    fetched = FetchedFiles()  # opens the clipboard when it is first asked to
+
+    async def clip(writer, message: dict) -> None:
+        answer = await fetched.ask(str(message.get("do")), dict(message.get("args") or {}))
+        writer.write(json.dumps({"clip": message["clip"], **answer}).encode() + b"\n")
+        await writer.drain()
+
+    def begin(work) -> None:
+        task = asyncio.create_task(work)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
     while True:
         try:
             reader, writer = await _connect()
@@ -528,11 +567,12 @@ async def run_helper() -> None:
                 message = json.loads(line)
                 if message.get("exit"):  # the core runs another release: it starts a helper of its own
                     log.info("the core asked this helper to exit (it runs another release)")
+                    fetched.close()
                     return
                 if "open" in message:
-                    task = asyncio.create_task(_serve_one(str(message["open"]), dict(message.get("request") or {}), name))
-                    tasks.add(task)
-                    task.add_done_callback(tasks.discard)
+                    begin(_serve_one(str(message["open"]), dict(message.get("request") or {}), name))
+                elif "clip" in message:
+                    begin(clip(writer, message))
         except (ConnectionError, OSError, ValueError):
             pass
         finally:
