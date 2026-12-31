@@ -21,7 +21,7 @@ from fastmcp import Client
 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
 from mcpkit.config import ConfigError, ServiceConfig, read_secret
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 import httpx2
 
 from . import __version__
@@ -46,12 +46,29 @@ CONNECT_CATALOG_TIMEOUT_S = 20.0
 #: The gateway closes a revoked device credential with this code (design §11.5):
 #: the agent stops reconnecting until the device joins again.
 CLOSE_REVOKED = 4401
+#: The gateway's process is being replaced (WebSocket "service restart"): it updated itself, back in about 12 s.
+CLOSE_RESTART = 1012
+GATEWAY_UPDATE_S = 120.0  # an outage that began with an update counts as one this long
+GATEWAY_UPDATE_RETRY_S = 2.0
 _agent_io_tasks: set[asyncio.Task] = set()
 
 
 def _close_code(exc: BaseException) -> int | None:
     received = getattr(exc, "rcvd", None) if isinstance(exc, ConnectionClosed) else None
     return getattr(received, "code", None)
+
+
+def _gateway_restarting(exc: BaseException) -> bool:
+    """The gateway said so (1012, service restart), or only its front proxy is there (its process is being replaced)."""
+    return _close_code(exc) == CLOSE_RESTART or (isinstance(exc, InvalidStatus)
+                                                 and exc.response.status_code in (502, 503))
+
+
+def _note_outage(status: dict, exc: BaseException) -> None:
+    """``down_since`` and whether this looks like the gateway updating itself, until the next connection."""
+    since = status.setdefault("down_since", time.time())
+    status["updating"] = ((status.get("updating", False) or _gateway_restarting(exc))
+                          and time.time() - since < GATEWAY_UPDATE_S)
 
 
 def _task_result(task: asyncio.Task) -> None:
@@ -134,6 +151,9 @@ class HubLink:
         self.gateway_version: str | None = None
         # Connection-scoped UI binding, not a credential. Rotate even on a reconnect to the same origin.
         self.connection_id: str | None = None
+        #: Which gateway this is, and which device it knows us as: what a page that was opened from its device list
+        #: belongs to. The same after a reconnect or a restart of either end, and kept while the link is down.
+        self.gateway_id: str | None = None
         self.gateway_origin: str | None = None
         #: the gateway's MCP path and whether its owner lets devices use ``<path>/device`` (本机 MCP)
         self.mcp_path: str = "/mcp"
@@ -163,10 +183,11 @@ class HubLink:
                 await asyncio.wait_for(self._attached.wait(), timeout)
         return self.available
 
-    def attach(self, send, anx: Any, *, url: str | None = None) -> None:
+    def attach(self, send, anx: Any, *, url: str | None = None, agent_id: str | None = None) -> None:
         from .join import hub_url
         self.connection_id = uuid4().hex
         self.gateway_origin = hub_url(url)  # validated by connection_settings; never a URL from the browser
+        self.gateway_id = hashlib.sha256(f"{self.gateway_origin}\n{agent_id}".encode()).hexdigest()[:32]
         self.features = anx_features.parse_features(anx)
         self.gateway_version = anx_features.peer_version(anx)
         path = anx.get("mcp_path") if isinstance(anx, dict) else None
@@ -194,6 +215,11 @@ class HubLink:
             if not future.done():
                 future.set_exception(RoutingError("gateway connection closed"))
         self._pending.clear()
+
+    def forget(self) -> None:
+        """Leaving this gateway (or joining another): its pages are not to be used with the next one."""
+        self.detach()
+        self.gateway_id = None
 
     def resolve(self, message: dict) -> bool:
         """Consume a reply to one of our requests; ``False`` for anything else."""
@@ -1043,6 +1069,11 @@ async def run_agent(root: Path, cloud: dict, *, status: dict | None = None, tran
                 hub.local_copy_pull = None
 
 
+def _retry_pause(status: dict, delay: float) -> float:
+    """An updating gateway is back within seconds: do not let the back-off grow past that."""
+    return min(delay, GATEWAY_UPDATE_RETRY_S) if status.get("updating") else delay
+
+
 def _rpc_result(hub: HubLink, message: dict, result: Any) -> dict:
     response = {"id": message["id"], "result": result}
     # Only the manager-owned snapshot can write this envelope field; a
@@ -1086,9 +1117,10 @@ async def _run_connections(agent_id: str, url: str, token: str, cloud: dict, gat
                 if response.get("method") != "ready":
                     raise RoutingError("cloud handshake failed")
                 params = response.get("params") if isinstance(response.get("params"), dict) else {}
-                hub.attach(send, params.get("anx"), url=url)
+                hub.attach(send, params.get("anx"), url=url, agent_id=agent_id)
                 delay = 1.0
-                status.pop("error", None)
+                for gone in ("error", "down_since", "updating"):
+                    status.pop(gone, None)
                 status.update(state="connected", since=time.time(), mcps=len(catalog["mcps"]), workspaces=len(catalog["workspaces"]),
                               gateway_features=sorted(hub.features), gateway_version=hub.gateway_version,
                               display_name=hub.display_name,
@@ -1153,8 +1185,10 @@ async def _run_connections(agent_id: str, url: str, token: str, cloud: dict, gat
                 status.update(state="revoked", error="revoked")
                 log.warning("the gateway revoked this device (close code %d); not reconnecting", CLOSE_REVOKED)
                 return
+            _note_outage(status, exc)
             status.update(state="disconnected", error=type(exc).__name__)
-            log.warning("cloud connection unavailable (%s); reconnecting in %.0fs", _describe_failure(exc), delay)
+            log.warning("cloud connection unavailable (%s); reconnecting in %.0fs", _describe_failure(exc),
+                        _retry_pause(status, delay))
         finally:
             hub.detach()
             pending = [*tasks.values(), *([refresh_task] if refresh_task else [])]
@@ -1178,7 +1212,7 @@ async def _run_connections(agent_id: str, url: str, token: str, cloud: dict, gat
             if authority is not None and getattr(gateway, "workspace_copy_unlocked", None) is not None:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(authority.copy_reap(close=True), 2)
-        await asyncio.sleep(delay)
+        await asyncio.sleep(_retry_pause(status, delay))
         delay = min(delay * 2, 30)
 
 

@@ -4,6 +4,7 @@ import { mountInbox } from "/ui/inbox.js";
 import { hubHost } from "/ui/invite.js";
 import { workbenchHeader, workbenchPage, connectionsPage } from "/local/overview.js";
 import { rememberRemote } from "/local/remote-history.js";
+import { LINK_TEXT } from "/local/cloud.js";
 import { networkPage } from "/local/peer-network.js";
 import { settingsPage } from "/local/settings.js";
 import { devicesPage, lockButton } from "/local/devices.js";
@@ -90,20 +91,30 @@ const CLOUD_LABEL = {
 
 let cloudState = null;
 let statusPending = false;
+let online = false;  // connected to the gateway, or only briefly away from it
+let away = "";  // why the link is away while it heals by itself (LINK_TEXT)
+let watching;
 async function refreshStatus() {
   if (statusPending) return;
   statusPending = true;
-  const wasConnected = cloudState?.state === "connected";
+  clearTimeout(watching);
   try {
     const cloud = await fetchJSON("/api/cloud", { quiet: true, signal: AbortSignal.timeout(3000) });
     cloudState = cloud;
-    const [state, label] = (CLOUD_LABEL[cloud.state] || CLOUD_LABEL.not_joined)(cloud);
+    const [state, label] = cloud.link ? ["connecting", LINK_TEXT[cloud.link]] : (CLOUD_LABEL[cloud.state] || CLOUD_LABEL.not_joined)(cloud);
     shell.setStatus(state, label);
   } catch {
     cloudState = null;
     shell.setStatus("offline", "网关状态暂不可用");
   }
   statusPending = false;
+  const link = cloudState ? cloudState.link || "" : "core";
+  if (link) watching = setTimeout(() => { if (visible()) refreshStatus(); }, 1000);
+  if (link !== away) {  // the pages that show the gateway's devices follow at once
+    away = link;
+    window.dispatchEvent(new CustomEvent("anx:link"));
+  }
+  if (online && cloudState?.link) return;  // back in seconds: the open page and the badges stay
   if (cloudState?.state === "connected") {
     // These badges must not delay route startup or repaint local content.
     const state = cloudState;
@@ -114,8 +125,9 @@ async function refreshStatus() {
   fetchJSON("/api/plugins", { quiet: true, signal: AbortSignal.timeout(3000) }).then(({ plugins }) =>
     shell.setBadge("/connectors", plugins.filter(p => ["needs_config", "crashed", "conflict", "invalid", "unhealthy"].includes(p.status)).length)
   ).catch(() => {});
-  const connected = cloudState?.state === "connected";
-  if (connected !== wasConnected) {
+  const connected = cloudState ? cloudState.state === "connected" : online;
+  if (connected !== online) {
+    online = connected;
     if (/^\/(projects|inbox)(\/|$)/.test(router.current().path) || router.current().path === "/") router.resolve();
     warm();
     mentions();
@@ -211,6 +223,6 @@ document.addEventListener("visibilitychange", () => { if (visible()) refreshStat
 const refreshMentions = watchProjectMentions({ shell, projects: projectsApi });
 function mentions() {
   if (cloudState?.state === "connected" && visible()) refreshMentions();
-  else if (cloudState && cloudState.state !== "connected") shell.setBadge("/projects", 0);
+  else if (cloudState && cloudState.state !== "connected" && !cloudState.link) shell.setBadge("/projects", 0);
 }
 setInterval(mentions, 30000);

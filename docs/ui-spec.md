@@ -269,7 +269,7 @@
 
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
-| GET | `/api/devices` | — | `{"devices":[Device]}`（已存在，补字段） |
+| GET | `/api/devices` | — | `{"devices":[Device]}`（已存在，补字段；本机控制台在网关断开时多一个 `link`，见 design.md §4.7） |
 | PUT | `/api/devices/{device_id}` | `{"alias": "工作站" \| null}` | `{"device": Device}`（已存在） |
 | POST | `/api/devices/{device_id}/revoke` | — | `{"device": Device, "closed": true}`；409 `{"error":"…","code":"agents_map"}` |
 | GET | `/api/invites` | `?state=unused` | `{"invites":[Invite]}` |
@@ -481,7 +481,7 @@
 
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
-| GET | `/api/cloud` | — | `{"state":"not_joined|connecting|connected|error|revoked|disabled","hub":"https://hub.example.com","agent_id":"pc-main","display_name":"工作站","features":[…],"since":1762760000,"error":null,"managed":false}`（今天的 `cloud_status` 补字段） |
+| GET | `/api/cloud` | — | `{"state":"not_joined|connecting|connected|error|revoked|disabled","hub":"https://hub.example.com","agent_id":"pc-main","display_name":"工作站","features":[…],"since":1762760000,"error":null,"managed":false,"link":null}`（今天的 `cloud_status` 补字段；`link` = `updating|reconnecting|connecting`，见 design.md §4.7） |
 | POST | `/api/cloud/join` | `{"invite":"anx1.…","agent_id":null}` | `{"state":"connected","hub","agent_id","display_name"}`；400 `invalid_invite`，409 `already_joined`，410 `expired|used|revoked`，502 `hub_unreachable` |
 | POST | `/api/cloud/leave` | — | `{"state":"not_joined"}`；`managed` 时 409 |
 

@@ -28,12 +28,12 @@ def console(monkeypatch, tmp_path):
     link = agent.HubLink()
     link.features = frozenset((features.HUB_CALL, features.REMOTE, features.P2P))
     link._send = object()
-    link.connection_id = "epoch"
+    link.connection_id, link.gateway_id = "connection", "epoch"
     state = SimpleNamespace(link=link, rotate="", target="pc-b", calls=[], sessions=[], lock=Lock(tmp_path), passive=False)
 
-    def rotate(stage):
+    def rotate(stage):  # another gateway now (a reconnect to the same one: test_a_reconnect_...)
         if stage == state.rotate:
-            link.connection_id = "new"
+            link.connection_id = link.gateway_id = "new"
 
     async def call(op, args, **kw):
         state.calls.append(op)
@@ -132,6 +132,65 @@ def test_detached_viewers_refuse_previous_gateway_before_connect(console):
     assert not console.sessions and not console.calls
 
 
+def test_a_reconnect_to_the_same_gateway_keeps_its_pages(console):
+    """The report behind this: every drop of the link made each open window say 网关连接已变化 until it was reopened."""
+    host = {"host": console.client.base_url.netloc.decode()}
+    with console.client:
+        for connection in ("second", "third"):
+            console.link.connection_id = connection
+            assert console.client.get("/api/devices").json()["gateway_id"] == "epoch"
+            assert "socket" in console.client.post(URL + "prepare", headers=HEADERS).json()
+            with console.open() as ws:
+                assert ws.receive_bytes() == b"synthetic"
+                closed(ws, 1000)
+    # Away: the page hears why at once and asks again; one that waits in the core goes on when the link is back.
+    send, console.link._send = console.link._send, None
+    console.client.app.app.state.sup.cloud_status.update(state="disconnected", error="ConnectionClosedError", updating=True)
+    away = console.client.post(URL + "prepare", headers=HEADERS)
+    assert away.status_code == 503 and away.json()["code"] == "hub_reconnecting" and "正在更新" in away.json()["error"]
+    console.client.app.app.state.sup.cloud_status.pop("updating")
+    assert "正在重连" in console.client.post(URL + "prepare", headers=HEADERS).json()["error"]
+    assert console.client.post(URL + "prepare", headers={**HEADERS, "X-ANX-Gateway": "other"}).status_code == 409
+    with console.client.websocket_connect("/api/remote/devices/pc-b/terminal/ws?gateway_id=epoch", headers=host) as ws:
+        assert [ws.receive_json()["type"] for _ in range(2)] == ["session", "live"]
+        assert "正在重连网关" in ws.receive_bytes().decode()
+        calls = len(console.calls)
+        console.link._send = send
+        console.link._attached.set()
+        while ws.receive().get("text") is None:  # past the wait (the fixture has no terminal to give)
+            pass
+        assert len(console.calls) > calls
+
+
+def test_the_device_list_outlives_a_drop_of_the_link(console):
+    status = console.client.app.app.state.sup.cloud_status
+    listing = console.client.get("/api/devices").json()
+    assert [d["device_id"] for d in listing["devices"]] == ["pc-b"] and "link" not in listing
+    send, console.link._send = console.link._send, None
+    for state, link in (({"updating": True}, "updating"), ({"updating": False}, "reconnecting")):
+        status.update(state="disconnected", error="InvalidStatus", **state)
+        kept = console.client.get("/api/devices").json()
+        assert kept["devices"] == listing["devices"] and kept["gateway_id"] == "epoch" and kept["link"] == link
+        cloud = console.client.get("/api/cloud").json()
+        assert cloud["link"] == link
+    console.lock.lock()
+    assert console.client.get("/api/devices").json()["lock"]["locked"] is True
+    console.lock.unlock("")
+    # Nothing to wait for: left, revoked, or another gateway since.
+    for change in ({"state": "revoked"}, {"state": "disabled"}):
+        status.update(change)
+        alone = console.client.get("/api/devices").json()
+        assert [d["self"] for d in alone["devices"]] == [True] and alone["gateway_id"] is None and "link" not in alone
+    status.update(state="disconnected")
+    console.link.gateway_id = "other"
+    alone = console.client.get("/api/devices").json()
+    assert alone["gateway_id"] is None and alone["link"] == "reconnecting" and len(alone["devices"]) == 1
+    # Back: the gateway's own word again.
+    status.update(state="connected")
+    console.link._send, console.link.gateway_id = send, "epoch"
+    assert console.client.get("/api/devices").json() == listing
+
+
 def test_prepare_scoped_to_listing_and_does_not_take_warm_ticket(console):
     listing = console.client.get("/api/devices")
     assert listing.json()["gateway_id"] == "epoch" and listing.headers["cache-control"] == "no-store"
@@ -175,7 +234,7 @@ def test_wrong_ticket_or_gateway_change_never_starts_viewer(console, stage):
     assert console.prepare().status_code == 200
     console.rotate = stage
     if stage == "before":
-        console.link.connection_id = "new"
+        console.link.connection_id = console.link.gateway_id = "new"
     if stage == "device":
         console.target = "pc-c"
     with console.open() as ws:

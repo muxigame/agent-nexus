@@ -5,6 +5,7 @@ import { chatCard } from "/ui/chat-page.js";
 import { localAgentApi } from "/ui/agent-wire.js";
 import { deferralText, isDeferred } from "/ui/update-state.js";
 import { remoteHistory } from "/local/remote-history.js";
+import { LINK_TEXT } from "/local/cloud.js";
 import { warmLink } from "/local/devices.js";
 import { osMark } from "/ui/os-icons.js";
 
@@ -37,6 +38,7 @@ function poll(ctx, holder, ms, render) {
     } finally { busy = false; }
   }
   ctx.every(ms, load);
+  window.addEventListener("anx:link", load, { signal: controller.signal });
   load();
 }
 
@@ -123,7 +125,8 @@ function remoteCards(cloud, data) {
     .filter(({ device }) => device);
   const others = online.filter((d) => !recent.some((r) => r.device === d));
   return [
-    allow ? null : el("div", { class: "banner warn" }, data.lock?.locked
+    data.link ? el("div", { class: "banner info", role: "status" }, icon("refresh-cw", { size: 18 }), `${LINK_TEXT[data.link]}…`) : null,
+    allow || (data.link && !data.lock?.locked) ? null : el("div", { class: "banner warn" }, data.lock?.locked
       ? "本机已锁定，解锁后才能操作其他设备。" : "网关版本过旧，不支持远程操作。"),
     recent.length ? card("最近远程", null, el("div", { class: "list inset" },
       recent.map(({ entry, device }) => quickDevice(device, entry, allow, data.gateway_id)))) : null,
@@ -149,7 +152,7 @@ export function connectionsPage(ctx) {
 
   poll(ctx, remote, 10000, async (signal) => {
     const cloud = await fetchJSON("/api/cloud", { quiet: true, signal });
-    if (cloud.state !== "connected") return card("在线设备", "#/devices",
+    if (cloud.state !== "connected" && !cloud.link) return card("在线设备", "#/devices",
       hint(el("a", { href: "#/network" }, "连接网关"), "后可在这里打开其他设备的桌面和终端。"));
     const data = await fetchJSON("/api/devices", { quiet: true, signal });
     return remoteCards(cloud, data);

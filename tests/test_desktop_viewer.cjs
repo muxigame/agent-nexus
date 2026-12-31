@@ -347,6 +347,11 @@ test("a host's refusal stops the reconnects; the local core's 4404s and plain te
   // a host code that passes (the session helper was slow): guidance on the first try, backoff on a reconnect
   assert.equal(closeOutcome({ code: CLOSE_REFUSED, reason: "code:session_helper_timeout" }, 0).kind, "refused");
   assert.equal(closeOutcome({ code: CLOSE_REFUSED, reason: "code:session_helper_timeout" }, 1).kind, "retry");
+  // the link to the gateway is away: the page waits for it, however often it asked
+  for (const attempts of [0, 9]) {
+    assert.deepEqual(closeOutcome({ code: CLOSE_REFUSED, reason: "code:hub_reconnecting 网关正在更新" }, attempts),
+      { kind: "gateway", hint: "网关正在更新" });
+  }
   // not a 4404 with words: the page's usual clean-close / reconnect
   assert.equal(closeOutcome({ code: CLOSE_REFUSED, reason: "" }, 0), null);
   assert.equal(closeOutcome({ code: 1006, reason: "" }, 3), null);

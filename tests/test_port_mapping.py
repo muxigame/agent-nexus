@@ -179,7 +179,7 @@ async def test_http_endpoints_are_loopback_gated_and_generation_bound(monkeypatc
 
     link = agent.HubLink()
     link.features = frozenset((features.HUB_CALL, features.REMOTE))
-    link._send, link.connection_id = object(), "current"
+    link._send, link.connection_id, link.gateway_id = object(), "current", "gateway"
     devices = [{"device_id": "peer", "online": True, "port_mapping": True},
                {"device_id": "old", "online": True}, {"device_id": "gone", "online": True, "revoked": True}]
     rotate = False
@@ -203,7 +203,7 @@ async def test_http_endpoints_are_loopback_gated_and_generation_bound(monkeypatc
     app = build_app(sup)
     url = f"http://127.0.0.1:{sup.cfg.port}"
     prefix = "/api/port-mapping"
-    headers = {"X-ANX": "1", "X-ANX-Gateway": "current"}
+    headers = {"X-ANX": "1", "X-ANX-Gateway": "gateway"}
     body = {"peer": "peer", "port": 3000}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("192.0.2.10", 1)), base_url=url) as c:
         assert (await c.post(prefix + "/grants", json=body, headers=headers)).status_code == 403

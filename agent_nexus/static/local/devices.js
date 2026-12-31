@@ -9,6 +9,7 @@ import { portMappingDialog, trustedPortTargets } from "/local/port-mapping.js";
 import { topology, topologySignature, localEdges, loadWorld, linkText } from "/ui/topology.js";
 import { relayDialog, relayEditable, relayTag } from "/ui/relay.js";
 import { macPermissionGaps, macPermissionText } from "/local/desktop-protocol.js";
+import { LINK_TEXT } from "/local/cloud.js";
 
 const warmedAt = new Map();
 /** The pointer is on a 终端 / 远程桌面 button: the client fetches the ticket and starts the
@@ -128,6 +129,11 @@ export async function devicesPage(ctx, { query } = {}) {
       const topology = view !== "list" && scope === "global" ? get("/api/topology").catch(error => ({ error })) : null;
       const devices = await get("/api/devices");
       if (signal.aborted) return;
+      if (devices.link && !last?.link) ctx.refreshStatus?.();  // (it watches the link: anx:link once it is back)
+      if (devices.link && !devices.gateway_id && last?.gateway_id) {  // the local service restarted and has no list yet
+        render({ ...last, link: devices.link, lock: devices.lock });
+        return;
+      }
       const sameGateway = devices.gateway_id && devices.gateway_id === last?.gateway_id;
       // A fresh authenticated device catalog is enough for list/detail. RTT, topology
       // and the local Mac's optional permissions must not hold up all other devices.
@@ -135,7 +141,8 @@ export async function devicesPage(ctx, { query } = {}) {
       const permissions = freshMacPermissions(devices.devices, signal);
       const [conns, network] = await Promise.all([connections, topology]);
       if (signal.aborted) return;
-      if (conns.gateway?.online === false && devices.gateway_id) {
+      devices.link ||= conns.gateway?.link;
+      if (conns.gateway?.online === false && devices.gateway_id && !devices.link) {
         const self = devices.devices?.find(device => device.self);
         if (devices.active_exec_self === true && self) {
           render({ ...devices, devices: [self], gateway_id: null, active_exec_local: false, conns, network: null });
@@ -147,6 +154,11 @@ export async function devicesPage(ctx, { query } = {}) {
       if (await permissions && !signal.aborted) render({ ...devices, conns, network });
     } catch (error) {
       if (signal.aborted) return;
+      if (last?.gateway_id && (!error.status || error.status >= 500)) {
+        render({ ...last, link: error.status ? "reconnecting" : "core" });
+        ctx.refreshStatus?.();
+        return;
+      }
       last = null;
       page.classList.remove("page-device-list");
       forgetDetail();
@@ -209,13 +221,14 @@ export async function devicesPage(ctx, { query } = {}) {
 
   function render(data) {
     last = data;
-    const { devices = [], lock = {}, remote = true, conns = {}, network = null, gateway: listed = {} } = data;
+    const { devices = [], lock = {}, remote = true, conns = {}, network = null, gateway: listed = {}, link } = data;
     const locked = !!lock.locked;
     const me = devices.find((d) => d.self);
     page.classList.toggle("page-device-list", view === "list" && devices.length > 0);
     mount(alerts,
+      link ? el("div", { class: "banner info", role: "status" }, icon("refresh-cw", { size: 18 }), `${LINK_TEXT[link]}…`) : null,
       locked ? el("div", { class: "banner warn" }, icon("lock", { size: 18 }), "本机已锁定，解锁后才能操作其他设备。") : null,
-      !remote ? el("div", { class: "banner info" }, icon("info", { size: 18 }), "网关版本较旧，升级后才能远程操作。") : null);
+      !remote && !link ? el("div", { class: "banner info" }, icon("info", { size: 18 }), "网关版本较旧，升级后才能远程操作。") : null);
     if (view === "list") {
       if (!devices.length) {
         forgetDetail();
@@ -406,11 +419,11 @@ export async function devicesPage(ctx, { query } = {}) {
     }
     for (const row of list.querySelectorAll(".device-row")) row.setAttribute("aria-current", String(row.dataset.device === selected));
 
-    const { lock, remote = true, conns, gateway_id, active_exec_local, active_exec_self } = last;
+    const { lock, remote = true, conns, link, gateway_id, active_exec_local, active_exec_self } = last;
     const locked = !!lock?.locked;
     const d = target;
     // Do not retain a screen across enrollments, reconnects, capability changes or lock transitions.
-    const key = JSON.stringify([gateway_id, active_exec_local === true, active_exec_self === true, conns.gateway?.online, conns.gateway?.origin, conns.me, selected, locked, remote,
+    const key = JSON.stringify([gateway_id, link, active_exec_local === true, active_exec_self === true, conns.gateway?.online, conns.gateway?.origin, conns.me, selected, locked, remote,
       d.self, d.online, d.revoked, d.last_connected_at, d.desktop, d.desktop_mac_permissions, d.files,
       d.terminal, d.port_mapping, d.port_mapping_auto, d.display_name, d.locked, d.relay_capable, d.relay_on, d.relay_tier, d.relay_mode, d.relay_allow,
       d.relay_local, d.relay_managed, d.relay_max_streams, d.relay_max_members, d.enrolled_via]);
@@ -450,6 +463,7 @@ export async function devicesPage(ctx, { query } = {}) {
     const localSelf = scope !== "global" && !last.gateway_id
       && last.active_exec_self === true && last.devices?.find(device => device.self);
     const reason = locked ? "解锁本机后可查看。"
+      : joined && last.link ? `${LINK_TEXT[last.link]}…`
       : joined && last.active_exec_local !== true ? "当前网关未提供活跃连接，暂时无法显示。" : "";
     const key = JSON.stringify([joined, localSelf?.device_id, reason, last.conns?.gateway?.online, last.conns?.me]);
     if (globalExecutionKey === key) return;
@@ -515,6 +529,7 @@ export async function devicesPage(ctx, { query } = {}) {
       : device.revoked ? "设备已吊销，无法查看。"
       : device.locked ? "设备已锁定，暂时无法查看执行记录。"
       : !device.online && !localSelf ? "设备已离线，暂时无法查看执行记录。"
+      : last.link && !localSelf ? `${LINK_TEXT[last.link]}…`
       : ((!localSelf && (last.active_exec_local !== true || !gatewayId)) || !deviceExecutionRoute(device.device_id))
         ? "当前网关未提供活跃连接，暂时无法显示。" : "";
     const activeExecution = gatewayId || localSelf ? executionCard(reason, false, localSelf) : null;
@@ -706,6 +721,7 @@ export async function devicesPage(ctx, { query } = {}) {
     globalExecutionKey = null;
   }, options);
   window.addEventListener("online", load, options);
+  window.addEventListener("anx:link", load, options);
   window.addEventListener("pagehide", hidePreview, options);
   window.addEventListener("mcpmvisibilitychange", visibility, options);
   document.addEventListener("visibilitychange", visibility, options);

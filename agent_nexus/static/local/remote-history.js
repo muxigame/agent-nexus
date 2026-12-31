@@ -1,7 +1,7 @@
 // Local quick access: a successful desktop/terminal connection, never a link click or failed attempt.
 // Keep only device IDs, service and time, scoped to the current gateway and local enrollment.
 function historyKey(cloud) {
-  if (!cloud?.agent_id || cloud.state !== "connected") return null;
+  if (!cloud?.agent_id || (cloud.state !== "connected" && !cloud.link)) return null;
   try {
     const origin = new URL(cloud.hub || cloud.url).origin;
     return origin === "null" ? null : `anx.recentRemote:${origin}:${cloud.agent_id}`;

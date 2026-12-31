@@ -24,6 +24,8 @@ export const LEGACY_FPS_MAX = 60;
 export const MOUSE_MOVE_DELAY = 17;
 /** the WebSocket close code of a refused desktop (remote.p2p_desktop) */
 export const CLOSE_REFUSED = 4404;
+/** the local core's code while its link to the gateway is away (web.py gateway_ready) */
+export const GATEWAY_AWAY = "hub_reconnecting";
 
 /** The 帧率 choices this device can take: 90 and above only from a desktop/3 host. */
 export function fpsChoices(device) {
@@ -176,6 +178,7 @@ export const REFUSALS = {
  *                              by itself -- it would only be refused again;
  *   { kind: "retry", hint }    reconnect with backoff, as for a dropped connection;
  *   { kind: "failed", title, hint }  the first try failed: say so, with 重试;
+ *   { kind: "gateway", hint }  the link to the gateway is away (an update, a drop): wait for it;
  *   null                       not a 4404 with a reason: the caller's usual clean-close / reconnect.
  *  4404 is not only the host's: the local core closes with it too when the tunnel or the gateway fails
  *  (web.py remote_desktop_socket: "code:p2p_failed 无法直连：…", timeout, gateway_unreachable, no_relay,
@@ -184,6 +187,7 @@ export const REFUSALS = {
 export function closeOutcome(close, attempts = 0) {
   if (close?.code !== CLOSE_REFUSED || !close.reason) return null;
   const { code, text } = parseCloseReason(close.reason);
+  if (code === GATEWAY_AWAY) return { kind: "gateway", hint: text };
   const known = REFUSALS[code];
   if (known && !(known.transient && attempts > 0)) return { kind: "refused", info: refusalInfo(close.reason) };
   const hint = known ? known.title : text;

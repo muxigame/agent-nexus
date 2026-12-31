@@ -88,7 +88,7 @@ async def test_real_http_route_limits_existing_loopback_probe(monkeypatch,tmp_pa
                 lambda r,w,n=name:serve(r,w,n),"127.0.0.1",0)
         hub=agent.HubLink()
         hub.features=frozenset((features.HUB_CALL,features.REMOTE))
-        hub._send,hub.connection_id=object(),"current"
+        hub._send,hub.connection_id,hub.gateway_id=object(),"current","gateway"
         async def call(op,body,**kwargs):
             assert op=="device_admin"
             return {"devices":[dict(device_id=name,online=True) for name in counts]}
@@ -111,12 +111,12 @@ async def test_real_http_route_limits_existing_loopback_probe(monkeypatch,tmp_pa
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=("127.0.0.1",1)),base_url=base) as c:
             assert (await c.get(prefix)).json()["status"]=="unavailable"
             assert counts=={"target":0,"neighbor":0}
-            r=await c.get(prefix,headers={"X-ANX-Gateway":"current"})
+            r=await c.get(prefix,headers={"X-ANX-Gateway":"gateway"})
             assert r.status_code==200 and r.json()["kind"]=="direct_tunnel" and r.json()["rtt_ms"]>=0
             assert r.headers["cache-control"]=="no-store"
             assert counts=={"target":1,"neighbor":0}
             hub.connection_id="changed"
-            assert (await c.get(prefix,headers={"X-ANX-Gateway":"changed"})).json()["status"]=="unavailable"
+            assert (await c.get(prefix,headers={"X-ANX-Gateway":"gateway"})).json()["status"]=="unavailable"
             assert counts=={"target":1,"neighbor":0}
     finally:
         for server in servers.values():server.close()

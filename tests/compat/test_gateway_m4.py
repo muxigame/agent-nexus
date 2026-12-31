@@ -474,7 +474,7 @@ def test_local_owner_execution_hint_is_bound_to_authenticated_device_catalog(tmp
 
     async def send(message):
         if replace_connection:
-            hub.connection_id = "new-gateway-binding"
+            hub.connection_id = hub.gateway_id = "new-gateway-binding"
         result = {
             "devices": [],
             "active_exec_shares": advertised,

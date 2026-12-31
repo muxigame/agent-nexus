@@ -16,7 +16,7 @@ import { tabWindow } from "/ui/tab-window.js";
 import { el, mount, icon, fetchJSON, cachedJSON, toast, pill } from "/ui/ui.js";
 import { InlineCommitGaps } from "/local/desktop-commit-gaps.js";
 import { ENCODING_H264, armFirstPicture, withH264 } from "/local/desktop-rfb.js";
-import { closeOutcome, connectionFacts, displayDecoder, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, STUCK_MS } from "/local/desktop-protocol.js";
+import { GATEWAY_AWAY, closeOutcome, connectionFacts, displayDecoder, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, STUCK_MS } from "/local/desktop-protocol.js";
 import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath,
   feedbackMessage, filesChipText, h264444Codec, isPasteKey, pasteChord, shortStatus } from "/local/desktop-ext.js";
 import { laneVideoSid, openLaneVideo, videoSocketURL } from "/local/desktop-video.js";
@@ -193,6 +193,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   let rfb = null;
   const transfers = desktopTransfers((session) => !passive && !leaving && connected && session === rfb);
   let attempts = 0;
+  let gatewayAway = "";  // what the page waits for while the link to the gateway is away
   /** each connect() takes a number; one that a newer call overtook stops at its next step */
   let connecting = 0;
   let retryTimer = null;
@@ -599,6 +600,16 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     rfb = null;
   }
 
+  /** The link to the gateway is away, which heals by itself (an update takes seconds): ask until it is back. */
+  function awaitGateway(text) {
+    if (leaving || failed) return;
+    gatewayAway = text;
+    setStatus("connecting", text);
+    showOverlay(`${text}…`);
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, 1000);
+  }
+
   function scheduleRetry(reason) {
     if (leaving || failed) return;
     if (passive) { cannotConnect(reason || "Passive desktop disconnected"); return; }
@@ -884,8 +895,9 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     connected = false;
     sample = pinged = null;
     mount(screen);
-    setStatus("connecting", attempts ? "重连中…" : "连接中…");
-    showOverlay(attempts ? `正在重连（第 ${attempts} 次）…` : peer ? "正在连接独立设备…" : "正在建立直连…",
+    setStatus("connecting", gatewayAway || (attempts ? "重连中…" : "连接中…"));
+    if (gatewayAway) showOverlay(`${gatewayAway}…`);
+    else showOverlay(attempts ? `正在重连（第 ${attempts} 次）…` : peer ? "正在连接独立设备…" : "正在建立直连…",
       { hint: attempts || peer ? "" : "首次连接要打洞，可能需要几秒" });
     let RFB, socket;
     try {
@@ -896,6 +908,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
           { method: "POST", quiet: true, keepCache: true, signal: requests.signal,
           headers: gateway ? { "X-ANX-Gateway": gateway } : {} });
       preparing = null;  // a reconnect prepares again
+      gatewayAway = "";
       if (prepared.failed) throw prepared.failed;
       if (passive && prepared.passive_desktop !== true) throw new Error("Passive desktop unavailable");
       socket = prepared.socket;
@@ -907,6 +920,10 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       })]);
     } catch (error) {
       if (leaving || turn !== connecting) return;
+      preparing = null;
+      if (error.data?.code === GATEWAY_AWAY && !passive) { awaitGateway(error.message); return; }
+      gatewayAway = "";
+      if (error.data?.code === "gateway_changed") { cannotConnect(error.message); return; }  // for good
       if (attempts > 0) { scheduleRetry(error.message); return; }  // reconnecting: keep trying by itself
       cannotConnect(error.message);
       return;
@@ -1032,6 +1049,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       // granted in person at that Mac); the local core's tunnel / gateway failures reconnect as usual.
       const outcome = closeOutcome(session.anxClose, attempts);
       if (outcome?.kind === "refused") { refused(outcome.info); return; }
+      if (outcome?.kind === "gateway" && !passive) { awaitGateway(outcome.hint); return; }
       if (outcome?.kind === "retry") { scheduleRetry(outcome.hint); return; }
       if (outcome?.kind === "failed") { cannotConnect(outcome.hint, outcome.title); return; }
       // noVNC calls every close from the other end clean. What this page ends itself never gets here, so it is a
