@@ -87,6 +87,35 @@ export function pill(state, label) {
 
 // ---------------------------------------------------------------- feedback
 
+/** Take ``node`` away as its style does (``.leaving`` in ui.css); at once where nothing moves. */
+export function leave(node) {
+  if (!node || node.inert) return;
+  node.classList.add("leaving");
+  node.inert = true;
+  const moves = node.getAnimations?.().filter((move) => move.animationName?.endsWith("-out")) || [];
+  const gone = () => node.remove();
+  if (!moves.length) { gone(); return; }
+  Promise.all(moves.map((move) => move.finished)).then(gone, gone);
+  setTimeout(gone, 400);  // a hidden page does not move
+}
+
+/** A page came up in ``page``: it moves in when it is another ``section`` than before, not when one is drawn again. */
+export function enterPage(page, section) {
+  if (page.dataset.section === section) return;
+  const first = !page.dataset.section;
+  page.dataset.section = section;
+  page.classList.remove("entering");
+  if (first) return;
+  void page.offsetWidth;  // the animation starts over
+  page.classList.add("entering");
+}
+
+/** Change how everything looks at once, faded from one to the other where the browser can. */
+export function crossfade(change) {
+  if (!document.startViewTransition || document.hidden) { change(); return; }
+  document.startViewTransition(change);
+}
+
 let toastStack;
 /** toast("已保存") · toast("失败", {type: "bad", title: "安装失败", action: {label: "重试", onClick}}) */
 export function toast(message, { type = "ok", title = "", timeout = 3600, action = null } = {}) {
@@ -166,10 +195,10 @@ function overlay(kind, { title = "", description = "", body = null, actions = []
   hydrateIcons(panel);
   requestAnimationFrame(() => (panel.querySelector("[autofocus], input:not([type=hidden]), select, textarea") || buttons.at(-1) || panel).focus?.());
   function close() {
-    if (!root.isConnected) return;
+    if (!root.isConnected || root.inert) return;
     document.removeEventListener("keydown", onKey);
-    root.remove();
-    if (!document.querySelector(".overlay")) document.body.style.overflow = "";
+    leave(root);
+    if (!document.querySelector(".overlay:not(.leaving)")) document.body.style.overflow = "";
     previous?.focus?.();
     onClose?.();
     resolveClosed();
@@ -657,8 +686,8 @@ export function appearanceControls() {
     const node = el("div", { class: "segmented appearance-seg", role: "group", "aria-label": label },
       options.map(([value, text]) => el("button", { type: "button", "data-value": value, "aria-pressed": String(current === value),
         onclick: (event) => {
-          apply(value);
-          for (const button of node.children) button.setAttribute("aria-pressed", String(button === event.currentTarget));
+          const chosen = event.currentTarget;
+          crossfade(() => { apply(value); for (const button of node.children) button.setAttribute("aria-pressed", String(button === chosen)); });
         } }, text)));
     return node;
   };
@@ -672,7 +701,7 @@ export function appearanceButton() {
   let panel = null;
   const close = () => {
     if (!panel) return;
-    panel.remove(); panel = null;
+    leave(panel); panel = null;
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("keydown", onKey, true);
     button.setAttribute("aria-expanded", "false");

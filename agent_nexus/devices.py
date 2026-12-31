@@ -309,6 +309,8 @@ class Devices:
             desktop_mac_permissions=_mac_permissions(block.get("desktop_permissions")),
             # files/1: send and fetch files (P2P, else relayed by the gateway).
             files=bool(peer is not None and "files/1" in getattr(peer, "features", ())),
+            # system/1: a Linux device answers the server desktop (sysdesk/), for one without a screen
+            server_desktop=bool(peer is not None and "system/1" in getattr(peer, "features", ())),
             # agents/1: the agent chat runs CLIs there (docs/agent-chat.md); the chat's 运行设备 list.
             agents=bool(peer is not None and "agents/1" in getattr(peer, "features", ())),
             # it forwards other devices' streams now (docs/relay-mesh.md): the gateway's decision

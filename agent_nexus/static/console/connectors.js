@@ -1,7 +1,7 @@
 // Connectors page (docs/ui-spec.md §3.4; design §7, decision D10): third-party MCP servers hosted on the gateway.
 import {
   el, mount, icon, iconHTML, fetchJSON, toast, modal, confirmDialog, copy, emptyState, errorState,
-  skeletonRows, pill, relTime,
+  skeletonRows, pill, relTime, leave,
 } from "/ui/ui.js";
 import { connectorDrawer, connectorTabs, showTools, startLogin } from "/ui/gateway-connectors.js";
 import { connectorInfo, catalogGroups } from "/ui/connector-catalog.js";
@@ -20,12 +20,12 @@ function openMenu(anchor, items) {
   const rect = anchor.getBoundingClientRect();
   const menu = el("div", { class: "menu floating", role: "menu" }, items.filter(Boolean).map((item) => item.separator ? el("div", { class: "menu-sep" }) :
     el("button", { class: `menu-item ${item.danger ? "danger" : ""}`, type: "button", role: "menuitem",
-      onclick: () => { menu.remove(); item.onClick(); } }, icon(item.icon, { size: 14 }), item.label)));
+      onclick: () => { leave(menu); item.onClick(); } }, icon(item.icon, { size: 14 }), item.label)));
   document.body.append(menu);
   const width = menu.offsetWidth || 180;
   menu.style.top = `${window.scrollY + rect.bottom + 4}px`;
   menu.style.left = `${Math.max(8, Math.min(window.scrollX + rect.right - width, window.scrollX + document.documentElement.clientWidth - width - 8))}px`;
-  const close = (event) => { if (!menu.contains(event.target) && event.target !== anchor) { menu.remove(); document.removeEventListener("mousedown", close); } };
+  const close = (event) => { if (!menu.contains(event.target) && event.target !== anchor) { leave(menu); document.removeEventListener("mousedown", close); } };
   setTimeout(() => document.addEventListener("mousedown", close));
   menu.querySelector("button")?.focus();
 }

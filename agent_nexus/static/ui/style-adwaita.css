@@ -28,6 +28,8 @@
  */
 
 :root:where([data-style="adwaita"]) {
+  /* GNOME: dialogs and popovers grow from smaller, eased out */
+  --ease: cubic-bezier(.215, .61, .355, 1); --dur-fast: 150ms; --dur: 250ms; --dur-exit: 150ms; --modal-from: scale(.88); --menu-from: scale(.9);
   color-scheme: light;
 
   /* libadwaita light (window / view / header bar / sidebar) */

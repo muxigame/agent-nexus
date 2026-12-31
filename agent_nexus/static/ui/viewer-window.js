@@ -4,7 +4,7 @@ import { cacheGets, restoreTheme, toast } from "/ui/ui.js";
 
 const windows = new Map();
 export function viewerLink(service, device, gateway = "", extra = {}) {
-  if (!["terminal", "desktop"].includes(service) || !device) throw new TypeError("invalid viewer");
+  if (!["terminal", "desktop", "server"].includes(service) || !device) throw new TypeError("invalid viewer");
   const q = new URLSearchParams({ viewer: "1" });
   if (gateway && !device.startsWith("peer.")) q.set("gateway", gateway);
   if (extra.run === "codex") q.set("run", "codex");
@@ -26,10 +26,10 @@ export function viewerLink(service, device, gateway = "", extra = {}) {
   return { ...attrs, attrs, open };
 }
 
-/** The address of a remote window: one device's terminal or desktop, or (``service`` null) a window that is given its
+/** The address of a remote window: one device's terminal, desktop or server desktop, or (``service`` null) a window that is given its
  *  tab by the one it was dragged out of. Ordinary deep links and CLI login handoffs keep their existing routes. */
 export function viewerRoute(hash) {
-  const m = /^#\/(?:(desktop|terminal)\/([^/?#]+)|viewer)\?([^#]*)$/.exec(hash);
+  const m = /^#\/(?:(desktop|terminal|server)\/([^/?#]+)|viewer)\?([^#]*)$/.exec(hash);
   if (!m) return null;
   const query = new URLSearchParams(m[3]);
   if (query.get("viewer") !== "1" && !(m[1] === "desktop" && query.get("solo") === "1")) return null;

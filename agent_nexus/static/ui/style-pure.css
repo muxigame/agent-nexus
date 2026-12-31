@@ -29,6 +29,8 @@
  */
 
 :root:where([data-style="pure"]) {
+  /* macOS: dialogs grow into place, menus are there at once and fade away */
+  --ease: cubic-bezier(.25, 1, .35, 1); --dur-fast: 130ms; --dur: 240ms; --dur-exit: 170ms; --modal-from: scale(.94); --menu-from: none;
   color-scheme: light;
 
   --bg: #f3f4f7;
@@ -483,6 +485,7 @@ html:where([data-style="pure"]) { background: var(--bg); }
   background: var(--float); border: 1px solid var(--chrome-edge); box-shadow: var(--shadow-pop);
   -webkit-backdrop-filter: var(--chrome-blur); backdrop-filter: var(--chrome-blur);
 }
+:where(:root[data-style="pure"]) .btn:active:not(:disabled) { transform: none; filter: brightness(.93); }
 :where(:root[data-style="pure"]) .menu { border-radius: 11px; padding: 5px; }
 :where(:root[data-style="pure"]) .menu-item { border-radius: 6px; height: 30px; }
 :where(:root[data-style="pure"]) .menu-item:hover { background: var(--accent); color: var(--text-on-accent); }

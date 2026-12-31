@@ -154,7 +154,7 @@ pub fn viewer_tab(url: &Url) -> Option<Value> {
     let get = |key: &str| query.get(key).map(String::as_str).unwrap_or("");
     if route == "/viewer" { return (get("viewer") == "1").then_some(Value::Null); }
     let (kind, device) = route.strip_prefix('/')?.split_once('/')?;
-    if !matches!(kind, "terminal" | "desktop") || device.is_empty() || device.contains('/') { return None; }
+    if !matches!(kind, "terminal" | "desktop" | "server") || device.is_empty() || device.contains('/') { return None; }
     let solo = kind == "desktop" && get("solo") == "1";
     if get("viewer") != "1" && !solo { return None; }
     let device = percent_decode(device)?;
@@ -431,7 +431,7 @@ fn may_ask(label: &str, page: &Url, console: Option<&Url>) -> bool {
 /// A tab a page describes: an object of the two kinds, bounded (its picture is most of it).
 fn tab_of(payload: &Value) -> Result<Value, String> {
     let tab = &payload["tab"];
-    let known = matches!(tab["kind"].as_str(), Some("terminal" | "desktop")) && tab["device"].as_str().is_some_and(|d| !d.is_empty());
+    let known = matches!(tab["kind"].as_str(), Some("terminal" | "desktop" | "server")) && tab["device"].as_str().is_some_and(|d| !d.is_empty());
     if !known || tab.to_string().len() > 600_000 { return Err("not a tab".into()); }
     Ok(tab.clone())
 }
@@ -823,6 +823,7 @@ mod tests {
         // tab-layout.js tabKey, character for character
         assert_eq!(key("#/desktop/pc?viewer=1&gateway=g"), r#"["desktop","pc","g",null]"#);
         assert_eq!(key("#/desktop/pc?screen=1&solo=1&gateway=g"), r#"["desktop","pc","g",1]"#);
+        assert_eq!(key("#/server/pc?viewer=1&gateway=g"), r#"["server","pc","g",null]"#);
         assert_eq!(key("#/terminal/pc?viewer=1&run=codex"), key("#/terminal/pc?viewer=1"));
         assert_eq!(key("#/terminal/peer.a?viewer=1&gateway=g"), r#"["terminal","peer.a","",null]"#);
         let keys: HashSet<_> = ["#/terminal/a?viewer=1&gateway=1", "#/desktop/a?viewer=1&gateway=1", "#/terminal/b?viewer=1&gateway=1", "#/terminal/a?viewer=1&gateway=2",

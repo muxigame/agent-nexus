@@ -160,7 +160,7 @@ export const REFUSALS = {
     ],
     notes: [MAC_IN_PERSON, MAC_UNSIGNED],
   },
-  no_display: { title: "这台设备没有图形桌面", hint: "无桌面的服务器只能用终端。" },
+  no_display: { title: "这台设备没有图形桌面", hint: "在设备页点「进入桌面」，打开的是服务器桌面。" },
   no_desktop: { title: "这台设备现在没有可共享的桌面", hint: "Windows 的交互桌面不可用（服务模式或没有人登录）。" },
   session_disconnected: {
     transient: true,

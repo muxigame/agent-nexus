@@ -1,6 +1,6 @@
 // A window of remote tabs: terminals and remote desktops of any device side by side, like a browser's
 // (docs/design.md §22.12). It owns the tabs and the one bar at the top -- strip, status, window buttons; what a tab
-// shows is a *view* from ``kinds`` (ui/terminal.js, local/desktop.js), and what is outside the page is a *host*
+// shows is a *view* from ``kinds`` (ui/terminal.js, local/desktop.js, ui/sd-shell.js), and what is outside the page is a *host*
 // (tab-host.js). The same thing sits inside the console's own pages (``embedded``: no window buttons there).
 //
 // A view: { el, right, show(tab), hide(), focus(), release(tab, moved) -> true when it is over, describe(tab) -> spec,
@@ -68,7 +68,7 @@ export function tabWindow(root, { kinds, embedded = false, onEmpty = null, movab
   function open(spec, { index = tabs.length, activate = true } = {}) {
     spec = cleanSpec(spec);
     if (!spec || disposed) return null;
-    if (!kinds[spec.kind]) { toast("这里不能打开远程桌面，请在设备上的客户端里打开", { type: "warn" }); return null; }
+    if (!kinds[spec.kind]) { toast("网关页面里不能打开远程桌面，请用客户端打开", { type: "warn" }); return null; }
     for (const view of views) {
       const taken = view.take?.(spec);
       if (taken) { if (activate) select(taken.id); return taken; }

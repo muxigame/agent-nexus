@@ -1,5 +1,5 @@
 // The local console (docs/ui-spec.md §4): shell, routing, polling. Runs in the Tauri window and any local browser.
-import { renderShell, createRouter, fetchJSON, el, mount, restoreTheme, cacheGets, prefetch, appearanceButton, emptyState } from "/ui/ui.js";
+import { renderShell, createRouter, fetchJSON, el, mount, restoreTheme, cacheGets, prefetch, appearanceButton, emptyState, enterPage } from "/ui/ui.js";
 import { mountInbox } from "/ui/inbox.js";
 import { hubHost } from "/ui/invite.js";
 import { workbenchHeader, workbenchPage, connectionsPage } from "/local/overview.js";
@@ -69,6 +69,7 @@ function context(title, { wide = false } = {}) {
   shell.setTitle(title, [{ label: group?.label || "本机", href: "#" + (group?.path || HOME) }]);
   shell.page.classList.toggle("wide", wide);
   mount(shell.page);
+  enterPage(shell.page, section);
   window.scrollTo(0, 0);
   return {
     page: shell.page, shell,

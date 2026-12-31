@@ -92,6 +92,9 @@ TICKET_TTL_S = 60.0
 MAX_LINE = 4096
 MAX_FRAME = 1024 * 1024
 DATA, RESIZE, READY, EXIT, ERROR = 0, 1, 2, 3, 4
+#: in a resumable terminal whose tunnel dropped: the keystrokes / output its datagrams had not delivered
+#: (term_fast.hand_over), or empty from the caller: the datagrams have a tunnel again
+FAST = 5
 #: files/2 only (see above)
 BEGIN, RESULT = 5, 6
 #: how long a files/2 stream may sit idle between frames
@@ -102,7 +105,7 @@ NO_SESSION = "no such session"
 HASH_KEEPALIVE_S = 5.0
 from .features import PASSIVE_SERVICE
 
-SERVICES = ("terminal", "desktop", "files", "relay", "ports", PASSIVE_SERVICE)
+SERVICES = ("terminal", "desktop", "files", "relay", "ports", "system", PASSIVE_SERVICE)
 #: streams one relay forwards at the same time
 RELAY_MAX_STREAMS = 32
 #: (target, via, caller) -> reader/writer onto the target's hub (or the next relay)
@@ -214,6 +217,14 @@ def as_path(route: "int | Path") -> Path:
     return route if isinstance(route, Path) else Path(int(route))
 
 
+def settle(fast, writer) -> None:
+    """The tunnel of a terminal's datagram link dropped: what it had not delivered goes into the stream, in its place."""
+    if fast is not None and not fast.paused:
+        rest = fast.pause()
+        if rest:
+            writer.write(frame(FAST, rest))
+
+
 async def splice(a_reader, a_writer, b_reader, b_writer, chunk: int = 256 * 1024) -> int:
     """Copy both ways until either side ends; returns the bytes moved."""
     moved = 0
@@ -255,8 +266,11 @@ class LiveSession:
 
 
 class RemoteHub:
-    def __init__(self, terminals, *, desktop=None, files=None, relay: RelayConnect | None = None, ports=None):
+    def __init__(self, terminals, *, desktop=None, files=None, relay: RelayConnect | None = None, ports=None,
+                 system=None):
         self.terminals = terminals
+        #: the server desktop (sysdesk.ServerDesktop), on Linux
+        self.system = system
         self.desktop = desktop
         self.files = files
         self.ports = ports
@@ -275,6 +289,7 @@ class RemoteHub:
         #: resumable sessions (resume/1): sid -> the live session
         self.sessions: dict[str, LiveSession] = {}
         self.detach_wait = resume_mod.DETACH_WAIT_S
+        self.terminal_hold = resume_mod.TERMINAL_HOLD_S
         #: the UDP media lane for desktop streams (lane.py): ``remote.udp_lane`` here (off / lan / on) and the
         #: gateway's reflectors (the p2p configuration), passed to the desktop service per stream
         self.lane_mode = "off"
@@ -284,7 +299,8 @@ class RemoteHub:
     async def issue(self, params: dict) -> dict:
         service = str(params.get("service") or "")
         if service not in SERVICES or (service in ("desktop", PASSIVE_SERVICE) and self.desktop is None) \
-                or (service == "files" and self.files is None) or (service == "relay" and self.relay is None):
+                or (service == "files" and self.files is None) or (service == "relay" and self.relay is None) \
+                or (service == "system" and self.system is None):
             return {"error": f"this device does not offer {service or 'that service'}"}
         if service == "ports" and (self.ports is None or not self.ports.permits_peer(str(params.get("from") or ""))):
             return {"error": "port mapping permission is not active"}
@@ -319,6 +335,9 @@ class RemoteHub:
     async def close(self) -> None:
         if self.server is not None:
             self.server.close()
+            for live in list(self.sessions.values()):
+                if live.stream.state == resume_mod.DETACHED:
+                    live.stream.abort()  # nobody can come back to it, and its connection would be waited for
             with contextlib.suppress(Exception):
                 await self.server.wait_closed()
 
@@ -377,12 +396,13 @@ class RemoteHub:
             elif service == "terminal" and secure and ticket:
                 request = {**request, "_fast_ticket": ticket}
             live = None
-            if secure and service == "desktop" and request.get("resume") == 1 and self.desktop is not None:
+            if secure and request.get("resume") == 1 and (service == "terminal" or service == "desktop" and self.desktop is not None):
                 # resume/1: the session can move to another stream later (resume.py)
                 sid = resume_mod.new_sid()
                 writer.write(frame(READY, {"resume": 1, "sid": sid}))
                 await writer.drain()
-                stream = resume_mod.ResumableStream(reader, writer, sid, e2e.TARGET, detach_wait=self.detach_wait)
+                stream = resume_mod.ResumableStream(reader, writer, sid, e2e.TARGET,
+                                                    detach_wait=self.terminal_hold if service == "terminal" else self.detach_wait)
                 live = self.sessions[sid] = LiveSession(stream, ticket, caller, service)
                 reader, writer = stream.reader, stream.writer
             self.active[service] = self.active.get(service, 0) + 1
@@ -391,11 +411,14 @@ class RemoteHub:
             with qos:
                 try:
                     if service == "terminal":
-                        await self._terminal(request, reader, writer)
+                        await self._terminal(request, reader, writer, live.stream if live is not None else None)
                     elif service in ("desktop", PASSIVE_SERVICE) and self.desktop is not None:
                         await self.desktop.serve(request, reader, writer)
                     elif service == "files" and self.files is not None:
                         await self._files(request, reader, writer)
+                    elif service == "system" and self.system is not None:
+                        from .sysdesk import link
+                        await link.serve(self.system, caller, reader, writer)
                     elif service == "ports" and self.ports is not None:
                         await self.ports.serve(caller, reader, writer)
                 finally:
@@ -442,7 +465,9 @@ class RemoteHub:
         sid = request.get("sid")
         live = self.sessions.get(sid) if resume_mod.valid_sid(sid) else None
         ticket = self._find(str(request.get("tid") or ""))
-        caller = self._redeem(ticket or "", live.service if live is not None else "desktop")
+        # a session this process does not have (it was started anew): the ticket is still good, and the answer says so
+        service = live.service if live is not None else self.tickets.get(ticket or "", (0.0, "desktop", ""))[1]
+        caller = self._redeem(ticket or "", service)
         if caller is None:
             writer.write(frame(ERROR, {"error": "ticket invalid or expired"}))
             await writer.drain()
@@ -510,7 +535,7 @@ class RemoteHub:
         finally:
             self.relaying -= 1
 
-    async def _terminal(self, request: dict, reader, writer) -> None:
+    async def _terminal(self, request: dict, reader, writer, stream=None) -> None:
         opened = await self.terminals.open({"shell": request.get("shell") or "", "cols": request.get("cols"),
                                             "rows": request.get("rows")})
         if "sid" not in opened:
@@ -532,6 +557,9 @@ class RemoteHub:
                 fast.start()
             except Exception:
                 fast = None
+        if stream is not None:  # the caller's datagrams went with its tunnel, whether that was noticed here or not
+            stream.on_detach = lambda _stream: settle(fast, writer)
+            stream.reader.resume_hooks.append(lambda: settle(fast, writer))
         ready_body = {"shell": opened.get("shell"), "cwd": opened.get("cwd")}
         if fast is not None:
             ready_body["fast"] = 1
@@ -544,7 +572,7 @@ class RemoteHub:
                 if read_raw is not None:
                     data, exited, code = await read_raw(sid, 20.0)
                     if data:
-                        if fast is not None and fast.ready.is_set() and len(data) <= 320:
+                        if fast is not None and fast.takes(data):
                             fast.send(data)
                         else:
                             writer.write(frame(DATA, data))
@@ -557,7 +585,7 @@ class RemoteHub:
                     result = await self.terminals.read({"sid": sid, "wait": 20})
                     data = base64.b64decode(result.get("data") or "")
                     if data:
-                        if fast is not None and fast.ready.is_set() and len(data) <= 320:
+                        if fast is not None and fast.takes(data):
                             fast.send(data)
                         else:
                             writer.write(frame(DATA, data))
@@ -567,26 +595,28 @@ class RemoteHub:
                         await writer.drain()
                         return
 
+        write_raw = getattr(self.terminals, "write_raw", None)
+
+        async def enter(payload: bytes) -> None:
+            if write_raw is not None:
+                await write_raw(sid, payload)
+            else:
+                await self.terminals.write({"sid": sid, "data": base64.b64encode(payload).decode("ascii")})
+
         async def fast_input():
-            if fast is None:
-                return
-            write_raw = getattr(self.terminals, "write_raw", None)
             while True:
-                payload = await fast.rx_queue.get()
-                if write_raw is not None:
-                    await write_raw(sid, payload)
-                else:
-                    await self.terminals.write({"sid": sid, "data": base64.b64encode(payload).decode("ascii")})
+                await enter(await fast.rx_queue.get())
 
         async def input_():
-            write_raw = getattr(self.terminals, "write_raw", None)
             while True:
                 kind, payload = await read_frame(reader)
                 if kind == DATA:
-                    if write_raw is not None:
-                        await write_raw(sid, payload)
-                    else:
-                        await self.terminals.write({"sid": sid, "data": base64.b64encode(payload).decode("ascii")})
+                    await enter(payload)
+                elif kind == FAST and fast is not None:
+                    if not payload:
+                        fast.go_on()
+                    for chunk in fast.take(payload):
+                        await enter(chunk)
                 elif kind == RESIZE:
                     size = json.loads(payload)
                     await self.terminals.resize({"sid": sid, "cols": size.get("cols"), "rows": size.get("rows")})

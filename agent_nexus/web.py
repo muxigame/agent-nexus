@@ -41,6 +41,10 @@ ICON_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
 }
 
+#: what a file of another device may be shown as in a page (the server desktop's 文件)
+INLINE_FILES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+                ".ico": "image/x-icon", ".avif": "image/avif", ".svg": "image/svg+xml", ".pdf": "application/pdf"}
+
 log = logging.getLogger(__name__)
 
 
@@ -192,7 +196,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     def update_busy(*, strict: bool = False) -> list[str]:
         return auto_update.busy_reasons(agents=agents_state.get("hub"), remote=p2p_state.get("hub"),
                                         terminals=terminals, copies=copy_jobs, pulls=getattr(hub, "local_copy_pull", None),
-                                        share=file_share,
+                                        share=file_share, system=server_desktop,
                                         transfers=lambda: file_moves["n"], mcp_local=local_mcp,
                                         mcp_gateway=hub.update_mcp_activity, strict=strict)
 
@@ -234,6 +238,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                     agents_state["hub"].close()  # no agent CLI outlives the manager
             mcp_link.close()
             port_maps.clear()
+            await system_links.close()
+            if server_desktop is not None:
+                server_desktop.close()
             # No orphaned tunnel processes after the manager exits.
             if p2p_state.get("sidecar") is not None:
                 with contextlib.suppress(Exception):
@@ -918,12 +925,18 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if connector is not None and query.get("route") != "relay":
             # Direct first (or through a relay device), then the gateway relay.
             try:
-                path, route, ticket = await p2p_link(device_id, "terminal")
-                if not await current_viewer():
-                    return
-                with connector.hold(device_id):
-                    udp_port = connector.udp_port_for(device_id) if connector is not None else None
-                    await remote.p2p_terminal(local, path, ticket, query, route, udp_port=udp_port)
+                with contextlib.ExitStack() as holds:
+                    async def reach():
+                        if binding is not None:
+                            same_gateway(binding)
+                        path, route, ticket = await p2p_link(device_id, "terminal")
+                        holds.close()  # after a drop: the link in use is the new one
+                        holds.enter_context(connector.hold(device_id))
+                        return path, route, ticket, connector.udp_port_for(device_id)
+                    path, route, ticket, udp_port = await reach()
+                    if not await current_viewer():
+                        return
+                    await remote.p2p_terminal(local, path, ticket, query, route, udp_port=udp_port, reach=reach)
                 return
             except Exception as exc:  # any failure: the relay still works
                 log.info("p2p terminal to %s unavailable (%s); using the gateway relay", device_id, exc)
@@ -1453,7 +1466,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return lock_error(exc)
         device_id = request.path_params["device_id"]
         service = request.query_params.get("service") or "terminal"
-        if service not in ("terminal", "desktop", "files"):
+        if service not in ("terminal", "desktop", "files", "system"):
             return JSONResponse({"error": "unknown service"}, status_code=400)
         connector = p2p_state["connector"]
         if connector is None or not hub.available:
@@ -1768,6 +1781,23 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         except Exception as exc:
             return files_error(exc)
 
+    # -- the server desktop of another device: its stream (sysdesk/link.py), else the gateway ---------
+    from .sysdesk.link import SystemLinks
+    system_links = SystemLinks(sup.cfg.root, lambda device_id: p2p_link(device_id, "system"), lambda device_id: (
+        p2p_state["connector"].hold(device_id) if p2p_state["connector"] is not None else contextlib.nullcontext()))
+
+    async def remote_system(request: Request) -> JSONResponse:
+        device_id = request.path_params["device_id"]
+        try:
+            lock.require_unlocked()
+            body = await request.json()
+            if not isinstance(body, dict) or not isinstance(body.get("op"), str):
+                return JSONResponse({"error": "请求无效", "code": "bad_request"}, status_code=400)
+            answer = await system_links.call(device_id, {key: body.get(key) for key in ("op", "args", "sudo")})
+        except Exception as exc:
+            return files_error(exc)
+        return JSONResponse(answer)
+
     #: downloads / uploads this console runs to another device right now (auto_update: not while busy)
     file_moves = {"n": 0}
 
@@ -1812,7 +1842,11 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{_quote(name)}",
                    "Content-Length": str(int(meta.get("size") or 0)), "X-ANX-Route": _quote(route),
                    "Cache-Control": "no-store"}
-        return StreamingResponse(counted(chunks), media_type="application/octet-stream", headers=headers)
+        shown = INLINE_FILES.get(os.path.splitext(name.lower())[1]) if request.query_params.get("inline") else None
+        if shown:  # a picture or a PDF in a page: never as something that could run as this console
+            headers |= {"Content-Disposition": f"inline; filename*=UTF-8''{_quote(name)}", "X-Content-Type-Options": "nosniff",
+                        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'" + ("" if shown == "application/pdf" else "; sandbox")}
+        return StreamingResponse(counted(chunks), media_type=shown or "application/octet-stream", headers=headers)
 
     async def remote_files_upload(request: Request) -> JSONResponse:
         file_moves["n"] += 1
@@ -2274,6 +2308,15 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         hub.handlers.update(terminals.handlers())
         hub.on_attach.append(terminals.warm)  # the first 终端 must not wait for the shell / CLI scan
         hub.extra_features = (*hub.extra_features, anx_terminal.FEATURE, anx_terminal.FEATURE_PIPELINED)
+
+    # -- the server desktop (system/1): what the remote terminal may do, as a desktop (sysdesk/) --
+    from . import sysdesk
+    server_desktop = None
+    if terminals is not None and sysdesk.available():
+        server_desktop = sysdesk.ServerDesktop(account=lambda: anx_accounts.effective(sup.cfg.root, "terminal"),
+                                               history=sup.cfg.root / "state" / "server-desktop.jsonl")
+        hub.handlers["sys_call"] = server_desktop.rpc
+        hub.extra_features = (*hub.extra_features, sysdesk.FEATURE)
 
     # -- file transfer (files/1): this device's files for the others, relay and P2P --
     from . import file_share as anx_file_share
@@ -2844,7 +2887,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     screens.connect, screens.fresh_ticket, screens.redial = desktop_connect, desktop_ticket, desktop_redial
     screens.relay_alloc, screens.direct_now = take_udp_alloc, desktop_direct
     if p2p_exe and getattr(sup.cfg, "terminal", True) and anx_terminal.available():
-        remote_hub = RemoteHub(terminals, files=file_share, ports=port_maps)
+        remote_hub = RemoteHub(terminals, files=file_share, ports=port_maps, system=server_desktop)
         # relay/2: the gateway decides whether this device relays (relay_policy.py, docs/relay-mesh.md);
         # relay/1 as well when its own relay.mode is on, for a gateway older than that
         from .features import RELAY as RELAY_FEATURE, RELAY2 as RELAY2_FEATURE
@@ -3501,6 +3544,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/remote/devices/{device_id}/desktop/passive/prepare", remote_desktop_prepare, methods=["POST"]),
         Route("/api/remote/devices/{device_id}/desktop/route", remote_desktop_route),
         Route("/api/remote/devices/{device_id}/warm", remote_warm, methods=["POST"]),
+        Route("/api/remote/devices/{device_id}/system", remote_system, methods=["POST"]),
         Route("/api/remote/devices/{device_id}/files", remote_files_list),
         Route("/api/remote/devices/{device_id}/files/download", remote_files_download),
         Route("/api/remote/devices/{device_id}/files/upload", remote_files_upload, methods=["POST"]),

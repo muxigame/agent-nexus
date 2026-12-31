@@ -1,6 +1,6 @@
 """Resumable session streams (``resume/1``): a remote-hub session that survives a change of transport.
 
-A desktop session starts on whatever path was ready first (often a relay) and should move to the
+A desktop or terminal session starts on whatever path was ready first (often a relay) and should move to the
 direct tunnel once the punch gets through, without the viewer reconnecting; a relay that dies
 mid-session should cost a re-dial through the next one, not the session. ``ResumableStream`` sits on
 top of the end-to-end reader/writer (``e2e.py``) and below the service, which sees an ordinary
@@ -29,8 +29,8 @@ service), that the sid is a live session of that caller and the proof, and answe
 (sealed with the new ticket's keys, so no nonce is ever reused). Both sides then send what the
 other has not received and carry on on the new transport; the old one is closed after DRAIN_S.
 
-A transport that drops (not END) leaves the session detached: the target waits DETACH_WAIT_S for a
-resume before it ends the session; the caller re-dials meanwhile (remote.DesktopSession).
+A transport that drops (not END) leaves the session detached: the target waits DETACH_WAIT_S (a terminal:
+TERMINAL_HOLD_S) for a resume before it ends the session; the caller re-dials meanwhile (remote.ResumableSession).
 
 The sid is a random 128-bit value the target sends in its first sealed record (READY ``{"sid"}``).
 """
@@ -65,6 +65,8 @@ FRAME_MAX = CHUNK + 64
 RX_BUFFER_MAX = 1024 * 1024
 #: how long a detached session waits for a resume before it ends
 DETACH_WAIT_S = 15.0
+#: a terminal's shell waits longer: what runs in it may be an installation (remote.TerminalSession)
+TERMINAL_HOLD_S = 300.0
 #: how long the old transport stays open after a move (what it still carries is replayed anyway)
 DRAIN_S = 2.0
 

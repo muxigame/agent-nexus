@@ -158,7 +158,7 @@ BUSY_COPY = "文件复制进行中"
 BUSY_MCP = "本机 MCP 调用进行中"
 
 
-def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, pulls=None, share=None,
+def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, pulls=None, share=None, system=None,
                  transfers: Callable[[], int] | None = None, mcp_local=None, mcp_gateway=None,
                  now: float | None = None, strict: bool = False) -> list[str]:
     """What keeps this device busy right now, as short labels for the console; [] when idle.
@@ -173,6 +173,8 @@ def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, pulls
     * ``copies`` / ``pulls``: running device-side copy jobs, including scoped direct pulls;
     * ``share`` (file_share.FileShare): another device reading or uploading a file here, through
       the gateway relay or P2P -- a chunk within :data:`TRANSFER_RECENT_S`;
+    * ``system`` (sysdesk.ServerDesktop): a command started from the server desktop still running (installing
+      packages must not be cut off);
     * ``transfers``: how many downloads / uploads this console has running to another device
       (``/api/remote/devices/{id}/files/download|upload``, either route).
 
@@ -207,7 +209,7 @@ def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, pulls
             raise
     try:
         active = dict(getattr(remote, "active", None) or {})
-        if active.get("desktop"):
+        if active.get("desktop") or active.get("system"):
             add(BUSY_DESKTOP)
         if active.get("terminal"):
             add(BUSY_TERMINAL)
@@ -239,6 +241,12 @@ def busy_reasons(*, agents=None, remote=None, terminals=None, copies=None, pulls
                 recent = recent or now - float(getattr(upload, "touched", 0) or 0) < TRANSFER_RECENT_S
             if recent:
                 add(BUSY_FILES)
+    except Exception:
+        if strict:
+            raise
+    try:
+        if system is not None and system.busy():
+            add(BUSY_DESKTOP)
     except Exception:
         if strict:
             raise

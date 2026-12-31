@@ -31,7 +31,8 @@ MAX_PIGGYBACK = 3
 HEADER = struct.Struct(">IB")  # ack_seq, count
 ITEM = struct.Struct(">IH")    # seq, length
 RTX_INTERVAL = 0.12
-KEEPALIVE_INTERVAL = 1.0
+#: the caller says hello until it hears the host: after HELLO_S, then twice as long each time, at most HELLO_MAX_S
+HELLO_S, HELLO_MAX_S = 0.25, 5.0
 
 
 def derive_keys(ticket: str) -> tuple[bytes, bytes]:
@@ -113,14 +114,35 @@ class TermFastCore:
             else:
                 self.rx_buf[seq] = chunk
                 got_new = True
-        delivered: list[bytes] = []
-        while self.next_rx_seq in self.rx_buf:
-            delivered.append(self.rx_buf.pop(self.next_rx_seq))
-            self.next_rx_seq += 1
+        delivered = self._in_order()
         if count > 0 or got_new:
             self.ack_dirty = True
         acks = self._pack_ack(now) if got_new and not self.tx_unacked else []
         return delivered, acks
+
+    def _in_order(self) -> list[bytes]:
+        delivered: list[bytes] = []
+        while self.next_rx_seq in self.rx_buf:
+            delivered.append(self.rx_buf.pop(self.next_rx_seq))
+            self.next_rx_seq += 1
+        return delivered
+
+    def hand_over(self) -> bytes:
+        """What the peer has not confirmed, numbered, for a reliable stream to deliver (:meth:`take`); the core
+        is done with it."""
+        body = b"".join(ITEM.pack(seq, len(piece)) + piece for seq, (piece, _) in self.tx_unacked.items())
+        self.tx_unacked.clear()
+        return body
+
+    def take(self, body: bytes) -> list[bytes]:
+        """The peer's :meth:`hand_over`: what of it had not arrived, in order."""
+        off = 0
+        while off + ITEM.size <= len(body):
+            seq, length = ITEM.unpack_from(body, off)
+            off += ITEM.size + length
+            if seq >= self.next_rx_seq:
+                self.rx_buf.setdefault(seq, bytes(body[off - length:off]))
+        return self._in_order()
 
     def _pack_ack(self, now: float) -> list[bytes]:
         self.ack_dirty = False
@@ -165,6 +187,9 @@ class TermFastLink:
         self.core = TermFastCore(self.cipher, copies=copies)
         self.rx_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self.ready = asyncio.Event()
+        #: the tunnel under it is gone (:meth:`pause`): the stream takes everything until :meth:`go_on`
+        self.paused = False
+        self._hello: list[float] | None = None  # the caller, from go_on(): [when to say hello next, the wait after it]
         self.closed = False
         self._task: asyncio.Task | None = None
 
@@ -178,8 +203,11 @@ class TermFastLink:
         now = time.monotonic()
         delivered, acks = self.core.on_datagram(data, now)
         if self.core.stats["rx_pkts"] > 0:
-            self.dest = (addr[0], addr[1])
-            self.ready.set()
+            known, self.dest = self.dest == (addr[0], addr[1]) and self.ready.is_set(), (addr[0], addr[1])
+            if not self.paused:
+                self.ready.set()
+                if self.role == lw.HOST and not known:
+                    self.ping()  # the caller hears that this way works
         for chunk in delivered:
             self.rx_queue.put_nowait(chunk)
         if self.dest is not None:
@@ -193,6 +221,26 @@ class TermFastLink:
             self.endpoint.sendto(pkt, self.dest)
         return True
 
+    def takes(self, data: bytes) -> bool:
+        """Whether ``data`` should go this way: small, and the other side has been heard."""
+        return self.ready.is_set() and len(data) <= MAX_CHUNK
+
+    def pause(self) -> bytes:
+        """Its tunnel dropped: no more datagrams until :meth:`go_on`; gives what the peer has not confirmed."""
+        self.paused = True
+        self.ready.clear()
+        return self.core.hand_over()
+
+    def take(self, body: bytes) -> list[bytes]:
+        return self.core.take(body)
+
+    def go_on(self, dest: tuple[str, int] | None = None) -> None:
+        """There is a tunnel (again): ``dest`` its near end (the caller's side; the host learns it from what arrives)."""
+        self.paused = False
+        if dest is not None:
+            self.dest, self._hello = dest, [0.0, HELLO_S]
+            self.ping()
+
     def ping(self) -> None:
         """Send an empty ACK/hello packet to open the peer's return address."""
         if self.closed or self.dest is None:
@@ -204,8 +252,12 @@ class TermFastLink:
         try:
             while not self.closed:
                 await asyncio.sleep(0.03)
+                now = time.monotonic()
+                if self._hello is not None and not self.paused and not self.ready.is_set() and now >= self._hello[0]:
+                    self.ping()
+                    self._hello = [now + self._hello[1], min(self._hello[1] * 2, HELLO_MAX_S)]
                 if self.dest is not None:
-                    for pkt in self.core.poll(time.monotonic()):
+                    for pkt in self.core.poll(now):
                         self.endpoint.sendto(pkt, self.dest)
         except asyncio.CancelledError:
             pass

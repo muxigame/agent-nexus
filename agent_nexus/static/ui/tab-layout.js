@@ -54,7 +54,7 @@ const text = (value, limit) => (typeof value === "string" ? value.slice(0, limit
  *  fields of the right type; null when it is not a tab. ``session``: the running terminal to take over
  *  (agent_nexus/term_sessions.py); ``poster``: the remote screen's last picture, shown until it is live again. */
 export function cleanSpec(value) {
-  if (!value || typeof value !== "object" || !["terminal", "desktop"].includes(value.kind)) return null;
+  if (!value || typeof value !== "object" || !["terminal", "desktop", "server"].includes(value.kind)) return null;
   const device = text(value.device, 200);
   if (!device) return null;
   const spec = { kind: value.kind, device, gateway: device.startsWith("peer.") ? "" : text(value.gateway, 200) };
@@ -62,7 +62,7 @@ export function cleanSpec(value) {
     spec.shell = text(value.shell, 100);
     if (/^[\w-]{16,64}$/.test(value.session || "")) spec.session = value.session;
     if (value.run === "codex") spec.run = "codex";
-  } else {
+  } else if (value.kind === "desktop") {
     if (Number.isInteger(value.screen) && value.screen >= 0 && value.screen < 100) spec.screen = value.screen;
     if (value.only) spec.only = true;
     if (/^data:image\/(jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value.poster || "") && value.poster.length < 400000) spec.poster = value.poster;

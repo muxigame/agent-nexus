@@ -102,7 +102,7 @@ function refusal(list, device) {
   if (list.lock?.locked) return "这台设备已锁定，解锁后才能操作其他设备（右上角的锁）";
   if (!device) return "没有这台设备";
   if (!device.online) return `${device.display_name} 现在不在线`;
-  if (!device.desktop) return `${device.display_name} 没有可共享的桌面（无桌面的服务器只能用终端），或客户端低于 0.5.0`;
+  if (!device.desktop) return `${device.display_name} 没有可共享的桌面，或客户端低于 0.5.0`;
   return "";
 }
 

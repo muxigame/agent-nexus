@@ -10,7 +10,7 @@
 // Documents are shown only in an iframe with sandbox="allow-popups allow-popups-to-escape-sandbox" loading the
 // gateway's …/view page (its own CSP sandbox header): never allow-scripts or allow-same-origin, never srcdoc / blob:.
 
-import { el, mount, icon, toast, modal as uiModal, drawer as uiDrawer, confirmDialog, copy, relTime, emptyState, skeletonRows } from "./ui.js";
+import { el, mount, icon, toast, modal as uiModal, drawer as uiDrawer, confirmDialog, copy, relTime, emptyState, skeletonRows, leave } from "./ui.js";
 import { renderMarkdown, isApiKind, verifiedCliModels } from "./chat.js";
 import { chatHref } from "./chat-page.js";
 import { kindMark, kindShort, kindLabel, callOp, normalizeAgents, shortPath } from "./agent-admin.js";
@@ -2149,7 +2149,7 @@ function popMenu(anchor, items, label = "") {
   document.querySelector(".proj-pop")?.remove();
   let pop;
   const close = () => {
-    pop?.remove();
+    leave(pop);
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("keydown", onKey, true);
     anchor?.setAttribute?.("aria-expanded", "false");

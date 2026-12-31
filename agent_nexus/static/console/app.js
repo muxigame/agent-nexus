@@ -1,5 +1,5 @@
 // The gateway console (docs/ui-spec.md §3): shell, routing, polling.
-import { renderShell, createRouter, fetchJSON, el, mount, restoreTheme, icon, appearanceButton } from "/ui/ui.js";
+import { renderShell, createRouter, fetchJSON, el, mount, restoreTheme, icon, appearanceButton, enterPage } from "/ui/ui.js";
 import { mountInbox } from "/ui/inbox.js";
 import { overviewPage, devicesPage, settingsPage, pluginsPage } from "/console/pages.js";
 import { renderDownloads } from "/console/downloads.js";
@@ -55,6 +55,7 @@ function context(title, { wide = false } = {}) {
   shell.setTitle(title, [{ label: "云端控制台", href: "#/" }]);
   shell.page.classList.toggle("wide", wide);
   mount(shell.page);
+  enterPage(shell.page, location.hash.split(/[/?]/)[1] || "");
   window.scrollTo(0, 0);
   return {
     page: shell.page, shell,

@@ -70,8 +70,10 @@ export async function topologyPage(ctx) {
       summary(picture.devices, picture.edges),
       el("section", { class: "card" }, el("div", { class: "card-body" },
         topology(picture, {
-          can: (device) => ({ terminal: device.online && device.terminal, why: !device.online ? "设备不在线" : "设备不支持远程终端" }),
+          can: (device) => ({ terminal: device.online && device.terminal, why: !device.online ? "设备不在线" : "设备不支持远程终端",
+            server: device.online && !!device.server_desktop }),
           terminal: (device) => viewerLink("terminal", device.device_id).open(),
+          server: (device) => viewerLink("server", device.device_id).open(),
           locate,
         }, { layout: view }))));
   }

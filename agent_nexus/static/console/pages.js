@@ -2,7 +2,7 @@
 import { viewerLink } from "/ui/viewer-window.js";
 import {
   el, mount, icon, iconHTML, fetchJSON, toast, modal, confirmDialog, copy, tokenField, emptyState, errorState,
-  skeletonRows, pill, relTime, appearanceControls, bytes,
+  skeletonRows, pill, relTime, appearanceControls, bytes, leave,
 } from "/ui/ui.js";
 import { connectorTabs } from "/ui/gateway-connectors.js";
 import { qrSVG } from "/ui/qr.js";
@@ -56,12 +56,12 @@ function openMenu(anchor, items) {
   const rect = anchor.getBoundingClientRect();
   const menu = el("div", { class: "menu floating", role: "menu" }, items.map((item) => item.separator ? el("div", { class: "menu-sep" }) :
     el("button", { class: `menu-item ${item.danger ? "danger" : ""}`, type: "button", role: "menuitem",
-      onclick: () => { menu.remove(); item.onClick(); } }, icon(item.icon, { size: 14 }), item.label)));
+      onclick: () => { leave(menu); item.onClick(); } }, icon(item.icon, { size: 14 }), item.label)));
   document.body.append(menu);
   const width = menu.offsetWidth || 180;
   menu.style.top = `${window.scrollY + rect.bottom + 4}px`;
   menu.style.left = `${Math.max(8, Math.min(window.scrollX + rect.right - width, window.scrollX + document.documentElement.clientWidth - width - 8))}px`;
-  const close = (event) => { if (!menu.contains(event.target) && event.target !== anchor) { menu.remove(); document.removeEventListener("mousedown", close); } };
+  const close = (event) => { if (!menu.contains(event.target) && event.target !== anchor) { leave(menu); document.removeEventListener("mousedown", close); } };
   setTimeout(() => document.addEventListener("mousedown", close));
   menu.querySelector("button")?.focus();
 }
@@ -306,6 +306,8 @@ export async function devicesPage(ctx, route) {
         el("td", { class: "actions" }, el("div", { class: "btn-group" },
           device.online && device.terminal ? el("a", { class: "btn btn-sm", ...viewerLink("terminal", device.device_id).attrs, title: "在独立窗口打开远程终端" },
             icon("terminal", { size: 14 }), "终端") : null,
+          device.online && device.server_desktop ? el("a", { class: "btn btn-sm", ...viewerLink("server", device.device_id).attrs, title: "在独立窗口打开服务器桌面" },
+            icon("monitor", { size: 14 }), "桌面") : null,
           el("button", { class: "btn btn-sm", type: "button", onclick: () => renameDialog(device, reload) }, icon("pencil", { size: 14 }), "备注名"),
           activeExec && !device.revoked ? el("button", { class: "btn btn-sm", type: "button", "aria-expanded": "false",
             dataset: { ownerExec: device.device_id }, onclick: ({ currentTarget }) => openExecution(device, currentTarget) },

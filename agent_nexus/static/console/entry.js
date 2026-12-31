@@ -7,6 +7,7 @@ else {
   window.addEventListener("anx:unauthorized", () => {
     location.href = "/auth/login?next=" + encodeURIComponent("/" + location.hash);
   });
-  const [{ terminalKind }, { GATEWAY_TERMINAL_API }] = await Promise.all([import("/ui/terminal.js"), import("/ui/terminal-config.js")]);
-  await mountViewer(route, { terminal: terminalKind({ apiFor: () => GATEWAY_TERMINAL_API }) });
+  const [{ terminalKind }, { serverKind }, { GATEWAY_TERMINAL_API }] = await Promise.all([import("/ui/terminal.js"), import("/ui/sd-shell.js"), import("/ui/terminal-config.js")]);
+  const apiFor = () => GATEWAY_TERMINAL_API;
+  await mountViewer(route, { terminal: terminalKind({ apiFor }), server: serverKind({ apiFor }) });
 }

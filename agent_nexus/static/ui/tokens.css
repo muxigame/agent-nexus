@@ -95,10 +95,15 @@
   --tabbar-h: 60px;
   --page-max: 1120px;
 
-  /* motion */
+  /* motion: how things come and go; each style has its system's own (docs/ui-spec.md §1.9) */
   --ease: cubic-bezier(.2, .8, .2, 1);
+  --ease-exit: cubic-bezier(.4, 0, 1, 1);
   --dur-fast: 120ms;
   --dur: 200ms;
+  --dur-exit: 130ms;
+  --modal-from: translateY(8px) scale(.98);
+  --menu-from: translateY(-4px) scale(.98);
+  --page-from: none;
 
   --z-sticky: 10;
   --z-nav: 20;

@@ -100,8 +100,10 @@ export function workbenchPage(ctx, projects, cloudState) {
 
 function quickDevice(device, last, allow, binding) {
   const id = device.device_id;
-  const label = { desktop: "远程桌面", terminal: "终端" };
-  const services = last?.service === "terminal" ? ["terminal", "desktop"] : ["desktop", "terminal"];
+  const label = { desktop: "远程桌面", server: "桌面", terminal: "终端" };
+  // a device without a screen: the server desktop takes the remote desktop's place
+  const screen = !device.desktop && device.server_desktop ? "server" : "desktop";
+  const services = (last?.service === "terminal" ? ["terminal", screen] : [screen, "terminal"]).filter((s) => (s === "server" ? device.server_desktop : device[s]));
   const mark = osMark(device.os_family);
   return el("div", { class: "list-item quick-device", dataset: { device: id } },
     el("button", { type: "button", class: "quick-open row", title: `查看 ${device.display_name || id} 的详情`,
@@ -111,10 +113,10 @@ function quickDevice(device, last, allow, binding) {
         el("span", { class: "title truncate" }, device.display_name || id),
         last ? el("span", { class: "sub truncate" }, `${label[last.service]} · ${relTime(last.at)}`) : null)),
     pill(device.online ? "online" : "offline"),
-    device.online && allow ? el("div", { class: "row" }, services.filter((s) => device[s]).map((s) => {
+    device.online && allow ? el("div", { class: "row" }, services.map((s) => {
       const link = viewerLink(s, id, binding);
       return el("a", { class: "btn btn-sm", ...link.attrs,
-        onpointerenter: () => warmLink(id, s) }, label[s]); })) : null);
+        onpointerenter: () => warmLink(id, s === "server" ? "system" : s) }, label[s]); })) : null);
 }
 
 function remoteCards(cloud, data) {

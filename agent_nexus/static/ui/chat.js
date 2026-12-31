@@ -24,7 +24,7 @@
 //                                                 the chat reads GET /api/inbox/asks?state=open&group=from itself
 //                                                 when `conversation` exists
 
-import { el, icon, mount, toast, modal, drawer, confirmDialog, relTime, copy, bytes, fetchJSON } from "./ui.js";
+import { el, icon, mount, toast, modal, drawer, confirmDialog, relTime, copy, bytes, fetchJSON, leave } from "./ui.js";
 import {
   xicon, KINDS, KIND_ORDER, kindLabel as baseLabel, kindShort as baseShort, kindMark as baseMark, callOp, normalizeAgents, agentStatus, notReadyReason,
   watchInstall, progressBar, jobActive, loginCommand, shortPath, toSeconds, mountTmpManager,
@@ -408,8 +408,8 @@ function popover(anchor, content, { align = "start", role = "dialog", label = ""
   window.addEventListener("resize", onResize);
   if (isEl) anchor.setAttribute("aria-expanded", "true");
   function close() {
-    if (!panel.isConnected) return;
-    panel.remove();
+    if (!panel.isConnected || panel.inert) return;
+    leave(panel);
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("keydown", onKey, true);
     window.removeEventListener("resize", onResize);

@@ -28,6 +28,7 @@
 | `agent_nexus/static/ui/appearance.js`、`style-pure.css`、`style-mica.css`、`style-adwaita.css` | 外观风格：首帧前选定风格与明暗，三套限定在 `<html data-style>` 下的皮肤（§1.7） |
 | `agent_nexus/static/ui/icons.js` | 内联 SVG 图标（Lucide 子集，ISC，见 `LICENSE-lucide.txt`）：`ICONS`、`iconHTML()`、`icon()`、`hydrateIcons()` |
 | `agent_nexus/static/ui/ui.js` | 小工具：`el()`、`toast()`、`modal()`、`drawer()`、`confirmDialog()`、`copy()`、`fetchJSON()`、`createRouter()`、`renderShell()`、`pill()`、`tokenField()`、`emptyState()`、`skeletonRows()`、`relTime()`、`bytes()`、`logoSVG()`、`setTheme()` |
+| `agent_nexus/static/ui/sd-*.js`、`sd.css` | 服务器桌面（§1.9）：`sd-shell.js` 桌面本身、`sd-windows.js` 窗口、`sd-desk.js` 到设备的调用、`sd-kit.js` 应用共用的部件、`sd-icons.js` 应用图标、每个应用一个文件（首次打开才加载） |
 | `agent_nexus/static/ui/winbar.js` | 桌面应用的窗口控件（§1.8）：`mountWindowBar()`（Windows 的整条栏、macOS 的拖动区、GTK 下不画）、三个平台共用的菜单模型 `MENUS`、快捷键 `commandForKey()` / `accelLabel()`、`chromeMode()`、`menuStateCode()`、原生菜单调用的 `window.__ANX_RUN__`、`desktopBridge()`；浏览器里不做任何事 |
 | `agent_nexus/ui_assets.py` | `ui_route()`：把上面的目录以 `/ui/<name>` 提供出去（只认目录里的直接文件和已知后缀，`Cache-Control: no-cache`、`nosniff`） |
 | `docs/mockups/*.html` | 用真实 `ui.css` 做的静态样稿；`mock.js` 用真实 `ui.js` 渲染外壳 |
@@ -198,6 +199,33 @@
 - **启动页**（`desktop/dist/index.html`）也在这个窗口里显示：Windows 上有一条透明的拖动条和三个窗口按钮，macOS 上只有拖动条，Ubuntu 上什么都没有（标题栏是原生的）。
 - **兜底条**（只在 Tauri 窗口）：窗口只跟随启动页和当前控制台（别的链接交给默认浏览器）；控制台的来源上却没有窗口栏的页面（核心返回的错误而不是控制台）加载 2.5 秒后仍没有 `.winbar` / `#winbar` 时，外壳的脚本在顶部放一条 32px 的灰条：可拖动、双击最大化，有“重新加载”“最小化”“关闭”；页面自己的栏出现后它就移除。核心不在时控制台加载失败，窗口回到启动页显示“正在重新连接…”，核心一应答就回到控制台（design.md §9.9）。
 - 测试：`tests/test_winbar_ui.cjs`（菜单项与快捷键、终端里不抢键、F10、文本框里 Alt+← 不后退、缩放档位、诊断信息不含密钥和路径、`appearance.js` 只认外壳的对象、`chromeMode()` 与 `menu_state` 的编码、**macOS 菜单栏（app_menu.rs）和 Ubuntu 主菜单（GTK_MENU / GTK_KEYS）与 `MENUS` 的 id、文字、快捷键一致**、样式只在桌面应用里占位）、`tests/test_window_bar.py`（能力文件、Ubuntu 标题栏与它的一条消息；Playwright 在浏览器里模拟外壳：Windows 的拖动、双击最大化、标题按钮、快捷键、键盘操作菜单、终端和文本框不被抢键；macOS 只有拖动区、不接任何快捷键、`__ANX_RUN__` 与 `menu_state`；GTK 下页面什么都不画）、`tests/test_ubuntu_lifecycle.py`（标题栏的组成、主菜单分组、快捷键、命令去向、`menu_state`、缩放记住、深浅跟随系统、外观 / 风格只认菜单里的值）。`tests/test_window_bar.py::test_ubuntu_keys_in_the_real_window` 在有显示（`xvfb-run`）且系统 Python 有 GTK 3 + WebKitGTK 4.1 时启动真实的 GTK 窗口（`tests/gtk_keys_harness.py`），用合成的按键事件走启动器的 `key_press`：文本框里 Ctrl+B 到侧栏开关、终端留住 Ctrl+B、文本框里 Alt+← 不后退、焦点在页面上时 Alt+← / Alt+→ 后退 / 前进且快捷键不重复执行；没有这些条件时跳过。Playwright 不在 dev 依赖里，普通的 `uv run pytest` 会**跳过**浏览器那一项；要跑它：`xvfb-run -a uv run --with playwright pytest tests/test_window_bar.py`（没有 Playwright 自己下载的浏览器时用 `ANX_PW_CHROMIUM` 指定 Chromium）。
+
+### 1.9 动效和服务器桌面
+
+**动效**。时长和曲线是令牌，每套风格各取自己系统的习惯，写在 `style-*.css` 开头：
+
+| 令牌 | 纯净白（macOS） | Win11 云母 | Ubuntu（Adwaita） |
+|---|---|---|---|
+| `--ease` / `--dur` | 快起慢停，240 ms | Fluent 减速，220 ms | ease-out-cubic，250 ms |
+| `--ease-exit` / `--dur-exit` | 170 ms | Fluent 加速，120 ms | 150 ms |
+| `--modal-from` 对话框从哪来 | 缩到 94 % | 放到 105 % | 缩到 88 % |
+| `--menu-from` 菜单从哪来 | 只淡入 | 从上方滑下 10px | 缩到 90 % |
+| `--page-from` 换页时内容 | 只淡入 | 从下方 18px | 只淡入 |
+
+- 关闭也有动画：删除节点前调 `ui.js` 的 `leave(node)`，它加 `.leaving` 和 `inert`，播完 `*-out` 动画再移除；没有动画支持时立即移除。换页用 `enterPage(page, section)`，切换风格和明暗用 `crossfade(change)`（View Transitions，不支持时直接切换）。
+- 系统开了“减少动态效果”时全部降到 1 ms。
+
+**服务器桌面**（`mountDesktop()`，design.md §4.8）用同一套风格选择，得到三种桌面，明暗也跟着走（跟随系统时看 `prefers-color-scheme`，桌面自己记在 `.sd[data-dark]`）：
+
+| | 纯净白 | Win11 云母 | Ubuntu（Adwaita） |
+|---|---|---|---|
+| 顶部 / 底部 | 菜单栏 + 居中程序坞 | 底部任务栏（图标居中、右侧托盘） | 顶栏 + 左侧程序坞 |
+| 启动器 | 启动台 | 开始菜单 | 活动概览 / 应用网格 |
+| 窗口按钮 | 左侧红黄绿 | 右侧三个，悬停“最大化”出贴靠布局 | 右侧圆形 |
+| 最小化 | 飞进程序坞 | 缩到任务栏 | 缩向程序坞 |
+
+- 窗口可拖动、八向缩放、拖到边角贴靠、双击标题栏最大化；手机宽度（< 700px）一律占满，回到宽屏恢复原来的大小；桌面标签在后台（尺寸为 0）时不改动任何窗口。
+- 应用只用 `sd-kit.js` 的部件（侧栏、列表、表单、确认、任务输出），不直接写颜色；所有文字当数据处理，不拼 HTML。
 
 ## 2. 认证相关页面
 

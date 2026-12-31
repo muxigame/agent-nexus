@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlencode
 
 from . import paths
@@ -188,57 +189,260 @@ async def proxy_terminal(local, root: Path, device_id: str, query: dict, relay_n
             await local.close()
 
 
-async def p2p_terminal(local, port: int, ticket: str, query: dict, route: str, *, udp_port: int | None = None) -> None:
+class ResumableSession:
+    """The caller's end of a session that outlives its transport (``resume/1``, resume.py), for a target that has it
+    (``path.resume``): :meth:`migrate` moves it to another path, and a transport that drops is re-dialed through
+    ``redial(failed path)`` (a coroutine giving a new path) for up to REDIAL_S. ``fresh_ticket()``: a coroutine
+    giving a new single-use ticket for each move. ``on_route(path)``: called after every move."""
+
+    REDIAL_S = 14.0
+    #: the longest pause between two tries (they start at a second)
+    REDIAL_PAUSE_S = 1.0
+    what = "remote session"
+
+    def __init__(self, path, ticket: str, *, fresh_ticket=None, redial=None, on_route=None):
+        self.path = path
+        self.ticket = ticket
+        self.fresh_ticket = fresh_ticket
+        self.redial = redial
+        self.on_route = on_route
+        self.stream = None
+        self.moving: asyncio.Lock | None = None
+        self.redialing: asyncio.Task | None = None
+
+    @property
+    def resumable(self) -> bool:
+        return self.stream is not None and self.fresh_ticket is not None
+
+    async def migrate(self, path, *, from_relay_only: bool = False) -> bool:
+        """Move the session onto ``path`` (resume.py): a fresh ticket, the resume handshake, the replay.
+        False -- the session stays where it is -- when it is not resumable, the target refuses or the
+        path does not answer."""
+        from . import remote_hub as rh
+        from . import resume as resume_mod
+
+        stream = self.stream
+        if stream is None or self.fresh_ticket is None or self.moving is None or not getattr(path, "resume", False):
+            return False
+        async with self.moving:
+            if (from_relay_only and not self.path.relayed) or not stream.can_migrate():
+                return False
+            try:
+                ticket = await self.fresh_ticket()
+            except Exception as exc:  # noqa: BLE001
+                log.info("%s: no ticket to move the session (%s)", self.what, exc)
+                return False
+            if not stream.can_migrate():
+                return False
+            stream.freeze()
+            reader = writer = None
+            try:
+                rx = stream.rx
+                reader, writer = await path.open("resume", ticket, sid=stream.sid, rx=rx,
+                                                 proof=resume_mod.proof(self.ticket, stream.sid, rx))
+                kind, payload = await asyncio.wait_for(rh.read_frame(reader), 10)
+                body = json.loads(payload) if kind in (rh.READY, rh.ERROR) else {}
+                if kind != rh.READY:
+                    raise ConnectionError(body.get("error") or "resume refused")
+                peer_rx = body.get("rx")
+                if not stream.can_resume(peer_rx):
+                    raise ConnectionError("the host's position is outside the replay buffer")
+                stream.swap(reader, writer, peer_rx)
+            except BaseException as exc:  # noqa: BLE001 -- the session carries on where it was
+                log.info("%s: the session did not move to %s (%s)", self.what, path.label or path.port,
+                         str(exc) or type(exc).__name__)
+                if writer is not None:
+                    with contextlib.suppress(Exception):
+                        writer.close()
+                    cancel = getattr(reader, "cancel", None)
+                    if callable(cancel):
+                        cancel()
+                stream.thaw()
+                if not isinstance(exc, Exception):
+                    raise
+                if stream.state == resume_mod.DETACHED and str(exc).endswith(rh.NO_SESSION):
+                    stream.abort()  # that process is a new one: only a new session helps, and the page opens it
+                return False
+            self.ticket = ticket
+            self.path = path
+            log.info("%s: session %s moved to %s", self.what, stream.sid[:8],
+                     "a relay (" + path.label + ")" if path.relayed else "the direct tunnel")
+        if self.on_route is not None:
+            with contextlib.suppress(Exception):
+                self.on_route(path)
+        return True
+
+    def _detached(self, stream) -> None:
+        if self.redial is None or self.fresh_ticket is None:
+            return  # nobody re-dials: the host's wait runs out, as does ours (resume.DETACH_WAIT_S)
+        if self.redialing is None or self.redialing.done():
+            self.redialing = asyncio.get_running_loop().create_task(self._redial(stream))
+
+    async def _redial(self, stream) -> None:
+        """The transport dropped: a new path (redial()), the session moved onto it, for up to REDIAL_S."""
+        import time
+        deadline = time.monotonic() + self.REDIAL_S
+        failed, pause = self.path, 1.0
+        while time.monotonic() < deadline and stream.state == "detached":
+            try:
+                path = await asyncio.wait_for(self.redial(failed), max(0.1, deadline - time.monotonic()))
+                if path is not None and await asyncio.wait_for(self.migrate(path),
+                                                               max(0.1, deadline - time.monotonic())):
+                    return
+                failed = path or failed
+            except Exception as exc:  # noqa: BLE001
+                log.info("%s: re-dial failed (%s)", self.what, exc)
+            await asyncio.sleep(pause)
+            pause = min(pause * 1.5, self.REDIAL_PAUSE_S)
+        if stream.state == "detached":
+            stream.abort()
+
+
+async def p2p_terminal(local, port, ticket: str, query: dict, route: str, *, udp_port: int | None = None,
+                       reach=None) -> None:
     """Bridge a local console WebSocket to a terminal on the other device over the P2P tunnel.
 
     The browser side speaks the same messages as the relay (binary output, JSON ready / exit /
     error, JSON resize and input); the tunnel side speaks remote_hub frames. When ``udp_port``
     (muxi-p2p non-HoL datagram bridge) is available, small interactive keystrokes and echoes ride
-    over :class:`term_fast.TermFastLink` with redundant piggyback delivery to avoid 12% loss PTO stalls."""
-    import secrets
-    from starlette.websockets import WebSocketDisconnect
+    over :class:`term_fast.TermFastLink` with redundant piggyback delivery to avoid 12% loss PTO stalls.
 
+    ``reach``: a coroutine function giving ``(path, route, ticket, udp_port)`` anew. With it the shell of a device
+    that has ``resume/1`` stays when the connection drops: see :class:`TerminalSession`."""
     from . import remote_hub as rh
+    await TerminalSession(rh.as_path(port), ticket, query, route, udp_port=udp_port, reach=reach).run(local)
 
-    def number(name, default):
+
+class TerminalSession(ResumableSession):
+    """One terminal on another device (:func:`p2p_terminal`). While its connection is away (``{"type": "away"}`` to the
+    page, a new ``route`` when it is back) the device keeps the shell and what it prints for TERMINAL_HOLD_S."""
+
+    REDIAL_PAUSE_S = 5.0
+    what = "remote terminal"
+
+    def __init__(self, path, ticket: str, query: dict, route: str, *, udp_port: int | None = None, reach=None):
+        super().__init__(path, ticket, on_route=self._moved)
+        self.query, self.route, self.udp_port, self.reach = query, route, udp_port, reach
+        self.local = None
+        self.fast = None
+        self.fast_enabled = False
+        self._next_ticket = ""
+        self._notes: set[asyncio.Task] = set()
+        if reach is not None:
+            self.redial, self.fresh_ticket = self._reach, self._ticket
+
+    async def _reach(self, _failed):
+        path, self.route, self._next_ticket, self.udp_port = await self.reach()
+        return path
+
+    async def _ticket(self) -> str:
+        ticket, self._next_ticket = self._next_ticket, ""
+        return ticket
+
+    def _tell(self, message: dict) -> None:
+        task = asyncio.ensure_future(self.local.send_text(json.dumps(message, ensure_ascii=False)))
+        self._notes.add(task)
+        task.add_done_callback(lambda t: (self._notes.discard(t), t.cancelled() or t.exception()))
+
+    def _route(self) -> dict:
+        return {"type": "route", "route": self.route, "p2p": True}
+
+    def _detached(self, stream) -> None:
+        from . import remote_hub as rh
+        rh.settle(self.fast, stream.writer)
+        self._tell({"type": "away"})
+        super()._detached(stream)
+
+    def _moved(self, path) -> None:
+        from . import remote_hub as rh
+        if self.fast_enabled and self.udp_port and not path.relayed:
+            self.stream.writer.write(rh.frame(rh.FAST, b""))  # the datagrams have a road again
+            self.fast.go_on(("127.0.0.1", self.udp_port))
+        self._tell(self._route())
+
+    async def _open_fast(self) -> dict:
+        """The datagram link next to the stream, as what the hello says about it."""
+        if not self.udp_port or not self.ticket:
+            return {}
         try:
-            return int(query.get(name) or default)
-        except (TypeError, ValueError):
-            return default
+            from . import lane, lane_wire, term_fast
+            sid = secrets.randbits(64) or 1
+            self.fast = term_fast.TermFastLink(await lane.LaneEndpoint.get(), sid, lane_wire.VIEWER, self.ticket,
+                                               ("127.0.0.1", self.udp_port))
+            self.fast.start()
+            return {"fast_sid": f"{sid:016x}"}
+        except Exception:  # noqa: BLE001 -- the stream does it alone
+            self.fast = None
+            return {}
 
-    fast = None
-    open_kwargs: dict[str, Any] = {"shell": str(query.get("shell") or ""),
-                                    "cols": number("cols", 120), "rows": number("rows", 32)}
-    if udp_port and ticket:
+    async def run(self, local) -> None:
+        from . import remote_hub as rh
+        from . import resume as resume_mod
+
+        def number(name, default):
+            try:
+                return int(self.query.get(name) or default)
+            except (TypeError, ValueError):
+                return default
+
+        self.local, self.moving = local, asyncio.Lock()
+        self.REDIAL_S = resume_mod.TERMINAL_HOLD_S
+        extra: dict[str, Any] = {"shell": str(self.query.get("shell") or ""), "cols": number("cols", 120), "rows": number("rows", 32),
+                                 **await self._open_fast()}
+        if self.reach is not None and self.path.resume:
+            extra["resume"] = 1
+        writer = None
         try:
-            from . import lane as lane_mod
-            from . import lane_wire as lw
-            from . import term_fast as tf
-            fast_sid = secrets.randbits(64) or 1
-            endpoint = await lane_mod.LaneEndpoint.get()
-            fast = tf.TermFastLink(endpoint, fast_sid, lw.VIEWER, ticket, ("127.0.0.1", udp_port))
-            fast.start()
-            open_kwargs["fast_sid"] = f"{fast_sid:016x}"
-        except Exception:
-            fast = None
-
-    reader, writer = await rh.as_path(port).open("terminal", ticket, **open_kwargs)
-    try:
-        await local.send_text(json.dumps({"type": "route", "route": route, "p2p": True}, ensure_ascii=False))
-        fast_enabled = False
-
-        async def down():
-            nonlocal fast_enabled
-            while True:
+            reader, writer = await self.path.open("terminal", self.ticket, **extra)
+            await local.send_text(json.dumps(self._route(), ensure_ascii=False))
+            kind, payload = await rh.read_frame(reader)
+            body = json.loads(payload) if kind == rh.READY else {}
+            if body.get("resume") == 1 and resume_mod.valid_sid(body.get("sid")):
+                self.stream = resume_mod.ResumableStream(reader, writer, body["sid"], "caller",
+                                                         detach_wait=resume_mod.TERMINAL_HOLD_S, on_detach=self._detached)
+                reader, writer = self.stream.reader, self.stream.writer
                 kind, payload = await rh.read_frame(reader)
+            await self._bridge(reader, writer, kind, payload)
+        except (asyncio.IncompleteReadError, ConnectionError) as exc:
+            if writer is None:
+                raise  # nothing was opened: the caller takes the gateway's relay
+            with contextlib.suppress(Exception):
+                await local.send_text(json.dumps({"type": "error", "error": f"直连中断（{type(exc).__name__}）"}, ensure_ascii=False))
+        finally:
+            for task in (self.redialing, *self._notes):
+                if task is not None:
+                    task.cancel()
+            if self.fast is not None:
+                self.fast.close()
+            if writer is not None:
+                with contextlib.suppress(Exception):
+                    writer.close()
+                with contextlib.suppress(Exception):
+                    await local.close()
+
+    async def _bridge(self, reader, writer, kind: int, payload: bytes) -> None:
+        """Frames down and messages up until either side ends; ``kind`` / ``payload``: the first frame."""
+        from . import remote_hub as rh
+        local, fast = self.local, self.fast
+
+        def send(raw: bytes) -> None:
+            if self.fast_enabled and fast.takes(raw):
+                fast.send(raw)
+            else:
+                writer.write(rh.frame(rh.DATA, raw))
+
+        async def down(kind, payload):
+            while True:
                 if kind == rh.DATA:
                     await local.send_bytes(payload)
+                elif kind == rh.FAST:
+                    for chunk in fast.take(payload) if fast is not None else ():
+                        await local.send_bytes(chunk)
                 elif kind == rh.READY:
                     body = json.loads(payload)
                     if fast is not None and body.get("fast") == 1:
-                        fast_enabled = True
-                        fast.ping()
-                        fast.ping()
+                        self.fast_enabled = True
+                        fast.go_on(fast.dest)
                     await local.send_text(json.dumps({"type": "ready", **body}, ensure_ascii=False))
                 elif kind == rh.EXIT:
                     await local.send_text(json.dumps({"type": "exit", **json.loads(payload)}))
@@ -246,13 +450,11 @@ async def p2p_terminal(local, port: int, ticket: str, query: dict, route: str, *
                 elif kind == rh.ERROR:
                     await local.send_text(json.dumps({"type": "error", **json.loads(payload)}, ensure_ascii=False))
                     return
+                kind, payload = await rh.read_frame(reader)
 
         async def fast_down():
-            if fast is None:
-                return
             while True:
-                chunk = await fast.rx_queue.get()
-                await local.send_bytes(chunk)
+                await local.send_bytes(await fast.rx_queue.get())
 
         async def up():
             while True:
@@ -260,27 +462,20 @@ async def p2p_terminal(local, port: int, ticket: str, query: dict, route: str, *
                 if message.get("type") == "websocket.disconnect":
                     return
                 if message.get("bytes") is not None:
-                    raw = message["bytes"]
-                    if fast is not None and fast_enabled and fast.ready.is_set() and len(raw) <= 320:
-                        fast.send(raw)
-                        continue
-                    writer.write(rh.frame(rh.DATA, raw))
+                    send(message["bytes"])
                 elif message.get("text") is not None:
                     try:
-                        payload = json.loads(message["text"])
+                        body = json.loads(message["text"])
                     except ValueError:
                         continue
-                    if payload.get("type") == "resize":
-                        writer.write(rh.frame(rh.RESIZE, {"cols": payload.get("cols"), "rows": payload.get("rows")}))
-                    elif payload.get("type") == "input" and isinstance(payload.get("data"), str):
-                        raw = payload["data"].encode("utf-8")
-                        if fast is not None and fast_enabled and fast.ready.is_set() and len(raw) <= 320:
-                            fast.send(raw)
-                            continue
-                        writer.write(rh.frame(rh.DATA, raw))
-                await writer.drain()
+                    if body.get("type") == "resize":
+                        writer.write(rh.frame(rh.RESIZE, {"cols": body.get("cols"), "rows": body.get("rows")}))
+                    elif body.get("type") == "input" and isinstance(body.get("data"), str):
+                        send(body["data"].encode("utf-8"))
+                if self.stream is None or self.stream.state == "attached":  # away: a page that closes is still heard
+                    await writer.drain()
 
-        tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
+        tasks = [asyncio.create_task(down(kind, payload)), asyncio.create_task(up())]
         if fast is not None:
             tasks.append(asyncio.create_task(fast_down()))
         try:
@@ -291,16 +486,6 @@ async def p2p_terminal(local, port: int, ticket: str, query: dict, route: str, *
             for task in tasks:
                 with contextlib.suppress(BaseException):
                     await task
-    except (asyncio.IncompleteReadError, ConnectionError) as exc:
-        with contextlib.suppress(Exception):
-            await local.send_text(json.dumps({"type": "error", "error": f"直连中断（{type(exc).__name__}）"}, ensure_ascii=False))
-    finally:
-        if fast is not None:
-            fast.close()
-        with contextlib.suppress(Exception):
-            writer.close()
-        with contextlib.suppress(Exception, WebSocketDisconnect):
-            await local.close()
 
 
 #: a WebSocket close reason is at most 123 bytes of UTF-8 (RFC 6455 5.5.1)
@@ -328,15 +513,12 @@ async def p2p_desktop(local, port, ticket: str, screen: int | None = None) -> No
     await DesktopSession(rh.as_path(port), ticket, screen=screen).run(local)
 
 
-class DesktopSession:
+class DesktopSession(ResumableSession):
     """One remote desktop viewer session: the browser's WebSocket bridged to the host's VNC.
 
-    On a path whose target has ``resume/1`` (``path.resume``) the session is resumable (resume.py): it
-    can move to another path without the browser noticing -- :meth:`migrate` (relayed -> direct once
-    the punch is through, web.p2p_link) -- and a transport that drops is re-dialed through
-    ``redial()`` (a coroutine giving a new path, e.g. through the next relay) for up to REDIAL_S.
-    ``fresh_ticket()``: a coroutine giving a new single-use desktop ticket for each move.
-    ``on_route(path)``: called after every move.
+    On a path whose target has ``resume/1`` it can move to another path without the browser noticing
+    (:class:`ResumableSession`): relayed -> direct once the punch is through (web.p2p_link), or through the next
+    relay when a transport drops.
 
     ``lane_mode`` (``remote.udp_lane``: off / lan / on): a host whose hello offers the UDP media lane gets
     asked for it (lane.py); its frames go into the browser's stream (rfb_splice.py), or onto the browser's
@@ -347,18 +529,17 @@ class DesktopSession:
     per source, the lane's state and freezes, frame ages, fallbacks (only where the splice runs). ``measure``:
     run the splice without a lane too (``remote.udp_lane`` auto at stage off: the inline video's baseline)."""
 
-    REDIAL_S = 14.0
+    what = "remote desktop"
 
     def __init__(self, path, ticket: str, *, screen: int | None = None, fresh_ticket=None, redial=None,
                  on_route=None, on_ready=None, lane_mode: str = "off", lane_reflectors=(), lane_options: dict | None = None,
                  telemetry=None, measure: bool = False, passive: bool = False):
+        super().__init__(path, ticket, fresh_ticket=fresh_ticket, redial=redial, on_route=on_route)
         self.passive = passive
         if passive and (fresh_ticket is not None or redial is not None or lane_mode != "off" or measure):
             raise ValueError("passive desktop cannot migrate or negotiate an independent lane")
         self.telemetry = telemetry
         self.measure = bool(measure and telemetry is not None)
-        self.path = path
-        self.ticket = ticket
         self.lane_mode = lane_mode if lane_mode in ("lan", "on") else "off"
         self.lane_reflectors = list(lane_reflectors or [])
         self.lane_options = dict(lane_options or {})
@@ -369,15 +550,9 @@ class DesktopSession:
         self.video_sid = secrets.token_urlsafe(16)
         self.video = None
         self.screen = screen
-        self.fresh_ticket = fresh_ticket
-        self.redial = redial
-        self.on_route = on_route
         self.on_ready = on_ready
         self._service_ready = False
         self._direct_upgrade: asyncio.Task | None = None
-        self.stream = None
-        self.moving: asyncio.Lock | None = None
-        self.redialing: asyncio.Task | None = None
         self._bridge_timing = None
         if not passive and os.environ.get("ANX_DESKTOP_BRIDGE_TIMING", "").strip() == "1":
             from .vnc_bridge_timing import BridgeTiming
@@ -386,10 +561,6 @@ class DesktopSession:
         if not passive and os.environ.get("ANX_DESKTOP_FRAME_WIRE_TIMING") == "1":
             from .vnc_return_timing import ReturnTiming
             self._return_timing = ReturnTiming()
-
-    @property
-    def resumable(self) -> bool:
-        return self.stream is not None and self.fresh_ticket is not None
 
     async def run(self, local) -> None:
         from starlette.websockets import WebSocketDisconnect
@@ -682,89 +853,6 @@ class DesktopSession:
         task = self._direct_upgrade = asyncio.create_task(self.migrate(path, from_relay_only=True))
         task.add_done_callback(lambda t: t.cancelled() or t.exception())
         return True
-
-    async def migrate(self, path, *, from_relay_only: bool = False) -> bool:
-        """Move the session onto ``path`` (resume.py): a fresh ticket, the resume handshake, the replay.
-        False -- the session stays where it is -- when it is not resumable, the target refuses or the
-        path does not answer."""
-        from . import remote_hub as rh
-        from . import resume as resume_mod
-
-        stream = self.stream
-        if stream is None or self.fresh_ticket is None or self.moving is None or not getattr(path, "resume", False):
-            return False
-        async with self.moving:
-            if (from_relay_only and not self.path.relayed) or not stream.can_migrate():
-                return False
-            try:
-                ticket = await self.fresh_ticket()
-            except Exception as exc:  # noqa: BLE001
-                log.info("remote desktop: no ticket to move the session (%s)", exc)
-                return False
-            if not stream.can_migrate():
-                return False
-            stream.freeze()
-            reader = writer = None
-            try:
-                rx = stream.rx
-                reader, writer = await path.open("resume", ticket, sid=stream.sid, rx=rx,
-                                                 proof=resume_mod.proof(self.ticket, stream.sid, rx))
-                kind, payload = await asyncio.wait_for(rh.read_frame(reader), 10)
-                body = json.loads(payload) if kind in (rh.READY, rh.ERROR) else {}
-                if kind != rh.READY:
-                    raise ConnectionError(body.get("error") or "resume refused")
-                peer_rx = body.get("rx")
-                if not stream.can_resume(peer_rx):
-                    raise ConnectionError("the host's position is outside the replay buffer")
-                stream.swap(reader, writer, peer_rx)
-            except BaseException as exc:  # noqa: BLE001 -- the session carries on where it was
-                log.info("remote desktop: the session did not move to %s (%s)", path.label or path.port,
-                         str(exc) or type(exc).__name__)
-                if writer is not None:
-                    with contextlib.suppress(Exception):
-                        writer.close()
-                    cancel = getattr(reader, "cancel", None)
-                    if callable(cancel):
-                        cancel()
-                stream.thaw()
-                if not isinstance(exc, Exception):
-                    raise
-                if stream.state == resume_mod.DETACHED and str(exc).endswith(rh.NO_SESSION):
-                    stream.abort()  # that process is a new one: only a new session helps, and the page opens it
-                return False
-            self.ticket = ticket
-            self.path = path
-            log.info("remote desktop: session %s moved to %s", stream.sid[:8],
-                     "a relay (" + path.label + ")" if path.relayed else "the direct tunnel")
-        if self.on_route is not None:
-            with contextlib.suppress(Exception):
-                self.on_route(path)
-        return True
-
-    def _detached(self, stream) -> None:
-        if self.redial is None or self.fresh_ticket is None:
-            return  # nobody re-dials: the host's wait runs out, as does ours (resume.DETACH_WAIT_S)
-        if self.redialing is None or self.redialing.done():
-            self.redialing = asyncio.get_running_loop().create_task(self._redial(stream))
-
-    async def _redial(self, stream) -> None:
-        """The transport dropped: a new path (redial()), the session moved onto it, for up to REDIAL_S."""
-        import time
-        deadline = time.monotonic() + self.REDIAL_S
-        failed = self.path
-        while time.monotonic() < deadline and stream.state == "detached":
-            try:
-                path = await asyncio.wait_for(self.redial(failed), max(0.1, deadline - time.monotonic()))
-                if path is not None and await asyncio.wait_for(self.migrate(path),
-                                                               max(0.1, deadline - time.monotonic())):
-                    return
-                failed = path or failed
-            except Exception as exc:  # noqa: BLE001
-                log.info("remote desktop: re-dial failed (%s)", exc)
-            await asyncio.sleep(1.0)
-        if stream.state == "detached":
-            stream.abort()
-
 
 # --------------------------------------------------------------------------- 在本机终端中打开
 

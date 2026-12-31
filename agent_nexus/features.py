@@ -124,10 +124,13 @@ WORKSPACE_COMMAND = "workspace-command/1"
 WORKSPACE_COPY = "workspace-copy/1"
 WORKSPACE_COPY_PULL = "workspace-copy-pull/1"
 
+#: ``system/1`` (device): the server desktop of a Linux device (sysdesk/, docs/design.md §4.8).
+SYSTEM = "system/1"
+
 AGENT_OPTIONAL_FEATURES: tuple[str, ...] = (PLUGIN_REPO, TERM, TERM_PIPELINED, "remote-hub/1", "desktop/1", "desktop/2",
                                                 "desktop/3", FILES, RELAY, AGENTS, FILES2, FXJOB, RELAY2, AGENT_MAIL,
                                                 AGENT_PROJECT, "resume/1", "desktop/4", "lane/1", RELAY_UDP, "ports/1",
-                                                PORTS_AUTO_GRANT, PASSIVE_DESKTOP, PROMPT_LIBRARY, UPDATE_NOTICE, WORKSPACE_WRITE, WORKSPACE_EDIT_EXISTING, WORKSPACE_COMMAND, WORKSPACE_COPY, WORKSPACE_COPY_PULL)
+                                                PORTS_AUTO_GRANT, PASSIVE_DESKTOP, PROMPT_LIBRARY, UPDATE_NOTICE, WORKSPACE_WRITE, WORKSPACE_EDIT_EXISTING, WORKSPACE_COMMAND, WORKSPACE_COPY, WORKSPACE_COPY_PULL, SYSTEM)
 ASK = "ask/1"
 INBOX = "inbox/1"
 WAKE = "wake/1"

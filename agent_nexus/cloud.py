@@ -666,6 +666,9 @@ def build_cloud_app(config: dict, root: Path):
     # File transfer through the gateway when no tunnel can be punched (files/1 devices).
     from .files_bridge import FilesBridge
     app.router.routes[0:0] = FilesBridge(console, device_credential=device_credential).routes()
+    # The server desktop (system/1 devices), the way without a tunnel.
+    from .system_bridge import SystemBridge
+    app.router.routes[0:0] = SystemBridge(console, device_credential=device_credential).routes()
     # P2P tunnels between devices (muxi-p2p): signaling under /p2p, the reflector, tunnel tokens.
     from .p2p_gateway import P2PGateway
     p2p = P2PGateway(config, state_db_path(config, root).parent, hub=hub, store=store,

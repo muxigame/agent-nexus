@@ -913,3 +913,181 @@ def test_direct_upgrade_with_rejected_ticket_preserves_relay_and_no_automatic_re
             await target.close()
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- terminals
+class Shell:
+    """Terminals of one shell that says every line back; ``printed`` is what it puts out by itself."""
+
+    def __init__(self):
+        self.out: asyncio.Queue = asyncio.Queue()
+        self.typed = bytearray()
+        self.closed = False
+
+    async def open(self, params):
+        return {"sid": "s1", "shell": {"id": "sh", "name": "sh"}, "cwd": "/"}
+
+    async def read_raw(self, sid, wait):
+        return await self.out.get(), False, None
+
+    async def write_raw(self, sid, data):
+        self.typed += data
+        self.out.put_nowait(bytes(data).upper())
+
+    async def resize(self, params):
+        pass
+
+    async def close(self, params):
+        self.closed = True
+
+
+class Page(Local):
+    def __init__(self):
+        super().__init__()
+        self.said: list[dict] = []
+
+    async def send_text(self, text):
+        self.said.append(json.loads(text))
+
+    def type(self, text: str) -> None:
+        self.inbox.put_nowait({"type": "websocket.receive", "bytes": text.encode()})
+
+    def kinds(self) -> list[str]:
+        return [message["type"] for message in self.said]
+
+
+async def _tunnel(target_port):
+    """A tunnel: a port whose connections can be cut from the middle."""
+    from agent_nexus.remote_hub import splice
+    live: list = []
+
+    async def on_connect(reader, writer):
+        far = await asyncio.open_connection("127.0.0.1", target_port)
+        live.extend((writer, far[1]))
+        await splice(reader, writer, *far)
+    server = await asyncio.start_server(on_connect, "127.0.0.1", 0)
+
+    def cut(for_good=False):
+        for writer in live:
+            writer.transport.abort()
+        live.clear()
+        if for_good:
+            server.close()
+    return server.sockets[0].getsockname()[1], cut
+
+
+@pytest.mark.parametrize("datagrams", [False, True])
+def test_a_terminal_whose_tunnel_drops_goes_on_with_its_shell_and_every_byte_once(datagrams):
+    from agent_nexus import lane, remote
+
+    async def run():
+        shell, page = Shell(), Page()
+        target = RemoteHub(terminals=shell)
+        port, cut = await _tunnel(await target.start())
+        udp = (await lane.LaneEndpoint.get()).port if datagrams else None
+        reachable = asyncio.Event()
+        reachable.set()
+
+        async def reach():
+            await reachable.wait()
+            ticket = (await target.issue({"service": "terminal", "from": "me"}))["ticket"]
+            return Path(port, resume=True), "直连", ticket, udp
+        try:
+            path, route, ticket, udp_port = await reach()
+            session = remote.TerminalSession(path, ticket, {}, route, udp_port=udp_port, reach=reach)
+            running = asyncio.create_task(session.run(page))
+            await _until(lambda: "ready" in page.kinds())
+            page.type("one ")
+            await _until(lambda: page.got == b"ONE ")
+            for number in range(3):
+                reachable.clear()
+                if session.fast is not None:  # its last datagrams go nowhere, as when the tunnel dies first
+                    await _until(session.fast.ready.is_set)
+                    session.fast.dest = ("127.0.0.1", 9)
+                    page.type("lost? ")
+                    await asyncio.sleep(0.05)
+                cut()
+                await _until(lambda: page.kinds()[-1] == "away")
+                page.type(f"away{number} ")
+                shell.out.put_nowait(f"[printed {number}] ".encode())
+                await asyncio.sleep(0.05)
+                reachable.set()
+                await _until(lambda: page.kinds()[-1] == "route")
+                page.type(f"back{number} ")
+                await _until(lambda: f"BACK{number} ".encode() in page.got)
+            if session.fast is not None:
+                await _until(session.fast.ready.is_set)  # the datagrams carry on over the new tunnel
+            assert not shell.closed and page.kinds().count("ready") == 1
+            page.inbox.put_nowait({"type": "websocket.disconnect"})
+            await asyncio.wait_for(running, 5)
+            await _until(lambda: shell.closed)  # a page that leaves ends the shell at once, as before
+            return shell.typed.decode(), page.got.decode()
+        finally:
+            cut(for_good=True)
+            await target.close()
+
+    typed, got = asyncio.run(run())
+    lost = "lost? " if datagrams else ""
+    assert typed == "one " + "".join(f"{lost}away{n} back{n} " for n in range(3))
+    for n in range(3):
+        assert got.count(f"[printed {n}] ") == 1
+    assert sorted(got.split()) == sorted((typed.upper() + " ".join(f"[printed {n}]" for n in range(3))).split())
+
+
+def test_a_terminal_of_a_device_that_was_started_anew_ends_at_once():
+    import time
+    from agent_nexus import remote
+
+    async def run():
+        shell, page = Shell(), Page()
+        target, after = RemoteHub(terminals=shell), RemoteHub(terminals=Shell())
+        ports = [await target.start(), await after.start()]
+        port, cut = await _tunnel(ports[0])
+        hubs = [target, after, after]
+
+        async def reach():
+            hub = hubs.pop(0)
+            ticket = (await hub.issue({"service": "terminal", "from": "me"}))["ticket"]
+            return Path(port if hub is target else ports[1], resume=True), "直连", ticket, None
+        try:
+            path, route, ticket, _ = await reach()
+            running = asyncio.create_task(remote.TerminalSession(path, ticket, {}, route, reach=reach).run(page))
+            await _until(lambda: "ready" in page.kinds())
+            began = time.monotonic()
+            cut()
+            await asyncio.wait_for(running, 5)
+            assert time.monotonic() - began < 3 and page.closed is not None
+        finally:
+            cut(for_good=True)
+            await target.close()
+            await after.close()
+    asyncio.run(run())
+
+
+def test_terminals_with_an_older_device_or_without_a_way_back_stay_plain():
+    from agent_nexus import remote
+
+    async def run(resume, reach):
+        shell, page = Shell(), Page()
+        target = RemoteHub(terminals=shell)
+        port, cut = await _tunnel(await target.start())
+        try:
+            ticket = (await target.issue({"service": "terminal", "from": "me"}))["ticket"]
+            session = remote.TerminalSession(Path(port, resume=resume), ticket, {}, "直连", reach=reach)
+            running = asyncio.create_task(session.run(page))
+            await _until(lambda: "ready" in page.kinds())
+            page.type("hello")
+            await _until(lambda: page.got == b"HELLO")
+            assert session.stream is None
+            cut()
+            await asyncio.wait_for(running, 5)
+            await _until(lambda: shell.closed)
+            assert page.closed is not None and "away" not in page.kinds()
+        finally:
+            cut(for_good=True)
+            await target.close()
+
+    async def never():
+        raise AssertionError("not asked")
+    asyncio.run(run(False, never))
+    asyncio.run(run(True, None))

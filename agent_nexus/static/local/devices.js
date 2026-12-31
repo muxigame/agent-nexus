@@ -1,7 +1,7 @@
 // The client's 设备 page (private-network model): every device of the gateway, with 终端,
 // 在本机终端打开, 吊销 and 删除 -- as this device, unless it is locked.
 import { viewerLink } from "/ui/viewer-window.js";
-import { el, mount, icon, iconHTML, fetchJSON, toast, modal, confirmDialog, emptyState, errorState, pill, relTime } from "/ui/ui.js";
+import { el, mount, icon, iconHTML, fetchJSON, toast, modal, confirmDialog, emptyState, errorState, pill, relTime, leave } from "/ui/ui.js";
 import { osMark } from "/ui/os-icons.js";
 import { openFiles } from "/local/files.js";
 import { createDeviceActivity, deviceExecutionRoute } from "/local/device-activity.js";
@@ -69,7 +69,7 @@ function menu(anchor, items) {
   const events = new AbortController();
   function close() {
     events.abort();
-    node.remove();
+    leave(node);
     anchor.setAttribute("aria-expanded", "false");
   }
   const outside = (e) => { if (!node.contains(e.target) && !anchor.contains(e.target)) close(); };
@@ -216,6 +216,7 @@ export async function devicesPage(ctx, { query } = {}) {
       terminal: !blocked && !!device.terminal, why: blocked || "对方不支持远程终端",
       files: !blocked && !!device.files, whyFiles: blocked || "对方不支持文件传输",
       desktop: !blocked && !!device.desktop, whyDesktop: blocked || "对方没有可共享的桌面",
+      server: !blocked && !!device.server_desktop,
     };
   }
 
@@ -266,6 +267,7 @@ export async function devicesPage(ctx, { query } = {}) {
           terminal: (device) => viewerLink("terminal", device.device_id, last.gateway_id).open(),
           files: (device) => openFiles(device),
           desktop: (device) => viewerLink("desktop", device.device_id, last.gateway_id).open(),
+          server: (device) => viewerLink("server", device.device_id, last.gateway_id).open(),
           connect: (device) => connect(device),
           locate: locked ? null : (device, location) => locate(device, location),
         }, { layout: view === "topology" ? "rings" : view })))
@@ -490,6 +492,7 @@ export async function devicesPage(ctx, { query } = {}) {
 
   function moreButton(device, can, locked) {
     const items = [
+      ...(can.desktop && can.server ? [{ label: "服务器桌面", icon: "server", onClick: () => viewerLink("server", device.device_id, last.gateway_id).open() }] : []),
       { label: "启动 Codex", icon: "zap", disabled: !can.terminal, onClick: () => viewerLink("terminal", device.device_id, last.gateway_id, { run: "codex" }).open() },
       { label: "在本机终端打开", icon: "external-link", disabled: !can.terminal, onClick: () => external(device) },
       { label: "预先建立连接", icon: "plug", disabled: !can.terminal, onClick: () => connect(device) },
@@ -576,19 +579,19 @@ export async function devicesPage(ctx, { query } = {}) {
   }
 
   function desktopCard(device, can) {
-    if (!can.desktop) {
+    if (!can.desktop && !can.server) {
       const away = !device.online && !device.revoked;
       return el("div", { class: "device-stage unavailable" }, icon(away ? "wifi-off" : "monitor", { size: 34 }),
         away ? device.last_seen_at ? `上次连接 · ${relTime(device.last_seen_at)}` : "连接后可进入桌面" : can.whyDesktop);
     }
-    const link = viewerLink("desktop", device.device_id, last.gateway_id);
+    const link = viewerLink(can.desktop ? "desktop" : "server", device.device_id, last.gateway_id);
     const enter = el("a", { class: "device-enter", ...link.attrs,
-      "aria-label": "进入桌面", title: "远程桌面" },
-      el("span", { class: "device-enter-label", onpointerenter: () => warmLink(device.device_id, "desktop") },
+      "aria-label": "进入桌面", title: can.desktop ? "远程桌面" : "服务器桌面" },
+      el("span", { class: "device-enter-label", onpointerenter: () => warmLink(device.device_id, can.desktop ? "desktop" : "system") },
         "进入桌面", icon("arrow-right", { size: 16 })));
     const stage = el("div", { class: "device-stage" }, enter);
     const gatewayId = last.gateway_id;
-    if (!gatewayId || device.desktop_mac_permissions?.screen === false) return stage;
+    if (!can.desktop || !gatewayId || device.desktop_mac_permissions?.screen === false) return stage;
 
     // No capture on selection, hover, polling or page load. One explicitly requested, transient
     // frame only; no object URLs, browser storage or background reconnects.

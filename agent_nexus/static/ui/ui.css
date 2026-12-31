@@ -489,7 +489,8 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* ---------- menu (dropdown) ---------- */
-.menu { position: absolute; z-index: var(--z-overlay); min-width: 180px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-pop); }
+.menu { position: absolute; z-index: var(--z-overlay); min-width: 180px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-pop); transform-origin: 50% 0; animation: menu-in var(--dur-fast) var(--ease); }
+.menu.leaving { animation: fade-out var(--dur-exit) var(--ease-exit) forwards; }
 .menu-item { display: flex; align-items: center; gap: var(--sp-2); width: 100%; height: 32px; padding: 0 10px; border: 0; background: none; border-radius: var(--radius-sm); color: var(--text); font: inherit; font-size: var(--fs-sm); cursor: pointer; text-align: left; }
 .menu-item:hover { background: var(--surface-2); }
 .menu-item.danger { color: var(--bad); }
@@ -525,7 +526,19 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .drawer-body { flex: 1; }
 .drawer-foot { border-radius: 0; }
 @keyframes fade-in { from { opacity: 0; } }
-@keyframes pop-in { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+@keyframes pop-in { from { opacity: 0; transform: var(--modal-from); } }
+@keyframes menu-in { from { opacity: 0; transform: var(--menu-from); } }
+@keyframes fade-out { to { opacity: 0; } }
+@keyframes pop-out { to { opacity: 0; transform: var(--modal-from); } }
+@keyframes slide-out { to { opacity: 0; transform: translateX(24px); } }
+@keyframes slide-down { to { opacity: 0; transform: translateY(24px); } }
+@keyframes page-in { from { opacity: 0; transform: var(--page-from); } }
+.leaving { pointer-events: none; }
+.overlay.leaving { animation: fade-out var(--dur-exit) var(--ease-exit) forwards; }
+.overlay.leaving > .modal { animation: pop-out var(--dur-exit) var(--ease-exit) forwards; }
+.overlay.leaving > .drawer { animation: slide-out var(--dur-exit) var(--ease-exit) forwards; }
+.page.entering:not(.wide) { animation: page-in var(--dur) var(--ease); }
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: 260ms; }
 @keyframes slide-in { from { transform: translateX(24px); opacity: 0; } }
 @keyframes slide-up { from { transform: translateY(24px); opacity: 0; } }
 
@@ -678,6 +691,7 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
   .setting { flex-wrap: wrap; }
   .overlay { align-items: flex-end; padding: 0; }
   .modal, .modal.sm, .modal.lg { width: 100%; max-height: 92dvh; border-radius: 16px 16px 0 0; animation: slide-up var(--dur) var(--ease); }
+  .overlay.leaving > .modal, .overlay.leaving > .drawer { animation: slide-down var(--dur-exit) var(--ease-exit) forwards; }
   .modal-foot { border-radius: 0; padding-bottom: calc(var(--sp-3) + env(safe-area-inset-bottom, 0px)); }
   .modal-foot .btn, .drawer-foot .btn { flex: 1; }
   .modal-foot .left, .drawer-foot .left { flex: 0 0 auto; }

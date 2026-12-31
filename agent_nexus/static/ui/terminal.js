@@ -28,10 +28,10 @@ export function loadVendor() {
 }
 
 /** Something to type once the next 终端 page of a device is connected (the agent chat's 在终端登录):
- *  {program, args, note}. Kept in memory only -- a link can never make the terminal type a command. */
+ *  {program, args, note}, or {text}: a whole line as it is. Kept in memory only -- a link can never make the terminal type a command. */
 const pendingInput = new Map();
-export function queueTerminalInput(deviceId, { program, args = [], note = "" } = {}) {
-  if (deviceId && program) pendingInput.set(deviceId, { program, args, note, at: Date.now() });
+export function queueTerminalInput(deviceId, { program = "", args = [], note = "", text = "" } = {}) {
+  if (deviceId && (program || text)) pendingInput.set(deviceId, { program, args, note, text, at: Date.now() });
 }
 
 function shellKey(deviceId) { return `anx.terminal.shell.${deviceId}`; }
@@ -108,6 +108,7 @@ function terminalView(spec, tab, win, { api, deviceInfo, onReady }) {
   let fit = null;
   let socket = null;
   let ready = false;
+  let away = false;  // connected before, and being connected again: the shell over there is kept meanwhile
   let ended = false;  // the shell is over (or the connection is): Enter starts a new one
   let left = false;
   let live = false;   // the replay is written: from here on the terminal follows the window's size
@@ -190,8 +191,8 @@ function terminalView(spec, tab, win, { api, deviceInfo, onReady }) {
       tip: [running && shellLabel, route?.full].filter(Boolean).join("\n") });
   }
   function drawStatus() {
-    const state = ended ? "offline" : ready ? "online" : "connecting";
-    mount(status, pill(state, ended ? "已断开" : ready ? route?.short || "已连接" : "连接中…"));
+    const state = ended ? "offline" : ready && !away ? "online" : "connecting";
+    mount(status, pill(state, ended ? "已断开" : away ? "正在重连…" : ready ? route?.short || "已连接" : "连接中…"));
     status.title = route?.full || "";
     status.dataset.route = ready && route ? (route.direct ? "direct" : "relayed") : "";
     describeTab();
@@ -251,7 +252,7 @@ function terminalView(spec, tab, win, { api, deviceInfo, onReady }) {
     const old = socket;
     socket = null;
     old?.close();
-    ready = ended = false;
+    ready = ended = away = false;
     live = !take;
     session = take;
     running = "";
@@ -303,7 +304,12 @@ function terminalView(spec, tab, win, { api, deviceInfo, onReady }) {
         ended = true;
         win.dropTab(tab);
         break;
+      case "away":  // the connection dropped; the device keeps the shell while the core looks for a new one
+        away = true;
+        drawStatus();
+        break;
       case "route":
+        away = false;
         route = routeLabel({ ...message, peer });
         drawStatus();
         break;
@@ -320,7 +326,7 @@ function terminalView(spec, tab, win, { api, deviceInfo, onReady }) {
         const queued = pendingInput.get(deviceId);
         pendingInput.delete(deviceId);
         if (queued && Date.now() - queued.at < 120000) {
-          send(`${[runCommand(queued.program, shellId), ...queued.args].join(" ")}\r`);
+          send(`${queued.text || [runCommand(queued.program, shellId), ...queued.args].join(" ")}\r`);
           if (queued.note) toast(queued.note, { type: "info", timeout: 12000 });
         }
         break;

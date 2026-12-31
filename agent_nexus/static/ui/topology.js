@@ -246,7 +246,7 @@ function relax(pos, anchor, W, bottom, gap, rounds = 160, pull = 0.02) {
 
 /**
  * @param {object} data     {devices, edges, gateway: {origin, online, rtt_ms}, mesh, world, scope}
- * @param {object} actions  {can(device) -> {terminal, files, desktop, why...}, terminal, files, desktop, connect, locate}
+ * @param {object} actions  {can(device) -> {terminal, files, desktop, server, why...}, terminal, files, desktop, server, connect, locate}
  * @param {object} options  {layout: "rings" | "globe"}
  */
 export function topology(data, actions = {}, { layout = "rings" } = {}) {
@@ -680,7 +680,8 @@ export function topology(data, actions = {}, { layout = "rings" } = {}) {
         el("div", { class: "topo-panel-actions" },
           button("terminal", "终端", can.terminal, actions.terminal, can.why),
           button("folder-open", "文件", can.files, actions.files, can.whyFiles || can.why),
-          device.desktop || device.platform !== "linux" ? button("monitor", "远程桌面", can.desktop, actions.desktop, can.whyDesktop || can.why) : null,
+          device.server_desktop && !can.desktop ? button("monitor", "进入桌面", can.server, actions.server, can.why)
+            : device.desktop || device.platform !== "linux" ? button("monitor", "远程桌面", can.desktop, actions.desktop, can.whyDesktop || can.why) : null,
           button("plug", linked ? "重新连接" : "建立连接", can.terminal, actions.connect, can.why),
           geoMode && device.geo?.source === "manual" && actions.locate
             ? button("map-pin", "恢复自动位置", true, (d) => actions.locate(d, null)) : null,
