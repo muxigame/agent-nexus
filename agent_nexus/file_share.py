@@ -279,6 +279,8 @@ class FileShare:
         self._swept: dict[str, float] = {}
         #: when a file chunk was last read (monotonic): a download is under way (auto_update)
         self.read_at = 0.0
+        #: files this device makes when they are asked for, by a name that is no path (wallpaper.PATH)
+        self.made: dict[str, Callable[[], Path]] = {}
 
     # -- where ------------------------------------------------------------------------
     def home(self) -> Path:
@@ -661,6 +663,13 @@ class FileShare:
     def stat_file(self, params: dict) -> tuple[Path, int]:
         """The file to read and its size. Addressed as ``base`` + ``rel`` (a copy job): no
         component under ``base`` may be a link (the reader then opens it with ``nofollow``)."""
+        make = self.made.get(str(params.get("path")))
+        if make is not None:
+            try:
+                path = make()
+            except OSError as exc:
+                raise FileShareError(str(exc), "missing") from None
+            return path, path.stat().st_size
         path = self._target(params)
         if params.get("base") not in (None, ""):
             rel = params.get("rel") or []

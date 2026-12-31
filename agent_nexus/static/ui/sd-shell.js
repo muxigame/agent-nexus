@@ -6,6 +6,7 @@ import { connectDesk } from "/ui/sd-desk.js";
 import { appIcon, fileIcon, MARKS } from "/ui/sd-icons.js";
 import { animate, lookNow, MOTION, windowManager } from "/ui/sd-windows.js";
 import { desktopField } from "/ui/sd-desktop.js";
+import { paintWall, wallStore } from "/ui/sd-wall.js";
 import { button, closeMenu, form, menu, meter, percent, rate, segmented, setZone, span, tool } from "/ui/sd-kit.js";
 
 /** ``needs``: a program the device must have to list it in the dock from the start; ``dock``: there from the start;
@@ -39,7 +40,7 @@ const night = matchMedia("(prefers-color-scheme: dark)");
 /** One desktop inside ``root``. ``terminalApi``: the terminal's roads (terminal-config.js). */
 export function mountDesktop(root, { device, name = "", base, terminalApi, embedded = null, onName = null }) {
   const desk = connectDesk(device, base);
-  const storeKey = `anx.server-desktop.${device}`;
+  const storeKey = wallStore(device);
   const saved = (() => { try { return JSON.parse(localStorage.getItem(storeKey)) || {}; } catch { return {}; } })();
   const prefs = { wallpaper: "", dock: null, pins: [], ...saved.prefs };
   let facts = null, gone = false, look = lookNow(), saveTimer = 0, launcher = null, told = false;
@@ -341,11 +342,7 @@ export function mountDesktop(root, { device, name = "", base, terminalApi, embed
   stage.prepend(field.el);
   /** What a question of the whole desktop's is asked over: the window in front, else the desktop. */
   const front = () => (wm.active && !wm.active.hidden && !field.host.dialog ? wm.active : field.host);
-  function drawWall() {
-    const own = prefs.wallpaper === "own" ? (() => { try { return localStorage.getItem(`${storeKey}.wall`); } catch { return ""; } })() : "";
-    wall.dataset.wall = own ? "own" : prefs.wallpaper || look;
-    wall.style.backgroundImage = own ? `url("${own}")` : "";
-  }
+  const drawWall = () => paintWall(wall, device, prefs.wallpaper, look);
   shell.wallKey = `${storeKey}.wall`;
   field.el.addEventListener("pointerdown", () => { shutQuick(); wm.blur(); });
   frame.addEventListener("pointerdown", (event) => { if (quick && !quick.contains(event.target) && !event.target.closest(".sd-tray")) shutQuick(); }, true);

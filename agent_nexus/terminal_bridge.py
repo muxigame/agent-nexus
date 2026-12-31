@@ -152,9 +152,11 @@ class TerminalBridge:
 
     # -- WebSocket -------------------------------------------------------------------
     async def socket(self, socket: WebSocket) -> None:
+        caller = ""
         if socket.headers.get("x-anx-device"):
             try:
-                allowed = self._device_caller(socket) is not None
+                caller = self._device_caller(socket) or ""
+                allowed = bool(caller)
             except RoutingError as exc:
                 await socket.accept()
                 await self._fail(socket, str(exc).removeprefix("locked: "))
@@ -188,7 +190,8 @@ class TerminalBridge:
                  asyncio.create_task(self._pump_input(peer, sid, inputs, pipelined)),
                  asyncio.create_task(self._receive(socket, peer, sid, inputs))]
         try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            with self.console.facade.devices.carrying("terminal", peer.agent_id, caller):
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
             # Never cancel a device call in flight: Peer.call retires the whole device link when
             # the cancel notice cannot go out within a second, which took the device offline

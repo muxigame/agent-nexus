@@ -108,6 +108,8 @@ HASH_KEEPALIVE_S = 5.0
 from .features import PASSIVE_SERVICE
 
 SERVICES = ("terminal", "desktop", "files", "relay", "ports", "system", PASSIVE_SERVICE)
+#: the services by which a person controls this device
+CONTROL = ("desktop", PASSIVE_SERVICE, "terminal", "system")
 #: streams one relay forwards at the same time
 RELAY_MAX_STREAMS = 32
 #: (target, via, caller) -> reader/writer onto the target's hub (or the next relay)
@@ -285,6 +287,10 @@ class RemoteHub:
         self.relaying = 0
         #: connected sessions per service (terminal / desktop / files): the auto update waits for them
         self.active: dict[str, int] = {}
+        #: who controls this device now (:data:`CONTROL`): id -> {"id", "service", "caller", "since"}; the active
+        #: connections show it. ``on_visits`` is called when somebody came or left.
+        self.visits: dict[str, dict] = {}
+        self.on_visits: Callable[[], None] | None = None
         #: streams relayed at once (the gateway may set another limit: relay_role)
         self.relay_max_streams = RELAY_MAX_STREAMS
         self.tickets: dict[str, tuple[float, str, str]] = {}  # ticket -> (expires, service, caller)
@@ -411,10 +417,9 @@ class RemoteHub:
                 reader, writer = stream.reader, stream.writer
             # a clipboard's stream stays open unused: it is no transfer the update has to wait for (ClipShare.busy is)
             counted = "clipboard" if service == "files" and str(request.get("op")).startswith("clip-") else service
-            self.active[counted] = self.active.get(counted, 0) + 1
             from .file_transfer import bulk_pacer
             qos = bulk_pacer.desktop_hold() if service in ("desktop", PASSIVE_SERVICE) else contextlib.nullcontext()
-            with qos:
+            with self._counted(counted, caller), qos:
                 try:
                     if service == "terminal":
                         await self._terminal(request, reader, writer, live.stream if live is not None else None)
@@ -428,7 +433,6 @@ class RemoteHub:
                     elif service == "ports" and self.ports is not None:
                         await self.ports.serve(caller, reader, writer)
                 finally:
-                    self.active[counted] = max(0, self.active.get(counted, 0) - 1)
                     if live is not None:
                         self.sessions.pop(live.stream.sid, None)
                         live.stream.close()
@@ -439,6 +443,25 @@ class RemoteHub:
         finally:
             with contextlib.suppress(Exception):
                 writer.close()
+
+    @contextlib.contextmanager
+    def _counted(self, service: str, caller: str):
+        """One session of ``service`` in :attr:`active`, and in :attr:`visits` when it controls this device."""
+        ident = secrets.token_hex(6)
+        self.active[service] = self.active.get(service, 0) + 1
+        if service in CONTROL:
+            self.visits[ident] = {"id": ident, "service": service, "caller": caller, "since": time.time()}
+            self._visited()
+        try:
+            yield
+        finally:
+            self.active[service] = max(0, self.active.get(service, 0) - 1)
+            if self.visits.pop(ident, None):
+                self._visited()
+
+    def _visited(self) -> None:
+        if self.on_visits is not None:
+            self.on_visits()
 
     def _lane_request(self, request: dict, ticket: str, secure: bool) -> dict:
         """The desktop request as the desktop service sees it: ``_lane`` (the lane's key salt -- the digest of

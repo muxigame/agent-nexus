@@ -51,7 +51,10 @@ async def test_unjoined_manager_projects_only_real_local_mcp_exec(tmp_path):
             event = rows[0]["commands"][0]
             assert rows[0]["source"] == "unlinked-mcp-call" and rows[0]["device_ids"] == [ident]
             assert event["exit_code"] == 3 and event["target_device_id"] == ident, rows
-            assert "standalone-private-output" not in got.text
+            assert event["summary"] == event["input"]["cmd"] == "echo standalone-private-output; exit 3"
+            whole = (await client.get("/api/active-exec-self?event=" + event["id"], headers=auth)).json()
+            assert whole["input"] == body["params"]["arguments"] and whole["output"].strip() == "standalone-private-output"
+            assert (await client.get("/api/active-exec-self?event=gone", headers=auth)).status_code == 404
             assert local.app.state.local_mcp.active_calls == 0
             assert local.app.state.local_mcp.last_active_at is not None
             # Nonlocal, denied and degraded routes never pollute the local projection.
@@ -72,8 +75,8 @@ def test_receipts_require_exact_rpc_id_and_reject_duplicate_or_embedded_success(
                                                           "isError":False}}).encode()
     sse=b"event: message\r\ndata: "+correct+b"\r\n\r\ndata: "+wrapped+b"\r\n\r\n"
     accepted=receipt_map(sse,"text/event-stream")
-    assert accepted[int,4] == ("device_exit",5,"tool_succeeded")
-    assert accepted[str,"4"] == ("unconfirmed",None,"tool_succeeded")
+    assert accepted[int,4][:3] == ("device_exit",5,"tool_succeeded")
+    assert accepted[str,"4"] == ("unconfirmed",None,"tool_succeeded",correct.decode())
     assert (int,4) not in receipt_map(sse+b"data: "+correct+b"\n\n","text/event-stream")
     assert receipt_map(b"truncated: "+correct,"application/json") == {}
 

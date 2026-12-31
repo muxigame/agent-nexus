@@ -29,6 +29,7 @@
 | `agent_nexus/static/ui/icons.js` | 内联 SVG 图标（Lucide 子集，ISC，见 `LICENSE-lucide.txt`）：`ICONS`、`iconHTML()`、`icon()`、`hydrateIcons()` |
 | `agent_nexus/static/ui/ui.js` | 小工具：`el()`、`toast()`、`modal()`、`drawer()`、`confirmDialog()`、`copy()`、`fetchJSON()`、`createRouter()`、`renderShell()`、`pill()`、`tokenField()`、`emptyState()`、`skeletonRows()`、`relTime()`、`bytes()`、`logoSVG()`、`setTheme()` |
 | `agent_nexus/static/ui/sd-*.js`、`sd.css` | 服务器桌面（§1.9）：`sd-shell.js` 桌面本身、`sd-windows.js` 窗口、`sd-desk.js` 到设备的调用、`sd-kit.js` 应用共用的部件、`sd-icons.js` 应用图标、每个应用一个文件（首次打开才加载） |
+| `agent_nexus/static/ui/sd-wall.js`、`sd-wall.css` | 内置的渐变壁纸，服务器桌面和设备页共用 |
 | `agent_nexus/static/ui/winbar.js` | 桌面应用的窗口控件（§1.8）：`mountWindowBar()`（Windows 的整条栏、macOS 的拖动区、GTK 下不画）、三个平台共用的菜单模型 `MENUS`、快捷键 `commandForKey()` / `accelLabel()`、`chromeMode()`、`menuStateCode()`、原生菜单调用的 `window.__ANX_RUN__`、`desktopBridge()`；浏览器里不做任何事 |
 | `agent_nexus/ui_assets.py` | `ui_route()`：把上面的目录以 `/ui/<name>` 提供出去（只认目录里的直接文件和已知后缀，`Cache-Control: no-cache`、`nosniff`） |
 | `docs/mockups/*.html` | 用真实 `ui.css` 做的静态样稿；`mock.js` 用真实 `ui.js` 渲染外壳 |
@@ -455,6 +456,12 @@
 
 - **Agent 工作台** `#/`：最近活动包含继续对话、最近未归档的项目、待处理消息（未答提问优先，再按最近时间排列）。收件箱是同一工作台的另一个标签页，保留 `#/inbox` 和 `#/inbox/<thread_id>`；未读及待回答角标显示在组名上。未连接网关时本机对话仍可用，不强制跳转。子项是对话 `#/chat`、项目 `#/projects`、Agent 配置 `#/agent`。
 - **设备与连接** `#/connections`：显示网关连接、本机插件状态、应用更新、其他在线设备和最近远程。最近远程只在桌面收到首帧或内嵌终端就绪后记录，按网关来源和本机 ID 分开，仅在本地保存最近 5 台设备的 ID、服务种类和时间。设备名、在线状态和权限以当前设备列表为准；本机、已吊销和已移除的设备不显示。锁定、离线或不支持对应服务时不提供远程入口。子项是设备 `#/devices`、连接器 `#/connectors`、网关 `#/cloud`。原 `#/plugins` 与详情链接仍有效。
+
+- **设备** `#/devices`（`static/local/devices.js`）：左栏“我的设备”，本机在前，然后是在线的、离线的；每行是状态点、系统图标和名字。右侧从上到下：
+  - 标题行：深色状态胶囊、设备名（悬停显示设备 ID 和版本）、到网关的延迟和当前线路；列表 / 拓扑 / 地球的切换在右端。
+  - 桌面卡片：5:2 的桌面壁纸，上面是“进入桌面 →”，下面一排操作。本机只显示壁纸；进不去的设备壁纸变灰，写上次连接时间或原因。
+  - 活跃连接（`static/ui/owner-exec.js`，见 docs/active-mcp-connections.md）：正在进行的远控，和各个连接的调用。
+- **设备壁纸**（`wallpaper.py`，`GET /api/devices/{id}/wallpaper`）：对方当前设置的桌面壁纸，不是屏幕画面。设备把它缩成 1280 宽的 JPEG，经文件服务以固定名字 `anx:wallpaper` 提供；控制台每台留最近一张，先显示旧的，超过 10 分钟再到后台要新的，设备离线时仍显示旧的。纯色桌面、没人登录或对方版本较旧时没有图片，用该系统的内置渐变（`ui/sd-wall.css`，与服务器桌面共用）。
 
 ### 4.2 插件 `#/plugins`、`#/plugins/<name>`（样稿 `local-plugins.html`，`?open=install`）
 

@@ -87,8 +87,9 @@ class Peer:
     locked: bool = False
     lock_reported: bool = field(default=False, init=False, repr=False)
     #: ``hub_call links_report`` (``links/1``): how it reaches the other devices, when it said so
-    #: (monotonic), and its round trip to this gateway.
+    #: (monotonic), who controls it (``visits``), and its round trip to this gateway.
     links: list = field(default_factory=list)
+    visits: list = field(default_factory=list)
     links_at: float = 0.0
     gateway_rtt_ms: float | None = None
     #: ``links_report``'s ``relay`` (relay/2): its own relay.mode, NAT type, memory, and as a relay

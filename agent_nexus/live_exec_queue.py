@@ -49,8 +49,8 @@ class ExecObservationQueue:
     def finish(self,ticket,result,*,final=True):
         state,code=reply_status(result)
         sid=result["structuredContent"]["session_id"] if state=="device_running" else None
-        # Only fixed state, verified numeric receipt data, and an opaque key
-        # pass to the worker. Raw commands/output never enter the queue.
+        # Only fixed state, verified numeric receipt data, and an opaque key pass
+        # here; MCPActivity adds what a call answered as an event of its own.
         self.push(("finish",ticket,state,code,sid,final,self.observer.clock()))
 
     async def drain_for_owner(self):
@@ -82,6 +82,8 @@ class ExecObservationQueue:
                 self.inflight[ticket]=marker
         elif kind=="sent" and ticket in self.inflight:
             self.observer.sent(self.inflight[ticket])
+        elif kind=="answer" and ticket in self.inflight:
+            self.observer.answered(self.inflight[ticket],rest[0])
         elif kind=="finish" and ticket in self.inflight:
             marker=self.inflight[ticket]
             state,code,session,final,observed_at=rest

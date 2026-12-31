@@ -13,7 +13,7 @@ export const TOOL_LABELS = {
   exec_command: "执行命令", exec_wait: "等待命令", write_stdin: "输入", exec_kill: "结束命令", exec_list: "命令列表",
   file_read: "读取", file_write: "写入", edit_file: "编辑", patch_file: "编辑", file_list: "列目录", file_glob: "查找文件",
   file_grep: "搜索", file_stat: "文件信息", file_copy: "复制", file_copy_status: "复制进度", view_image: "查看图片",
-  device_list: "设备列表", use_device: "选择设备", device_info: "设备信息",
+  device_list: "设备列表", use_device: "选择设备", use_workspace: "选择工作区", device_info: "设备信息", screenshot: "截图",
   mail_send: "发邮件", mail_inbox: "收件箱", mail_read: "读邮件", mail_wait: "等邮件", mail_who: "在线会话",
   ask_user: "提问", toolsearch: "查找工具", mcplist: "MCP 列表",
   // Claude Code / Codex built-ins

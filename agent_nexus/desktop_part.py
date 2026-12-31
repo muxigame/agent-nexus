@@ -78,6 +78,7 @@ class DesktopPart:
             desktop = vnc.DesktopService(name, root=Path(root))
         if desktop is not None:
             self.hub = RemoteHub(None, desktop=desktop)
+            self.hub.on_visits = lambda: self._busy_changed(bulk_pacer.active_desktops)
             await self.hub.start()
         bulk_pacer.on_change = self._busy_changed
         port = await self._listen(host, console_port)
@@ -104,7 +105,9 @@ class DesktopPart:
         self.link.note("media", ports=ports)
 
     def _busy_changed(self, desktops: int) -> None:
-        self.link.note("busy", desktops=desktops, hosting=dict(self.hub.active) if self.hub is not None else {})
+        hub = self.hub
+        self.link.note("busy", desktops=desktops, hosting=dict(hub.active) if hub is not None else {},
+                       visits=list(hub.visits.values()) if hub is not None else [])
 
     # -- this computer's screen for another device
     async def ticket(self, *, params: dict) -> dict:

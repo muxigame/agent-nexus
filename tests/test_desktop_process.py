@@ -161,8 +161,12 @@ async def test_this_computers_screen_is_reached_through_the_processs_own_hub(tmp
         assert (await rh.read_frame(reader))[0] == rh.READY
         await _until(lambda: desktop.hosting.get("desktop") == 1)
         assert bulk_pacer.elsewhere >= 1, "a file copy in the core leaves room for the picture"
+        assert [(visit["service"], visit["caller"]) for visit in desktop.visits] == [("desktop", "pc-a")]
+        came = []
+        desktop.on_visits = lambda: came.append(len(desktop.visits))
         writer.close()
         await _until(lambda: desktop.hosting.get("desktop") == 0 and bulk_pacer.elsewhere == 0)
+        await _until(lambda: came == [0])
 
         async def peer(reader, writer):
             await desktop.serve({"screen": None}, reader, writer)

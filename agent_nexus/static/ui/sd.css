@@ -2,6 +2,7 @@
  * pure = macOS (menu bar, dock, traffic lights), mica = Windows 11 (taskbar, Start menu, Fluent captions),
  * adwaita = GNOME on Ubuntu (top bar, side dock, overview). Colours, type and controls come from the console's own
  * tokens and style-*.css; here are the shapes and materials those do not have. Movement: transform and opacity only. */
+@import url("/ui/sd-wall.css");
 
 .sd-view { position: absolute; inset: 0; }
 .sd-view[hidden] { display: none; }
@@ -16,25 +17,6 @@
 .sd-mono, .sd pre { font-family: var(--font-mono); font-size: 12px; }
 .sd input, .sd textarea, .sd pre, .sd-mono, .sd-select { user-select: text; -webkit-user-select: text; }
 
-/* ------------------------------------------------------------ wallpapers: gradients, no pictures */
-.sd-wall { position: absolute; inset: 0; z-index: -1; background-size: cover; background-position: center; transition: filter .4s; }
-.sd-wall::before, .sd-wall::after { content: ""; position: absolute; inset: 0; }
-.sd-wall[data-wall="pure"] { background: linear-gradient(168deg, #cfe3f7 0%, #dfe6f8 32%, #f6dfd9 68%, #f3c8b6 100%); }
-.sd-wall[data-wall="pure"]::before { background: radial-gradient(60% 46% at 78% 18%, rgba(255, 255, 255, .85), transparent 70%), radial-gradient(70% 60% at 12% 96%, #7fb0e8 0, transparent 66%), radial-gradient(52% 44% at 88% 92%, #f7a58c 0, transparent 70%); }
-.sd-wall[data-wall="pure"]::after { background: linear-gradient(192deg, transparent 52%, rgba(94, 138, 208, .38) 52.3%, rgba(94, 138, 208, 0) 78%), linear-gradient(170deg, transparent 62%, rgba(236, 132, 118, .34) 62.3%, rgba(236, 132, 118, 0) 88%); filter: blur(1px); }
-.sd-wall[data-wall="mica"] { background: radial-gradient(80% 90% at 50% 100%, #1d78ea 0, #0b48ad 42%, #07235e 100%); }
-.sd-wall[data-wall="mica"]::before { background: conic-gradient(from 0deg at 50% 82%, #9fd6ff 0 4deg, #2f86f2 16deg, #0d4fc4 26deg, #8fcdff 34deg, #2a7df0 50deg, #0b48b8 60deg, #7cc2ff 70deg, #1c69dd 88deg, transparent 104deg 256deg, #1c69dd 272deg, #86c8ff 290deg, #0b48b8 300deg, #2a7df0 312deg, #9bd3ff 326deg, #0d4fc4 336deg, #3a90f5 348deg, #9fd6ff 360deg);
-  -webkit-mask: radial-gradient(44% 70% at 50% 82%, #000 52%, transparent 78%); mask: radial-gradient(44% 70% at 50% 82%, #000 52%, transparent 78%); filter: blur(7px) saturate(1.1); }
-.sd-wall[data-wall="mica"]::after { background: radial-gradient(16% 18% at 50% 82%, rgba(226, 243, 255, .95), transparent 74%), radial-gradient(60% 30% at 50% 108%, rgba(120, 196, 255, .7), transparent 72%); }
-.sd-wall[data-wall="adwaita"] { background: linear-gradient(132deg, #2c001e 0%, #5e2750 34%, #a3324b 66%, #e95420 100%); }
-.sd-wall[data-wall="adwaita"]::before { background:
-  linear-gradient(116deg, transparent 0 41%, rgba(255, 255, 255, .055) 41.1% 58%, transparent 58.1%), linear-gradient(58deg, transparent 0 48%, rgba(255, 178, 122, .13) 48.1% 71%, transparent 71.1%), linear-gradient(152deg, transparent 0 62%, rgba(44, 0, 30, .26) 62.1%); }
-.sd-wall[data-wall="adwaita"]::after { background: radial-gradient(50% 60% at 84% 88%, rgba(255, 170, 110, .42), transparent 70%), radial-gradient(46% 60% at 8% 12%, rgba(119, 41, 83, .6), transparent 70%); }
-.sd-wall[data-wall="dusk"] { background: linear-gradient(180deg, #232a5c 0%, #5a4b93 38%, #c86f97 70%, #f6b48a 100%); }
-.sd-wall[data-wall="dusk"]::before { background: radial-gradient(18% 24% at 70% 74%, rgba(255, 226, 180, .9), transparent 70%), linear-gradient(174deg, transparent 72%, #3a2b62 72.3%), linear-gradient(186deg, transparent 80%, #251c48 80.3%); }
-.sd-wall[data-wall="forest"] { background: linear-gradient(180deg, #d8e8dd 0%, #9cc4ad 40%, #4c8a74 100%); }
-.sd-wall[data-wall="forest"]::before { background: linear-gradient(172deg, transparent 50%, rgba(66, 128, 104, .75) 50.3%), linear-gradient(188deg, transparent 62%, rgba(38, 92, 76, .85) 62.3%), linear-gradient(175deg, transparent 78%, #143f38 78.3%); }
-.sd-wall[data-wall="graphite"] { background: radial-gradient(90% 80% at 30% 10%, #4a505c, #23262d 60%, #16181d); }
 .sd[data-dark] .sd-wall:not([data-wall="graphite"], [data-wall="own"]) { filter: brightness(.6) saturate(1.05); }
 
 /* ------------------------------------------------------------ icons */

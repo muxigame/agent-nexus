@@ -35,7 +35,7 @@ import { mergeCatalog, mountSlashMenu, previewCommand, routeCommand } from "./sl
 import { sessionSections, sessionKey, forkMenuItems } from "./session-tree.js";
 import { mountSideResize } from "./side-resize.js";
 import { toolDisplay, formatToolInput, formatToolOutput, baseName, toolImages, viewPrefs } from "./tool-format.js";
-import { chatToolCard } from "./chat-tool-card.js";
+import { chatToolBody, chatToolCard } from "./chat-tool-card.js";
 import { fileMessageNode, imagePlaceholder, showImageModal } from "./file-message.js";
 import * as SQ from "./send-queue.js";
 import { projectPermissionChip } from "./project-model.js";
@@ -4105,25 +4105,10 @@ export function mountChat(container, api, opts = {}) {
     return view.showImages ? make() : imagePlaceholder(make, title);
   }
   function toolBody(ev, shown, input, output, images = []) {
-    const out = output ? formatToolOutput(output, { name: shown.tool, exitCode: ev.exit_code }) : null;
-    const inputNode = input.blocks.length || input.fields.length
-      ? el("div", { class: "chat-tool-args" },
-        input.fields.length ? el("dl", { class: "chat-tool-fields" }, input.fields.flatMap(([key, value]) => [el("dt", {}, key), el("dd", {}, value)])) : null,
-        input.blocks.map((b) => el("div", { class: "chat-tool-block" }, b.label ? el("div", { class: "chat-tool-block-label" }, b.label) : null,
-          el("pre", { class: "chat-tool-input" }, b.text))))
-      : null;
-    return el("div", { class: "chat-tool-body" },
-      inputNode,
-      out ? el("div", { class: "chat-tool-result" },
-        // red: only the chip that says it failed (a non-zero 退出码, 出错), never the shell name or the time
-        out.meta.length ? el("div", { class: "chat-tool-meta" }, out.meta.map((m, i) => el("span", { class: `chat-tool-chip ${i === out.badChip ? "bad" : ""}` }, m))) : null,
-        out.text ? el("pre", { class: `chat-tool-output ${out.json ? "json" : ""}` }, out.text) : el("div", { class: "faint xs" }, "没有输出"))
-        : images.length ? null : el("div", { class: "faint xs" }, ev.status === "running" ? "等待输出…" : "没有输出"),
-      images.length ? el("div", { class: "chat-tool-images" }, images.map((image, i) => toolImage(image, shown, i, "full"))) : null,
-      // nothing is lost: the full tool name and the arguments exactly as the Agent sent them
-      el("details", { class: "chat-tool-raw" }, el("summary", {}, "原始调用"),
-        el("div", { class: "chat-tool-raw-name mono" }, shown.raw, shown.server ? el("span", { class: "faint" }, `（${shown.server}）`) : null),
-        input.text ? el("pre", {}, input.text) : null));
+    return chatToolBody({ input, raw: shown.raw, server: shown.server,
+      out: output ? formatToolOutput(output, { name: shown.tool, exitCode: ev.exit_code }) : null,
+      none: !output && ev.status === "running" ? "等待输出…" : "没有输出",
+      images: images.map((image, i) => toolImage(image, shown, i, "full")) });
   }
   /** The device of a remote file_change (§4: `device` is the device's gateway id when the run device knew the
    *  workspace handle -- then `device_name` too -- else the call's workspace id or a device hint): {name, id} -- id

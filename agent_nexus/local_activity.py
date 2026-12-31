@@ -6,10 +6,10 @@ from time import monotonic
 from uuid import uuid4
 
 from .live_exec_audit_gateway import reply_status
-from .live_exec_summary import safe_summary
 from .live_mcp_activity import _FILES, _KNOWN, _SILENT
+from .live_texts import INPUT, TITLE, answer, brief
 
-MAX_BODY = 64 * 1024
+MAX_BODY = 512 * 1024
 MAX_EVENTS = 128
 
 
@@ -50,9 +50,10 @@ def receipt_map(raw, content_type):
             if isinstance(result, dict) and isinstance(result.get("content"), list) and type(result.get("isError")) is bool and "error" not in item:
                 state, code = reply_status(result)
                 tool_state = "tool_failed" if result["isError"] else "tool_succeeded"
+                text = answer(result)
             else:
-                state, code, tool_state = "unconfirmed", None, "unconfirmed"
-            outcomes[key] = (state, code, tool_state)
+                state, code, tool_state, text = "unconfirmed", None, "unconfirmed", ""
+            outcomes[key] = (state, code, tool_state, text)
     return {k:v for k,v in outcomes.items() if k not in dup}
 
 
@@ -60,6 +61,8 @@ class SelfActivity:
     def __init__(self, clock=monotonic):
         self.clock = clock
         self.rows = {}
+        #: row id -> {"id", "input", "output"}, the call as it was
+        self.calls = {}
         self.seq = 0
 
     def begin(self, messages):
@@ -80,15 +83,16 @@ class SelfActivity:
             args = args if isinstance(args, dict) else {}
             label = tool if tool in _KNOWN else "MCP tool"
             execution = tool == "exec_command"
-            summary = safe_summary(args.get("cmd")) if execution else label
+            summary = str(args.get("cmd"))[:TITLE] if execution else label
             self.seq += 1
             ident = uuid4().hex
-            self.rows[ident] = (now, None, now+300, dict(id=ident, seq=self.seq, summary=summary,
+            self.calls[ident] = {"id": ident, "input": brief(args, INPUT), "output": ""}
+            self.rows[ident] = (now, None, now+300, dict(id=ident, seq=self.seq, summary=summary, input=brief(args), detail=1,
                 tool_name=label, kind="exec" if execution else "file" if tool in _FILES else "tool",
                 state="gateway_sent"))
             pending[key] = (ident,execution)
             if len(self.rows) > MAX_EVENTS:
-                self.rows.pop(next(iter(self.rows)))
+                self._drop(next(iter(self.rows)))
         return pending
 
     def finish(self, pending, outcomes):
@@ -99,7 +103,9 @@ class SelfActivity:
             started,_,until,item = self.rows[ident]
             if now >= until:
                 continue
-            state,code,tool_state = outcomes.get(key,("unconfirmed",None,"unconfirmed"))
+            state,code,tool_state,text = outcomes.get(key,("unconfirmed",None,"unconfirmed",""))
+            self.calls[ident]["output"] = text
+            item["detail"] = 1 + len(text)
             item["state"] = state if execution else tool_state
             if code is not None and execution:
                 item["exit_code"] = code
@@ -109,12 +115,18 @@ class SelfActivity:
                 item["state"] = "unconfirmed"
             self.rows[ident] = (started,now,now+45,item)
 
+    def _drop(self, ident):
+        del self.rows[ident], self.calls[ident]
+
+    def detail(self, ident):
+        return self.calls.get(ident)
+
     def payload(self, device, label):
         now = self.clock()
         rows = []
         for ident,(started,done,until,item) in list(self.rows.items()):
             if until <= now:
-                del self.rows[ident]
+                self._drop(ident)
                 continue
             event = {**item,"target_device_id":device,"target_device_label":label,
                      "age_ms":max(0,int((now-started)*1000))}

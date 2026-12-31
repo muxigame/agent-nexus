@@ -52,7 +52,7 @@ test("tooluse shows the inner tool", async () => {
   assert.equal(shown.raw, "mcp__claude_ai_Agent_Nexus__tooluse");
   assert.equal(shown.inner.raw, "agent-nexus.file_read");
   const plugin = toolDisplay({ name: "mcp__agent-nexus__tooluse", input: { tool: "desktop.screenshot", arguments: {} } });
-  assert.equal(plugin.label, "screenshot");
+  assert.equal(plugin.label, "截图");
   assert.match(plugin.server, /desktop/);
 });
 

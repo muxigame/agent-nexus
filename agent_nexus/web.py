@@ -19,7 +19,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from . import __version__, desktop, features, logs
+from . import __version__, desktop, features, logs, wallpaper
 from . import paths as anx_paths
 from .registry import ICON_TYPES, RegistryError
 from .supervisor import Supervisor, SupervisorError
@@ -630,6 +630,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         from .federation import RoutingError
 
         headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        #: one call of the list, whole (its input and its output)
+        event = {"event": request.query_params["event"][:80]} if request.query_params.get("event") else {}
         def error(status, code):
             return JSONResponse({"error": code, "code": code}, status_code=status, headers=headers)
         try:
@@ -658,12 +660,15 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             if not local_mcp.settings["enabled"]:
                 return error(503, "active_exec_unavailable")
             ident, name = self_device()
+            if event:
+                found = local_mcp.activity.detail(event["event"])
+                return JSONResponse(found, headers=headers) if found else error(404, "event_gone")
             return JSONResponse(local_mcp.activity.payload(ident, name), headers=headers)
         binding = hub.connection_id
         if not binding or not hub.available:
             return error(503, "active_exec_unavailable")
         try:
-            reply = await hub.call("active_mcp_connections", dict(request.path_params), timeout=5)
+            reply = await hub.call("active_mcp_connections", {**request.path_params, **event}, timeout=5)
         except (RoutingError, asyncio.TimeoutError):
             return error(503, "active_exec_unavailable")
         try:
@@ -680,7 +685,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         if status == 403:
             return error(403, "active_exec_denied")
         if status == 404:
-            return error(404, "device_not_found")
+            return error(404, "event_gone" if event else "device_not_found")
         return error(503, "active_exec_unavailable")
 
     def self_device():
@@ -1556,13 +1561,12 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     async def remote_desktop_prepare(request: Request) -> JSONResponse:
         """Build (or reuse) the tunnel first, so the page can say which route it got."""
         from .federation import RoutingError
-        preview = "preview" in request.query_params
         binding = request.headers.get("X-ANX-Gateway")
         try:
             lock.require_unlocked()
             device_id = request.path_params["device_id"]
             if request.url.path.endswith("/desktop/passive/prepare"):
-                if preview or device_id.startswith("peer."):
+                if device_id.startswith("peer."):
                     raise remote.RemoteError(409, "invalid passive desktop request", "unsupported_passive_desktop")
                 if binding is not None:
                     await page_ready(binding, wait=0)
@@ -1574,10 +1578,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             if device_id.startswith("peer."):
                 path = peer_path(device_id, request)
                 caps = await path.peer_service.probe(path.network, path.target, "capabilities")
-                if preview or "desktop" not in caps.get("services", []):
+                if "desktop" not in caps.get("services", []):
                     raise PeerError("独立远程桌面未授权或不可用")
                 return peer_runtime.response({"route": "独立组网", "relayed": False})
-            if preview or binding is not None:
+            if binding is not None:
                 await page_ready(binding, wait=0)  # the page says what it waits for, and asks again
             connector = p2p_state["connector"]
             if connector is None:
@@ -1585,13 +1589,6 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             config = await p2p_config()
             if config is None:
                 raise remote.RemoteError(409, "网关未开启直连（需要 0.5.0 以上）", "no_p2p")
-            device_id = request.path_params["device_id"]
-            if preview:
-                # A preview asks for its own fresh ticket on the socket, never reusing
-                # the interactive viewer's warm ticket or issuing one on an aborted POST.
-                page_binding(binding)
-                return JSONResponse({"gateway_id": binding, "device_id": device_id},
-                                    headers={"Cache-Control": "no-store"})
             # The route for the page, and the ticket for the socket that follows (saves a round trip).
             screens.begin()  # its process starts meanwhile
             ticket_binding = hub.connection_id
@@ -1611,28 +1608,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             log.warning("the remote desktop process is not available: %s", exc)
             return JSONResponse({"error": "远程桌面进程没有启动，请重试", "code": "desktop_process"}, status_code=503)
 
-    async def preview_desktop(socket, device_id: str) -> None:
-        from .desktop_preview import PreviewSocket
-
-        binding = socket.query_params.get("gateway_id")
-        await page_ready(binding)
-        connection = hub.connection_id
-        ticket = await fetch_ticket(device_id, "desktop")
-        page_binding(binding)
-        if ticket.get("server_id") != device_id:
-            raise remote.RemoteError(409, "设备已变化，请刷新设备列表", "device_changed")
-        path, _route, token = await p2p_link(device_id, "desktop", ticket=ticket)
-        page_binding(binding)
-        # No redial/migration, video lane or reuse of a live desktop. The local
-        # connection generation is checked on each send, including the JPEG.
-        viewer = PreviewSocket(socket, lambda: connection == hub.connection_id and hub.available and not lock.locked)
-        connector = p2p_state["connector"]
-        with connector.hold(device_id) if connector is not None else contextlib.nullcontext():
-            await remote.DesktopSession(path, token).run(viewer)
-
     async def remote_desktop_socket(socket) -> None:
-        """The desktop sockets that end in this process: an independent network's device (its streams do) and a
-        device card's one picture. Every other session has its socket in the remote desktop process."""
+        """The desktop socket of an independent network's device: its streams end in this process. Every other
+        session has its socket in the remote desktop process."""
         from .federation import RoutingError
         protocols = socket.scope.get("subprotocols") or []
         await socket.accept(subprotocol="binary" if "binary" in protocols else None)
@@ -1641,22 +1619,12 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             device_id = socket.path_params["device_id"]
             if device_id.startswith("peer."):
                 try:
-                    if "preview" in socket.query_params:
-                        raise PeerError("独立远程桌面暂不支持快照")
                     path = peer_path(device_id, socket)
                     from .vnc import screen_index
                     await remote.DesktopSession(path, "", screen=screen_index(dict(socket.query_params))).run(socket)
                 except (PeerError, OSError, asyncio.TimeoutError):
                     with contextlib.suppress(Exception):
                         await socket.close(code=4404, reason="peer desktop unavailable")
-                return
-            if "preview" in socket.query_params:
-                from .desktop_preview import MAX_SECONDS
-                try:
-                    await asyncio.wait_for(preview_desktop(socket, device_id), MAX_SECONDS)
-                except (asyncio.TimeoutError, ConnectionError):
-                    with contextlib.suppress(RuntimeError, OSError):
-                        await socket.close(code=4408)
                 return
             raise remote.RemoteError(409, "this device's desktop has a socket of its own: prepare it first", "no_session")
         except LockError as exc:
@@ -2389,9 +2357,35 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     if getattr(sup.cfg, "files", True):
         from . import accounts as anx_accounts_files
         file_share = anx_file_share.FileShare(account=lambda: anx_accounts_files.effective(sup.cfg.root, "terminal"))
+        file_share.made[wallpaper.PATH] = lambda: wallpaper.picture(sup.cfg.root)
         hub.handlers.update(file_share.handlers())
         hub.workspace_copy_unlocked = lambda: not lock.locked
         hub.extra_features = (*hub.extra_features, anx_file_share.FEATURE, anx_file_share.FEATURE_V2)
+
+    # -- the wallpapers on the device page (wallpaper.py) --
+    async def fetch_wallpaper(device_id: str) -> bytes | None:
+        try:
+            _meta, chunks = await file_transfer.relay_get(sup.cfg.root, device_id, wallpaper.PATH)
+            return b"".join([chunk async for chunk in chunks])
+        except file_transfer.TransferError as exc:
+            if exc.status == 422:  # the device's own answer: it has none, or does not know the question
+                return None
+            raise
+
+    wallpapers = wallpaper.Wallpapers(sup.cfg.root, fetch_wallpaper)
+
+    async def device_wallpaper(request: Request) -> Response:
+        """``GET /api/devices/{id}/wallpaper``: the picture on a device's desktop; nothing (204) when there is none to show."""
+        device_id = request.path_params["device_id"]
+        file = None
+        with contextlib.suppress(OSError):
+            if device_id == self_device()[0]:
+                file = await asyncio.to_thread(wallpaper.picture, sup.cfg.root)
+            elif not lock.locked:
+                file = await wallpapers.get(device_id)
+        if file is None:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        return FileResponse(file, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=60"})
 
     # -- copy jobs (fxjob/1, docs/design.md §18): file_copy runs here, the bytes go straight to the other device --
     from .file_copy_device import CopyJobs, FEATURE as FXJOB_FEATURE, Links
@@ -2983,6 +2977,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 hub.extra_features = (*hub.extra_features, features.PASSIVE_DESKTOP)
         p2p_state["hub"] = remote_hub
         screens.hosting = remote_hub.active
+        remote_hub.on_visits = screens.on_visits = lambda: links_task["wake"].set()
         apply_relay_role({"relay": relay_state["local"] == "on"})  # until the gateway says otherwise
 
         async def remote_ticket(params: dict) -> dict:
@@ -3100,7 +3095,14 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
 
         hub.on_attach.append(start_mesh)
 
-    links_task: dict[str, asyncio.Task | None] = {"task": None}
+    links_task: dict[str, Any] = {"task": None, "wake": asyncio.Event()}
+
+    def visits() -> list[dict]:
+        """Who controls this device now, for the gateway's active connections."""
+        import time as _time
+        now, remote_hub = _time.time(), p2p_state.get("hub")
+        return [{"id": row["id"], "service": row["service"], "caller": row["caller"], "age_s": max(0.0, now - row["since"])}
+                for row in [*(remote_hub.visits.values() if remote_hub is not None else ()), *screens.visits]]
 
     def apply_lane_rollout(value) -> None:
         """The gateway's stage for a device with remote.udp_lane ``auto`` (lane_rollout.py): off / lan / on."""
@@ -3112,7 +3114,8 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             screens.lane_changed()
 
     async def report_links_forever() -> None:
-        """Tell the gateway how this device reaches the others (``links/1``), every 30 s.
+        """Tell the gateway how this device reaches the others and who controls it (``links/1``), every 30 s and
+        when somebody came or left.
 
         The gateway console draws everyone's reports as one picture; the call's own round trip
         is this device's latency to the gateway, shown next to 在线 everywhere.
@@ -3120,12 +3123,13 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         import time as _time
         from .features import LANE_METRICS, LINKS
         while True:
+            links_task["wake"].clear()
             try:
                 if hub.available and LINKS in hub.features:
                     links = [{"peer": peer, "kind": link["state"], "via": link.get("via_id") or "",
                               "rtt_ms": link.get("rtt_ms"), "pinned": bool(link.get("pinned"))}
                              for peer, link in (await connection_snapshot()).items()]
-                    args: dict[str, Any] = {"links": links, "gateway_rtt_ms": gateway_rtt["ms"]}
+                    args: dict[str, Any] = {"links": links, "gateway_rtt_ms": gateway_rtt["ms"], "visits": visits()}
                     if LANE_METRICS in hub.features and getattr(sup.cfg, "remote_udp_lane", "on") != "off":
                         args.update(await screens.report())  # lanes, lane_totals (lane_metrics.py)
                     if p2p_state.get("hub") is not None:
@@ -3148,7 +3152,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 raise
             except Exception as exc:
                 log.debug("links report failed: %s", exc)
-            await asyncio.sleep(30)
+            await asyncio.sleep(0.3)  # several changes at once are one report
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(links_task["wake"].wait(), 30)
 
     async def start_links_report() -> None:
         if links_task["task"] is None or links_task["task"].done():
@@ -3513,6 +3519,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/active-exec/{device}", local_active_exec),
         Route("/api/topology", network_topology),
         Route("/api/devices/{device_id}/alias", put_device_alias, methods=["PUT"]),
+        Route("/api/devices/{device_id}/wallpaper", device_wallpaper),
         Route("/api/devices/{device_id}/location", put_device_location, methods=["PUT"]),
         Route("/api/devices/{device_id}/relay", put_device_relay, methods=["PUT"]),
         Route("/api/devices/{device_id}/revoke", revoke_device, methods=["POST"]),

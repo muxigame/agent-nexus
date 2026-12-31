@@ -8,13 +8,16 @@ every agent-facing input that takes a device accepts either spelling.
 """
 from __future__ import annotations
 
+import contextlib
 import time
+import uuid
 from typing import Any
 
 from .federation import Hub, Peer, RoutingError
 from .lane_rollout import LANE, LaneRollout, clean_lanes, clean_totals
 from .osinfo import family
 from .relay_policy import RelayPolicy, clean_report
+from .remote_hub import CONTROL
 from .store import GatewayStore, clean_hostname
 
 
@@ -51,6 +54,8 @@ class Devices:
         self.relays = RelayPolicy(hub, store)
         #: the UDP lane's rollout: the owner's stages and what viewers measure (lane_rollout.py, lane-metrics/1)
         self.lane_rollout = LaneRollout(store)
+        #: sessions this gateway carries itself (:meth:`carrying`)
+        self.carried: dict[str, dict] = {}
 
     # -- names --------------------------------------------------------------
     def _known(self) -> dict[str, dict]:
@@ -350,6 +355,11 @@ class Devices:
                           "rtt_ms": float(rtt) if isinstance(rtt, (int, float)) and 0 <= rtt < 600000 else None,
                           "pinned": bool(item.get("pinned"))})
         peer.links, peer.links_at = links, time.monotonic()
+        peer.visits = [{"id": item["id"][:40], "service": item["service"], "target": peer.agent_id,
+                        "caller": str(item.get("caller") or "")[:200], "at": peer.links_at - float(item["age_s"])}
+                       for item in (args["visits"][:self.MAX_LINKS] if isinstance(args.get("visits"), list) else [])
+                       if isinstance(item, dict) and isinstance(item.get("id"), str) and item.get("service") in CONTROL
+                       and isinstance(item.get("age_s"), (int, float)) and 0 <= item["age_s"] < 1e9]
         rtt = args.get("gateway_rtt_ms")
         if isinstance(rtt, (int, float)) and 0 <= rtt < 600000:
             peer.gateway_rtt_ms = float(rtt)
@@ -371,6 +381,38 @@ class Devices:
                                                        settings)
             self.relays.told[peer.agent_id] = result["relay_role"]
         return result
+
+    @contextlib.contextmanager
+    def carrying(self, service: str, target: str, caller: str):
+        """A session the gateway itself carries to ``target``; ``caller``: a device, or "" for its own console."""
+        ident = uuid.uuid4().hex[:12]
+        self.carried[ident] = {"id": ident, "service": service, "target": target, "caller": caller, "at": time.monotonic()}
+        try:
+            yield
+        finally:
+            del self.carried[ident]
+
+    def remote_sessions(self, device: str | None = None) -> list[dict]:
+        """Who controls whom now, the newest first: all of it, or what ``device`` has a part in."""
+        now = time.monotonic()
+        peers = dict(self.hub.peers)
+        rows = [(row, self._way(peers, row["caller"], row["target"]))
+                for peer in peers.values() if now - peer.links_at <= self.LINKS_TTL_S for row in peer.visits]
+        rows += [(row, {"kind": "gateway"}) for row in list(self.carried.values())]
+        return [{"id": row["id"], "service": row["service"], "age_ms": round((now - row["at"]) * 1000), "way": way,
+                 "target_device_id": row["target"], "target_device_label": self.display_name(row["target"]),
+                 "caller_device_id": row["caller"],
+                 "caller_device_label": self.display_name(row["caller"]) if row["caller"] else "网关控制台"}
+                for row, way in sorted(rows, key=lambda pair: -pair[0]["at"]) if device in (None, row["target"], row["caller"])]
+
+    def _way(self, peers: dict[str, Peer], caller: str, target: str) -> dict:
+        """How ``caller`` reaches ``target``, as either of them reported: {"kind", "via", "rtt_ms"}."""
+        for one, other in ((caller, target), (target, caller)):
+            for link in peers[one].links if one in peers else ():
+                if link["peer"] == other:
+                    return {"kind": link["kind"], "via": self.display_name(link["via"]) if link["via"] else "",
+                            "rtt_ms": round(link["rtt_ms"]) if link["rtt_ms"] is not None else None}
+        return {}
 
     def topology(self) -> dict:
         """Every device and every live link between them, merged from both ends' reports.

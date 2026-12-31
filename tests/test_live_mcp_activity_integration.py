@@ -202,7 +202,11 @@ def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkey
                 view = desktop.get("/api/active-exec",headers=headers)
                 assert view.status_code == 200 and view.headers["Cache-Control"] == "no-store"
                 assert len(view.json()["sessions"]) == 3
-                assert "last-private-path" not in view.text
+                edited = next(event for row in view.json()["sessions"] for event in row["history"] if event["tool_name"] == "edit_file")
+                assert edited["input"] == {"path":"last-private-path","old_string":"fixture-old","new_string":"fixture-new"}
+                whole = desktop.get("/api/active-exec?event="+edited["id"],headers=headers)
+                assert whole.json()["input"] == edited["input"] and "synthetic-file-private" in whole.json()["output"]
+                assert desktop.get("/api/active-exec/"+DEVICES[0]+"?event="+edited["id"],headers=headers).status_code == 404
                 scoped = desktop.get("/api/active-exec/"+DEVICES[1],headers=headers).json()["sessions"]
                 assert scoped and all(event["target_device_id"] == DEVICES[1]
                                       for row in scoped for event in row["history"])
@@ -260,15 +264,19 @@ def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkey
             execution=[x for x in primary["history"] if x["tool_name"]=="exec_command"]
             assert [x["exit_code"] for x in execution]==[8,0]
             assert execution[0]["seq"] < primary["commands"][0]["seq"]
-            assert "hidden-test" not in execution[1]["summary"]
+            assert execution[1]["summary"] == "python -B -m pytest -q hidden-test"
             assert len(primary["history"])==6 and "exec_wait" not in repr(primary["history"])
             assert any(x.get("intent") == label and x["tool_name"]=="use_device" for x in primary["history"])
             device_rows=client.get("/api/owner/active-exec/"+DEVICES[1]).json()["sessions"]
             assert len(device_rows)==1 and device_rows[0]["id"]==primary["id"]
             assert all(x["target_device_id"]==DEVICES[1] for x in device_rows[0]["history"])
-            for secret in ("private-label","synthetic-path-private","synthetic-file-private",
-                           "synthetic-output-private","synthetic-private-slow","last-private-path",a,b,independent):
-                assert secret not in repr(rows)
+            # the arguments are in the list, what came back is fetched by the call's id
+            assert "synthetic-private-slow" in repr(rows) and "synthetic-path-private" in repr(rows)
+            for apart in ("private-label","synthetic-file-private","synthetic-output-private",a,b,independent):
+                assert apart not in repr(rows)
+            edited = next(x for x in primary["history"] if x["tool_name"]=="edit_file")
+            assert "synthetic-file-private" in client.get("/api/owner/active-exec?event="+edited["id"]).json()["output"]
+            assert client.get("/api/owner/active-exec?event=gone").status_code == 404
             route(first,b,DEVICES[1],"fixture_index_query",mcp="fixture",value="private-arguments")
             route(first,b,DEVICES[1],"sk_secret123_fixture",mcp="fixture")
             route(first,b,DEVICES[1],"fixture_broken_receipt",mcp="fixture")
@@ -289,10 +297,9 @@ def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkey
             assert "exit_code" not in history[0] and history[1]["state"]=="device_running"
             assert history[2]["tool_name"]=="fixture_malformed_reply" and history[2]["state"]=="unconfirmed"
             assert history[3]["tool_name"]=="fixture_broken_receipt" and history[3]["state"]=="unconfirmed"
-            assert history[4]["tool_name"]=="MCP tool" and history[4]["state"]=="tool_succeeded"
+            assert history[4]["tool_name"]=="sk_secret123_fixture" and history[4]["state"]=="tool_succeeded"
             assert history[5]["tool_name"]=="fixture_index_query" and history[5]["state"]=="tool_succeeded"
-            for value in ("private-arguments","private-user-input","sk_secret123_fixture"):
-                assert value not in repr(targeted["history"])
+            assert history[5]["input"]=={"value":"private-arguments"} and history[0]["input"]["chars"]=="private-user-input"
             call(first,"exec_command",{"cmd":"git status","workspace_id":active_a,"intent":label})
             assert dispatched[-1] == ("exec_command",{"cmd":"git status"})
             call(first,"exec_command",{"cmd":"git status","workspace_id":active_a,"intent":sensitive})
@@ -302,7 +309,7 @@ def test_owner_mcp_sessions_keep_clients_separate_across_devices(tmp_path,monkey
             assert "intent" not in events[0] and events[1]["intent"]==label
             assert any(event["tool_name"]=="fixture_index_query" and event.get("intent")==label
                        for event in refreshed["history"])
-            assert sensitive not in repr(refreshed) and "native arbitrary field" not in repr(refreshed)
+            assert sensitive not in repr(refreshed)
             prior_dispatches = len(dispatched)
             # A retained historical association cannot issue a new report or command.
             assert call(first,"report_progress",{"description":label,"workspace_id":a})["status"] == "workspace_unavailable"

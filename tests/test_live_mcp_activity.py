@@ -84,13 +84,44 @@ def test_pending_receipt_after_45_seconds_is_still_valid_but_budget_expiry_is_un
     clock[0]+=45
     assert not a.owner_payload()["sessions"]
 
-def test_only_safe_catalog_names_are_displayed():
+def test_only_tools_that_exist_are_named():
     from agent_nexus.live_mcp_activity import display_tool
     assert display_tool("fixture_index_query",True)=="fixture_index_query"
     assert display_tool("fixture_index_query",False)=="MCP tool"
-    for unsafe in ("ghp_012345678abcd","sk_secret123_fixture","my_api-key","reallylongsinglewordthatlooksencoded",
-                   "foo bar","foo\nbar","foo/bar","foo='.env'", "a_0951342812197","t_"+("a"*51),None):
-        assert display_tool(unsafe,True)=="MCP tool"
+    assert display_tool("exec_command")=="exec_command" and display_tool(None,True)=="MCP tool"
+
+
+async def test_a_call_is_kept_as_it_was_and_its_output_fetched_by_id(monkeypatch):
+    from agent_nexus import live_mcp_activity as live
+    a,p,_,clock,grants=fixture()
+    def call(tool,args,result,execution=True,final=True,**extra):
+        attempt=live.Attempt(a,"client","grant",None,clock[0])
+        attempt.route(p,tool,args,"h1",registered=True,execution=execution)
+        attempt.sent()
+        attempt.finish({"isError":False,"content":[],**result},final=final,confirmed=True)
+    long="printf '%s' "+"x"*600
+    call("exec_command",{"cmd":long,"workdir":"/srv/demo"},{"structuredContent":{"session_id":7,"output":"first\n"}})
+    call("exec_wait",{"session_id":7},{"structuredContent":{"exit_code":0,"output":"second\n"}})
+    call("file_read",{"path":"/srv/demo/notes.txt"},{"content":[{"type":"text","text":"the notes"},
+                                                              {"type":"image","data":"A"*4096,"mimeType":"image/png"}]},False)
+    await a.events.drain_for_owner()
+    read,command=a.owner_payload("device")["sessions"][0]["history"]
+    assert command["summary"]==long[:live.TITLE] and command["exit_code"]==0
+    assert command["input"]["workdir"]=="/srv/demo" and command["input"]["cmd"].endswith(f"…（共 {len(long)} 字）")
+    assert read["input"]=={"path":"/srv/demo/notes.txt"} and "the notes" not in repr(a.owner_payload())
+    # the list says there is more (and that there is more than before); one call whole, by its id
+    assert command["detail"]==1+len("first\nsecond\n")
+    assert a.detail(command["id"])=={"id":command["id"],"input":{"cmd":long,"workdir":"/srv/demo"},"output":"first\nsecond\n"}
+    assert a.detail(read["id"],"device")["output"]=="the notes\n[image/png，3 KB]"
+    assert a.detail(read["id"],"another") is None and a.detail("unknown") is None
+    # all of them together stay under a limit: the oldest call loses its texts, not its line
+    monkeypatch.setattr(live,"KEPT",300)
+    call("file_read",{"path":"/srv/demo/big.txt"},{"content":[{"type":"text","text":"y"*200}]},False)
+    await a.events.drain_for_owner()
+    history=a.owner_payload("device")["sessions"][0]["history"]
+    assert len(history)==3 and "detail" in history[0] and "detail" not in history[2] and a.detail(command["id"]) is None
+    grants.clear()
+    assert a.detail(history[0]["id"]) is None
 
 
 def test_live_report_remains_pinned_after_history_wrap_and_never_creates_a_running_call():

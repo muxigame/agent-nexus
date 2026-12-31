@@ -68,3 +68,76 @@ def test_gateway_finds_its_own_place(monkeypatch):
     assert devices.topology()["gateway"]["geo"]["label"] == "美国 加利福尼亚"
     devices.gateway_host, devices._gateway_geo = None, (float("-inf"), None)
     assert devices.gateway_geo() is None
+
+
+def test_who_controls_whom():
+    devices, hub = directory("a", "b", "r")
+    devices.display_name = lambda ident: f"<{ident}>"
+    devices.links_report(hub.peers["a"], {"links": [{"peer": "b", "kind": "relay", "via": "r", "rtt_ms": 40.4}]})
+    result = devices.links_report(hub.peers["b"], {"links": [], "visits": [
+        {"id": "one", "service": "desktop", "caller": "a", "age_s": 90},
+        {"id": "two", "service": "system", "caller": "r", "age_s": 5},
+        {"id": "three", "service": "files", "caller": "a", "age_s": 1},      # nobody controls anything
+        {"id": "four", "service": "desktop", "caller": "a", "age_s": "x"}, "junk"]})
+    assert result == {"links": 0}
+    with devices.carrying("terminal", "a", ""):
+        rows = devices.remote_sessions()
+        assert [(r["service"], r["caller_device_label"], r["target_device_label"], r["way"]) for r in rows] == [
+            ("terminal", "网关控制台", "<a>", {"kind": "gateway"}), ("system", "<r>", "<b>", {}),
+            ("desktop", "<a>", "<b>", {"kind": "relay", "via": "<r>", "rtt_ms": 40})]
+        assert 90_000 <= rows[2]["age_ms"] < 95_000
+        # on the page of either end, not on anybody else's
+        assert {r["service"] for r in devices.remote_sessions("a")} == {"terminal", "desktop"}
+        assert [r["service"] for r in devices.remote_sessions("r")] == ["system"]
+    assert not any(r["service"] == "terminal" for r in devices.remote_sessions())
+    devices.links_report(hub.peers["b"], {"links": []})  # they left
+    assert devices.remote_sessions() == []
+    devices.links_report(hub.peers["b"], {"links": [], "visits": [{"id": "x", "service": "terminal", "caller": "a", "age_s": 0}]})
+    hub.peers["b"].links_at -= devices.LINKS_TTL_S + 1
+    assert devices.remote_sessions() == []
+
+
+def test_a_device_reports_who_came_and_left_at_once(tmp_path, monkeypatch):
+    import json
+
+    from starlette.testclient import TestClient
+    from test_remote_m19 import _free_port
+
+    from agent_nexus import p2p, p2p_firewall, remote, terminal
+    from agent_nexus.supervisor import Supervisor
+    from agent_nexus.web import build_app
+    (tmp_path / "agent-nexus.json").write_text(json.dumps({
+        "manager": {"port": _free_port()}, "builtins": False, "scan": [], "cloud": {"enabled": False}}), encoding="utf-8")
+    monkeypatch.setattr(remote, "credentials", lambda root: ("https://gw.example", "me", "t" * 40))
+    monkeypatch.setattr(terminal, "available", lambda: True)
+    monkeypatch.setattr(p2p_firewall, "launch_path", lambda *_: "fake")
+    monkeypatch.setattr(p2p, "AgentSidecar", lambda *_, **__: None)
+    monkeypatch.setattr(p2p, "Connector", lambda *_, **__: SimpleNamespace(close=lambda: None, links={}))
+    reports = []
+
+    def until(count):
+        deadline = time.monotonic() + 5
+        while len(reports) < count and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return [(visit["service"], visit["caller"]) for visit in reports[count - 1]["visits"]]
+    app = build_app(Supervisor(tmp_path))
+    with TestClient(app, base_url=app.app.state.sup.cfg.base_url) as client:
+        state = app.app.state
+
+        async def call(method, params, timeout=None):
+            if method == "links_report":
+                reports.append(params)
+            return {"links": 0} if method == "links_report" else {}
+        state.hub.call = call
+        client.portal.call(state.hub.attach, lambda message: None, {"features": ["hub_call/1", "links/1"]})
+        assert until(1) == []
+        session = state.p2p["hub"]._counted("terminal", "pc-a")
+        client.portal.call(session.__enter__)
+        assert until(2) == [("terminal", "pc-a")]
+        # a desktop's viewers are counted by its own process
+        client.portal.call(lambda: state.desktop._busy(1, {"desktop": 1}, [
+            {"id": "d", "service": "desktop", "caller": "pc-b", "since": time.time() - 60}]))
+        assert until(3) == [("terminal", "pc-a"), ("desktop", "pc-b")] and reports[2]["visits"][1]["age_s"] >= 60
+        client.portal.call(session.__exit__, None, None, None)
+        client.portal.call(lambda: state.desktop._busy(0, {}, []))
+        assert until(4) == [] or until(5) == []

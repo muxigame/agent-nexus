@@ -39,7 +39,7 @@ class Viewing:
     """One page of this console on another device's desktop, from the token it is given to the end of its session."""
     device_id: str
     passive: bool = False
-    #: the gateway connection the page was opened on, when it named one (web.preview_binding)
+    #: the gateway connection the page was opened on, when it named one (web.page_binding)
     binding: str | None = None
     until: float = field(default_factory=lambda: time.monotonic() + OFFER_TTL_S)
     #: how the session reaches the device now; None: its socket is not open yet
@@ -79,6 +79,9 @@ class DesktopProcess:
         #: how many viewers this computer's screen has now, per service (the console shares the remote hub's
         #: ``active`` for it, which the automatic update waits for)
         self.hosting: dict[str, int] = {}
+        #: and who they are (RemoteHub.visits); ``on_visits`` is called when that changed
+        self.visits: list[dict] = []
+        self.on_visits: Callable[[], None] = lambda: None
         #: server desktops open here: device id -> when its page asked for something last
         self.pages: dict[str, float] = {}
         self.nested: list[dict] = []
@@ -104,7 +107,7 @@ class DesktopProcess:
         for token in list(self.viewings):
             self._closed(token)
         self.ports, self.media = {}, []
-        self._busy(0, {})
+        self._busy(0, {}, [])
         self.nested = []
         self.routes_changed()
 
@@ -119,10 +122,13 @@ class DesktopProcess:
         self.media = [int(port) for port in ports]
         self.routes_changed()
 
-    def _busy(self, desktops: int, hosting: dict[str, int]) -> None:
+    def _busy(self, desktops: int, hosting: dict[str, int], visits: list[dict]) -> None:
         bulk_pacer.elsewhere = desktops
         for service in ("desktop", PASSIVE_SERVICE):
             self.hosting[service] = hosting.get(service, 0)
+        if visits != self.visits:
+            self.visits = visits
+            self.on_visits()
 
     # -- this computer's screen for another device
     async def ticket(self, params: dict) -> dict:

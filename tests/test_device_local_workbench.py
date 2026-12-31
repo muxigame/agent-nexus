@@ -4,6 +4,7 @@ import functools
 import http.server
 import json
 import os
+import re
 import threading
 
 import pytest
@@ -92,7 +93,7 @@ def test_own_device_detail(fixture_browser, width):
         rows.first.click()
         detail = page.locator(".device-detail")
         pw.expect(detail.get_by_role("heading", name="This device")).to_be_visible()
-        pw.expect(detail.get_by_text("Agent Nexus 0.8.61")).to_be_visible()
+        pw.expect(detail.get_by_role("heading", name="This device")).to_have_attribute("title", re.compile("0\\.8\\.61"))
         pw.expect(detail.get_by_role("heading", name="活跃连接")).to_be_visible()
         pw.expect(detail.get_by_text("暂时无法显示", exact=False)).to_be_visible()
         pw.expect(detail.get_by_role("link", name="查看网关")).to_have_attribute("href", "#/network")
@@ -141,7 +142,7 @@ def test_trusted_device_exec_is_inline_and_scoped(fixture_browser, width):
         context.route(origin + "/api/devices", lambda route: route.fulfill(json=catalog))
         responses = {
             "local": {"sessions": [connection("local", "device_exit")]},
-            "peer": {"sessions": [connection("peer", label="python -B -m pytest … 参数隐藏"),
+            "peer": {"sessions": [connection("peer", label="python -B -m pytest -q tests"),
                                   {**connection("local", label="foreign item"), "id": "foreign"}]},
         }
         requests, pending = [], []
@@ -189,7 +190,6 @@ def test_trusted_device_exec_is_inline_and_scoped(fixture_browser, width):
         assert latest.evaluate("(el) => el.scrollWidth>el.clientWidth && getComputedStyle(el).textOverflow==='ellipsis'")
         assert latest.evaluate("(el) => getComputedStyle(el).animationName") == "owner-exec-reveal"
         card.get_by_role("button", name="MCP 连接 01").click()
-        pw.expect(card.get_by_role("heading", name="执行历史")).to_be_visible()
         pw.expect(card.locator(".owner-exec-history").get_by_text("读取文件")).to_be_visible()
         assert "private-raw-output" not in card.inner_text()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -203,13 +203,13 @@ def test_trusted_device_exec_is_inline_and_scoped(fixture_browser, width):
         assert pending
         delayed["local"] = False
         choose("peer")
-        pw.expect(latest).to_have_text("python -B -m pytest … 参数隐藏")
+        pw.expect(latest).to_have_text("python -B -m pytest -q tests")
         for old in pending:
             try:
                 old.fulfill(json={"sessions": [connection("local", seq=9, label="stale data")]})
             except pw.Error:
                 pass  # actual network abort wins
-        pw.expect(latest).to_have_text("python -B -m pytest … 参数隐藏")
+        pw.expect(latest).to_have_text("python -B -m pytest -q tests")
         assert "foreign item" not in card.inner_text()
         assert not errors
         assert all(header == "1" for _, header in requests)
@@ -219,7 +219,7 @@ def test_trusted_device_exec_is_inline_and_scoped(fixture_browser, width):
         # device catalog flags all clear any previously expanded history.
         for status, text in [(403, "访问被拒绝"), (503, "暂未提供"), (404, "已不在当前网关")]:
             card.locator(".owner-exec-toggle").click()
-            pw.expect(card.get_by_role("heading", name="执行历史")).to_be_visible()
+            pw.expect(card.locator(".owner-exec-calls")).to_be_visible()
             responses["peer"] = {"status": status, "sessions": [connection("peer")]}
             pw.expect(card.get_by_text(text, exact=False)).to_be_visible()
             pw.expect(card.locator("pre")).to_have_count(0)
@@ -274,7 +274,7 @@ def test_global_active_exec_and_no_gateway_hides_entry(fixture_browser, width):
         context.route(origin + "/api/devices", lambda route: route.fulfill(json=catalog))
         context.route(origin + "/api/topology", lambda route: route.fulfill(json={"devices": PEERS, "edges": []}))
         seen = []
-        local, peer = connection("local"), connection("peer", seq=3, label="python -m pytest … 参数隐藏")
+        local, peer = connection("local"), connection("peer", seq=3, label="python -m pytest -q tests")
         row = {**peer, "device_ids": ["local","peer"], "history": [*peer["history"],*local["history"]]}
         def api(route):
             seen.append(route.request.headers.get("x-anx"))
@@ -286,10 +286,11 @@ def test_global_active_exec_and_no_gateway_hides_entry(fixture_browser, width):
         global_card = page.get_by_role("region", name="全网活跃连接")
         pw.expect(global_card).to_have_count(0)
         page.get_by_role("button", name="全网").click()
-        pw.expect(global_card.locator(".owner-exec-command")).to_have_text("python -m pytest … 参数隐藏")
+        pw.expect(global_card.locator(".owner-exec-command")).to_have_text("python -m pytest -q tests")
         global_card.locator(".owner-exec-toggle").click()
+        global_card.locator(".owner-exec-history details.chat-tool > summary").evaluate_all("(rows) => rows.forEach(row => row.click())")
         pw.expect(global_card.locator(".owner-exec-history pre").get_by_text("git status")).to_be_visible()
-        pw.expect(global_card.locator(".owner-exec-history pre").get_by_text("python -m pytest … 参数隐藏")).to_be_visible()
+        pw.expect(global_card.locator(".owner-exec-history pre").get_by_text("python -m pytest -q tests")).to_be_visible()
         assert seen and set(seen) == {"1"}
         page.get_by_role("button", name="本机", exact=True).click()
         pw.expect(global_card).to_have_count(0)
@@ -321,7 +322,7 @@ def test_standalone_only_local_device_has_activity_and_recovers_mode_transition(
         def history(route):
             path = route.request.url.removeprefix(origin)
             captured.append((path, route.request.headers.get("x-anx")))
-            summary = "git --version" if path == "/api/active-exec-self" else "python -B -m pytest … 参数隐藏"
+            summary = "git --version" if path == "/api/active-exec-self" else "python -B -m pytest -q tests"
             route.fulfill(json={"sessions": [connection("local", label=summary),
                          {**connection("peer", label="foreign command"), "id": "foreign"}]})
         context.route(origin + "/api/active-exec-self", history)
@@ -340,7 +341,7 @@ def test_standalone_only_local_device_has_activity_and_recovers_mode_transition(
         pw.expect(card.locator(".owner-exec-command")).to_have_text("git --version")
         pw.expect(card.get_by_text("仅本机")).to_be_visible()
         card.locator(".owner-exec-toggle").click()
-        pw.expect(card.get_by_role("heading", name="执行历史")).to_be_visible()
+        pw.expect(card.locator(".owner-exec-calls")).to_be_visible()
         assert "foreign command" not in card.inner_text()
         assert captured and set(captured) == {("/api/active-exec-self","1")}
         choose("peer")
@@ -359,7 +360,7 @@ def test_standalone_only_local_device_has_activity_and_recovers_mode_transition(
         page.get_by_role("button", name="列表").click()
         page.evaluate('window.dispatchEvent(new Event("online"))')
         choose("local")
-        pw.expect(card.locator(".owner-exec-command")).to_have_text("python -B -m pytest … 参数隐藏")
+        pw.expect(card.locator(".owner-exec-command")).to_have_text("python -B -m pytest -q tests")
         pw.expect(card.get_by_text("仅本机")).to_have_count(0)
         assert ("/api/active-exec/local","1") in captured
         catalog["lock"] = {"locked":True}
@@ -367,3 +368,49 @@ def test_standalone_only_local_device_has_activity_and_recovers_mode_transition(
         pw.expect(card.get_by_text("解锁本机后可查看。")).to_be_visible()
         pw.expect(card.locator("pre")).to_have_count(0)
         assert all(url.startswith(origin + "/") for url in traffic)
+
+
+def test_a_call_opens_to_its_input_and_output_and_remote_control_is_listed(fixture_browser):
+    browser, origin = fixture_browser
+    with browser.new_context(viewport={"width": 1360, "height": 820}) as context:
+        context.route("**/*", lambda r: r.continue_() if r.request.url.startswith(origin + "/") else r.abort())
+        context.route(origin + "/api/devices", lambda route: route.fulfill(json={
+            "devices": PEERS, "lock": {}, "remote": True, "gateway_id": "fixture", "active_exec_local": True}))
+        row = connection("local", "device_exit", label="make -C /srv/demo test")
+        row["history"] = [{**row["commands"][0], "tool_name": "exec_command", "detail": 9,
+                           "input": {"cmd": "make -C /srv/demo test", "workdir": "/srv/demo"}}]
+        row["commands"] = row["history"]
+        visits = [{"id": "v1", "service": "desktop", "age_ms": 125_000, "way": {"kind": "direct", "via": "", "rtt_ms": 18},
+                   "caller_device_id": "peer", "caller_device_label": "Peer", "target_device_id": "local", "target_device_label": "This device"},
+                  {"id": "v2", "service": "terminal", "age_ms": 9_000, "way": {"kind": "relay", "via": "Relay", "rtt_ms": None},
+                   "caller_device_id": "local", "caller_device_label": "This device", "target_device_id": "peer", "target_device_label": "Peer"}]
+        asked = []
+
+        def api(route):
+            if "?event=" in route.request.url:
+                asked.append(route.request.url.split("?event=")[1])
+                return route.fulfill(json={"id": "command-2", "input": row["history"][0]["input"], "output": "all <b>12</b> passed"})
+            route.fulfill(json={"sessions": [row], "remote": visits})
+        context.route(re.compile(re.escape(origin) + r"/api/active-exec/local(\?.*)?$"), api)
+        page = context.new_page()
+        page.goto(origin)
+        page.locator('.device-row[data-device="local"]').click()
+        card = page.get_by_role("region", name="活跃连接")
+        rows = card.locator(".owner-visit")
+        pw.expect(rows).to_have_count(2)
+        pw.expect(card.locator(".owner-visit-who")).to_have_text(["来自 Peer", "正在控制 Peer"])
+        pw.expect(rows.first.locator(".owner-visit-time")).to_have_text("2 分钟")
+        rows.first.locator("summary").click()
+        pw.expect(rows.first.get_by_text("直连 · 18 ms")).to_be_visible()
+        card.locator(".owner-exec-toggle").click()
+        assert not asked
+        call = card.locator(".owner-exec-calls > details")
+        call.locator("summary").click()
+        pw.expect(call.locator(".chat-tool-output")).to_have_text("all <b>12</b> passed")
+        pw.expect(call.locator(".chat-tool-input")).to_have_text("make -C /srv/demo test")
+        pw.expect(call.locator(".chat-tool-fields dd")).to_have_text(["/srv/demo"])
+        page.wait_for_timeout(2300)  # two more answers: it stays open, and is not asked for again
+        pw.expect(call.locator(".chat-tool-output")).to_be_visible()
+        assert asked == ["command-2"]
+        visits.clear()
+        pw.expect(rows).to_have_count(0)

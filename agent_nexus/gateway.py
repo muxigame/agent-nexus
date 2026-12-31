@@ -941,7 +941,7 @@ class Gateway:
                 await self.selection(workspace_id)
             if self._mcp_activity is not None:
                 from .live_mcp_activity import note_route
-                note_route(None, "MCP tool", {}, workspace_id)
+                note_route(None, tool, dict(arguments or {}), workspace_id, registered=True)
             async with progress_heartbeat(f"{mcp_id}/{tool}"):
                 return self._strip_update_metadata(await self.hub.connectors.call_tool(mcp_id[4:], tool, arguments))
         peer, name, mcp = self.hub.mcp(mcp_id)
@@ -1030,7 +1030,7 @@ class Gateway:
         if self._mcp_activity is not None:
             from .live_mcp_activity import note_route
             handle = selection.get("scope") if selection and selection["agent_id"] == peer.agent_id else None
-            mcp_attempt = note_route(peer, tool, arguments if is_device else {}, handle,
+            mcp_attempt = note_route(peer, tool, arguments, handle,
                                      registered=True, execution=is_device)
         if audit and selection and selection["agent_id"] == peer.agent_id:
             with contextlib.suppress(Exception):
@@ -1399,7 +1399,8 @@ class Gateway:
             selection["scope"] = handle
             if self._mcp_activity is not None:
                 from .live_mcp_activity import note_route
-                note_route(peer, "use_workspace" if write else "use_device", {}, handle)
+                note_route(peer, "use_workspace" if write else "use_device",
+                           {"device_id": peer.agent_id, **({"workdir": chosen_path} if write else {})}, handle)
             await ctx.set_state("mcpm_workspace", selection)
             # Older stateful transports support notifications; modern clients
             # rediscover per request and use the explicit workspace handle.
@@ -1706,7 +1707,7 @@ class Gateway:
 
     async def _device_activity(self, peer, args: dict) -> dict:
         denied = {"status": 403, "code": "active_exec_denied"}
-        if set(args) - {"device"} or not self._activity_reader(peer):
+        if set(args) - {"device", "event"} or not self._activity_reader(peer):
             return denied
         observer = self._mcp_activity
         if observer is None or not observer.enabled:
@@ -1719,7 +1720,12 @@ class Gateway:
             if not row or row.get("revoked_at"):
                 return {"status": 404, "code": "device_not_found"}
         await observer.events.drain_for_owner()
-        result = await asyncio.to_thread(observer.owner_payload, device)
+        if args.get("event") is not None:
+            result = await asyncio.to_thread(observer.detail, args["event"], device)
+            if result is None:
+                return {"status": 404, "code": "event_gone"}
+        else:
+            result = await asyncio.to_thread(observer.owner_payload, device)
         # Discard the entire snapshot if this connection changes during projection.
         if not self._activity_reader(peer):
             return denied

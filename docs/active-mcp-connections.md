@@ -8,12 +8,13 @@ The gateway owner can explicitly enable **Active connections**:
       }
     }
 
-It is **off by default**. This is a gateway-wide metadata view of calls it
-has actually accepted and authorized, including external clients that use
+It is **off by default**. This is a gateway-wide view of the calls it
+has actually accepted and authorized, with what they asked and what came back, including external clients that use
 MCP directly and do not install the desktop app. It does not grant new tool
-or device permissions. The production owner OAuth console login (its
-first-party cookie) is required to read it; ordinary OAuth clients and
-authenticated devices cannot inspect other callers' connections.
+or device permissions. Who can read it: the owner's console login (its
+first-party cookie) and the console of a device that is enrolled by itself,
+connected and not locked (`hub_call active_mcp_connections`). Ordinary OAuth
+clients and devices admitted by a shared key cannot.
 
 ## What counts as one connection
 
@@ -35,27 +36,48 @@ The gateway page shows all current connections. Each device page shows the
 same connection identities that actually reached that device, with only
 that device's actions in its history. The gateway's own tool actions have
 no remote device target. The newest observed action stays on the row; an
-expanded row shows up to 40 recent actions, including safe process
-execution, file reads/edits and other tool calls. Polls and internal
+expanded row shows up to 40 recent actions, each a card as in the agent
+chat that opens to its arguments and its output. Polls and internal
 segmented waits don't create duplicate rows. If a subsequent exec wait/stop
 is verifiably associated with a known process, its receipt updates that
 command. It never fabricates a process exit code for a non-process tool.
 Older asynchronous results update only their original history entry.
 Unmatched wait polls do not invent a link. Input writes have their own
-tool receipt and neither expose input nor establish process exit. Pending
+tool receipt and do not establish process exit. Pending
 actions may remain visible for at most 300 seconds without a receipt; an
 expired or malformed result is unknown, not passed or failed.
 
-Only fixed names or filtered names verified by the registered tool catalog,
-reviewed command prefixes, destination,
-timestamps/durations and verified status/exit fields are retained. A
-command prefix stops at the first unsupported or sensitive token: original
-arguments, paths, scripts, credentials, message content, file content,
-and standard output/error are not retained. The in-memory history is
-bounded and disappears after its active period, source-session closure,
-association expiry or credential revocation; it is not a permanent
-execution history. Slow observation or a full queue cannot block the
-underlying tool. Product-internal conversation links are not inferred.
+## Arguments and output
+
+A call is shown as it was made: the command, the paths, every argument, and
+the text it answered (a picture as its type and size). Nothing is masked, so
+a password typed into a command is visible to the readers above.
+
+- The list, which a page asks for every second, carries the arguments with
+  texts over 240 characters cut. One call whole is fetched when its card is
+  opened: `active_mcp_connections {event: <id>}`,
+  `/api/owner/active-exec?event=`, `/api/active-exec?event=`.
+- Kept in the gateway's memory only: at most 32,000 characters per argument,
+  64,000 per answer, 8 million for all calls together (the oldest calls lose
+  theirs first). They are gone with the connection: 45 seconds after its last
+  call, when its source session closes, its association expires or its
+  credential is revoked, and when the gateway restarts. It is not a permanent
+  execution history.
+
+Slow observation or a full queue cannot block the underlying tool.
+Product-internal conversation links are not inferred. A device's own
+`/mcp/self` calls are shown on its own console the same way
+(`local_activity.py`), and leave the device at no time.
+
+## Remote control
+
+The same list shows who controls whom: remote desktop, remote terminal and
+server desktop, each with its start and the route it takes. The controlled
+device names its visitors (`RemoteHub.visits`; those of the desktop come from
+its own process) in `links_report`, at once when somebody comes or leaves and
+every 30 seconds; a terminal that the gateway itself carries is known to the
+gateway. A row is on the page of both devices and once in the view of all of
+them. A controlled device older than this reports nobody.
 
 Legacy actor-specific active_exec_owner_clients and explicit
 active_exec_shares are compatibility modes only; they cannot be combined

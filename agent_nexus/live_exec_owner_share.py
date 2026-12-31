@@ -22,6 +22,9 @@ def owner_exec_share_route(console, observer, *, authorize=None, global_view=Fal
             return JSONResponse({"error": "unavailable"}, status_code=503, headers=headers)
         if authorize:
             await observer.events.drain_for_owner()
+            if request.query_params.get("event"):
+                found = await asyncio.to_thread(observer.detail, request.query_params["event"], device)
+                return JSONResponse(found or {"error": "not found"}, status_code=200 if found else 404, headers=headers)
             return await asyncio.to_thread(lambda: JSONResponse(observer.owner_payload(device), headers=headers))
         return JSONResponse({"sessions": observer.shared_for_owner(device)}, headers=headers)
 

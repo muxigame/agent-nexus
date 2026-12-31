@@ -83,9 +83,9 @@ def test_device_directory_and_quick_links(directory):
     expect(page.locator(".device-row").first).to_have_attribute("data-device", "self")
     expect(page.locator(".device-name .tag")).to_have_text("本机")
     expect(page.locator(".device-detail .device-screen")).to_have_count(1)
-    expect(page.get_by_role("region", name="本机概况")).to_be_visible()
     expect(page.get_by_role("region", name="活跃连接")).to_be_visible()
-    expect(page.locator(".device-detail .device-stage")).to_have_count(0)
+    expect(page.locator(".device-detail .device-stage")).to_be_visible()  # its own wallpaper, nothing to enter
+    expect(page.locator(".device-enter")).to_have_count(0)
     page.locator(".device-rail input").fill("linux")
     expect(page.locator(".device-row:visible")).to_have_count(1)
     page.locator(".device-row:visible").click()
@@ -219,79 +219,25 @@ def test_device_disconnected_and_mobile(directory):
     expect(page.get_by_role("link", name="打开组网", exact=True)).to_have_attribute("href", "#/network")
 
 
-def test_device_previews_are_explicit_ephemeral_and_bound(directory):
+def test_the_stage_shows_the_devices_wallpaper_or_one_of_its_system(directory):
+    import base64
     page, data = directory
-    # Stub just the frame producer; no screen or remote connection is used in this test.
-    page.route("**/local/device-preview.js", lambda route: route.fulfill(content_type="text/javascript", body="""
-        export async function loadDesktopPreview(device, {signal, gatewayId}) {
-          if (gatewayId !== 'test-session' || device.device_id !== 'mac 1') throw new Error();
-          window.calls = (window.calls || 0) + 1;
-          if (window.hold) await new Promise(resolve => window.release = resolve);
-          const frame = document.createElement('canvas');
-          window.lastFrame = frame;
-          return frame;
-        }
-    """))
-    page.goto(ORIGIN + "/#/devices")
-    preview = page.get_by_role("button", name="预览桌面", exact=True)
-    image = page.locator(".device-stage canvas")
-    expect(preview).to_be_visible()
-    assert not page.evaluate("window.calls")
-    preview.click()
-    expect(image).to_have_count(1)
-    assert page.evaluate("window.calls") == 1
-    for width in [1280, 920, 768]:
-        page.set_viewport_size({"width": width, "height": 680})
-        assert page.evaluate("""() => {
-            const [note, buttons, enter] = ['.device-preview-note', '.device-preview-controls','.device-enter-label']
-                .map(selector => document.querySelector(selector).getBoundingClientRect());
-            return note.right <= buttons.left && enter.top > buttons.bottom;
-        }"""), width
-    page.evaluate("window.dispatchEvent(new Event('offline'))")
-    expect(image).to_have_count(0)
-    assert page.evaluate("window.lastFrame.width === 0 && window.lastFrame.height === 0")
-    page.evaluate("window.hold = true")
-    preview.click()
-    page.wait_for_function("window.calls === 2")
+    dot = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    page.route("**/api/devices/mac%201/wallpaper", lambda route: route.fulfill(body=dot, content_type="image/png"))
+    page.route("**/api/devices/pc/wallpaper", lambda route: route.fulfill(status=204))
+    page.goto(ORIGIN + "/#/devices?device=mac%201")
+    picture = page.locator(".device-stage .device-wall")
+    page.wait_for_function("document.querySelector('.device-wall')?.naturalWidth === 1")
+    expect(picture).to_be_visible()
+    expect(page.locator(".device-enter-label")).to_have_text("进入桌面")
     page.locator('[data-device="pc"]').click()
-    page.evaluate("() => {window.hold = false; window.release()}")
-    expect(image).to_have_count(0)
-    assert page.evaluate("window.lastFrame.width === 0 && window.lastFrame.height === 0")
+    expect(page.locator(".device-stage .sd-wall")).to_be_visible()
+    expect(page.locator(".device-stage")).to_have_class("device-stage unavailable")
+    expect(page.locator(".device-enter")).to_have_count(0)
     page.locator('[data-device="mac 1"]').click()
-    expect(preview).to_be_visible()
-    preview.click()
-    expect(image).to_have_count(1)
-    data["gateway_id"] = "replacement"
-    page.evaluate("window.dispatchEvent(new Event('mcpmvisibilitychange'))")
-    expect(image).to_have_count(0)
-    assert page.evaluate("window.lastFrame.width === 0 && window.calls === 3")
-    preview.click()
-    expect(page.locator(".device-preview-note")).to_have_text("暂时无法预览")
-    expect(page.locator(".device-enter")).to_be_visible()
-    data["gateway_id"] = "test-session"
-    page.evaluate("window.dispatchEvent(new Event('mcpmvisibilitychange'))")
-    expect(page.locator(".device-preview-note")).to_be_empty()
-    preview.click()
-    expect(image).to_have_count(1)
-    page.evaluate("window.dispatchEvent(new Event('anx:unauthorized'))")
-    expect(image).to_have_count(0)
-    preview.click()
-    expect(image).to_have_count(1)
-    data["lock"] = {"locked": True}
-    page.evaluate("window.dispatchEvent(new Event('anx:lockchange'))")
-    expect(image).to_have_count(0)
-    expect(page.locator(".device-detail a[href]")).to_have_count(0)
-    expect(page.get_by_role("button", name="文件传输")).to_be_disabled()
-    del data["lock"]
-    del data["gateway_id"]
-    page.reload()
-    expect(page.locator(".device-enter")).to_be_visible()
-    expect(preview).to_have_count(0)
-    data["gateway_id"] = "test-session"
     data["devices"][1]["desktop_mac_permissions"] = {"screen": False}
     page.reload()
     expect(page.locator(".device-detail")).to_contain_text("需要屏幕录制权限")
-    expect(preview).to_have_count(0)
     data["remote"] = False
     page.reload()
     expect(page.locator(".device-detail a[href]")).to_have_count(0)

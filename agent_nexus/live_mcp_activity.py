@@ -15,7 +15,7 @@ from fastmcp.server.middleware import Middleware
 from fastmcp.tools.base import ToolResult
 
 from .live_exec_queue import ExecObservationQueue
-from .live_exec_summary import safe_summary
+from .live_texts import INPUT, OUTPUT, TITLE, answer, brief
 
 _GROUP = "mcp_activity_group"
 _SILENT = frozenset({"exec_tail", "exec_list", "fxjob_wait", "fxjob_status", "mail_poll",
@@ -30,19 +30,12 @@ _KNOWN = _FILES | _JOBS | {"exec_command", "write_stdin", "use_device", "set_wor
                           "start_control", "stop_control", "list_screens", "screenshot", "vision",
                           "read_ui", "element", "mouse", "keyboard", "agent_sessions"}
 CURRENT = ContextVar("gateway_mcp_observation", default=None)
-_SAFE_TOOL = re.compile(r"[a-z][a-z0-9]*(?:[_.-][a-z0-9]+)*\Z", re.ASCII)
-_SECRET_TOOL = re.compile(r"(?:^|[_.-])(?:token|secret|passwd|password|bearer|credential|api[_-]?key)(?:$|[_.-])"
-                          r"|^(?:gh[pousr]_|glpat[_-]|sk[_-]|pat[_-]|eyj)|[0-9a-f]{16,}|[0-9]{7,}")
+#: characters of inputs and outputs kept for all calls together; the oldest calls lose theirs first
+KEPT = 8_000_000
 
 def display_tool(tool, registered=False):
-    if not isinstance(tool, str):
-        return "MCP tool"
-    if tool in _KNOWN:
-        return tool
-    if (registered and isinstance(tool,str) and len(tool)<=48 and _SAFE_TOOL.fullmatch(tool)
-            and max(map(len,re.split(r"[_.-]",tool)))<=20 and not _SECRET_TOOL.search(tool)):
-        return tool
-    return "MCP tool"
+    """The name of a tool that exists; what a caller merely wrote there is not repeated."""
+    return tool[:120] if isinstance(tool, str) and (registered or tool in _KNOWN) else "MCP tool"
 
 def stable_transport(ctx, enabled):
     if enabled:
@@ -76,14 +69,14 @@ class Attempt:
             return
         self.execution = execution and (tool == "exec_command" or tool in _JOBS)
         label = display_tool(tool, registered)
-        cmd = safe_summary(args.get("cmd")) if self.execution and tool == "exec_command" else label
+        cmd = str(args.get("cmd"))[:TITLE] if self.execution and tool == "exec_command" else label
         sid = args.get("session_id") if self.execution and tool in _JOBS else None
         if type(sid) is not int or sid <= 0:
             sid = None
         ticket = token_urlsafe(10)
         binding = self.transport, handle if isinstance(handle, str) and len(handle) <= 200 else None
         if self.activity.events.push(("start", ticket, self.actor, peer, binding, label, self.grant,
-                                      (cmd, sid, self.execution, self.intent), self.started)):
+                                      (cmd, sid, self.execution, self.intent, brief(args, INPUT)), self.started)):
             self.ticket = ticket
 
     def sent(self):
@@ -95,6 +88,9 @@ class Attempt:
             return
         if final:
             self.reported = True
+            text = answer(result)
+            if text:
+                self.activity.events.push(("answer", self.ticket, text))
         if self.execution:
             self.activity.events.finish(self.ticket, result, final=final)
             return
@@ -176,10 +172,10 @@ class MCPActivityMiddleware(Middleware):
                         if result.is_error and message.name not in _KNOWN:
                             return result
                         args = message.arguments or {}
-                        attempt.route(None, message.name, {}, args.get("workspace_id"), registered=True)
+                        attempt.route(None, message.name, args, args.get("workspace_id"), registered=True)
                     if not attempt.execution and attempt.ticket:
-                        attempt.finish({"isError": bool(result.is_error), "structuredContent": result.structured_content},
-                                       confirmed=True)
+                        attempt.finish({"isError": bool(result.is_error), "structuredContent": result.structured_content,
+                                        "content": result.content}, confirmed=True)
             return result
         except (Exception, asyncio.CancelledError):
             with suppress(Exception):
@@ -205,10 +201,16 @@ class Event:
     sid: int | None = None
     code: int | None = None
     intent: str | None = None
+    args: dict | None = None
+    output: str = ""
 
     @property
     def device(self):
         return self.peer.agent_id if self.peer else None
+
+    @property
+    def size(self):
+        return len(self.output) + (sum(len(x) if isinstance(x, str) else 100 for x in self.args.values()) if self.args else 0)
 
 @dataclass
 class Connection:
@@ -255,8 +257,7 @@ class MCPActivity:
 
     def begin_prepared(self, actor, peer, binding, tool, grant, value, *, observed_at):
         transport, handle = binding
-        summary, sid, execution, *optional = value
-        intent = optional[0] if optional else None
+        summary, sid, execution, intent, args = (*value, None, None)[:5]
         if not self.valid_grant(actor, grant):
             return None
         now = self.clock()
@@ -292,8 +293,9 @@ class MCPActivity:
                     return None
                 run = self.runs[key] = Connection(token_urlsafe(12), deque(maxlen=40))
             seq = run.events[0].seq + 1 if run.events else 1
-            item = Event(token_urlsafe(10), seq, grant, handle, peer, tool, execution, summary, observed_at, observed_at + 300, intent=intent)
+            item = Event(token_urlsafe(10), seq, grant, handle, peer, tool, execution, summary, observed_at, observed_at + 300, intent=intent, args=args)
             run.events.appendleft(item)
+            self._trim()
             if tool == "report_progress":
                 item.state, item.finished, item.until = "reported", observed_at, observed_at + 45
                 run.report = item
@@ -314,6 +316,25 @@ class MCPActivity:
             item = self._find(marker)
             if item and item.state == "request_pending":
                 item.state = "gateway_sent"
+
+    def answered(self, marker, text):
+        """What a call answered; a command's later answers (``exec_wait``) go on where the last one ended."""
+        with self.lock:
+            item = self._find(marker)
+            if item is not None:
+                item.output += text
+                if len(item.output) > 2 * OUTPUT:
+                    item.output = "…（前面的输出没有保留）\n" + item.output[-OUTPUT:]
+                self._trim()
+
+    def _trim(self):
+        held = [x for run in self.runs.values() for x in run.events if x.args or x.output]
+        total = sum(x.size for x in held)
+        for x in sorted(held, key=lambda x: x.start) if total > KEPT else ():
+            total -= x.size
+            x.args, x.output = None, ""
+            if total <= KEPT:
+                break
 
     def finish_prepared(self, marker, state, code, session, *, observed_at):
         with self.lock:
@@ -376,6 +397,9 @@ class MCPActivity:
                              "kind":kind,"target_device_id":x.device,"age_ms":max(0,int((now-x.start)*1000))}
                     if x.intent is not None:
                         event["intent"] = x.intent
+                    if x.args is not None or x.output:
+                        # "detail": there is more to fetch by its id; another number: it answered since
+                        event["input"], event["detail"] = brief(x.args or {}), 1 + len(x.output)
                     label_for = getattr(getattr(self.gateway, "devices", None), "display_name", None)
                     if x.device and label_for:
                         if x.device not in labels:
@@ -397,4 +421,17 @@ class MCPActivity:
                              "commands":history[:1],"history":history,
                              **({"report":visible_report} if visible_report else {})})
             availability = "ready" if device is None or self._online(device) else "offline"
-            return {"enabled":True,"availability":availability,"sessions":rows}
+            remote = getattr(getattr(self.gateway, "devices", None), "remote_sessions", None)
+            return {"enabled":True,"availability":availability,"sessions":rows,
+                    "remote":remote(device) if remote else []}
+
+    def detail(self, ident, device=None):
+        """One call's input and output, for a reader who was given its id by :meth:`owner_payload`."""
+        with self.lock:
+            for (actor, *_), run in self.runs.items():
+                for x in run.events:
+                    if (x.ident == ident and (device is None or x.device == device) and (x.args is not None or x.output)
+                            and self.valid_grant(actor, x.grant)
+                            and (x.handle is None or self._history_handle(actor, x.handle, x.peer))):
+                        return {"id": ident, "input": x.args or {}, "output": x.output}
+        return None

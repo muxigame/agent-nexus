@@ -1,12 +1,12 @@
-import { el } from "./ui.js";
-import { chatToolCard } from "./chat-tool-card.js";
-import { toolLabel, splitToolName } from "./tool-format.js";
+import { el, icon } from "./ui.js";
+import { chatToolBody, chatToolCard } from "./chat-tool-card.js";
+import { formatToolInput, formatToolOutput, splitToolName, toolDisplay, toolLabel } from "./tool-format.js";
 
 const states = {
   request_pending: "等待发送", gateway_sent: "已发送",
-  device_running: "设备确认仍在运行",
-  device_exit: "设备已退出", device_terminated: "设备已终止", unconfirmed: "状态未确认",
-  tool_succeeded: "工具成功", tool_failed: "工具失败", reported: "汇报",
+  device_running: "运行中",
+  device_exit: "已结束", device_terminated: "已终止", unconfirmed: "状态未确认",
+  tool_succeeded: "成功", tool_failed: "失败", reported: "汇报",
 };
 const availabilityMessage = {
   not_allowed: "当前设备未开启执行记录。",
@@ -21,15 +21,33 @@ const MAX_HISTORY = 40;
 
 const connectionSources = {
   "mcp-session": "MCP 连接",
-  "workspace-context": "Workspace 关联连接",
-  "unlinked-mcp-call": "未关联 MCP 调用",
+  "workspace-context": "工作区连接",
+  "unlinked-mcp-call": "单次调用",
 };
 const eventKinds = new Set(["exec", "tool", "file", "report"]);
+const services = {
+  desktop: ["monitor", "远程桌面"], "desktop-passive": ["monitor", "远程桌面（只看）"],
+  terminal: ["terminal", "远程终端"], system: ["server", "服务器桌面"],
+};
+const isObject = value => !!value && typeof value === "object" && !Array.isArray(value);
+
+function lasting(ms) {
+  const seconds = Math.max(0, Math.floor(ms / 1000)), minutes = Math.floor(seconds / 60);
+  return seconds < 60 ? `${seconds} 秒` : minutes < 60 ? `${minutes} 分钟`
+    : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`;
+}
+function wayText(way) {
+  const name = { direct: "直连", relay: way?.via ? `经 ${way.via} 中转` : "中转", gateway: "网关中转" }[way?.kind];
+  return name ? name + (Number.isFinite(way.rtt_ms) ? ` · ${way.rtt_ms} ms` : "") : "";
+}
 
 export function mountOwnerExecution(target, { deviceName = id => id, localDevice = false, localSelf = false } = {}) {
   const { route, device, scope } = target.dataset;
   let generation = 0, serial = 0, dead = false, pending = null, empty;
   const records = new Map();
+  const visits = new Map();
+  const asking = signal => ({ cache: "no-store", credentials: "same-origin", signal,
+    ...(localDevice ? { headers: { "X-ANX": "1" }, redirect: "error" } : {}) });
   const signal = !localDevice && typeof BroadcastChannel === "function" ? new BroadcastChannel("anx-owner-session") : null;
   function message(text) {
     if (!empty?.isConnected) {
@@ -45,6 +63,7 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
     pending = null;
     for (const item of records.values()) clearTimeout(item.timer);
     records.clear();
+    visits.clear();
     target.replaceChildren();
     if (text) message(text);
   }
@@ -83,12 +102,15 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
     status.className = "sr-only owner-exec-status";
     status.setAttribute("role", "status");
     activity.append(spinner, symbol, status);
+    const caret = document.createElement("span");
+    caret.className = "owner-exec-caret";
+    caret.setAttribute("aria-hidden", "true");
     const history = document.createElement("div");
     history.id = "owner-exec-history-" + (++serial);
     history.className = "owner-exec-history";
     history.hidden = true;
     name.setAttribute("aria-controls", history.id);
-    strip.append(heading, line, destination, copy, activity);
+    strip.append(heading, line, destination, copy, activity, caret);
     const reportText = document.createElement("span");
     reportText.className = "owner-exec-report-text";
     const reportPreview = document.createElement("div");
@@ -99,13 +121,13 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
     reportPreview.append(reportLabel, reportText);
     root.append(strip, reportPreview, history);
     const card = {root, strip, name, line, destinationText, copy, symbol, status, history,
-      seq: -1, historyItems: [], reportPreview, reportText, serial};
+      seq: -1, historyItems: [], calls: new Map(), reportPreview, reportText, serial};
     function toggle() {
       history.hidden = !history.hidden;
       name.setAttribute("aria-expanded", String(!history.hidden));
       if (history.hidden) {
         history.replaceChildren();
-        card.historyStamp = null;
+        card.calls.clear();
       } else renderHistory(card);
     }
     name.addEventListener("click", toggle);
@@ -133,23 +155,30 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
   }
   function translated(item) {
     if (item.kind === "report") return "汇报";
-    const key = splitToolName(item.tool_name).tool;
-    const known = toolLabel(key);
-    return known && (known !== key || /^[\p{Script=Han}· ]+$/u.test(known)) ? known : item.kind === "exec" ? "执行命令"
+    const label = toolLabel(splitToolName(item.tool_name).tool);
+    return label && label !== "MCP tool" ? label : item.kind === "exec" || !item.kind ? "执行命令"
       : item.kind === "file" ? "文件操作" : "调用工具";
   }
   function intentFor(item) {
     return typeof item.intent === "string" ? item.intent.trim().slice(0, 180) : "";
   }
-  function safeSummary(item) {
-    if (item.kind === "exec" || !item.kind) return item.summary || "";
-    // File/tool payloads historically displayed only a safe tool identifier.
-    // Do not promote an arbitrary summary to a visible or copyable argument.
-    return "";
+  /** What was asked, as the caller wrote it: the command, the file, the pattern... An older gateway sends no
+   *  arguments, only a command's summary. */
+  function argument(item) {
+    const tool = splitToolName(item.tool_name).tool;
+    if ((tool === "use_device" || tool === "use_workspace") && typeof item.target_device_id === "string")
+      return [destinationFor(item), item.input?.workdir].filter(Boolean).join(" · ");
+    if (isObject(item.input)) {
+      const shown = toolDisplay({ name: item.tool_name, input: item.input });
+      return shown.file || shown.title;
+    }
+    return item.kind === "exec" || !item.kind ? item.summary || "" : "";
   }
   function visibleCommand(item) {
     if (item.kind === "report") return reportContent(item);
-    return intentFor(item) || safeSummary(item) || translated(item);
+    const text = argument(item);
+    if (item.kind === "exec" || !item.kind) return text || intentFor(item) || translated(item);
+    return text ? `${translated(item)} ${text}` : intentFor(item) || translated(item);
   }
   function destinationFor(item) {
     if (!eventKinds.has(item.kind)) return "";
@@ -159,47 +188,119 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
   }
   function describe(item) {
     const exit = item.state === "device_exit" && (!item.kind || item.kind === "exec") && Number.isInteger(item.exit_code);
-    return states[item.state] + (exit ? " · 退出码 " + item.exit_code : "");
+    return exit ? "退出码 " + item.exit_code : states[item.state];
   }
+  /** One call, whole; null when the gateway no longer has it. */
+  async function detailOf(item) {
+    try {
+      const res = await fetch(`${route}?event=${encodeURIComponent(item.id)}`, asking());
+      return res.ok ? await res.json() : null;
+    } catch { return null; }
+  }
+  function callBody(item, call, { status, failed, elapsed }) {
+    const holder = el("div");
+    const paintBody = () => {
+      const given = call.detail || item;
+      const input = isObject(given.input) ? formatToolInput(given.input, { name: item.tool_name })
+        : { blocks: argument(item) ? [{ label: "命令", text: argument(item) }] : [], fields: [], text: "" };
+      const intent = intentFor(item);
+      if (intent) input.fields.unshift(["说明", intent]);
+      const out = formatToolOutput(call.detail?.output || "", { name: item.tool_name });
+      const chips = [describe(item), elapsed].filter(Boolean);
+      holder.replaceChildren(chatToolBody({ input, raw: item.tool_name || "",
+        out: { ...out, meta: [...chips, ...out.meta], badChip: failed ? 0 : -1 },
+        none: status === "running" ? "等待输出…" : !item.detail ? "没有保留这次调用的输出" : call.detail ? "没有输出" : "正在读取…" }));
+    };
+    paintBody();
+    if (item.detail) detailOf(item).then(detail => {
+      call.detail = detail || call.detail || { input: item.input, output: "" };
+      paintBody();
+    });
+    return holder;
+  }
+  function callCard(item, call) {
+    if (item.kind === "report") {
+      const text = reportContent(item);
+      return chatToolCard({status:"reported", label:"汇报", open: call.open ?? true,
+        titleNode: el("span", {class:"chat-tool-title truncate", title:text}, text),
+        body: () => el("div", {class:"chat-tool-body"}, el("p", {class:"owner-exec-report-full"}, text)) });
+    }
+    const hasExit = item.state === "device_exit" && (!item.kind || item.kind === "exec") && Number.isInteger(item.exit_code);
+    const failed = (hasExit && item.exit_code !== 0) || item.state === "tool_failed";
+    const status = failed ? "error" : hasExit || item.state === "tool_succeeded" ? "ok"
+      : ["device_running", "gateway_sent", "request_pending"].includes(item.state) ? "running" : "unknown";
+    const elapsed = Number.isSafeInteger(item.duration_ms) && item.duration_ms >= 0
+      ? (item.duration_ms >= 1000 ? (item.duration_ms / 1000).toFixed(1) + " s" : item.duration_ms + " ms") : "";
+    const text = argument(item) || intentFor(item);
+    return chatToolCard({status, label: translated(item), nameTip: item.tool_name || null, open: call.open,
+      titleNode: el("span", {class:"chat-tool-title truncate", title: text}, text),
+      body: () => callBody(item, call, { status, failed, elapsed }) });
+  }
+  /** The calls of an opened connection, each a card as in the chat. A card stays the same node (open or not, and
+   *  where it was scrolled) until its call changed. */
   function renderHistory(card) {
     if (card.history.hidden) return;
-    const fingerprint = JSON.stringify(card.historyItems.map(item =>
-      [item.seq, item.id, visibleCommand(item), safeSummary(item), translated(item), destinationFor(item), item.kind, item.state, item.exit_code, item.duration_ms]));
-    if (card.historyStamp === fingerprint) return;
-    card.historyStamp = fingerprint;
-    const title = document.createElement("h3");
-    title.textContent = "执行历史";
-    const out = document.createDocumentFragment();
-    out.append(title);
-    if (!card.historyItems.length) out.append("当前会话暂无执行记录。");
-    for (const item of card.historyItems) {
-      if (item.kind === "report") {
-        const text = reportContent(item);
-        out.append(chatToolCard({status:"reported", label:"汇报", open:true,
-          titleNode: el("span", {class:"chat-tool-title truncate", title:text}, text),
-          body: () => el("div", {class:"chat-tool-body"},
-            el("p", {class:"owner-exec-report-full"}, text)) }));
-        continue;
-      }
-      const hasExit = item.state === "device_exit" && (!item.kind || item.kind === "exec") && Number.isInteger(item.exit_code);
-      const failed = (hasExit && item.exit_code !== 0) || item.state === "tool_failed";
-      const status = failed ? "error" : hasExit || item.state === "tool_succeeded" ? "ok"
-        : ["device_running", "gateway_sent", "request_pending"].includes(item.state) ? "running" : "unknown";
-      const elapsed = Number.isSafeInteger(item.duration_ms) && item.duration_ms >= 0
-        ? (item.duration_ms >= 1000 ? (item.duration_ms / 1000).toFixed(1) + " s" : item.duration_ms + " ms") : "";
-      const summary = safeSummary(item);
-      const visible = visibleCommand(item);
-      const destination = splitToolName(item.tool_name).tool === "use_device"
-        && typeof item.target_device_id === "string" ? destinationFor(item) : "";
-      const text = [visible === translated(item) ? "" : visible, destination].filter(Boolean).join(" · ");
-      out.append(chatToolCard({status, label: translated(item), open: true,
-        titleNode: el("span", {class:"chat-tool-title truncate", title: text}, text),
-        body: () => el("div", {class:"chat-tool-body"},
-          el("div", {class:"chat-tool-meta"}, el("span", {class:`chat-tool-chip ${failed ? "bad" : ""}`}, describe(item)),
-            elapsed ? el("span", {class:"chat-tool-chip"}, elapsed) : null),
-          summary ? el("pre", {class:"chat-tool-input"}, summary) : null) }));
+    if (!card.historyList?.isConnected) {
+      card.historyList = el("div", { class: "owner-exec-calls" });
+      card.history.replaceChildren(card.historyList);
     }
-    card.history.replaceChildren(out);
+    const kept = new Set();
+    const nodes = card.historyItems.map(item => {
+      const id = item.id ?? `${item.seq}:${item.summary}`;
+      const stamp = JSON.stringify([item.seq, visibleCommand(item), intentFor(item), destinationFor(item), item.state, item.exit_code,
+        item.duration_ms, item.detail]);
+      let call = card.calls.get(id);
+      if (!call) card.calls.set(id, call = {});
+      if (call.stamp !== stamp) {
+        call.stamp = stamp;
+        const old = call.node;
+        call.open = old?.open;
+        call.node = callCard(item, call);
+        old?.replaceWith(call.node);
+      }
+      kept.add(id);
+      return call.node;
+    });
+    for (const [id, call] of card.calls) if (!kept.has(id)) {
+      call.node.remove();
+      card.calls.delete(id);
+    }
+    if (!nodes.length) card.historyList.replaceChildren("当前会话暂无执行记录。");
+    else nodes.forEach((node, i) => {
+      if (card.historyList.childNodes[i] !== node) card.historyList.insertBefore(node, card.historyList.childNodes[i] || null);
+    });
+  }
+  /** Who controls whom now: one row per remote desktop, terminal or server desktop. */
+  function renderVisits(rows) {
+    const kept = new Set();
+    for (const row of Array.isArray(rows) ? [...rows].reverse() : []) {  // the newest on top
+      if (typeof row?.id !== "string" || !Object.hasOwn(services, row.service) || !Number.isFinite(row.age_ms)) continue;
+      const [mark, name] = services[row.service];
+      const caller = row.caller_device_label || row.caller_device_id, controlled = row.target_device_label || row.target_device_id;
+      const who = scope === "gateway" ? `${caller} → ${controlled}`
+        : row.target_device_id === device ? `来自 ${caller}` : `正在控制 ${controlled}`;
+      let visit = visits.get(row.id);
+      if (!visit) {
+        const field = () => el("dd");
+        visit = { since: Date.now() - row.age_ms, who: el("span", { class: "owner-visit-who truncate" }), time: el("span", { class: "owner-visit-time" }),
+          way: field(), from: field(), to: field() };
+        visit.node = el("details", { class: "card owner-exec-row owner-visit" },
+          el("summary", {}, icon(mark, { size: 16 }), el("strong", {}, name), visit.who, visit.time,
+            el("span", { class: "owner-visit-live", title: "进行中" }), icon("chevron-right", { size: 14, cls: "chat-caret" })),
+          el("dl", { class: "chat-tool-fields" }, el("dt", {}, "发起设备"), visit.from, el("dt", {}, "被控设备"), visit.to,
+            el("dt", {}, "开始时间"), el("dd", {}, new Date(visit.since).toLocaleString("zh-CN", { hour12: false })),
+            el("dt", {}, "线路"), visit.way));
+        visits.set(row.id, visit);
+        target.prepend(visit.node);
+      }
+      kept.add(row.id);
+      for (const [node, text] of [[visit.who, who], [visit.time, lasting(row.age_ms)], [visit.from, caller], [visit.to, controlled],
+        [visit.way, wayText(row.way) || "未知"]]) if (node.textContent !== text) node.textContent = text;
+    }
+    for (const [id, visit] of visits) if (!kept.has(id)) {
+      visit.node.remove();
+      visits.delete(id);
+    }
   }
   function paint(card, item) {
     const ordered = Number.isSafeInteger(item.seq) && item.seq >= 0;
@@ -230,7 +331,7 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
     const description = describe(item);
     if (card.status.textContent !== description) card.status.textContent = description;
     card.root.dataset.state = item.state;
-    const destination = destinationFor(item);
+    const destination = scope === "gateway" ? destinationFor(item) : "";  // a device's own page needs no name
     card.strip.dataset.destination = String(!!destination);
     card.destinationText.textContent = destination;
     card.destinationText.title = destination;
@@ -258,7 +359,8 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
     }
     return result;
   }
-  function render(rows) {
+  function render(rows, remote) {
+    renderVisits(remote);
     const seen = new Set();
     for (const [index, row] of rows.entries()) {
       if (row?.state !== "active") continue;
@@ -331,7 +433,7 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
       card.root.remove();
       records.delete(id);
     }
-    if (records.size) empty?.remove();
+    if (records.size || visits.size) empty?.remove();
     else message("当前没有活跃连接");
   }
   async function refresh() {
@@ -340,8 +442,7 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
     pending = controller;
     const request = generation;
     try {
-      const res = await fetch(route, { cache: "no-store", credentials: "same-origin", signal: controller.signal,
-        ...(localDevice ? { headers: { "X-ANX": "1" }, redirect: "error" } : {}) });
+      const res = await fetch(route, asking(controller.signal));
       if (request !== generation) return;
       if (localDevice && [401, 403, 404, 503].includes(res.status)) {
         const unavailable = {
@@ -368,7 +469,7 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
           ? availabilityMessage[data.availability] : "执行记录暂不可用。");
         return;
       }
-      render(data.sessions);
+      render(data.sessions, data.remote);
     } catch {
       if (request === generation && !dead) clear("执行记录暂不可用。");
     } finally {

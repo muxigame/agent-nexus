@@ -118,9 +118,11 @@ def test_owner_row_latest_command_ring_result_and_idle_expiry(fixture_browser, w
         pw.expect(history).to_be_hidden()
         pre.click()  # The row expands even when clicking the visible command, not just the caret.
         pw.expect(history).to_be_visible()
-        pw.expect(history.get_by_role("heading", name="执行历史")).to_be_visible()
+        pw.expect(history.locator("details.chat-tool")).to_have_count(2)
+        assert history.locator("pre").count() == 0  # one line each until it is opened
+        history.locator("details.chat-tool > summary").evaluate_all("(rows) => rows.forEach(row => row.click())")
         assert history.locator("pre").all_text_contents() == ["Workspace 命令", "<img src=fixture-not-a-node>"]
-        pw.expect(history.get_by_text("设备已退出 · 退出码 5", exact=True)).to_be_visible()
+        pw.expect(history.get_by_text("退出码 5", exact=True)).to_be_visible()
         assert "fixture must not render" not in history.inner_text()
         assert history.locator("img").count() == 0
         if directory := os.environ.get("ANX_OWNER_EXEC_TEST_SCREENSHOTS"):
@@ -285,17 +287,18 @@ def test_mcp_connections_show_real_targets_and_separate_same_actor_connections(f
         assert "same supplied actor fixture" not in main.inner_text()
         pw.expect(rows.nth(0).get_by_role("button",name="MCP 连接 01")).to_be_visible()
         pw.expect(rows.nth(1).get_by_role("button",name="MCP 连接 02")).to_be_visible()
-        pw.expect(rows.nth(2).get_by_role("button",name="未关联 MCP 调用 03")).to_be_visible()
-        pw.expect(rows.nth(3).get_by_role("button",name="Workspace 关联连接 04")).to_be_visible()
+        pw.expect(rows.nth(2).get_by_role("button",name="单次调用 03")).to_be_visible()
+        pw.expect(rows.nth(3).get_by_role("button",name="工作区连接 04")).to_be_visible()
         pw.expect(rows.nth(0).locator(".owner-exec-result")).to_have_text("✓")
         pw.expect(rows.nth(1).locator(".owner-exec-result")).to_have_text("×")
         pw.expect(rows.nth(2).locator(".owner-exec-result")).to_have_text("")
 
         rows.first.locator(".owner-exec-command").click()
         history = rows.first.locator(".owner-exec-history")
+        history.locator("details.chat-tool > summary").evaluate_all("(rows) => rows.forEach(row => row.click())")
         assert history.locator("pre").all_text_contents() == ["git status --short"]
-        pw.expect(history.get_by_text("工具成功", exact=True)).to_be_visible()
-        pw.expect(history.get_by_text("设备已退出 · 退出码 0", exact=True)).to_be_visible()
+        pw.expect(history.get_by_text("成功", exact=True)).to_be_visible()
+        pw.expect(history.get_by_text("退出码 0", exact=True)).to_be_visible()
         assert "退出码 77" not in history.inner_text()
         assert "fixture-must-not-render" not in main.inner_text()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -306,6 +309,7 @@ def test_mcp_connections_show_real_targets_and_separate_same_actor_connections(f
         pw.expect(pane.locator(".owner-exec-command")).to_have_text("git status --short")
         pw.expect(pane.locator(".owner-exec-row")).to_have_count(1)
         pane.locator(".owner-exec-command").click()
+        pane.locator(".owner-exec-history summary").first.click()
         assert pane.locator(".owner-exec-history pre").all_text_contents() == ["git status --short"]
         assert set(calls) == {"all", "a"}
 
@@ -326,7 +330,7 @@ def test_workspace_activity_uses_chat_tool_cards_with_chinese_intents(fixture_br
                         target_device_id="工作电脑", duration_ms=83, **other)
         choose=event(4,"use_device","tool","tool_succeeded",intent="选择测试设备",completed_age_ms=0)
         execute=event(3,"exec_command","exec","device_exit",summary="git status --short",exit_code=0)
-        error=event(2,"exec_command","exec","device_exit",summary="python -B -m pytest … 参数隐藏",exit_code=3)
+        error=event(2,"exec_command","exec","device_exit",summary="python -B -m pytest",exit_code=3)
         running=event(1,"file_read","file","gateway_sent",output="fixture-private-raw")
         reply={"sessions":[{"source":"mcp-session","state":"active","id":"fixture",
                             "commands":[choose],"history":[choose,execute,error,running]}]}
@@ -334,9 +338,8 @@ def test_workspace_activity_uses_chat_tool_cards_with_chinese_intents(fixture_br
         page=context.new_page()
         page.goto(origin + "/styled-activity")
         row=page.locator(".owner-exec-row")
-        pw.expect(row.locator(".owner-exec-command")).to_have_text("选择测试设备")
+        pw.expect(row.locator(".owner-exec-command")).to_have_text("选择设备 工作电脑")
         pw.expect(row.locator(".owner-exec-result")).to_have_text("✓")
-        assert row.locator(".owner-exec-ring").evaluate("(e)=>getComputedStyle(e).borderTopColor")=="rgb(255, 255, 255)"
         row.locator(".owner-exec-toggle").click()
         history=row.locator(".owner-exec-history")
         pw.expect(history.locator("details.chat-tool")).to_have_count(4)
@@ -344,8 +347,9 @@ def test_workspace_activity_uses_chat_tool_cards_with_chinese_intents(fixture_br
         pw.expect(history.locator(".chat-tool-bad")).to_have_count(1)
         pw.expect(history.locator(".chat-tool-spin")).to_have_count(1)
         pw.expect(history.get_by_text("选择设备",exact=True)).to_be_visible()
-        pw.expect(history.get_by_text("选择测试设备 · 工作电脑",exact=True)).to_be_visible()
-        pw.expect(history.get_by_text("工作电脑",exact=True)).to_have_count(0)
+        pw.expect(history.get_by_text("工作电脑",exact=True)).to_be_visible()
+        history.locator("summary").first.click()
+        pw.expect(history.get_by_text("选择测试设备",exact=True)).to_be_visible()  # what the caller said it is for
         pw.expect(row.locator(".owner-exec-destination")).to_be_hidden()
         pw.expect(row.get_by_role("button", name="复制")).to_have_count(0)
         assert "fixture-private-raw" not in history.inner_text()
