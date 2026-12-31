@@ -244,7 +244,7 @@ test("a refusal's close reason becomes Chinese guidance; every host code has wor
 
   // every code the host sends (vnc.available, DesktopService, session_helper) is worded here, and the
   // grantable ones are vnc.GRANTABLE
-  const sources = ["vnc.py", "session_helper.py"].map((f) => fs.readFileSync(path.join(PY, f), "utf8")).join("\n");
+  const sources = ["vnc.py", "session_helper.py", "desktop_process.py"].map((f) => fs.readFileSync(path.join(PY, f), "utf8")).join("\n");
   for (const code of Object.keys(REFUSALS)) {
     if (code.startsWith("mac_")) continue;  // sent by vnc_mac (Track A)
     assert.ok(sources.includes(`"${code}"`), `${code} is not a host code any more`);

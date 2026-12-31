@@ -9,8 +9,6 @@ export const base = (path) => path.split("/").pop() || "/";
 export const parent = (path) => path.replace(/\/[^/]*$/, "") || "/";
 export const join = (dir, name) => (dir === "/" ? `/${name}` : `${dir}/${name}`);
 export const ARCHIVE = /\.(tar(\.(gz|xz|bz2|zst))?|tgz|txz|tbz2|zip|7z|rar|gz|xz|bz2)$/i;
-/** copied files up to this much go to this computer's clipboard unasked */
-const BRING = 20 * 1048576;
 const PASTE_KEY = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform || "") ? "⌘V" : "Ctrl+V";
 const failed = (error) => { if (error.code !== "cancelled") toast(error.message, { type: "bad", timeout: 8000 }); };
 
@@ -158,47 +156,43 @@ export function fileActions({ host, shell, folder, root = () => false, reload, g
 
   // -- copying
   async function take(some, move) {
-    const paths = some.map((e) => e.path), text = paths.join("\n"), sizes = some.map((e) => [base(e.path), e.dir ? null : e.size ?? null]);
-    const clip = { id: Math.random().toString(36).slice(2), device: desk.id, from: shell.facts.hostname || "", paths, sizes, move, root: root(), text, wrote: false };
-    hold(clip);
-    const wrote = await (navigator.clipboard?.writeText(text) || Promise.reject()).then(() => { if (held()?.id === clip.id) hold({ ...clip, wrote: true }); return true; }, () => false);
-    const said = `${move ? "已剪切" : "已复制"}${names(some)}`;
-    if (move || root()) { toast(said); return; }
-    const total = sizes.reduce((sum, [, size]) => sum + (size ?? Infinity), 0);
-    if (!desk.client) {
-      toast(said, some.some((e) => !e.dir) ? { timeout: 6000, action: { label: "下载", onClick: () => some.filter((e) => !e.dir).forEach((e, i) => setTimeout(download, i * 400, e)) } } : {});
-    } else if (total <= BRING) {
-      const here = desk.carry({ from: { device: desk.id, paths }, to: "clipboard", expect: wrote ? text : "" }).then((done) => (done.kept ? "" : "，在本机也能粘贴"), () => "");
-      toast(said + await Promise.race([here, new Promise((resolve) => { setTimeout(resolve, 1500, ""); })]));
-    } else {
-      toast(`${said}${Number.isFinite(total) ? `（${bytes(total)}）` : ""}`, { timeout: 9000, action: { label: "放到本机剪贴板", onClick: () => desk.carry({ from: { device: desk.id, paths }, to: "clipboard" }, names(some)).then((done) => toast(`可以在本机粘贴${names(some)}了${done.message ? `，${done.message}` : ""}`), failed) } });
-    }
+    const paths = some.map((e) => e.path), clip = { device: desk.id, from: shell.facts.hostname || "", paths, move, root: root() };
+    const said = `${move ? "已剪切" : "已复制"} ${names(some)}`;
+    const taken = root() ? null : await desk.clipboard({ do: "take", paths });  // what only the administrator reads stays here
+    if (taken) { hold({ ...clip, id: taken.id, shared: true }); toast(said); return; }
+    const text = paths.join("\n"), id = Math.random().toString(36).slice(2);
+    hold({ ...clip, id, text, wrote: false });
+    (navigator.clipboard?.writeText(text) || Promise.reject()).then(() => { if (held()?.id === id) hold({ ...clip, id, text, wrote: true }); }, () => {});
+    const files = some.filter((e) => !e.dir);
+    toast(said, !move && !root() && files.length ? { timeout: 6000, action: { label: "下载", onClick: () => files.forEach((e, i) => setTimeout(download, i * 400, e)) } } : {});
   }
+  /** ``got``: what the browser handed over, or a function that asks it. */
   async function paste(got, to = folder()) {
-    const clip = held(), what = meaning(clip, got);
+    const now = await desk.clipboard({ do: "now" });
+    if (typeof got === "function") got = now?.kind === "files" ? null : await got();
+    const what = meaning(held(), got, now);
     if (what === "files") { upload(got, to); return; }
-    if (!what) { toast(got ? "剪贴板里没有文件" : `本机复制的文件请按 ${PASTE_KEY} 粘贴`, { type: "info" }); return; }
-    if (clip.device === desk.id) {
-      if (clip.move) hold(null);
-      act("fs.place", { paths: clip.paths, to, move: clip.move, root: root() || clip.root }, "", [to, ...(clip.move ? clip.paths.map(parent) : [])]);
+    if (!what) { toast(got || now ? "剪贴板里没有文件" : `本机复制的文件请按 ${PASTE_KEY} 粘贴`, { type: "info" }); return; }
+    if (what.device === desk.id) {
+      if (what.move) hold(null);
+      act("fs.place", { paths: what.paths, to, move: what.move, root: root() || what.root }, "", [to, ...(what.move ? what.paths.map(parent) : [])]);
       return;
     }
     if (!desk.client) { toast("在两台服务器之间粘贴，请用客户端打开", { type: "info" }); return; }
-    if (root()) { toast("从别的服务器复制用的是登录账户，请先退出管理员查看", { type: "warn" }); return; }
-    const label = clip.paths.length === 1 ? base(clip.paths[0]) : `${clip.paths.length} 项`;
-    toast(`正在从 ${clip.from || "另一台服务器"} 复制 ${label}`, { type: "info" });
-    desk.carry({ from: { device: clip.device, paths: clip.paths }, to: { device: desk.id, path: to } }, label)
-      .then((done) => toast(`已从 ${clip.from || "另一台服务器"} 复制 ${label}${clip.move ? "，原来的文件还在那里" : ""}${done.message ? `，${done.message}` : ""}`), failed).finally(() => settle(to));
+    if (root()) { toast("从别的电脑复制用的是登录账户，请先退出管理员查看", { type: "warn" }); return; }
+    const label = what.paths.length === 1 ? what.paths[0].split(/[\\/]/).filter(Boolean).pop() : `${what.paths.length} 项`, from = what.device ? what.from || "另一台电脑" : "本机";
+    toast(`正在从${what.device ? ` ${from} ` : from}复制 ${label}`, { type: "info" });
+    desk.carry({ device: what.device, paths: what.paths }, to, label)
+      .then((done) => toast(`已复制 ${label}${what.move ? "，原来的文件还在那里" : ""}${done.message ? `，${done.message}` : ""}`), failed).finally(() => settle(to));
   }
-  /** From a menu: a page may read a copied picture there, never files. */
-  async function pasteChosen(to) {
-    if (held()) { paste(null, to); return; }
-    let found = null;
+  /** From a menu, where the browser gives a page a copied picture at most. */
+  const pasteChosen = (to) => paste(async () => {
+    if (held() && !held().shared) return null;
     try {
-      for (const item of await navigator.clipboard.read()) { const type = item.types.find((t) => t === "image/png" || t === "image/jpeg"); if (type) found = { files: [picture(await item.getType(type))], trees: null, text: "" }; }
+      for (const item of await navigator.clipboard.read()) { const type = item.types.find((t) => t === "image/png" || t === "image/jpeg"); if (type) return { files: [picture(await item.getType(type))], trees: null, text: "" }; }
     } catch { /* not allowed, or nothing a page can read */ }
-    paste(found, to);
-  }
+    return null;
+  }, to);
   function pick() { const input = el("input", { type: "file", multiple: true, onchange: () => upload({ files: [...input.files], trees: null }) }); input.click(); }
   async function upload(got, to = folder()) {
     if (root()) { toast("上传用的是登录账户，请先退出管理员查看", { type: "warn" }); return; }
@@ -253,7 +247,7 @@ export function fileActions({ host, shell, folder, root = () => false, reload, g
   function context(some, more = []) {
     const one = some.length === 1 ? some[0] : null, desktop = shell.facts.desktop;
     return [one ? { label: "打开", icon: one.dir ? "folder" : "file-text", run: () => open(one) } : null, one && !one.dir ? { label: "用编辑器打开", icon: "pencil", run: () => shell.openFile(one.path, { root: root() }) } : null, ...more, "-",
-      { label: "剪切", icon: "scissors", run: () => take(some, true) }, { label: "复制", icon: "copy", run: () => take(some, false) }, one?.dir && held() ? pasting(one.path) : null, "-",
+      { label: "剪切", icon: "scissors", run: () => take(some, true) }, { label: "复制", icon: "copy", run: () => take(some, false) }, one?.dir && (desk.client || held()) ? pasting(one.path) : null, "-",
       one && !one.dir ? { label: "下载", icon: "download", run: () => download(one) } : null, one && !one.dir && ARCHIVE.test(one.path) ? { label: "解压…", icon: "package", run: () => extract(one) } : { label: "压缩…", icon: "package", run: () => compress(some) }, "-",
       one ? { label: "重命名…", icon: "pencil", run: () => rename(one) } : null, one ? { label: "复制路径", icon: "copy", run: () => copy(one.path) } : null,
       desktop && some.every((e) => parent(e.path) !== desktop) ? { label: "在桌面上放链接", icon: "map-pin", run: () => act("fs.place", { paths: some.map((e) => e.path), to: desktop, link: true, root: false }, "已放到桌面", [desktop]) } : null,

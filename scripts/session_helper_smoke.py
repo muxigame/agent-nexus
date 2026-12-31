@@ -4,8 +4,8 @@ login at the screen, connects back and sends a picture.
 The unit tests stand in for Windows here, and that hid a whole broken path: from 0.8.72 to 0.8.77 the helper refused
 to run as SYSTEM, so no service installation could share its desktop. This does what the service does -- a one-off
 SYSTEM task (session 0) runs ``SessionRegistry``, a viewer connects to it, and the first picture must arrive from a
-helper in another session, started once, as SYSTEM. Then a file goes onto that login's clipboard (server_copies.py),
-where the login itself must be able to read it, and the picture once more through the process the core has for it
+helper in another session, started once, as SYSTEM. Then a file "of another computer" goes onto that login's clipboard
+(clip_share.py): this process serves it, the login may read it and another program does. And the picture once more through the process the core has for it
 (``anx __desktop``), as a tunnel's stream reaches it::
 
     uv run python scripts/session_helper_smoke.py            # CI: creates, runs and deletes the task
@@ -69,16 +69,28 @@ def rights(path: Path) -> str:
     return subprocess.run(["icacls", str(path)], capture_output=True, text=True, errors="replace").stdout
 
 
-async def clipboard(registry) -> dict:
-    """A file the service brings to the login at the screen: on its clipboard, and its to read."""
+SIZE = 1_000_000
+
+
+async def clipboard(registry, root: Path) -> dict:
+    """A file on the shelf, for the login at the screen: on its clipboard, its to read, and read by another program."""
     from agent_nexus import winsession
-    folder = (await registry.clip("folder", {})).get("ok")
-    if not folder:
-        return {"put": "no folder", "readable": False}
-    path = Path(folder) / "smoke.txt"
-    path.write_text("x", encoding="ascii")
-    _domain, user = winsession.session_user(winsession.process_session(int(registry.helpers[0].hello["pid"])))
-    return {"put": (await registry.clip("put", {"folder": folder})).get("ok"), "readable": bool(user) and f"\\{user}:".lower() in rights(path).lower()}
+    from agent_nexus.clip_shelf import Shelf
+    from agent_nexus.clip_source import DiskSource
+    from agent_nexus.file_share import FileShare
+    (root / "far.bin").write_bytes(b"x" * SIZE)
+    shelf = Shelf(root)
+    try:
+        shelf.owner = (await registry.clip("login", {})).get("ok")
+        _tree, paths = await shelf.put(DiskSource(FileShare(), [str(root / "far.bin")]), "far", {})
+        put = (await registry.clip("files", {"paths": paths})).get("ok") == {} and (await registry.clip("look", {})).get("ok", {}).get("paths") == paths
+        reader = await asyncio.create_subprocess_exec(sys.executable, "-c", "import sys; print(open(sys.argv[1], 'rb').read().count(b'x'))", paths[0],
+                                                      stdout=subprocess.PIPE)
+        read = int((await asyncio.wait_for(reader.communicate(), 30))[0] or 0)
+        _domain, user = winsession.session_user(winsession.process_session(int(registry.helpers[0].hello["pid"])))
+        return {"put": put, "read": read, "readable": bool(user) and f"\\{user}:".lower() in rights(paths[0]).lower()}
+    finally:
+        await shelf.close()
 
 
 async def inner(launch=None) -> dict:
@@ -106,7 +118,7 @@ async def inner(launch=None) -> dict:
         pids = [int(helper.hello["pid"]) for helper in registry.helpers]
         report = {"active": session_helper.active_desktop_session(), "service_session": winsession.process_session(os.getpid()),
                   "system": winsession.is_system(), "starts": starts, "picture": picture,
-                  "helper_sessions": [winsession.process_session(pid) for pid in pids], "clipboard": await clipboard(registry)}
+                  "helper_sessions": [winsession.process_session(pid) for pid in pids], "clipboard": await clipboard(registry, root)}
         for helper in registry.helpers:
             helper.writer.write(json.dumps({"exit": True}).encode() + b"\n")
         await asyncio.sleep(1)
@@ -151,7 +163,7 @@ def check(report: dict) -> list[str]:
         problems.append(f"no helper in the login's session: {report['helper_sessions']}")
     if min(report["picture"]["screen"]) < 1 or not report["picture"]["rects"]:
         problems.append(f"no picture: {report['picture']}")
-    if report.get("clipboard") != {"put": {}, "readable": True}:
+    if report.get("clipboard") != {"put": True, "read": SIZE, "readable": True}:
         problems.append(f"a file for the login's clipboard did not get there: {report.get('clipboard')}")
     through = (report.get("process") or {}).get("picture") or {}
     if not through.get("rects") or through["screen"] != report["picture"]["screen"]:

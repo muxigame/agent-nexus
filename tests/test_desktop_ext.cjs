@@ -139,6 +139,8 @@ test("hello, screens, clip answers and host copies become the page's actions", a
 
   assert.deepEqual(ext.receive({ t: "clip-ok", id: 4 }), [{ do: "clip-done", id: 4, ok: true, error: "" }]);
   assert.deepEqual(ext.receive({ t: "clip-error", id: 5, error: "路径不在粘贴目录里" }), [{ do: "clip-done", id: 5, ok: false, error: "路径不在粘贴目录里" }]);
+  assert.deepEqual(ext.receive({ t: "nested", devices: [{ id: "c", kind: "desktop" }, { id: "s", kind: "server" }, { id: "x", kind: "new" }, { kind: "desktop" }] }), [{ do: "nested", devices: [{ id: "c", kind: "desktop" }, { id: "s", kind: "server" }] }]);
+  assert.deepEqual(ext.receive({ t: "nested" }), [{ do: "nested", devices: [] }]);
   assert.deepEqual(ext.receive({ t: "clip", kind: "text", text: "hi" }), [{ do: "host-clip", clip: { kind: "text", text: "hi" } }]);
   assert.deepEqual(ext.receive({ t: "clip", kind: "image", omitted: true, bytes: 20000000 }), [{ do: "host-clip", clip: { kind: "image-omitted", bytes: 20000000 } }]);
   assert.deepEqual(ext.receive({ t: "clip", kind: "text", omitted: true, bytes: 10000000 }), [{ do: "host-clip", clip: { kind: "text-omitted", bytes: 10000000 } }]);

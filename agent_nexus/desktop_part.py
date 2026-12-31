@@ -44,14 +44,15 @@ class DesktopPart:
     def __init__(self) -> None:
         self.link: Any = None  # the core (child.Link)
         self.handlers = {"start": self.start, "lane": self.lane, "ticket": self.ticket, "tunnel": self.tunnel,
-                         "report": TELEMETRY.report, "clip": self.clip}
+                         "report": TELEMETRY.report, "clip": self.clip, "nested": self.nested, "end": self.end}
         self.hub: RemoteHub | None = None
         self.helpers: Any = None
-        self.fetched: Any = None
+        self.clipboard: Any = None
         self.server: Any = None
         self.serving: asyncio.Task | None = None
         #: the viewers running now: the token the core gave the page -> its session
         self.sessions: dict[str, Any] = {}
+        self.sockets: dict[str, Any] = {}
         #: and the datagram bridge of the direct tunnel to its device: (loopback port, in a shared hole?) or None
         self.bridges: dict[str, tuple[int, bool] | None] = {}
         #: the names the console and this process's socket are known by, with their ports
@@ -112,15 +113,33 @@ class DesktopPart:
         return await self.hub.issue(params)
 
     async def clip(self, *, do: str, args: dict) -> dict:
-        """Files for this computer's clipboard (server_copies.py): here, or in the login's session helper."""
+        """This computer's clipboard for the core (clip_share.py): here, or in the login's session helper."""
         if self.helpers is not None:
             return await self.helpers.clip(do, args)
-        if self.fetched is None:
-            from .desktop_clipboard import FetchedFiles
-            self.fetched = FetchedFiles()
-        return await self.fetched.ask(do, args)
+        if self.clipboard is None:
+            from .desktop_clipboard import LoginClipboard
+            self.clipboard = LoginClipboard()
+        return await self.clipboard.ask(do, args)
+
+    def nested(self, *, devices: list[dict]) -> None:
+        """What this computer shows of others now, for whoever views it (nested.py)."""
+        def taken(device: str) -> None:
+            self.link.note("nested_taken", device=device)
+        if self.helpers is not None:
+            self.helpers.on_nested_taken = taken
+            self.helpers.nested_changed(devices)
+        elif self.hub is not None:
+            from .nested import nested
+            nested.on_taken = taken
+            nested.changed(devices)
 
     # -- another device's screen for a page of this console
+    async def end(self, *, token: str, code: str) -> None:
+        """The page's window has nothing to show any more; ``code``: what it says instead (desktop-protocol.js)."""
+        websocket = self.sockets.get(token)
+        if websocket is not None:
+            await websocket.close(code=4404, reason=f"code:{code}")
+
     async def _listen(self, host: str, console_port: int) -> int:
         from starlette.applications import Starlette
         from starlette.routing import WebSocketRoute
@@ -183,6 +202,7 @@ class DesktopPart:
                            "telemetry": telemetry, "measure": self.lane_setting == "auto",
                            "on_ready": lambda _session: self.link.note("ready", token=token), **self._moves(token, path)}
             session = self.sessions[token] = DesktopSession(path, opened["ticket"], **options)
+            self.sockets[token] = websocket
             await session.run(websocket)
         except (ConnectionError, OSError, asyncio.TimeoutError) as exc:
             log.info("the desktop session ended: %s", exc or type(exc).__name__)
@@ -192,6 +212,7 @@ class DesktopPart:
             if telemetry is not None:
                 TELEMETRY.close(telemetry)
             self.sessions.pop(token, None)
+            self.sockets.pop(token, None)
             self.bridges.pop(token, None)
             self.link.note("closed", token=token)
 
@@ -244,8 +265,8 @@ class DesktopPart:
     async def stop(self) -> None:
         if self.server is not None:
             self.server.should_exit = self.server.force_exit = True
-        if self.fetched is not None:
-            self.fetched.close()
+        if self.clipboard is not None:
+            self.clipboard.close()
         if self.helpers is not None:
             await self.helpers.stop()
         if self.hub is not None:

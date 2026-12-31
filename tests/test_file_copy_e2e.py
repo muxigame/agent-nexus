@@ -345,9 +345,9 @@ async def test_scoped_pull_uses_real_getx_and_rechecks_commit_after_revocation(t
     original_files = remote._files
     original_http_read = a.hub.handlers["fx_read"]
 
-    async def inspect_files(request, reader, writer):
+    async def inspect_files(request, caller, reader, writer):
         data_ops.append(request.get("op"))
-        return await original_files(request, reader, writer)
+        return await original_files(request, caller, reader, writer)
 
     async def inspect_read(params):
         legacy_reads.append(params.get("offset"))

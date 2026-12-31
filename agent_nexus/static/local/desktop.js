@@ -579,6 +579,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   }
 
   function resetClipboardWork() {
+    hideNested();
     transfers.reset();
     localWrite = null;
     lastHostText = null;
@@ -637,7 +638,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   function refused(info) {
     attempts = 0;
     clearTimeout(retryTimer);
-    setStatus(info.grantable ? "needs_login" : "error", info.grantable ? "需要授权" : "无法共享");
+    setStatus(info.grantable ? "needs_login" : "error", info.grantable ? "需要授权" : info.status || "无法共享");
     showOverlay(info.title, { busy: false, hint: info.hint, steps: info.steps, notes: info.notes,
       action: el("button", { class: "btn btn-primary", type: "button", onclick: () => { attempts = 0; connect(); } },
         icon("refresh-cw", { size: 14 }), "重试") });
@@ -689,8 +690,44 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
         }
       } else if (action.do === "clip-done") pending.settle(action.id, action.ok, action.error);
       else if (action.do === "host-clip" && !passive) hostCopied(session, action.clip);
+      else if (action.do === "nested" && !passive && !peer) nestedOpen(session, action.devices);
     }
   }
+
+  // -- a desktop opened inside this one: it can be opened from here, without the way through this host
+  const nestedCard = el("div", { class: "desk-nested", role: "alertdialog", "aria-label": "嵌套远程", hidden: true });
+  root.firstChild.append(nestedCard);
+  /** the ones already answered, as long as they stay open over there */
+  let nestedSeen = new Set();
+  let nestedAsked = null;
+  let nestedNow = null;
+  async function nestedOpen(session, devices) {
+    nestedNow = devices;
+    nestedSeen = new Set([...nestedSeen].filter((id) => devices.some((d) => d.id === id)));
+    if (nestedAsked && !devices.some((d) => d.id === nestedAsked)) hideNested();
+    const list = await fetchJSON(deviceCatalog, { quiet: true }).catch(() => null);
+    if (session !== rfb || nestedAsked || devices !== nestedNow) return;
+    for (const { id, kind } of devices) {
+      const inside = (list?.devices || []).find((d) => d.device_id === id);
+      if (!inside || inside.self || nestedSeen.has(id)) continue;
+      const answer = (take) => {
+        nestedSeen.add(id);
+        hideNested();
+        if (take) {
+          win.open({ kind, device: id, gateway, name: inside.display_name, os: inside.os_family });
+          session.anxSendExt({ t: "nested-take", id });
+        }
+        nestedOpen(session, devices);
+      };
+      nestedAsked = id;
+      mount(nestedCard, el("p", {}, `${device?.display_name || spec.name || "这台电脑"} 正在远控 ${inside.display_name}，要在这里直接打开吗？`),
+        el("div", {}, el("button", { class: "btn btn-sm", type: "button", onclick: () => answer(false) }, "不用"),
+          el("button", { class: "btn btn-sm btn-primary", type: "button", onclick: () => answer(true) }, icon("monitor", { size: 14 }), "直接打开")));
+      nestedCard.hidden = false;
+      return;
+    }
+  }
+  function hideNested() { nestedAsked = null; nestedCard.hidden = true; }
 
   // -- paste: this clipboard to the host's, then the paste chord (Ctrl+V; Cmd+V on a Mac host)
   const clipOn = () => Boolean(!passive && rfb && connected
@@ -701,6 +738,20 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   let pasteTimer = null;
   /** the modifier of the Ctrl/Cmd+V just held back: noVNC already sent it down to the host */
   let heldModifier = null;
+  /** Files go from clipboard to clipboard through this computer's core (agent_nexus/clip_share.py), which reads them when
+   *  they are pasted: { kind, state, ... }. null when it cannot (an independent device, no clipboard): then they are
+   *  uploaded and downloaded. */
+  const share = (body) => (peer ? Promise.resolve(null) : fetchJSON("/api/remote/clipboard",
+    { method: "POST", quiet: true, keepCache: true, body: { device: deviceId, ...body } }).catch(() => null));
+  /** the host copied something since it was given files */
+  let hostChanged = false;
+  /** This clipboard's files onto the host's, before a paste there. */
+  function give(again = false) {
+    hostChanged = false;
+    return share({ do: "give", again });
+  }
+  /** the ``give`` of the Ctrl/Cmd+V under way */
+  let given = null;
   function sendChord() {
     const mac = ext.hello?.hostOs === "darwin";
     // Cmd on a Mac viewer is the host's Win key (Win+Ctrl+V is another shortcut there), Ctrl on a Mac host is
@@ -710,9 +761,20 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     heldModifier = null;
     combo(pasteChord(ext.hello?.hostOs));
   }
+  /** Whether the paste is dealt with: files that the host has now. */
+  async function pasteFiles(owner, what) {
+    const now = await given;
+    if (!sessionActive(owner)) return true;
+    if (now?.kind !== "files") return false;
+    if (now.state === "ready") { lastHostText = null; sendChord(); return true; }
+    if (what?.kind === "files") return false;  // uploaded
+    toast(`粘贴失败：${now.error || "那台电脑的 Agent Nexus 版本太旧，请先更新"}`, { type: "bad" });
+    return true;
+  }
   async function fallbackClipboardPaste() {
     if (!clipOn()) { sendChord(); return; }
     const owner = rfb;
+    if (await pasteFiles(owner, null)) return;
     try {
       if (navigator.clipboard?.read && (ext.has("clip-image") || ext.has("clip-text"))) {
         const items = await navigator.clipboard.read();
@@ -747,22 +809,25 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     event.stopPropagation();
     heldKey = event.code;
     heldModifier = event.metaKey ? "meta" : "ctrl";
+    given = give(hostChanged);
     clearTimeout(pasteTimer);
     pasteTimer = setTimeout(() => { pasteTimer = null; fallbackClipboardPaste(); }, PASTE_EVENT_MS);
   }
   function keyUp(event) {
     if (heldKey && event.code === heldKey) { event.stopPropagation(); heldKey = null; }
   }
-  function onPaste(event) {
+  async function onPaste(event) {
     if (!clipOn()) return;
     event.preventDefault();
+    if (!pasteTimer) given = give(hostChanged);  // pasted without the keys
     clearTimeout(pasteTimer);
     pasteTimer = null;
     const data = event.clipboardData;
     const files = [...(data?.files || [])];
     const what = classifyPaste({ text: data?.getData("text/plain") || "", files }, (f) => ext.has(f));
-    if (!what || (what.kind === "text" && what.text === lastHostText)) { sendChord(); return; }
     const owner = rfb;
+    if (await pasteFiles(owner, what)) return;
+    if (!what || (what.kind === "text" && what.text === lastHostText)) { sendChord(); return; }
     pasteToHost(what).catch((error) => {
       if (transfers.active(owner) && error.name !== "AbortError") toast(`粘贴失败：${error.message || error}`, { type: "bad" });
     });
@@ -822,7 +887,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     document.addEventListener("paste", onDocumentPaste);
   }
 
-  // -- copy on the host: to this clipboard (when the page has focus, else on the next focus), files as a chip
+  // -- copy on the host: to this clipboard (when the page has focus, else on the next focus)
   let chipTimer = null;
   function showChip(text, { action = null, label = "", timeout = 0 } = {}) {
     clearTimeout(chipTimer);
@@ -833,25 +898,43 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     if (timeout) chipTimer = setTimeout(hideChip, timeout);
   }
   function hideChip() { clearTimeout(chipTimer); clipChip.hidden = true; }
+  /** what the host copied while another window was in front: { run, seen: this clipboard as it was then } */
   let localWrite = null;
+  /** when this window went to the back: a copy made just before is only heard of now */
+  let leftAt = -Infinity;
+  const left = () => { leftAt = performance.now(); };
+  if (!passive) window.addEventListener("blur", left);
+  function whenFocused(owner, run, late = 0) {
+    localWrite = null;
+    if (document.hasFocus() || performance.now() - leftAt < late) run();
+    else localWrite = { run: () => { if (transfers.active(owner)) run(); }, seen: share({ do: "now" }) };
+  }
   function writeLocal(run, what) {
     const owner = rfb;
-    const attempt = () => {
-      if (!transfers.active(owner)) return;
-      return run().then(() => { if (localWrite === attempt) localWrite = null; }, () => {
-        if (localWrite === attempt) localWrite = null;
+    whenFocused(owner, () => {
+      run().catch(() => {
         if (!transfers.active(owner)) return;
         // refused (no focus, no permission): a click is a user gesture, which the clipboard takes
         showChip(`远程复制了${what}`, { label: "复制到本机", timeout: 30000,
           action: () => { if (transfers.active(owner)) run().then(() => { hideChip(); toast(`已复制${what}`); }, (e) => toast(`无法写入剪贴板：${e.message || e}`, { type: "bad" })); } });
       });
-    };
-    if (document.hasFocus()) attempt();
-    else localWrite = attempt;
+    });
   }
-  const focused = () => { if (localWrite) localWrite(); };
+  /** Back in this window: what the host copied meanwhile comes here, unless something was copied here since; files copied
+   *  here go there, for a paste with the mouse. */
+  async function focused() {
+    if (!clipOn() || !win.isShown(view)) return;
+    const waiting = localWrite;
+    localWrite = null;
+    if (waiting) {
+      const [then, now] = await Promise.all([waiting.seen, share({ do: "now" })]);
+      if (then?.n === now?.n) { waiting.run(); return; }
+    }
+    give();
+  }
   if (!passive) window.addEventListener("focus", focused);
   function hostCopied(owner, clip) {
+    hostChanged = !clip.kind.endsWith("-omitted");
     if (clip.kind === "text") {
       lastHostText = clip.text;
       writeLocal(() => navigator.clipboard.writeText(clip.text), "文字");
@@ -867,7 +950,11 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       showChip(`远程复制的图片太大（${Math.round(clip.bytes / 1048576)} MB），没有同步`, { timeout: 10000 });
     } else if (clip.kind === "files") {
       lastHostText = null;
-      showChip(filesChipText(clip.files).replace(/ · 下载$/, ""), { label: "下载", timeout: 60000, action: () => downloadFiles(owner, clip.files) });
+      whenFocused(owner, async () => {
+        const taken = await share({ do: "take", paths: clip.files.map((file) => file.path) });
+        if (taken?.id === "") hostChanged = false;  // what it was given from here
+        if (!taken && transfers.active(owner)) showChip(filesChipText(clip.files), { label: "下载", timeout: 60000, action: () => downloadFiles(owner, clip.files) });
+      }, 3000);  // the browser writes no text or picture from the back, but these are not written by it
     }
   }
   /** Each file through the download route (streamed, any size); a folder cannot go this way. */
@@ -971,7 +1058,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     armFirstPicture(session, () => session === rfb && connected && !leaving, () => {
       onReady?.(deviceId, "desktop", gateway);
       hideOverlay();
-      if (win.isShown(view)) session.focus();
+      if (win.isShown(view)) { session.focus(); if (document.hasFocus()) focused(); }
     });
     session.addEventListener("connect", () => {
       if (session !== rfb) return;
@@ -1100,6 +1187,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     document.removeEventListener("keydown", escape);
     document.removeEventListener("fullscreenchange", fullscreenChanged);
     window.removeEventListener("focus", focused);
+    window.removeEventListener("blur", left);
   }
   let disposed = false;
 
@@ -1111,7 +1199,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       clearTimeout(sleepTimer);
       drawTabs();
       if (Number.isInteger(tab.screen)) selectScreen(tab.screen);
-      if (asleep) { asleep = false; attempts = 0; connect(); }
+      if (asleep) { asleep = false; attempts = 0; connect(); } else focused();
     },
     hide() {
       root.classList.add("hidden");

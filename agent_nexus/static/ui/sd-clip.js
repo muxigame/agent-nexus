@@ -1,5 +1,7 @@
-// What was copied in a server desktop: one clipboard for all of them in this browser -- another window and another
-// server's desktop included -- beside the computer's own, which says whether something was copied elsewhere since.
+// What was copied in a server desktop, for every one of them in this browser -- another window and another server's desktop
+// included. In the client the computer's own clipboard has it too (agent_nexus/clip_share.py), and says what a paste
+// means; in the gateway's page, and for what only the administrator can read, the paths are there as text and say whether
+// something was copied elsewhere since.
 import { el } from "/ui/ui.js";
 
 const KEY = "anx.sd.clip";
@@ -8,8 +10,8 @@ const PASTE_MS = 300;
 const watchers = new Set();
 let memory = null;
 
-/** { id, device, from, paths, sizes: [[name, bytes | null (a folder)]], move, root, text, wrote } or null.
- *  ``text`` went to the computer's clipboard, and is there when ``wrote``. */
+/** { id, device, from, paths, move, root, text, wrote } or null. ``shared``: its files are on the computer's clipboard,
+ *  as this ``id``; else ``text`` went there, and is there when ``wrote``. */
 export function held() {
   try { return JSON.parse(localStorage.getItem(KEY)); } catch { return memory; }
 }
@@ -25,15 +27,14 @@ export function onClip(fn) {
   return () => { watchers.delete(fn); window.removeEventListener("storage", other); };
 }
 
-/** The clip's own files, fetched onto this computer's clipboard before (sd-filekit.js)? */
-const same = (clip, files) => files.length === clip.sizes.length && files.every((f) => clip.sizes.some(([name, size]) => name === f.name && (size === null || size === f.size)));
-
-/** What a paste means: "files" brought from this computer, the "clip" itself, or "" for nothing. ``got``: what the
- *  computer's clipboard holds, null when the browser would not say. */
-export function meaning(clip, got) {
-  if (got?.files.length && !(clip && same(clip, got.files))) return "files";
-  if (!clip || (got && !got.files.length && clip.wrote && got.text.replace(/\r\n/g, "\n") !== clip.text)) return "";
-  return "clip";
+/** What a paste means: { device ("": this computer), paths, move, root, from } to copy, "files" that the browser hands
+ *  over, or null for nothing. ``got``: what the browser says the clipboard holds (``brought``), null when it would not;
+ *  ``now``: what the client says it holds (clip_share.ClipShare.now), null without one. */
+export function meaning(clip, got, now = null) {
+  if (now?.kind === "files") return clip?.shared && clip.id === now.id ? clip : { device: now.device, paths: now.paths, move: false, root: false, from: "" };
+  if (got?.files.length) return "files";
+  if (!clip || clip.shared || (got && clip.wrote && got.text.replace(/\r\n/g, "\n") !== clip.text)) return null;
+  return clip;
 }
 
 /** Files a paste or a drop brings: to be called while its event lasts. ``trees``: when folders are among them. */

@@ -8,8 +8,9 @@ to the core's socket::
     core   -> helper {"open": "<id>", "request": {...}}\\n          (one per desktop viewer)
     helper -> core   ANX-SESSION/1 {"attach": "<id>"}\\n            (a new connection)
                      ... then the remote hub's desktop stream (READY/ERROR frames, RFB) ...
-    core   -> helper {"clip": <n>, "do": "folder" | "put", "args": {...}}\n   (desktop_clipboard.FetchedFiles)
-    helper -> core   {"clip": <n>, "ok": ...} or {"clip": <n>, "error": "..."}\n
+    core   -> helper {"nested": [...]}; helper -> core {"nested_take": <device>}\\n   (nested.py)
+    core   -> helper {"clip": <n>, "do": ..., "args": {...}}\\n   (desktop_clipboard.LoginClipboard)
+    helper -> core   {"clip": <n>, "ok": ...} or {"clip": <n>, "error": "..."}\\n
 
 The core finds the helper of the *active* session (loginctl: Active=yes, x11/wayland, local) by
 the uid the kernel reports for the connection (SO_PEERCRED), and only pipes bytes: capture and
@@ -33,6 +34,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from . import __version__, paths
 from .session_cadence_log import helper_cadence_log
@@ -302,6 +304,9 @@ class SessionRegistry:
         self._on_media = on_media
         #: uid -> when its helper was last replaced (a launch that still starts another release must not loop)
         self._replaced: dict[int, float] = {}
+        #: nested.py's news for the sessions, which run in the helpers
+        self.nested: list[dict] = []
+        self.on_nested_taken: Callable[[str], None] = lambda device: None
 
     async def start(self) -> None:
         if WINDOWS:
@@ -383,10 +388,15 @@ class SessionRegistry:
             else:
                 log.warning("the new session helper of %s still runs %s; keeping it", uid,
                             helper.hello.get("version") or "an older release")
+        if self.nested:
+            self._tell_nested(helper)
         try:
             while line := await reader.readline():  # answers to _clip; EOF = gone
                 with contextlib.suppress(ValueError, AttributeError):
                     answer = json.loads(line)
+                    if "nested_take" in answer:
+                        self.on_nested_taken(str(answer["nested_take"]))
+                        continue
                     future = helper.pending.get(f"clip-{answer.get('clip')}")
                     if future is not None and not future.done():
                         future.set_result(answer)
@@ -439,8 +449,17 @@ class SessionRegistry:
                         "; starting it as the user" if WINDOWS and not as_user else "")
         return None
 
+    def nested_changed(self, devices: list[dict]) -> None:
+        self.nested = devices
+        for helper in self.helpers:
+            self._tell_nested(helper)
+
+    def _tell_nested(self, helper: _Helper) -> None:
+        with contextlib.suppress(ConnectionError, OSError, RuntimeError):
+            helper.writer.write(json.dumps({"nested": self.nested}).encode() + b"\n")
+
     async def clip(self, do: str, args: dict) -> dict:
-        """Something for the clipboard of the login at the screen (``FetchedFiles.ask``)."""
+        """Something for the clipboard of the login at the screen (``LoginClipboard.ask``)."""
         active = await asyncio.to_thread(self._active)
         helper = self._helper_for(active) if active else None
         if helper is None and active and self.root is not None:
@@ -540,11 +559,12 @@ async def run_helper() -> None:
              "wayland": os.environ.get("WAYLAND_DISPLAY", ""), "pid": os.getpid(), "version": __version__,
              "udp": await _media_port()}
     tasks: set[asyncio.Task] = set()
-    from .desktop_clipboard import FetchedFiles
-    fetched = FetchedFiles()  # opens the clipboard when it is first asked to
+    from .desktop_clipboard import LoginClipboard
+    from .nested import nested
+    clipboard = LoginClipboard()  # opens the clipboard when it is first asked to
 
     async def clip(writer, message: dict) -> None:
-        answer = await fetched.ask(str(message.get("do")), dict(message.get("args") or {}))
+        answer = await clipboard.ask(str(message.get("do")), dict(message.get("args") or {}))
         writer.write(json.dumps({"clip": message["clip"], **answer}).encode() + b"\n")
         await writer.drain()
 
@@ -567,12 +587,15 @@ async def run_helper() -> None:
                 message = json.loads(line)
                 if message.get("exit"):  # the core runs another release: it starts a helper of its own
                     log.info("the core asked this helper to exit (it runs another release)")
-                    fetched.close()
+                    clipboard.close()
                     return
                 if "open" in message:
                     begin(_serve_one(str(message["open"]), dict(message.get("request") or {}), name))
                 elif "clip" in message:
                     begin(clip(writer, message))
+                elif "nested" in message:
+                    nested.on_taken = lambda device: writer.write(json.dumps({"nested_take": device}).encode() + b"\n")
+                    nested.changed(message["nested"])
         except (ConnectionError, OSError, ValueError):
             pass
         finally:

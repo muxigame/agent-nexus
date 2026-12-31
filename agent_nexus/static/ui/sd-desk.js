@@ -185,9 +185,18 @@ export function connectDesk(deviceId, base) {
     return { done, bad };
   }
 
-  /** From a server into another one's folder or onto this computer's clipboard (server_copies.py); what it came to.
-   *  ``name``: how the transfer list calls it, without one it is not listed. */
-  function carry(body, name = "") {
+  /** This computer's clipboard (agent_nexus/clip_share.py): { do: "now" }, or { do: "take", paths } copied here. null: it
+   *  cannot be used from here. */
+  async function clipboard(body) {
+    if (!client) return null;
+    const response = await fetch(base.replace(/devices$/, "clipboard"), { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-ANX": "1" },
+      body: JSON.stringify({ device: deviceId, ...body }) }).catch(() => null);
+    return response?.ok ? response.json() : null;
+  }
+
+  /** From this computer (device "") or another server into a folder here (server_copies.py); what it came to. ``name``: how
+   *  the transfer list calls it. */
+  function carry(from, path, name) {
     const roads = base.replace(/devices$/, "copies");
     const ask = async (path, options) => {
       const response = await fetch(`${roads}${path}`, { credentials: "same-origin", ...options });
@@ -196,7 +205,7 @@ export function connectDesk(deviceId, base) {
       return answer;
     };
     const work = async (item) => {
-      let now = await ask("", { method: "POST", headers: { "Content-Type": "application/json", "X-ANX": "1" }, body: JSON.stringify(body) });
+      let now = await ask("", { method: "POST", headers: { "Content-Type": "application/json", "X-ANX": "1" }, body: JSON.stringify({ from, to: { device: deviceId, path } }) });
       item.stop = () => ask(`/${now.id}`, { method: "DELETE", headers: { "X-ANX": "1" } }).catch(() => {});
       while (now.state === "running") {
         now = await ask(`/${now.id}?wait=700`);
@@ -207,7 +216,7 @@ export function connectDesk(deviceId, base) {
       if (now.state !== "done") throw new DeskError({ error: now.message || "复制中断", code: now.state === "stopped" ? "cancelled" : "failed" });
       return now;
     };
-    return name ? transfer({ name, size: 0, down: body.to === "clipboard" ? "已放到本机剪贴板" : "已复制" }, work) : work({});
+    return transfer({ name, size: 0, down: "已复制" }, work);
   }
 
   function uploadThroughClient(file, dir, moved) {
@@ -274,7 +283,7 @@ export function connectDesk(deviceId, base) {
   }
 
   return {
-    id: deviceId, client, call, stats, watch, listed, touched, uploadAll, carry, download, link, transfers,
+    id: deviceId, client, call, stats, watch, listed, touched, uploadAll, carry, clipboard, download, link, transfers,
     get route() { return route; },
     get state() { return state; },
     get hasSudo() { return !!sudo; },

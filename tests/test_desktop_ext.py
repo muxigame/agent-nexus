@@ -396,6 +396,7 @@ def _session_env(monkeypatch, tmp_path, board):
 
 def test_ext_negotiation_screens_and_clipboard(monkeypatch, tmp_path):
     from agent_nexus import desktop_clipboard as dc
+    from agent_nexus.nested import nested
     real_clip_dir = dc.ClipDir
     board = FakeClipboard()
     vnc, screen_cls = _session_env(monkeypatch, tmp_path, board)
@@ -449,6 +450,14 @@ def test_ext_negotiation_screens_and_clipboard(monkeypatch, tmp_path):
         assert seen[-1][1] == {"t": "clip", "kind": "text", "text": "复制"}
         assert not any(k == 251 and p["t"] == "clip" and p.get("text") == "粘贴" for k, p in seen)
 
+        # another device's desktop opens on this screen: the viewer hears it, and takes it over
+        taken = []
+        monkeypatch.setattr(nested, "on_taken", taken.append)
+        nested.changed([{"id": "dev-c", "kind": "desktop"}])
+        seen = await _server_messages(reader, lambda k, p: k == 251 and p["t"] == "nested")
+        assert seen[-1][1] == {"t": "nested", "devices": [{"id": "dev-c", "kind": "desktop"}]}
+        writer.write(_ext({"t": "nested-take", "id": "dev-x"}) + _ext({"t": "nested-take", "id": "dev-c"}))
+
         # switch to the second monitor: DesktopSize, then screens with current=1; input maps onto it
         writer.write(struct.pack(">BBHHHH", 3, 0, 0, 0, 64, 48))
         await _server_messages(reader, lambda k, p: k == 0)
@@ -467,6 +476,8 @@ def test_ext_negotiation_screens_and_clipboard(monkeypatch, tmp_path):
         server.close()
         await asyncio.sleep(0.1)
         assert not os.path.exists(clip_dir)  # removed with the session
+        assert taken == ["dev-c"] and not nested.viewers
+        nested.changed([])
         return screen_cls.opened[-1]
 
     RecordingInput.made.clear()

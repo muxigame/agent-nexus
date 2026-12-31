@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import base64
 import bisect
+import contextlib
 import errno
 import hashlib
 import json
@@ -383,6 +384,34 @@ class FileShare:
                 "downloads": str(self.default_dir()), "roots": self._roots(), "sep": os.sep,
                 "truncated": len(entries) >= MAX_ENTRIES}
 
+    @staticmethod
+    def _copied(info: os.stat_result) -> tuple[bool, int, float, bool]:
+        is_dir = stat_mod.S_ISDIR(info.st_mode)
+        return is_dir, 0 if is_dir else info.st_size, info.st_mtime, not (is_dir or WINDOWS) and bool(info.st_mode & 0o100)
+
+    def facts(self, params: dict) -> tuple[bool, int, float, bool]:
+        """(is a folder, size, mtime, is a program) of one path; a link given by name is followed."""
+        return self._copied(os.stat(self._target(params)))
+
+    def children(self, params: dict) -> list[tuple[str, bool, int, float, bool]]:
+        """What a copied folder has (``clip_source.py``): name and :meth:`facts`, without links and special files,
+        in name order."""
+        path = self._target(params)
+        self._check_links(self._path(params.get("base")), params.get("rel") or [])
+        out = []
+        try:
+            with os.scandir(path) as scan:
+                for entry in scan:
+                    with contextlib.suppress(OSError):
+                        info = entry.stat(follow_symlinks=False)
+                        if not _is_link_info(info) and (stat_mod.S_ISDIR(info.st_mode) or stat_mod.S_ISREG(info.st_mode)):
+                            out.append((entry.name, *self._copied(info)))
+        except PermissionError as exc:
+            raise self._denied(path, exc) from None
+        except OSError as exc:
+            raise _os_error(exc, "读取失败") from None
+        return sorted(out)
+
     # -- walk (files/2) -----------------------------------------------------------------
     def _names(self, folder: Path, fresh: bool) -> list[str]:
         """The names in ``folder``, sorted. Raises OSError. A big folder's list is kept for a
@@ -642,7 +671,8 @@ class FileShare:
             raise FileShareError(f"不是文件：{path}")
         return path, path.stat().st_size
 
-    def read(self, params: dict) -> dict:
+    def piece(self, params: dict) -> tuple[bytes, Path, int, int]:
+        """Up to ``length`` bytes from ``offset``, with the file's path, size and mtime."""
         path, size = self.stat_file(params)
         offset = max(0, int(params.get("offset") or 0))
         length = max(0, min(int(params.get("length") or CHUNK), CHUNK))
@@ -656,6 +686,11 @@ class FileShare:
         except OSError as exc:
             raise FileShareError(f"读取失败：{exc}") from None
         self.read_at = time.monotonic()
+        return data, path, size, mtime_ns
+
+    def read(self, params: dict) -> dict:
+        data, path, size, mtime_ns = self.piece(params)
+        offset = max(0, int(params.get("offset") or 0))
         return {"data": base64.b64encode(data).decode("ascii"), "offset": offset, "size": size,
                 "name": path.name, "eof": offset + len(data) >= size, "mtime_ns": mtime_ns}
 

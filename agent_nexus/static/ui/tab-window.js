@@ -1,5 +1,5 @@
 // A window of remote tabs: terminals and remote desktops of any device side by side, like a browser's
-// (docs/design.md §22.12). It owns the tabs and the one bar at the top -- strip, status, window buttons; what a tab
+// (docs/design.md §22.10). It owns the tabs and the one bar at the top -- strip, status, window buttons; what a tab
 // shows is a *view* from ``kinds`` (ui/terminal.js, local/desktop.js, ui/sd-shell.js), and what is outside the page is a *host*
 // (tab-host.js). The same thing sits inside the console's own pages (``embedded``: no window buttons there).
 //

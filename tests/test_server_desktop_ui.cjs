@@ -59,18 +59,24 @@ test("a schedule reads as a sentence, and as itself when it has none", () => {
 
 test("a paste means the computer's files, what was copied on the server, or nothing", () => {
   const { meaning, brought } = take("sd-clip.js", "meaning", "brought");
-  const clip = { device: "a", paths: ["/srv/a.txt", "/srv/dir"], sizes: [["a.txt", 3], ["dir", null]], text: "/srv/a.txt\n/srv/dir", wrote: true };
-  const got = (files = [], text = "") => ({ files: files.map(([name, size]) => ({ name, size })), trees: null, text });
-  assert.equal(meaning(null, got([["x", 1]])), "files");
-  assert.equal(meaning(clip, got([["x", 1]])), "files", "copied on the computer since");
-  assert.equal(meaning(clip, got([["dir", 4096], ["a.txt", 3]])), "clip", "its own files, fetched onto the computer's clipboard");
-  assert.equal(meaning(clip, got([["dir", 4096], ["a.txt", 4]])), "files", "a file of that name with other contents");
-  assert.equal(meaning(clip, got([], "/srv/a.txt\r\n/srv/dir")), "clip", "Windows ends lines its own way");
-  assert.equal(meaning(clip, got([], "words")), "", "a text was copied since");
-  assert.equal(meaning({ ...clip, wrote: false }, got([], "words")), "clip", "the browser kept the page off the clipboard: no telling");
-  assert.equal(meaning(clip, null), "clip", "the browser would not say");
-  assert.equal(meaning(null, null), "");
-  assert.equal(meaning(null, got([], "words")), "");
+  const clip = { id: "x", device: "a", paths: ["/srv/a.txt", "/srv/dir"], text: "/srv/a.txt\n/srv/dir", wrote: true };
+  const got = (files = [], text = "") => ({ files: files.map((name) => ({ name })), trees: null, text });
+  assert.equal(meaning(null, got(["x"])), "files");
+  assert.equal(meaning(clip, got(["x"])), "files", "copied on the computer since");
+  assert.equal(meaning(clip, got([], "/srv/a.txt\r\n/srv/dir")), clip, "Windows ends lines its own way");
+  assert.equal(meaning(clip, got([], "words")), null, "a text was copied since");
+  assert.equal(meaning({ ...clip, wrote: false }, got([], "words")).device, "a", "the browser kept the page off the clipboard: no telling");
+  assert.equal(meaning(clip, null), clip, "the browser would not say");
+  assert.equal(meaning(null, null), null);
+  assert.equal(meaning(null, got([], "words")), null);
+  // the client knows what the computer's clipboard holds
+  const shared = { id: "t1", shared: true, device: "a", paths: ["/srv/a.txt"], move: true };
+  assert.equal(meaning(shared, null, { kind: "files", id: "t1", device: "a", paths: ["/srv/a.txt"] }), shared, "cut there, and still what is on the clipboard");
+  assert.deepEqual(meaning(shared, got(["b"]), { kind: "files", id: "", device: "", paths: ["C:\\b"] }), { device: "", paths: ["C:\\b"], move: false, root: false, from: "" }, "copied on the computer since: its own files, folders too");
+  assert.equal(meaning(null, null, { kind: "files", id: "t2", device: "z", paths: ["/z"] }).device, "z", "copied on a third computer");
+  assert.equal(meaning(shared, got([], "words"), { kind: "text" }), null);
+  assert.equal(meaning(shared, got(["image.png"]), { kind: "image" }), "files", "a picture");
+  assert.equal(meaning(clip, got([], clip.text), { kind: "text" }), clip, "what only the administrator reads is not on the clipboard but as text");
   const picture = { name: "image.png", type: "image/png" }, now = new Date(2026, 11, 31, 9, 5, 7);
   globalThis.File ??= class { constructor(parts, name) { this.name = name; } };
   assert.equal(brought({ files: [picture], items: [], getData: () => "" }, now).files[0].name, "图片 2026-12-31 09.05.07.png");

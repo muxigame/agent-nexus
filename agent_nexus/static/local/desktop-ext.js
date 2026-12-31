@@ -84,6 +84,7 @@ export function hostClip(message) {
  *                                          host started on another one: an older core that dropped ?screen=)
  *    { do: "clip-done", id, ok, error }    the host's answer to a paste
  *    { do: "host-clip", clip }             something was copied on the host (hostClip)
+ *    { do: "nested", devices }             the desktops open on the host's screen: [{ id, kind }] (agent_nexus/nested.py)
  *  ``want``: the monitor this connection asked for (?screen=), or null. */
 export class ExtState {
   constructor(want = null) {
@@ -135,6 +136,8 @@ export class ExtState {
         const clip = hostClip(message);
         return clip ? [{ do: "host-clip", clip }] : [];
       }
+      case "nested":
+        return [{ do: "nested", devices: (Array.isArray(message.devices) ? message.devices : []).filter((d) => typeof d?.id === "string" && ["desktop", "server"].includes(d.kind)) }];
       default: return [];
     }
   }
@@ -220,9 +223,9 @@ export function isPasteKey(event) {
   return event.code === "KeyV" || String(event.key || "").toLowerCase() === "v";
 }
 
-/** The chip for files copied on the host: "远程复制了 3 个文件 · 下载" (a folder counts as a file here). */
+/** The chip for files copied on the host that this clipboard cannot take: "远程复制了 3 个文件" (a folder counts as one). */
 export function filesChipText(files) {
-  return `远程复制了 ${files.length} 个文件 · 下载`;
+  return `远程复制了 ${files.length} 个文件`;
 }
 
 export function baseName(path) {

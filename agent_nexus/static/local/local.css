@@ -54,6 +54,12 @@
 .desk-clip-act { border: 0; background: transparent; color: var(--accent-text, #8ab4ff); font: inherit; font-weight: 600; cursor: pointer; padding: 0 6px; }
 .desk-clip-x { display: inline-flex; border: 0; background: transparent; color: var(--desk-dim); cursor: pointer; padding: 4px; border-radius: 50%; }
 .desk-clip-x:hover { background: #2a2e36; color: var(--desk-text); }
+/* a desktop opened inside this one */
+.desk-nested { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 3; width: max-content; max-width: min(460px, calc(100% - 28px));
+  padding: 14px 16px; border-radius: 12px; background: rgb(27 30 35 / .97); border: 1px solid var(--desk-line); color: var(--desk-text); box-shadow: 0 12px 40px rgb(0 0 0 / .5); }
+.desk-nested[hidden] { display: none; }
+.desk-nested p { margin: 0 0 12px; font-size: 13.5px; }
+.desk-nested > div { display: flex; justify-content: flex-end; gap: 8px; }
 /* Connectors: the search field is stable while independently loaded sources update. */
 .connector-filters { display: flex; gap: var(--sp-3); justify-content: space-between; align-items: center; flex-wrap: wrap; }
 .connector-filters .input { flex: 1 1 230px; max-width: 420px; }

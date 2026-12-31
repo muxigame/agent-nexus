@@ -16,9 +16,9 @@ Backends (:func:`open_clipboard`), chosen per OS, all with the same small interf
 - macOS (:class:`MacClipboard`): ``NSPasteboard`` through pyobjc (AppKit ships with pystray there);
   ``changeCount`` is the counter. Without AppKit (:class:`MacScriptClipboard`): pbcopy / pbpaste for text,
   osascript for images («class PNGf») and file lists (POSIX file); reading back only text.
-- Linux (:class:`LinuxClipboard`): ``wl-copy`` / ``wl-paste`` on Wayland, else ``xclip``; no counter there,
-  so the clipboard's offered types and contents are hashed (polled every second). Neither tool: no
-  clipboard features at all.
+- Linux: X11, XWayland included (``clip_x11.py``). Without either (:class:`WaylandClipboard`) ``wl-copy`` /
+  ``wl-paste``; no counter there, so the clipboard's offered types and contents are hashed (polled every
+  second). Not there: no clipboard features at all.
 
 The pure helpers (:func:`dropfiles`, :func:`parse_dropfiles`, :func:`dib_from_image`, :func:`png_from_dib`,
 :class:`ClipDir`'s path check, :class:`ClipBridge`'s echo suppression) run anywhere; the tests drive them
@@ -45,7 +45,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
-from . import paths
+from . import clip_x11, paths
+from .clip_x11 import FILE_TYPES, TEXT_TYPES
 
 log = logging.getLogger(__name__)
 
@@ -626,46 +627,27 @@ class MacScriptClipboard:
             return None
 
 
-TEXT_TYPES = ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT")
-FILE_TYPES = ("x-special/gnome-copied-files", "text/uri-list")
-
-
-class LinuxClipboard:
-    """wl-copy / wl-paste (Wayland) or xclip (X11). No change counter: contents are hashed."""
+class WaylandClipboard:
+    """wl-copy / wl-paste. No change counter: contents are hashed."""
 
     features = FEATURES
     hashed = True
 
-    def __init__(self, tool: str):
-        self.tool = tool
+    def __init__(self):
         self.last = None
 
     def close(self) -> None:
         pass
 
     def _types(self) -> list[str]:
-        if self.tool == "wl":
-            out = _run(["wl-paste", "--list-types"])
-        elif self.tool == "xsel":
-            return ["UTF8_STRING"]
-        else:
-            out = _run(["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"])
+        out = _run(["wl-paste", "--list-types"])
         return [line.strip() for line in out.decode("utf-8", "replace").splitlines() if line.strip()]
 
     def _get(self, kind: str) -> bytes:
-        if self.tool == "wl":
-            return _run(["wl-paste", "--no-newline", "--type", kind], timeout=10)
-        if self.tool == "xsel":
-            return _run(["xsel", "--clipboard", "--output"], timeout=10)
-        return _run(["xclip", "-selection", "clipboard", "-o", "-t", kind], timeout=10)
+        return _run(["wl-paste", "--no-newline", "--type", kind], timeout=10)
 
     def _set(self, kind: str, data: bytes) -> None:
-        if self.tool == "wl":
-            _run(["wl-copy", "--type", kind], data)
-        elif self.tool == "xsel":
-            _run(["xsel", "--clipboard", "--input"], data)
-        else:
-            _run(["xclip", "-selection", "clipboard", "-t", kind, "-i"], data)
+        _run(["wl-copy", "--type", kind], data)
 
     def counter(self):
         """A fingerprint of the contents (read whole: there is no counter); they stay in ``last`` for the
@@ -678,7 +660,7 @@ class LinuxClipboard:
         return digest(self.last) or ""
 
     def write_text(self, text: str) -> None:
-        self._set("text/plain;charset=utf-8" if self.tool == "wl" else "UTF8_STRING", text.encode("utf-8"))
+        self._set(TEXT_TYPES[0], text.encode("utf-8"))
 
     def write_image(self, png: bytes) -> None:
         self._set("image/png", png)
@@ -720,14 +702,15 @@ def open_clipboard(platform: str | None = None):
                 return MacClipboard()
             except ImportError:
                 return MacScriptClipboard() if shutil.which("pbcopy") else None
-        # xclip first, through XWayland too: on a compositor without the data-control protocol (GNOME) every
+        # X11 first, through XWayland too: on a compositor without the data-control protocol (GNOME) every
         # wl-paste needs focus, and the poll would make a surface flash on the host every second
-        if os.environ.get("DISPLAY") and shutil.which("xclip"):
-            return LinuxClipboard("xclip")
-        if os.environ.get("DISPLAY") and shutil.which("xsel"):
-            return LinuxClipboard("xsel")
+        if os.environ.get("DISPLAY"):
+            try:
+                return clip_x11.shared()
+            except Exception as exc:
+                log.info("remote desktop: no X11 clipboard (%s)", exc)
         if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy") and shutil.which("wl-paste"):
-            return LinuxClipboard("wl")
+            return WaylandClipboard()
     except Exception as exc:
         log.warning("remote desktop: no clipboard here (%s)", exc)
     return None
@@ -933,54 +916,56 @@ class ClipBridge:
         self.thread.shutdown(wait=False)
 
 
-def text_sha256(text: str) -> str:
-    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8", "replace")).hexdigest()
+class LoginClipboard:
+    """The clipboard of the login at this screen, for the core (``clip_share.py``), whose process may be a service with
+    no clipboard of its own."""
 
+    def __init__(self, opener=None):
+        self.opener = opener or open_clipboard
+        self.thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="anx-login-clip")
+        self.backend = None
+        self.seen: dict = {}
 
-class FetchedFiles:
-    """Files another device's desktop brought to this login (server_copies.py): a folder for them, then its clipboard."""
+    def _do(self, do: str, args: dict):
+        if do == "login":
+            return self._login()
+        if self.backend is None:
+            self.backend = self.opener()
+        if self.backend is None:
+            raise ClipError("这台电脑的剪贴板不可用")
+        if do == "look":
+            n = self.backend.counter()
+            if n is None or n != self.seen.get("n"):
+                # without a counter of its own the contents are the counter, and were just read (WlXclip.counter)
+                held = getattr(self.backend, "last", None) or self.backend.read() or {}
+                self.seen = {"kind": held.get("kind"), "n": n, **({"paths": held["paths"]} if held.get("kind") == "files" else {})}
+            return self.seen
+        if do == "files":
+            self.backend.write_files([str(path) for path in args["paths"]])
+            return {}
+        raise ClipError("不支持的剪贴板操作")
 
-    def __init__(self, bridge: ClipBridge | None = None):
-        self.bridge = bridge or ClipBridge()
-        self.folders: list[str] = []
-
-    async def folder(self) -> str:
-        """An empty folder for the next files. The one before stays (a paste may still read it), older ones go."""
-        kept = self.bridge.clip_dir
-        if self.bridge.dir_ok and not (kept and kept.path and kept.path.is_dir()):
-            self.bridge.dir_ok = False  # the system cleaned its temporary files
-        await self.bridge.start()
-        if self.bridge.backend is None or not self.bridge.dir_ok:
-            raise ClipError("这台电脑的剪贴板放不了文件")
-        path = os.path.join(str(self.bridge.clip_dir.path), secrets.token_hex(4))
-        os.mkdir(path)  # it inherits who may read the session's folder
-        self.folders.append(path)
-        while len(self.folders) > 2:
-            await asyncio.to_thread(_remove, self.folders.pop(0))
-        return path
-
-    async def put(self, folder: str, expect: str = "") -> dict:
-        """What lies in ``folder`` (one of :meth:`folder`) on the clipboard. ``expect``: only while it holds the text with
-        that SHA-256 -- not over something the person copied while the files were on their way (``{"kept": true}``)."""
-        if folder not in self.folders:
-            raise ClipError("路径无效")
-        paths = [os.path.join(folder, name) for name in sorted(await asyncio.to_thread(os.listdir, folder))]
-        if expect and self.bridge.backend is not None:
-            with contextlib.suppress(Exception):
-                now = await self.bridge._call(self.bridge.backend.read)
-                if now and (now.get("kind") != "text" or text_sha256(now.get("text") or "") != expect):
-                    return {"kept": True}
-        answer = await self.bridge.apply({"kind": "files", "paths": paths})
-        if answer["t"] != "clip-ok":
-            raise ClipError(answer["error"])
-        return {}
+    @staticmethod
+    def _login():
+        """Whose programs paste here: (uid, gid); on Windows a name, None when it is this process's own account."""
+        if sys.platform != "win32":
+            return [os.getuid(), os.getgid()]
+        from . import winsession
+        if not winsession.is_system():
+            return None
+        domain, user = winsession.session_user(winsession.process_session(os.getpid()))
+        return f"{domain}\\{user}" if domain and user else user or None
 
     async def ask(self, do: str, args: dict) -> dict:
-        """``folder`` or ``put`` as a message carries them: ``{"ok": …}`` or ``{"error": …}``."""
+        """``login``, ``look`` (what it holds, without the contents; ``n``: its change counter) or ``files`` (these ``paths``), as a message
+        carries them: ``{"ok": …}`` or ``{"error": …}``."""
         try:
-            return {"ok": await self.folder() if do == "folder" else await self.put(str(args.get("folder")), str(args.get("expect") or ""))}
-        except (ClipError, OSError) as exc:
+            return {"ok": await asyncio.get_running_loop().run_in_executor(self.thread, self._do, do, args)}
+        except ClipError as exc:
             return {"error": str(exc)}
+        except Exception as exc:
+            log.warning("the clipboard cannot be used (%s: %s)", do, exc)
+            return {"error": "剪贴板没有回应"}
 
     def close(self) -> None:
-        self.bridge.close()
+        self.thread.shutdown(wait=False)

@@ -1,4 +1,4 @@
-"""Remote terminals that outlive the page showing them (docs/design.md §22.12).
+"""Remote terminals that outlive the page showing them (docs/design.md §22.10).
 
 A terminal used to belong to one browser WebSocket: the tab that left its window took the shell with it. Here the
 core owns the session and a page only *views* it:

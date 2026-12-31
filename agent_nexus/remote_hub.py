@@ -43,6 +43,8 @@ bits (optional).
 ``offset``, and exit ``{"seq", "sha256" (of the whole file), "size", "mtime_ns"}``; or result
 ``{"seq", "error"}``. Exit ``{"end": true}`` ends the stream.
 
+``clip-read``, ``clip-lend`` (``clip/1``): what is on a clipboard, one way and the other (``clip_share.py``).
+
 Through a relay (docs/relay-mesh.md) the caller first opens the relay's ``relay`` service::
 
     ANX-REMOTE/1 {"service": "relay", "ticket": "<relay's ticket>", "target": "<device>", "via": "<relay>"?}
@@ -267,8 +269,10 @@ class LiveSession:
 
 class RemoteHub:
     def __init__(self, terminals, *, desktop=None, files=None, relay: RelayConnect | None = None, ports=None,
-                 system=None):
+                 system=None, clips=None):
         self.terminals = terminals
+        #: the clipboard shared with other computers (clip_share.ClipShare): two more ops of ``files``
+        self.clips = clips
         #: the server desktop (sysdesk.ServerDesktop), on Linux
         self.system = system
         self.desktop = desktop
@@ -405,7 +409,9 @@ class RemoteHub:
                                                     detach_wait=self.terminal_hold if service == "terminal" else self.detach_wait)
                 live = self.sessions[sid] = LiveSession(stream, ticket, caller, service)
                 reader, writer = stream.reader, stream.writer
-            self.active[service] = self.active.get(service, 0) + 1
+            # a clipboard's stream stays open unused: it is no transfer the update has to wait for (ClipShare.busy is)
+            counted = "clipboard" if service == "files" and str(request.get("op")).startswith("clip-") else service
+            self.active[counted] = self.active.get(counted, 0) + 1
             from .file_transfer import bulk_pacer
             qos = bulk_pacer.desktop_hold() if service in ("desktop", PASSIVE_SERVICE) else contextlib.nullcontext()
             with qos:
@@ -415,14 +421,14 @@ class RemoteHub:
                     elif service in ("desktop", PASSIVE_SERVICE) and self.desktop is not None:
                         await self.desktop.serve(request, reader, writer)
                     elif service == "files" and self.files is not None:
-                        await self._files(request, reader, writer)
+                        await self._files(request, caller, reader, writer)
                     elif service == "system" and self.system is not None:
                         from .sysdesk import link
                         await link.serve(self.system, caller, reader, writer)
                     elif service == "ports" and self.ports is not None:
                         await self.ports.serve(caller, reader, writer)
                 finally:
-                    self.active[service] = max(0, self.active.get(service, 0) - 1)
+                    self.active[counted] = max(0, self.active.get(counted, 0) - 1)
                     if live is not None:
                         self.sessions.pop(live.stream.sid, None)
                         live.stream.close()
@@ -637,7 +643,7 @@ class RemoteHub:
             with contextlib.suppress(Exception):
                 await self.terminals.close({"sid": sid})
 
-    async def _files(self, request: dict, reader, writer) -> None:
+    async def _files(self, request: dict, caller: str, reader, writer) -> None:
         from .file_share import STREAM_CHUNK, FileShareError
 
         files = self.files
@@ -705,6 +711,10 @@ class RemoteHub:
                 await self._putx(files, reader, writer)
             elif op == "getx":
                 await self._getx(files, reader, writer)
+            elif op == "clip-read" and self.clips is not None:
+                await self.clips.read_for(reader, writer)
+            elif op == "clip-lend" and self.clips is not None:
+                await self.clips.lent(str(request.get("id")), caller, reader, writer)
             else:
                 await fail(f"unknown files op {op!r}")
         except FileShareError as exc:

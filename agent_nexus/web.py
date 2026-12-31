@@ -197,7 +197,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         return auto_update.busy_reasons(agents=agents_state.get("hub"), remote=p2p_state.get("hub"),
                                         terminals=terminals, copies=copy_jobs, pulls=getattr(hub, "local_copy_pull", None),
                                         share=file_share, system=server_desktop,
-                                        transfers=lambda: file_moves["n"] + server_copies.running(), mcp_local=local_mcp,
+                                        transfers=lambda: file_moves["n"] + server_copies.running() + (clips.busy() if clips is not None else 0), mcp_local=local_mcp,
                                         mcp_gateway=hub.update_mcp_activity, strict=strict)
 
     @asynccontextmanager
@@ -231,6 +231,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             await server_copies.close()
+            if clips is not None:
+                with contextlib.suppress(Exception):
+                    await clips.close()
             if copy_jobs is not None:
                 with contextlib.suppress(Exception):
                     await copy_jobs.close()  # running copies end as "interrupted" (re-running resumes them)
@@ -1270,6 +1273,14 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         listing = await hub.call("device_admin", {"op": "list"}, timeout=timeout)
         relay_listing.update(at=now, rows=list((listing or {}).get("devices", [])))
 
+    async def device_features(device_id: str) -> list[str]:
+        """What a device announces, from the device list (which a tunnel's choice keeps too)."""
+        import time as _time
+        if _time.monotonic() - relay_listing["at"] > RELAY_LISTING_S:
+            with contextlib.suppress(Exception):
+                await refresh_listing(5)
+        return next((d.get("features") or [] for d in relay_listing["rows"] if d.get("device_id") == device_id), [])
+
     async def target_resume(target: str, ticket: dict, wait: bool = True) -> bool:
         """Whether ``target``'s hub has resume/1 (end-to-end on direct streams, resumable desktop sessions):
         the ticket says so on a gateway that passes the target's features on, else the device list (cached
@@ -1722,9 +1733,18 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     # -- file transfer with another device: P2P first, else the gateway relays ---------------
     from . import file_transfer
 
+    #: device id -> (until, label): neither a tunnel nor a relay device a moment ago. A copy asks for each of its steps
+    #: and the gateway always works, so it does not wait for another punch each time.
+    files_gateway: dict[str, tuple[float, str]] = {}
+
     async def files_link(device_id: str, route: str = "") -> tuple[tuple | None, str]:
         """((path, route, ticket) or None, route label): the shared route selection (direct, or a
         relay device); None means the gateway relays. ``route``: "mesh" = through a relay only."""
+        import time as _time
+        until, label = files_gateway.get(device_id, (0.0, ""))
+        live = getattr(p2p_state["connector"], "links", {}).get(device_id)
+        if not route and _time.monotonic() < until and not (live is not None and live.alive):
+            return None, label
         try:
             link = await p2p_link(device_id, "files", direct=route != "mesh")
         except Exception as exc:  # no direct tunnel and no relay device: the gateway still works
@@ -1732,6 +1752,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             log.info("p2p files to %s unavailable (%s); using the gateway relay", device_id, reason)
             label = f"网关中转（直连和中转设备都不可用：{reason[:80]}）"
             note_route(device_id, "gateway", label)
+            files_gateway[device_id] = (_time.monotonic() + DIRECT_RETRY_S, label)
             return None, label
         return link, link[1]
 
@@ -1794,13 +1815,15 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             body = await request.json()
             if not isinstance(body, dict) or not isinstance(body.get("op"), str):
                 return JSONResponse({"error": "请求无效", "code": "bad_request"}, status_code=400)
+            if screens is not None:
+                screens.looked_at(device_id)
             answer = await system_links.call(device_id, {key: body.get(key) for key in ("op", "args", "sudo")})
         except Exception as exc:
             return files_error(exc)
         return JSONResponse(answer)
 
     async def remote_copies(request: Request) -> JSONResponse:
-        """A server desktop's copies between devices and onto this computer's clipboard (server_copies.py)."""
+        """Copies into a server desktop's folder (server_copies.py)."""
         ident = request.path_params.get("copy_id", "")
         try:
             if request.method == "POST":
@@ -1815,6 +1838,30 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             if isinstance(exc, CopyError):
                 return JSONResponse({"error": str(exc), "code": exc.code}, status_code=400)
             return files_error(exc)
+
+    async def remote_clipboard(request: Request) -> JSONResponse:
+        """``{"do": "take", "device", "paths"}``: these were copied over there; ``{"do": "give", "device"}``: a paste over
+        there comes next; ``{"do": "now"}``: what this computer's clipboard holds (clip_share.py)."""
+        try:
+            lock.require_unlocked()
+            body = await json_body(request) or {}
+            device_id, do = str(body.get("device") or ""), body.get("do")
+            if clips is None or do not in ("take", "give", "now") or do != "now" and not device_id:
+                return JSONResponse({"error": "请求无效", "code": "bad_request"}, status_code=400)
+            answer = await (clips.now() if do == "now" else clips.give(device_id, bool(body.get("again"))) if do == "give" else
+                            clips.take(device_id, body.get("paths") or []))
+        except LinkError as exc:
+            return JSONResponse({"error": str(exc), "code": "clipboard"}, status_code=503)
+        except asyncio.TimeoutError:
+            return JSONResponse({"error": "那台电脑没有回应", "code": "clipboard"}, status_code=504)
+        except OSError as exc:
+            from .clip_source import SourceError
+            log.warning("clipboard (%s): %s", do, exc)
+            return JSONResponse({"error": str(exc) if isinstance(exc, SourceError) else "这台电脑放不了复制的文件", "code": "clipboard"},
+                                status_code=502)
+        except Exception as exc:
+            return files_error(exc)
+        return JSONResponse(answer)
 
     #: downloads / uploads this console runs to another device right now (auto_update: not while busy)
     file_moves = {"n": 0}
@@ -2362,11 +2409,23 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         return await files_link(device_id)
 
     copy_links = Links(copy_link, files_drop, copy_hold)
-    # -- a server desktop's page: files from its server onto this computer's clipboard, or into another server
+    def files_relay(device_id: str):
+        return file_transfer.RelayClient(sup.cfg.root, device_id)
+
+    # -- a server desktop's page: what the clipboard holds into a folder of its server
     from .file_copy import CopyError
     from .server_copies import ServerCopies
-    server_copies = ServerCopies(copy_links, lambda device_id: file_transfer.RelayClient(sup.cfg.root, device_id),
-                                 lambda do, **args: screens.clip(do, **args))
+    server_copies = ServerCopies(copy_links, files_relay, file_share)
+
+    # -- one clipboard for this computer and the ones a person works on from here (clip/1)
+    clips = None
+    if file_share is not None:
+        from . import session_helper as anx_session
+        from .clip_share import ClipShare
+        served = sys.platform.startswith("linux") and os.geteuid() == 0  # a service: the login must get to the folder
+        clips = ClipShare(anx_session.SOCKET_DIR if served else Path(sup.cfg.root), share=file_share, links=copy_links,
+                          client=files_relay, clip=lambda do, **args: screens.clip(do, **args), features=device_features)
+        hub.extra_features = (*hub.extra_features, features.CLIP)
     copy_jobs = None
     if file_share is not None and getattr(sup.cfg, "files_jobs", True):
         copy_jobs = CopyJobs(sup.cfg.root, file_share, links=copy_links,
@@ -2911,7 +2970,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
     screens.connect, screens.fresh_ticket, screens.redial = desktop_connect, desktop_ticket, desktop_redial
     screens.relay_alloc, screens.direct_now = take_udp_alloc, desktop_direct
     if p2p_exe and getattr(sup.cfg, "terminal", True) and anx_terminal.available():
-        remote_hub = RemoteHub(terminals, files=file_share, ports=port_maps, system=server_desktop)
+        remote_hub = RemoteHub(terminals, files=file_share, ports=port_maps, system=server_desktop, clips=clips)
         # relay/2: the gateway decides whether this device relays (relay_policy.py, docs/relay-mesh.md);
         # relay/1 as well when its own relay.mode is on, for a gateway older than that
         from .features import RELAY as RELAY_FEATURE, RELAY2 as RELAY2_FEATURE
@@ -3569,6 +3628,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/remote/devices/{device_id}/desktop/route", remote_desktop_route),
         Route("/api/remote/devices/{device_id}/warm", remote_warm, methods=["POST"]),
         Route("/api/remote/devices/{device_id}/system", remote_system, methods=["POST"]),
+        Route("/api/remote/clipboard", remote_clipboard, methods=["POST"]),
         Route("/api/remote/copies", remote_copies, methods=["POST"]),
         Route("/api/remote/copies/{copy_id}", remote_copies, methods=["GET", "DELETE"]),
         Route("/api/remote/devices/{device_id}/files", remote_files_list),

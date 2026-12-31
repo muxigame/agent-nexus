@@ -28,6 +28,8 @@ from .remote_hub import hello, set_tcp_nodelay, splice
 log = logging.getLogger(__name__)
 #: a page opens its socket right after it was given the token (it loads its viewer in between)
 OFFER_TTL_S = 60.0
+#: a server desktop's page asks for something at least this often while it is looked at
+PAGE_S = 60.0
 #: the services another device's streams may name that end in that process, not in the core
 SERVICES = ("desktop", PASSIVE_SERVICE, "resume")
 
@@ -77,10 +79,13 @@ class DesktopProcess:
         #: how many viewers this computer's screen has now, per service (the console shares the remote hub's
         #: ``active`` for it, which the automatic update waits for)
         self.hosting: dict[str, int] = {}
+        #: server desktops open here: device id -> when its page asked for something last
+        self.pages: dict[str, float] = {}
+        self.nested: list[dict] = []
         self.child = Child("__desktop", {
             "open": self._open, "fresh_ticket": self._fresh_ticket, "redial": self._redial,
             "relay_alloc": self._relay_alloc, "ready": self._ready, "moved": self._moved, "closed": self._closed,
-            "media": self._media, "busy": self._busy,
+            "media": self._media, "busy": self._busy, "nested_taken": self._nested_taken,
         }, lambda: {"root": str(root), "name": name, "service": service, "host": host, "console_port": console_port,
                     "lane": lane()}, on_up=self._up, on_down=self._down, stderr=stderr)
 
@@ -100,6 +105,7 @@ class DesktopProcess:
             self._closed(token)
         self.ports, self.media = {}, []
         self._busy(0, {})
+        self.nested = []
         self.routes_changed()
 
     def lane_changed(self) -> None:
@@ -126,8 +132,37 @@ class DesktopProcess:
         await self.child.up()
         return await self.child.call("ticket", params=params)
 
+    # -- a desktop in the desktop (nested.py): whoever views this screen hears what is open on it
+    def looked_at(self, device_id: str) -> None:
+        """The page of ``device_id``'s server desktop asked for something."""
+        new = device_id not in self.pages
+        self.pages[device_id] = time.monotonic()
+        if new:
+            self._tell_nested()
+            asyncio.get_running_loop().call_later(PAGE_S, self._pages_left)
+
+    def _pages_left(self) -> None:
+        now = time.monotonic()
+        self.pages = {device: at for device, at in self.pages.items() if now - at < PAGE_S}
+        self._tell_nested()
+        if self.pages:
+            asyncio.get_running_loop().call_later(PAGE_S / 4, self._pages_left)
+
+    def _tell_nested(self) -> None:
+        open_now = {device: "server" for device in self.pages}
+        open_now.update({viewing.target: "desktop" for viewing in self.viewings.values() if viewing.path is not None and not viewing.passive})
+        devices = [{"id": device, "kind": kind} for device, kind in open_now.items()]
+        if devices != self.nested and self.child.running:
+            self.nested = devices
+            self.child.note("nested", devices=devices)
+
+    def _nested_taken(self, device: str) -> None:
+        for token, viewing in self.viewings.items():
+            if viewing.path is not None and not viewing.passive and viewing.target == device:
+                self.child.note("end", token=token, code="taken")
+
     async def clip(self, do: str, **args) -> Any:
-        """``folder`` / ``put`` of the clipboard of whoever is at this computer (desktop_clipboard.FetchedFiles)."""
+        """The clipboard of whoever is at this computer (desktop_clipboard.LoginClipboard)."""
         await self.child.up()
         answer = await self.child.call("clip", do=do, args=args)
         if "ok" not in answer:
@@ -198,6 +233,7 @@ class DesktopProcess:
             connector = self.connector()
             if connector is not None:
                 viewing.holding.enter_context(connector.hold(viewing.device_id))
+            self._tell_nested()
             return {"path": asdict(path), "ticket": ticket, "target": viewing.target, "passive": viewing.passive,
                     "bridge": self._tunnel(viewing.target)["bridge"]}
         self.viewings.pop(token, None)
@@ -235,3 +271,4 @@ class DesktopProcess:
         viewing = self.viewings.pop(token, None)
         if viewing is not None:
             viewing.holding.close()
+            self._tell_nested()

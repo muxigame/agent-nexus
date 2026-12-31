@@ -33,6 +33,7 @@ import time
 from collections import deque
 from threading import local
 
+from .nested import nested
 from .vnc_cadence import CADENCE_MESSAGE, FenceCadence, SendCadence
 
 # The encoder lives in vnc_h264; these names stay importable (and patchable) here.
@@ -1571,6 +1572,7 @@ class Session:
                     self.lane.close()
             if self.clip is not None:  # the paste folder goes with the session
                 self.clip.close()
+            nested.viewers.discard(self._ext_send)
             if self.vdisplay is not None:
                 self.vdisplay.close_all()
             if self._has_cadence():
@@ -1821,6 +1823,8 @@ class Session:
             self._spawn(self._add_virtual_screen(message))
         elif kind == "clip" and not self.passive:
             self._spawn(self._clip_apply(message))
+        elif kind == "nested-take" and not self.passive:
+            nested.taken(message.get("id"))
         elif kind == "fb":
             # the viewer's report: acted on before the next frame (_pace -> _control), not here
             self.feedback.update(message)
@@ -1980,6 +1984,8 @@ class Session:
         self._spawn(self._screens_watch())
         if clip is not None and clip.backend is not None:
             self._spawn(self._clip_watch())
+        if not self.passive:
+            nested.join(self._ext_send)
 
     def _current_screen(self, screens: list[dict]) -> int:
         """The index of the monitor captured now: the one at the capture's origin, else the one asked

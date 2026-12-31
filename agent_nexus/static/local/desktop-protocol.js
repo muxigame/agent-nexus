@@ -170,6 +170,7 @@ export const REFUSALS = {
   no_desktop_user: { title: "这台设备现在没有人登录桌面", hint: "没有可以共享的屏幕：在那台设备上登录桌面后重试。" },
   no_session_helper: { title: "桌面会话里没有运行会话助手", hint: "那台设备没能启动会话助手。稍后重试；一直这样就在那台设备上更新或重启 Agent Nexus。" },
   session_helper_timeout: { transient: true, title: "那台设备的会话助手没有响应", hint: "稍后重试；一直这样就在那台设备上重新登录一次桌面。" },
+  taken: { status: "已在别处打开", title: "已在另一台电脑上直接打开", hint: "正在远控这台电脑的人把这个桌面直接打开了。要在这里继续看，点「重试」。" },
   missing_dependency: { title: "那台设备缺少远程桌面组件", hint: "在那台设备上更新或重新安装 Agent Nexus。" },
 };
 

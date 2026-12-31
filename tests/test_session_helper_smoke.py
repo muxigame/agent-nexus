@@ -12,6 +12,7 @@ import psutil  # noqa: F401  (for this platform, before the test names another)
 import pytest
 
 from agent_nexus import desktop_clipboard, join, session_helper, vnc, winsession
+from agent_nexus.clip_shelf import Shelf
 from test_desktop_ext import FakeClipboard
 
 SPEC = importlib.util.spec_from_file_location(
@@ -41,6 +42,25 @@ class Screen:
         pass
 
 
+class Copied:
+    """In the place of the system's part of the shelf: a folder that has the files."""
+
+    def __init__(self, shelf):
+        self.shelf, self.base = shelf, shelf.root / "clip"
+
+    async def start(self): ...
+
+    async def added(self, tree):
+        for node in await self.shelf.list(tree.root):
+            path = self.base / tree.id / node.name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"".join([await self.shelf.read(node, at, 1 << 18) for at in range(0, node.size, 1 << 18)]))
+
+    async def dropped(self, tree): ...
+
+    async def stop(self): ...
+
+
 def test_the_first_picture_comes_from_the_real_desktop_server(monkeypatch, tmp_path):
     active = {"id": "1", "uid": 1, "user": "me", "type": "console"}
     monkeypatch.setattr(session_helper, "WINDOWS", True)
@@ -60,7 +80,8 @@ def test_the_first_picture_comes_from_the_real_desktop_server(monkeypatch, tmp_p
     monkeypatch.setattr(desktop_clipboard, "open_clipboard", lambda platform=None: FakeClipboard())
     monkeypatch.setattr(smoke.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(winsession, "session_user", lambda session: ("PC", "me"))
-    monkeypatch.setattr(smoke, "rights", lambda path: f"{path} PC\\me:(I)(RX)" if path.is_file() else "")
+    monkeypatch.setattr(smoke, "rights", lambda path: f"{path} PC\\me:(I)(RX)")
+    monkeypatch.setattr(Shelf, "_system", staticmethod(Copied))
     monkeypatch.setattr(join, "local_hostname", lambda: "host")
     monkeypatch.setattr(vnc.sys, "platform", "linux")  # everywhere: no backend of the machine running the test
 
@@ -79,14 +100,15 @@ def test_the_first_picture_comes_from_the_real_desktop_server(monkeypatch, tmp_p
         return {**report, "process": await asyncio.wait_for(smoke.through_the_process(), 20)}
 
     report = asyncio.run(scenario())
-    assert report["process"]["picture"] == report["picture"] and report["clipboard"] == {"put": {}, "readable": True}
+    assert report["process"]["picture"] == report["picture"] and report["clipboard"] == CLIPBOARD
     assert report["picture"]["screen"] == [64, 48] and report["picture"]["rects"] >= 1
     assert report["picture"]["pixel_bytes"] > 0
     assert report["starts"] == ["system"] and report["helper_sessions"] == [1]
 
 
+CLIPBOARD = {"put": True, "read": smoke.SIZE, "readable": True}
 GOOD = {"active": {"uid": 1}, "service_session": 0, "system": True, "starts": ["system"], "helper_sessions": [1],
-        "clipboard": {"put": {}, "readable": True}, "picture": {"rfb": "RFB 003.008", "screen": [1024, 768], "rects": 1, "first": [1024, 768, 0], "pixel_bytes": 1}}
+        "clipboard": CLIPBOARD, "picture": {"rfb": "RFB 003.008", "screen": [1024, 768], "rects": 1, "first": [1024, 768, 0], "pixel_bytes": 1}}
 GOOD["process"] = {"pid": 1, "picture": GOOD["picture"]}
 
 
@@ -101,7 +123,7 @@ def test_a_working_helper_passes():
     {"system": False},
     {"picture": {**GOOD["picture"], "rects": 0}},
     {"process": None},
-    {"clipboard": {"put": {}, "readable": False}},  # what a folder LocalSystem makes is like until 0.8.80
+    {"clipboard": {**CLIPBOARD, "readable": False}}, {"clipboard": {**CLIPBOARD, "read": 0}},
     {"error": "IncompleteReadError"},
 ])
 def test_anything_less_fails(change):

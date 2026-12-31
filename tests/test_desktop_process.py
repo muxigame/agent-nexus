@@ -180,6 +180,44 @@ async def test_this_computers_screen_is_reached_through_the_processs_own_hub(tmp
         await desktop.stop()
 
 
+async def test_whoever_views_this_screen_hears_what_is_open_on_it_and_may_take_it_over(tmp_path, monkeypatch):
+    from agent_nexus import vnc
+    from agent_nexus.nested import nested
+    monkeypatch.setattr(vnc, "DesktopService", lambda name, root=None: _Screen())
+    monkeypatch.setattr("agent_nexus.desktop_process.PAGE_S", 0.3)
+    far = rh.RemoteHub(None, desktop=_Screen())
+    await far.start()
+    desktop = _process(tmp_path, service="own")
+    told = []
+
+    async def viewer(message):
+        told.append(message["devices"])
+
+    async def to_far(viewing):
+        return rh.Path(far.port), (await far.issue({"service": "desktop", "from": "me"}))["ticket"]
+    desktop.connect = to_far
+    nested.join(viewer)
+    try:
+        offered = await desktop.offer(Viewing("pc-c"))
+        async with _socket(offered) as page:
+            assert await page.recv() == b"RFB 003.008\n"
+            await _until(lambda: told == [[{"id": "pc-c", "kind": "desktop"}]])
+            desktop.looked_at("server-d")
+            await _until(lambda: told[-1] == [{"id": "server-d", "kind": "server"}, {"id": "pc-c", "kind": "desktop"}])
+            await _until(lambda: told[-1] == [{"id": "pc-c", "kind": "desktop"}])  # its page is closed
+            nested.taken("pc-x")
+            nested.taken("pc-c")
+            with pytest.raises(ConnectionClosed) as info:
+                await page.recv()
+            assert (info.value.rcvd.code, info.value.rcvd.reason) == (4404, "code:taken")
+        await _until(lambda: told[-1] == [])
+        assert len(told) == 4 and not desktop.viewings
+    finally:
+        nested.viewers.clear()
+        await desktop.stop()
+        await far.close()
+
+
 async def test_a_device_without_a_screen_offers_none_and_starts_nothing(tmp_path):
     desktop = _process(tmp_path)
     assert "error" in await desktop.ticket({"service": "desktop", "from": "pc-a"})
