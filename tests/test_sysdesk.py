@@ -175,7 +175,7 @@ async def test_a_password_sent_on_never_becomes_the_commands_input(desk, program
     if os.geteuid() == 0:
         pytest.skip("runs as root: nothing to ask")
     programs("sudo", """case "$*" in *-n*) exit 1;; esac
-read -r p; while [ "$1" != -- ] && [ $# -gt 0 ]; do shift; done; shift; [ $# -gt 0 ] || exit 0; exec "$@" """)
+read -r p; while [ "$1" != -- ] && [ $# -gt 0 ]; do shift; done; [ $# -gt 1 ] || exit 0; shift; exec "$@" """)
     programs("systemctl", "exit 0")
 
     @core.op("test.write")

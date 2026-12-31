@@ -73,7 +73,7 @@ async def test_real_device_process_with_isolated_audit(monkeypatch, tmp_path):
         queue = asyncio.Queue(maxsize=8)
         binding = ExecAuditBinding(session, queue)
         result = await manager.exec_command("git --version", workdir=str(tmp_path), shell=shell, login=False,
-                                            audit=binding)
+                                            yield_time_ms=45000, audit=binding)  # a busy machine starts PowerShell slowly
         assert result["exit_code"] == 0 and "session_id" not in result
         start, execution = await observe_start(queue, session)
         assert start["summary"] == "git --version"
@@ -98,6 +98,6 @@ async def test_real_device_process_with_isolated_audit(monkeypatch, tmp_path):
         saturated = asyncio.Queue(maxsize=1)
         saturated.put_nowait({"fixture_full": True})
         actual = await manager.exec_command("git --version", workdir=str(tmp_path), shell=shell, login=False,
-                                            audit=ExecAuditBinding(await opened(), saturated))
+                                            yield_time_ms=45000, audit=ExecAuditBinding(await opened(), saturated))
         assert actual["exit_code"] == 0 and saturated.get_nowait() == {"fixture_full": True}
         assert saturated.empty()

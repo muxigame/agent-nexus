@@ -70,10 +70,31 @@ def rights(path: Path) -> str:
 
 
 SIZE = 1_000_000
+READER = """import shutil, sys, tempfile
+with tempfile.TemporaryDirectory() as folder:
+    shutil.copy2(sys.argv[1], folder + '/copy')
+    print(open(folder + '/copy', 'rb').read().count(b'x'))"""
+
+
+async def read_as_login(session: int, path: str, out: Path) -> int | str:
+    """What a program of the login copies of ``path``: how much, or its error. A program in the service's own session would
+    not do: Windows lets none there have such a file fetched."""
+    from agent_nexus import winsession
+    argv = [sys.executable, "-c", READER, path]
+    with out.open("wb") as log:
+        process = (winsession.spawn(session, argv, ROOT, winsession.environment(session), log) if winsession.is_system() else
+                   subprocess.Popen(argv, stdout=log, stderr=log))
+        try:
+            await asyncio.to_thread(process.wait, 30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            return "timed out"
+    said = out.read_text(encoding="utf-8", errors="replace").strip()
+    return int(said) if said.isdigit() else said[-600:]
 
 
 async def clipboard(registry, root: Path) -> dict:
-    """A file on the shelf, for the login at the screen: on its clipboard, its to read, and read by another program."""
+    """A file on the shelf, for the login at the screen: on its clipboard, its to read, and copied by a program of its own."""
     from agent_nexus import winsession
     from agent_nexus.clip_shelf import Shelf
     from agent_nexus.clip_source import DiskSource
@@ -84,10 +105,9 @@ async def clipboard(registry, root: Path) -> dict:
         shelf.owner = (await registry.clip("login", {})).get("ok")
         _tree, paths = await shelf.put(DiskSource(FileShare(), [str(root / "far.bin")]), "far", {})
         put = (await registry.clip("files", {"paths": paths})).get("ok") == {} and (await registry.clip("look", {})).get("ok", {}).get("paths") == paths
-        reader = await asyncio.create_subprocess_exec(sys.executable, "-c", "import sys; print(open(sys.argv[1], 'rb').read().count(b'x'))", paths[0],
-                                                      stdout=subprocess.PIPE)
-        read = int((await asyncio.wait_for(reader.communicate(), 30))[0] or 0)
-        _domain, user = winsession.session_user(winsession.process_session(int(registry.helpers[0].hello["pid"])))
+        session = winsession.process_session(int(registry.helpers[0].hello["pid"]))
+        read = await read_as_login(session, paths[0], root / "read.txt")
+        _domain, user = winsession.session_user(session)
         return {"put": put, "read": read, "readable": bool(user) and f"\\{user}:".lower() in rights(paths[0]).lower()}
     finally:
         await shelf.close()
