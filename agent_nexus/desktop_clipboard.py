@@ -538,6 +538,7 @@ class MacClipboard:
                 raise ClipError("写入剪贴板失败")
 
     def read(self) -> dict | None:
+        from .vnc_mac import data_bytes
         AppKit = self.AppKit
         with self.objc.autorelease_pool():
             urls = self.board.readObjectsForClasses_options_(
@@ -550,7 +551,7 @@ class MacClipboard:
             for kind in (AppKit.NSPasteboardTypePNG, AppKit.NSPasteboardTypeTIFF):
                 data = self.board.dataForType_(kind)
                 if data is not None:
-                    return {"kind": "image", "data": bytes(data)}
+                    return {"kind": "image", "data": data_bytes(data)}
         return None
 
 

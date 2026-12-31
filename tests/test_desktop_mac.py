@@ -416,6 +416,19 @@ def test_the_pointer_shape_is_looked_at_cheaply_in_an_autorelease_pool(monkeypat
     assert screen.cursor(key) == (key, None, None) and len(tiffs) == 2
 
 
+def test_reading_an_nsdata_lets_go_of_it():
+    """bytes(NSData) kept every one of them: the pointer's TIFF, ten times a second, 2 GB in six minutes."""
+    objc = pytest.importorskip("objc")
+    foundation = pytest.importorskip("Foundation")
+    from agent_nexus import vnc_mac
+    with objc.autorelease_pool():
+        data = foundation.NSMutableData.dataWithLength_(4096)
+        held = objc.WeakRef(data)
+        assert vnc_mac.data_bytes(data) == bytes(4096)
+        del data
+    assert held() is None
+
+
 def test_a_retina_session_streams_pixels_and_clicks_in_points(monkeypatch):
     """End to end: the framebuffer is the panel's pixel size and a viewer click lands at the point."""
     from agent_nexus import vnc, vnc_mac

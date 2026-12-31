@@ -353,6 +353,13 @@ class Quartz:
             cf.CFRelease(image)
 
 
+def data_bytes(data) -> bytes:
+    """What an NSData holds, copied. Not ``bytes(data)``: pyobjc then never lets go of the NSData (measured with
+    12.x: 590 KB for each look at the pointer, ten times a second, for as long as a session lasted)."""
+    with memoryview(data) as view:
+        return view.tobytes()
+
+
 def unpad(raw, width: int, height: int, stride: int) -> bytes:
     """Rows of ``stride`` bytes (CoreGraphics aligns them; any buffer) -> bytes, rows of exactly
     ``width * 4``: one copy, none for ``bytes`` that already are."""
@@ -517,7 +524,7 @@ class MacScreen:
                     self._cursor = (now, last, key)  # the same object (held, so its identity is stable)
                     return (key, None, None) if known == key else self._picture(current, key)
                 image = current.image()
-                tiff = bytes(image.TIFFRepresentation())
+                tiff = data_bytes(image.TIFFRepresentation())
                 key = (hash(tiff), hot.x, hot.y)
                 self._cursor = (now, current, key)
                 if key == known:
@@ -531,7 +538,7 @@ class MacScreen:
 
         from PIL import Image
         image, hot = current.image(), current.hotSpot()
-        tiff = tiff if tiff is not None else bytes(image.TIFFRepresentation())
+        tiff = tiff if tiff is not None else data_bytes(image.TIFFRepresentation())
         picture = Image.open(io.BytesIO(tiff))
         picture.load()
         picture = picture.convert("RGBA")
