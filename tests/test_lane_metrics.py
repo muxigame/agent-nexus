@@ -535,6 +535,7 @@ def test_auto_follows_the_gateways_stage_and_reports_its_sessions(auto_app, gate
         app.state.p2p["connector"] = FakeConnector({"cloud-2": 41001}, 0.05)
         app.state.p2p["mesh"] = None
         hub = app.state.hub
+        client.portal.call(app.state.desktop.child.up)  # its lanes are only reported once a desktop was opened here
 
         async def call(method, params, timeout=None):
             calls.append((method, params))

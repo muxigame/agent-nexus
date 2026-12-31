@@ -8,6 +8,7 @@ import copy
 import importlib.util
 from pathlib import Path
 
+import psutil  # noqa: F401  (for this platform, before the test names another)
 import pytest
 
 from agent_nexus import desktop_clipboard, join, session_helper, vnc, winsession
@@ -62,13 +63,19 @@ def test_the_first_picture_comes_from_the_real_desktop_server(monkeypatch, tmp_p
     async def scenario():
         loop, running = asyncio.get_running_loop(), []
 
-        def launch(root, session, as_user):
+        def launch(root, session, as_user=False):
             running.append(asyncio.run_coroutine_threadsafe(session_helper.run_helper(), loop))
             return True
 
-        return await asyncio.wait_for(smoke.inner(launch), 20)
+        report = await asyncio.wait_for(smoke.inner(launch), 20)
+        monkeypatch.setattr(session_helper, "_launch_windows", launch)
+        (tmp_path / "process").mkdir()
+        monkeypatch.setattr(smoke.tempfile, "mkdtemp", lambda prefix="": str(tmp_path / "process"))
+        monkeypatch.setenv("ANX_ROOT", str(tmp_path / "process"))
+        return {**report, "process": await asyncio.wait_for(smoke.through_the_process(), 20)}
 
     report = asyncio.run(scenario())
+    assert report["process"]["picture"] == report["picture"]
     assert report["picture"]["screen"] == [64, 48] and report["picture"]["rects"] >= 1
     assert report["picture"]["pixel_bytes"] > 0
     assert report["starts"] == ["system"] and report["helper_sessions"] == [1]
@@ -76,6 +83,7 @@ def test_the_first_picture_comes_from_the_real_desktop_server(monkeypatch, tmp_p
 
 GOOD = {"active": {"uid": 1}, "service_session": 0, "system": True, "starts": ["system"], "helper_sessions": [1],
         "picture": {"rfb": "RFB 003.008", "screen": [1024, 768], "rects": 1, "first": [1024, 768, 0], "pixel_bytes": 1}}
+GOOD["process"] = {"pid": 1, "picture": GOOD["picture"]}
 
 
 def test_a_working_helper_passes():
@@ -88,6 +96,7 @@ def test_a_working_helper_passes():
     {"helper_sessions": []},
     {"system": False},
     {"picture": {**GOOD["picture"], "rects": 0}},
+    {"process": None},
     {"error": "IncompleteReadError"},
 ])
 def test_anything_less_fails(change):

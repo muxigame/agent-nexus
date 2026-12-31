@@ -7,10 +7,13 @@ import struct
 from types import SimpleNamespace
 
 import pytest
+from parts import desktop_socket
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from websockets.exceptions import ConnectionClosed
 
 from agent_nexus import agent, desktop_preview as preview, features, p2p, p2p_firewall, remote, terminal
+from agent_nexus.desktop_process import Viewing
 from agent_nexus.lock import Lock
 from agent_nexus.supervisor import Supervisor
 from agent_nexus.web import build_app
@@ -52,7 +55,7 @@ def console(monkeypatch, tmp_path):
         return {"server_id": state.target, "ticket": f"fake-{state.calls.count(op)}", "features": []}
 
     class Connector:
-        links = {"pc-b": SimpleNamespace(alive=True, ends=None)}
+        links = {"pc-b": SimpleNamespace(alive=True, ends=None, port=12345, route="fixture")}
 
         async def port_for(self, config, device_id, headers):
             assert device_id == "pc-b"
@@ -62,6 +65,12 @@ def console(monkeypatch, tmp_path):
         def hold(self, device_id):
             assert device_id == "pc-b"
             return contextlib.nullcontext()
+
+        def udp_bridge_for(self, device_id):
+            return None
+
+        def close(self):
+            pass
 
     async def run(self, viewer):
         state.sessions.append(self.ticket)
@@ -90,8 +99,9 @@ def console(monkeypatch, tmp_path):
     host = f"127.0.0.1:{sup.cfg.port}"
     client = TestClient(build_app(sup), base_url=f"http://{host}")  # don't start the console lifespan
     state.client = client
-    state.open_passive = lambda: client.websocket_connect(
-        URL+"passive/ws", headers={"host":host}, subprotocols=["binary"])
+    desktop = client.app.app.state.desktop
+    state.open_passive = lambda **kw: desktop_socket(  # (within ``with client``: its process is on that loop)
+        client.app.app, client.portal.call(desktop.offer, Viewing("pc-b", passive=True, **kw)))
     state.prepare = lambda headers=HEADERS: client.post(URL + "prepare?preview=1", headers=headers)
     state.open = lambda query="&gateway_id=epoch": client.websocket_connect(
         URL + "ws?preview=1" + query, headers={"host": host}, subprotocols=["binary"])
@@ -100,6 +110,11 @@ def console(monkeypatch, tmp_path):
 
 
 def closed(ws, code):
+    if hasattr(ws, "recv"):  # the remote desktop process's own socket (parts.desktop_socket)
+        with pytest.raises(ConnectionClosed) as peer:
+            ws.recv()
+        assert peer.value.rcvd.code == code
+        return
     with pytest.raises(WebSocketDisconnect) as peer:
         ws.receive_bytes()
     assert peer.value.code == code
@@ -123,8 +138,10 @@ def test_prepare_scoped_to_listing_and_does_not_take_warm_ticket(console):
     assert console.prepare().json() == {"gateway_id": "epoch", "device_id": "pc-b"}
     assert "remote_ticket" not in console.calls
     # Normal viewer remains unmodified; its warm ticket isn't borrowed by either preview.
-    normal = console.client.post(URL + "prepare", headers={"X-ANX": "1"})
-    assert normal.json() == {"route": "fixture", "relayed": False, "tunnel": None}
+    with console.client:
+        normal = console.client.post(URL + "prepare", headers={"X-ANX": "1"}).json()
+    assert set(normal.pop("socket")) == {"port", "token"}
+    assert normal == {"route": "fixture", "relayed": False, "tunnel": None}
     for _ in range(2):
         with console.open() as ws:
             assert ws.receive_bytes() == b"synthetic"
@@ -256,37 +273,36 @@ def test_bundled_host_returns_one_full_jpeg_without_clipboard_or_live_updates(mo
     asyncio.run(check())
 
 def test_passive_manager_endpoint_never_falls_back_to_interactive(console):
-    with console.open_passive() as ws:
-        closed(ws,4404)
-    assert "remote_ticket" not in console.calls and console.sessions == []
-    console.passive = True
-    assert console.client.post(URL+"passive/prepare", headers=HEADERS).json() == {"passive_desktop":True}
-    assert "remote_ticket" not in console.calls
-    with console.open_passive() as ws:
-        assert ws.receive_bytes() == b"synthetic"
-    assert console.sessions == ["fixture"]
-    console.rotate = "remote_ticket"
-    with console.open_passive() as ws:
-        closed(ws,4404)
-    assert console.sessions == ["fixture"]
+    with console.client:
+        assert console.client.post(URL+"passive/prepare", headers=HEADERS).status_code == 409
+        with console.open_passive() as ws:
+            closed(ws,4404)
+        assert "remote_ticket" not in console.calls and console.sessions == []
+        console.passive = True
+        prepared = console.client.post(URL+"passive/prepare", headers=HEADERS).json()
+        assert prepared["passive_desktop"] is True and set(prepared["socket"]) == {"port", "token"}
+        assert "remote_ticket" not in console.calls
+        with desktop_socket(console.client.app.app, prepared["socket"]) as ws:
+            assert ws.recv() == b"synthetic"
+        assert console.sessions == ["fixture"]
+        with desktop_socket(console.client.app.app, prepared["socket"]) as ws:  # a token opens one socket
+            closed(ws,4404)
+        console.rotate = "remote_ticket"
+        with console.open_passive() as ws:
+            closed(ws,4404)
+        assert console.sessions == ["fixture"]
 
 
 def test_passive_independent_peer_rejected_before_any_normal_route(console):
     root = "/api/remote/devices/peer.fixture/desktop/passive/"
     assert console.client.post(root + "prepare", headers=HEADERS).status_code == 409
-    from urllib.parse import urlsplit
-    headers = {"host": urlsplit(str(console.client.base_url)).netloc}
-    with console.client.websocket_connect(root + "ws", headers=headers, subprotocols=["binary"]) as viewer:
-        closed(viewer, 4404)
     assert not console.calls and not console.sessions
 
 
 def test_passive_detached_stale_gateway_binding_never_reaches_remote(console):
-    from urllib.parse import urlsplit
     console.passive = True
-    host = urlsplit(str(console.client.base_url)).netloc
     assert console.client.post(URL+"passive/prepare", headers={**HEADERS, "X-ANX-Gateway": "stale"}).status_code == 409
-    with console.client.websocket_connect(URL+"passive/ws?gateway_id=stale",
-                                          headers={"host": host}, subprotocols=["binary"]) as viewer:
-        closed(viewer, 4404)
-    assert not console.calls and not console.sessions
+    with console.client:
+        with console.open_passive(binding="stale") as viewer:
+            closed(viewer, 4404)
+    assert "remote_ticket" not in console.calls and not console.sessions

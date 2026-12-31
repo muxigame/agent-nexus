@@ -230,7 +230,9 @@ test("the page wires it: ?screen= on the socket, the paste key held back, 控制
   const page = fs.readFileSync(path.join(STATIC, "local/desktop.js"), "utf8");
   const { desktopSocketURL } = await load("local/desktop.js").catch(() => ({}));
   if (desktopSocketURL) {
-    const loc = { protocol: "http:", host: "localhost:1" };
+    const loc = { protocol: "http:", host: "localhost:1", hostname: "localhost" };
+    const socket = { port: 50123, token: "t/1" };
+    assert.equal(desktopSocketURL("a", loc, 1, socket), "ws://localhost:50123/desktop/ws?token=t%2F1&screen=1");
     assert.equal(desktopSocketURL("a", loc), "ws://localhost:1/api/remote/devices/a/desktop/ws");
     assert.equal(desktopSocketURL("a", loc, 1), "ws://localhost:1/api/remote/devices/a/desktop/ws?screen=1");
   }
@@ -239,7 +241,7 @@ test("the page wires it: ?screen= on the socket, the paste key held back, 控制
   assert.match(page, /\$\{filesBase\}\/upload\?/);
   assert.match(page, /\$\{filesBase\}\/download\?path=/);
   for (const control of ["画质", "帧率", "视图", "重新连接", "全屏", "控制中心"]) assert.ok(page.includes(`"${control}"`), control);
-  // web.py forwards the monitor to the host
-  const web = fs.readFileSync(path.join(PY, "web.py"), "utf8");
-  assert.match(web, /socket\.query_params\.get\("screen"/);
+  // the remote desktop process forwards the monitor to the host
+  const part = fs.readFileSync(path.join(PY, "desktop_part.py"), "utf8");
+  assert.match(part, /websocket\.query_params\.get\("screen"/);
 });

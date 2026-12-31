@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import types
 
 import pytest
 
@@ -195,7 +196,7 @@ async def test_http_endpoints_are_loopback_gated_and_generation_bound(monkeypatc
     monkeypatch.setattr(vnc, "available", lambda: (False, "test", "test"))
     monkeypatch.setattr(p2p_firewall, "launch_path", lambda *_: "fake")
     monkeypatch.setattr(p2p, "AgentSidecar", lambda *_, **__: None)
-    monkeypatch.setattr(p2p, "Connector", lambda *_, **__: object())
+    monkeypatch.setattr(p2p, "Connector", lambda *_, **__: types.SimpleNamespace(close=lambda: None))
     config = joining.cloud_config
     monkeypatch.setattr(joining, "cloud_config", lambda root: {**config(root), "agent_id": "self"})
     sup = Supervisor(tmp_path)

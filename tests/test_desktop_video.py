@@ -665,39 +665,41 @@ def test_the_refusal_carries_its_code_and_fits_the_close_reason(monkeypatch):
 
 
 def test_the_local_cores_own_desktop_failures_close_with_a_code_within_123_bytes(tmp_path):
-    """web.py remote_desktop_socket: the tunnel / gateway failing closes with 4404 too, so the reason carries
+    """desktop_process.py: the tunnel / gateway failing closes the page's socket with 4404 too, so the reason carries
     the error's code (the viewer reconnects on those, desktop-protocol.js closeOutcome) and is cut by UTF-8
     bytes -- a Chinese message cut by characters went past 123 bytes and failed the close (1006, no reason)."""
+    from parts import desktop_socket
     from starlette.testclient import TestClient
-    from starlette.websockets import WebSocketDisconnect
+    from websockets.exceptions import ConnectionClosed
 
     from agent_nexus import features, remote
+    from agent_nexus.desktop_process import Viewing
     from agent_nexus.supervisor import Supervisor
     from agent_nexus.web import build_app
 
     sup = Supervisor(tmp_path)
-    host = f"127.0.0.1:{sup.cfg.port}"
     app = build_app(sup)
-    client = TestClient(app, base_url=f"http://{host}")
+    desktop = app.app.state.desktop
+    with TestClient(app, base_url=sup.cfg.base_url) as client:
+        def close():
+            with pytest.raises(ConnectionClosed) as info:
+                with desktop_socket(app.app, client.portal.call(desktop.offer, Viewing("pc-x"))) as ws:
+                    ws.recv()
+            return info.value.rcvd.code, info.value.rcvd.reason
 
-    def close():
-        with pytest.raises(WebSocketDisconnect) as info:
-            with client.websocket_connect("/api/remote/devices/pc-x/desktop/ws", headers={"host": host}) as ws:
-                ws.receive_bytes()
-        return info.value.code, info.value.reason
+        code, reason = close()  # no gateway: a RoutingError
+        assert code == 4404 and reason.startswith("code:routing ")
 
-    code, reason = close()  # no gateway: a RoutingError
-    assert code == 4404 and reason.startswith("code:routing ")
+        async def failing(message):
+            assert message["method"] == "hub_call"
+            assert message["params"] == {"op": "remote_ticket", "args": {"device_id": "pc-x", "service": "desktop"}}
+            raise remote.RemoteError(502, "无法直连：" + "对方的网络不允许打洞" * 20, "p2p_failed")
 
-    async def failing(message):
-        assert message["method"] == "hub_call"
-        assert message["params"] == {"op": "remote_ticket", "args": {"device_id": "pc-x", "service": "desktop"}}
-        raise remote.RemoteError(502, "无法直连：" + "对方的网络不允许打洞" * 20, "p2p_failed")
-
-    # Attach the real control-link object to a synthetic transport; no socket opens.
-    app.app.state.hub.attach(failing, {"features": [features.HUB_CALL]})
-    code, reason = close()
-    assert code == 4404 and reason.startswith("code:p2p_failed 无法直连：") and len(reason.encode()) <= 123
+        # Attach the real control-link object to a synthetic transport; no socket opens.
+        app.app.state.hub.attach(failing, {"features": [features.HUB_CALL]})
+        code, reason = close()
+        assert code == 4404 and reason.startswith("code:p2p_failed 无法直连：") and len(reason.encode()) <= 123
+        assert desktop.viewings == {}
 
 
 def test_the_frame_rate_and_keepalive_pseudo_encodings_are_parsed(monkeypatch):
@@ -1548,11 +1550,12 @@ def test_serve_drops_deltas_while_the_socket_is_stalled_and_resumes_at_a_key_fra
 
 
 def test_the_video_route_streams_lane_frames_from_a_fake_lane(tmp_path):
-    """web.py /desktop/video?sid=: a live session's sid attaches the socket -- the splice's admitted frames
+    """desktop_part.py /desktop/video?sid=: a live session's sid attaches the socket -- the splice's admitted frames
     go there (from a key frame, the RFB stream gets none), {"t":"kf"} reaches the lane, and closing the socket
-    puts the frames back into the RFB stream; a wrong sid or device is closed with 4404."""
+    puts the frames back into the RFB stream; a wrong sid is closed with 4404."""
     from starlette.testclient import TestClient
-    from starlette.websockets import WebSocketDisconnect
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.client import connect
 
     from agent_nexus import desktop_video as dv
     from agent_nexus import remote, rfb_splice
@@ -1568,16 +1571,13 @@ def test_the_video_route_streams_lane_frames_from_a_fake_lane(tmp_path):
             self.keys += 1
 
     sup = Supervisor(tmp_path)
-    host = f"127.0.0.1:{sup.cfg.port}"
     app = build_app(sup)
     session = remote.DesktopSession(None, "the ticket", lane_mode="on")
-    session.device_id = "pc-b"
     session.lane = FakeLane()
     splice = session.splice = rfb_splice.Splice(request_key=session.request_lane_key)
     splice.client.phase = splice.server.phase = "msgs"
     splice.server.size = (64, 48)
     splice._marker({"t": "lane-video", "on": True, "gen": 1, "frame": 0})
-    app.app.state.desktop_live.setdefault("pc-b", set()).add(session)
     produced = []
 
     async def feed(numbers, key_at=()):
@@ -1586,27 +1586,30 @@ def test_the_video_route_streams_lane_frames_from_a_fake_lane(tmp_path):
             produced.append(data)
             await asyncio.sleep(0.02)  # a frame interval: the socket keeps up (no core-side drop)
 
-    client = TestClient(app, base_url=f"http://{host}")
+    client = TestClient(app, base_url=sup.cfg.base_url)
     with client:
-        for bad in ("/api/remote/devices/pc-b/desktop/video?sid=nope",
-                    f"/api/remote/devices/pc-x/desktop/video?sid={session.video_sid}"):
-            with pytest.raises(WebSocketDisconnect) as info:
-                with client.websocket_connect(bad, headers={"host": host}) as ws:
-                    ws.receive_bytes()
-            assert info.value.code == 4404
-        with client.websocket_connect(f"/api/remote/devices/pc-b/desktop/video?sid={session.video_sid}",
-                                      headers={"host": host}) as ws:
+        child = app.app.state.desktop.child
+        port = client.portal.call(child.up)["socket"]
+        child.part.sessions["token"] = session
+
+        def video(sid):
+            return connect(f"ws://127.0.0.1:{port}/desktop/video?sid={sid}", origin=sup.cfg.base_url, proxy=None)
+        with pytest.raises(ConnectionClosed) as info:
+            with video("nope") as ws:
+                ws.recv()
+        assert info.value.rcvd.code == 4404
+        with video(session.video_sid) as ws:
             deadline = time.monotonic() + 3
             while session.video is None and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert session.video is not None and session.lane.keys == 1, "attached: a key frame asked for"
             client.portal.call(feed, [1, 2, 3, 4, 5, 6], (3,))
-            got = [dv.unpack(ws.receive_bytes()) for _ in range(4)]
+            got = [dv.unpack(ws.recv()) for _ in range(4)]
             assert [g["frame"] for g in got] == [3, 4, 5, 6] and got[0]["key"] and got[0]["reset"]
             assert (got[0]["width"], got[0]["height"]) == (64, 48) and got[0]["au"].startswith(b"\x00\x00\x00\x01\x65")
             assert produced == [None] * 6 and splice.injected == 0, "the RFB stream got none of them"
             keys = session.lane.keys
-            ws.send_text(json.dumps({"t": "kf"}))
+            ws.send(json.dumps({"t": "kf"}))
             deadline = time.monotonic() + 3
             while session.lane.keys == keys and time.monotonic() < deadline:
                 time.sleep(0.01)

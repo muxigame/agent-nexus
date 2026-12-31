@@ -4,7 +4,7 @@ The core has no display: it runs as a system service, outside every login. The p
 graphical session runs ``agent-nexus session`` (XDG autostart), which keeps a control connection
 to the core's socket::
 
-    helper -> core   ANX-SESSION/1 {"hello": {...display, session id...}}\\n
+    helper -> core   ANX-SESSION/1 {"hello": {...display, session id, the UDP port of its video lanes...}}\\n
     core   -> helper {"open": "<id>", "request": {...}}\\n          (one per desktop viewer)
     helper -> core   ANX-SESSION/1 {"attach": "<id>"}\\n            (a new connection)
                      ... then the remote hub's desktop stream (READY/ERROR frames, RFB) ...
@@ -285,7 +285,7 @@ class SessionRegistry:
     """The core's end of the socket, and the remote hub's ``desktop`` service when it runs as root."""
 
     def __init__(self, path: Path | None = None, *, root: Path | None = None, active=active_desktop_session,
-                 launch=launch_helper, peer_pid=_peer_pid, end_process=_end_process):
+                 launch=launch_helper, peer_pid=_peer_pid, end_process=_end_process, on_media=lambda: None):
         self.path = path or socket_path()
         self.root = root
         self._launch = launch
@@ -295,6 +295,8 @@ class SessionRegistry:
         self._peer_pid = peer_pid
         self._end_process = end_process
         self._stopping = False
+        #: called when :meth:`media_ports` may have changed
+        self._on_media = on_media
         #: uid -> when its helper was last replaced (a launch that still starts another release must not loop)
         self._replaced: dict[int, float] = {}
 
@@ -333,6 +335,10 @@ class SessionRegistry:
         return {"active": active, "helper": helper is not None,
                 "helpers": [{"uid": h.uid, "session": h.hello.get("session")} for h in self.helpers]}
 
+    def media_ports(self) -> list[int]:
+        """The loopback UDP ports the helpers' video lanes take the tunnel's media packets on."""
+        return [port for helper in self.helpers if isinstance(port := helper.hello.get("udp"), int) and 0 < port < 65536]
+
     def _helper_for(self, active: dict) -> _Helper | None:
         own = [helper for helper in self.helpers if helper.uid == active["uid"] and not helper.stale]
         for helper in own:
@@ -360,6 +366,7 @@ class SessionRegistry:
             return
         helper = _Helper(uid=uid, hello=dict(hello.get("hello") or {}), writer=writer)
         self.helpers.append(helper)
+        self._on_media()
         log.info("session helper connected (uid %s, session %s, version %s)", uid, helper.hello.get("session"),
                  helper.hello.get("version") or "older than 0.8.27")
         if str(helper.hello.get("version") or "") != __version__:
@@ -380,6 +387,7 @@ class SessionRegistry:
             pass
         finally:
             self.helpers.remove(helper)
+            self._on_media()
             if helper.stale and not self._stopping:
                 task = asyncio.ensure_future(self._relaunch(helper.uid))
                 task.add_done_callback(lambda done: done.cancelled() or done.exception())
@@ -486,6 +494,15 @@ async def _serve_one(token: str, request: dict, name: str) -> None:
             pass
 
 
+async def _media_port() -> int:
+    from .lane import LaneEndpoint
+    try:
+        return (await LaneEndpoint.get()).local_udp_port
+    except OSError as exc:
+        log.warning("no UDP socket for the video lanes: %s", exc)
+        return 0
+
+
 async def run_helper() -> None:
     from . import join as joining
     name = joining.local_hostname()
@@ -494,7 +511,8 @@ async def run_helper() -> None:
         from . import winsession
         session = str(winsession.process_session(os.getpid()))
     hello = {"session": session, "display": os.environ.get("DISPLAY", ""),
-             "wayland": os.environ.get("WAYLAND_DISPLAY", ""), "pid": os.getpid(), "version": __version__}
+             "wayland": os.environ.get("WAYLAND_DISPLAY", ""), "pid": os.getpid(), "version": __version__,
+             "udp": await _media_port()}
     tasks: set[asyncio.Task] = set()
     while True:
         try:

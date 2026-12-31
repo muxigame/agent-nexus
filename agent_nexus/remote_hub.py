@@ -96,6 +96,8 @@ DATA, RESIZE, READY, EXIT, ERROR = 0, 1, 2, 3, 4
 BEGIN, RESULT = 5, 6
 #: how long a files/2 stream may sit idle between frames
 FILES_IDLE_S = 300.0
+#: why a resume is refused by a process that never had the session (the one before it died)
+NO_SESSION = "no such session"
 #: keepalive interval while a resumed file is hashed
 HASH_KEEPALIVE_S = 5.0
 from .features import PASSIVE_SERVICE
@@ -426,7 +428,7 @@ class RemoteHub:
         received; ``caller``: who redeemed the new ticket (must be the session's own caller)."""
         live = self.sessions.get(sid) if resume_mod.valid_sid(sid) else None
         if live is None:
-            return None, "no such session"
+            return None, NO_SESSION
         if caller is not None and caller != live.caller:
             return None, "not your session"
         if not isinstance(rx, int) or isinstance(rx, bool) or not resume_mod.check_proof(live.ticket, sid, rx, proof):

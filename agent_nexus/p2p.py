@@ -26,6 +26,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Callable
 
 from . import paths
 
@@ -301,7 +302,8 @@ class AgentSidecar:
         self.task: asyncio.Task | None = None
         self.config: dict | None = None
         self.target_port = 0
-        self.udp_target_port: int | None = None
+        #: where else what comes in goes (:meth:`route`)
+        self.routes: dict = {"services": {}, "udp_targets": []}
         self.status: dict = {"state": "stopped"}
         self._id = ""
         self._ended: asyncio.Future | None = None
@@ -313,15 +315,23 @@ class AgentSidecar:
     def log_file(self) -> Path | None:
         return self.daemon.agent_log
 
-    def apply(self, config: dict, target_port: int, *, udp_target_port: int | None = None) -> None:
+    def apply(self, config: dict, target_port: int) -> None:
         """Serve with this gateway configuration; the same configuration keeps what is running."""
-        if (self.task is not None and not self.task.done() and config == self.config
-                and target_port == self.target_port and udp_target_port == self.udp_target_port):
+        if self.task is not None and not self.task.done() and config == self.config and target_port == self.target_port:
             return
-        self.config, self.target_port, self.udp_target_port = config, target_port, udp_target_port
+        self.config, self.target_port = config, target_port
         if self.task is not None:
             self.task.cancel()  # the daemon replaces the old settings when it gets the new ones
         self.task = asyncio.ensure_future(self._run())
+
+    def route(self, services: dict[str, int], media: list[int]) -> None:
+        """The streams of ``services`` go to a loopback port of their own instead of the target's, media packets to the
+        process whose session they belong to, one of ``media``'s UDP ports. Takes effect on a running tunnel."""
+        routes = {"services": {name: f"127.0.0.1:{port}" for name, port in services.items()},
+                  "udp_targets": [f"127.0.0.1:{port}" for port in dict.fromkeys(media)]}
+        if routes != self.routes:
+            self.routes = routes
+            self.daemon.send({"cmd": "targets", **routes})  # not serving: the next serve command says it
 
     async def _run(self) -> None:
         delay = 2.0
@@ -335,11 +345,9 @@ class AgentSidecar:
                        "target": f"127.0.0.1:{self.target_port}", "token": config["token"],
                        "control_plane": config["control_plane"], "server_id": config["server_id"],
                        "reflector": ",".join(config.get("reflectors") or [])}
-            if self.udp_target_port:
-                command["udp_target"] = f"127.0.0.1:{self.udp_target_port}"
             try:
                 await self.daemon.ensure()
-                if not self.daemon.send(command):
+                if not self.daemon.send({**command, **self.routes}):
                     raise RuntimeError("直连组件已退出")
                 error = await self._ended
             except RuntimeError as exc:
@@ -430,6 +438,8 @@ class Connector:
         self.pinned: set[str] = set()
         self._pending: dict[str, tuple[asyncio.Future, list[str]]] = {}  # req_id -> (fut, [last_progress])
         self._pending_by_target: dict[str, str] = {}  # target -> req_id
+        #: called with a target whose tunnel opened, was lost or was closed
+        self.on_change: Callable[[str], None] = lambda target: None
         daemon.on_event.append(self._on_event)
         daemon.on_exit.append(self._on_exit)
 
@@ -454,6 +464,7 @@ class Connector:
             link = await self._open(config, target, headers)
             link.diagnostic_generation = diagnostic_generation
             self.links[target] = link
+            self.on_change(target)
             return link.port, link.route
 
     def _on_event(self, event: dict) -> None:
@@ -476,6 +487,7 @@ class Connector:
                 fut.set_exception(RuntimeError(str(event.get("error") or "打洞失败")))
         elif kind == "lost" and target in self.links:
             self.links[target].alive = False
+            self.on_change(target)
 
     def _on_exit(self) -> None:
         for fut, last in list(self._pending.values()):
@@ -483,8 +495,9 @@ class Connector:
                 fut.set_exception(RuntimeError("打洞守护进程退出" + (f"，最后：{last[0]}" if last[0] else "")))
         self._pending.clear()
         self._pending_by_target.clear()
-        for link in self.links.values():
+        for target, link in self.links.items():
             link.alive = False
+            self.on_change(target)
 
     async def _open(self, config: dict, target: str, headers: dict) -> _Link:
         process = await self.daemon.ensure()
@@ -519,6 +532,7 @@ class Connector:
 
     def _close_link(self, target: str) -> None:
         self.daemon.send({"cmd": "close", "target": target})
+        self.on_change(target)
 
     @contextlib.contextmanager
     def hold(self, target: str):
@@ -549,6 +563,6 @@ class Connector:
             self._close_link(target)
 
     def close(self) -> None:
-        for target in self.links:
+        links, self.links = self.links, {}
+        for target in links:
             self._close_link(target)
-        self.links.clear()

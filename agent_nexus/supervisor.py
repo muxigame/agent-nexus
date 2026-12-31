@@ -209,6 +209,12 @@ def describe_exit(code: int | None) -> str:
     """Exit code plus the Windows status it encodes (0xC0000005 = access violation)."""
     if code is None:
         return "exit code unknown (process was not started by this manager)"
+    if -65 < code < 0 and sys.platform != "win32":
+        import signal
+        try:
+            return f"ended by {signal.Signals(-code).name}"
+        except ValueError:
+            return f"ended by signal {-code}"
     if code < 0 or code > 0xFFFF:
         status = code & 0xFFFFFFFF
         known = {0xC0000005: "access violation", 0xC000013A: "Ctrl+C / console closed",
@@ -334,10 +340,7 @@ def repair_stale_venv(project: Path) -> str | None:
     return f"{venv}: its Python is gone (an update or the user removed it); removed, uv builds it again now"
 
 
-def _spawn(argv: list[str], cwd: Path, env: dict[str, str], log, run_as: dict | None = None,
-           *, require_job: bool = False) -> subprocess.Popen:
-    if require_job and (os.name != "nt" or run_as is not None or winjob.job() is None):
-        raise SupervisorError("recovery requires a same-token Windows Job")
+def _spawn(argv: list[str], cwd: Path, env: dict[str, str], log, run_as: dict | None = None) -> subprocess.Popen:
     common = dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     if os.name != "nt":
         # run_as: the 执行账户 (accounts.mcp) when the core runs as root.
@@ -357,7 +360,7 @@ def _spawn(argv: list[str], cwd: Path, env: dict[str, str], log, run_as: dict | 
                 proc.kill()
                 raise
         return proc
-    holder = winspawn.holder_pid() if not require_job else None
+    holder = winspawn.holder_pid()
     if holder is not None:
         try:
             return winspawn.spawn_under(holder, argv, cwd, env if env is not None else dict(os.environ), log, flags)
@@ -376,12 +379,7 @@ def _spawn(argv: list[str], cwd: Path, env: dict[str, str], log, run_as: dict | 
     except OSError:
         proc = subprocess.Popen(argv, creationflags=flags, **common)
     if in_job:
-        assigned = winjob.assign(int(proc._handle))  # type: ignore[attr-defined]  # Popen's process handle
-        if require_job and not assigned:
-            # This is our still-suspended child, never an existing listener.
-            proc.kill()
-            proc.wait(timeout=5)
-            raise SupervisorError("could not bind the recovery child to its Windows Job")
+        winjob.assign(int(proc._handle))  # type: ignore[attr-defined]  # Popen's process handle
         try:
             psutil.Process(proc.pid).resume()
         except psutil.Error:
@@ -405,16 +403,17 @@ def _orphaned(pid: int) -> bool:
 
 # -- supervisor ----------------------------------------------------------------
 
-class Supervisor:
+class Services:
+    """What is configured and where it logs: the half any process can read for itself. :class:`Supervisor` runs the
+    services; in the core, core_process.SupervisorLink asks the one in the guard."""
+
     def __init__(self, root: Path):
         self.cfg = load_manager_config(root)
         self.specs: dict[str, ServiceSpec] = {}
-        self.rt: dict[str, Runtime] = {}
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._shutdown_lock = threading.Lock()
-        self._shutdown_report: list[str] | None = None
-        self.rescan()
+        #: the process whose end is the end of everything here
+        self.pid = os.getpid()
+        #: health is looked after in the background (:meth:`Supervisor.run_background`)
+        self.ticking = False
 
     @property
     def log_dir(self) -> Path:
@@ -422,6 +421,44 @@ class Supervisor:
 
     def stdout_log(self, name: str) -> Path:
         return self.log_dir / f"{name}.log"
+
+    def spec(self, name: str) -> ServiceSpec:
+        try:
+            return self.specs[name]
+        except KeyError:
+            raise SupervisorError(f"unknown service: {name}") from None
+
+    def log_sources(self, name: str) -> list[dict[str, Any]]:
+        spec = self.spec(name)
+        stdout = self.stdout_log(name)
+        sources = [{"id": "stdout", "label": "stdout / stderr", "path": str(stdout), "exists": stdout.exists()}]
+        for i, path in enumerate(spec.extra_log_files(self.cfg.root)):
+            sources.append({"id": str(i), "label": spec.logs[i], "path": str(path), "exists": path.exists()})
+        return sources
+
+    def log_path(self, name: str, source: str) -> Path:
+        for item in self.log_sources(name):
+            if item["id"] == source:
+                return Path(item["path"])
+        raise SupervisorError(f"unknown log source {source!r} for {name}")
+
+    def snapshot(self, name: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def running(self, name: str) -> bool:
+        """A process of this service, started here or adopted, is known."""
+        return name in self.specs and self.snapshot(name)["pid"] is not None
+
+
+class Supervisor(Services):
+    def __init__(self, root: Path):
+        super().__init__(root)
+        self.rt: dict[str, Runtime] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_report: list[str] | None = None
+        self.rescan()
 
     def _pidfile(self, name: str) -> Path:
         return self.cfg.state_dir / "run" / f"{name}.json"
@@ -435,12 +472,6 @@ class Supervisor:
                 self._adopt(name, rt)
         self.cfg, self.specs = cfg, specs
 
-    def spec(self, name: str) -> ServiceSpec:
-        try:
-            return self.specs[name]
-        except KeyError:
-            raise SupervisorError(f"unknown service: {name}") from None
-
     # -- lifecycle --------------------------------------------------------------
 
     @staticmethod
@@ -448,7 +479,7 @@ class Supervisor:
         if spec.observed:
             raise SupervisorError(f"{spec.name} is observe-only: mcpm shows it but never starts or stops it")
 
-    def start(self, name: str, *, recovery_guard=None) -> str:
+    def start(self, name: str) -> str:
         spec, rt = self.spec(name), self.rt[name]
         self._refuse_observed(spec)
         with rt.lock:
@@ -518,9 +549,6 @@ class Supervisor:
                 log.write(f"\n===== mcpm start {stamp} :: {' '.join(argv)}  (cwd {cwd})\n".encode("utf-8"))
                 log.flush()
                 switch = {"run_as": account.popen_args()} if account is not None else {}
-                if recovery_guard is not None:
-                    recovery_guard(account)
-                    switch["require_job"] = True
                 proc = _spawn([exe, *argv[1:]], cwd, env, log, **switch)
 
             try:
@@ -619,6 +647,7 @@ class Supervisor:
 
         self._thread = threading.Thread(target=loop, name="mcpm-supervisor", daemon=True)
         self._thread.start()
+        self.ticking = True
 
     def shutdown(self) -> list[str]:
         with self._shutdown_lock:
@@ -875,14 +904,6 @@ class Supervisor:
 
     # -- views --------------------------------------------------------------------
 
-    def log_sources(self, name: str) -> list[dict[str, Any]]:
-        spec = self.spec(name)
-        stdout = self.stdout_log(name)
-        sources = [{"id": "stdout", "label": "stdout / stderr", "path": str(stdout), "exists": stdout.exists()}]
-        for i, path in enumerate(spec.extra_log_files(self.cfg.root)):
-            sources.append({"id": str(i), "label": spec.logs[i], "path": str(path), "exists": path.exists()})
-        return sources
-
     def _config_problem(self, name: str) -> str | None:
         """The ``mcpkit: ...`` line a plugin printed before exiting with code 2, if any."""
         try:
@@ -905,12 +926,6 @@ class Supervisor:
             with open(self.stdout_log(name), "ab") as out:
                 stamp = time.strftime("%Y-%m-%d %H:%M:%S")
                 out.write(f"\n===== mcpm exit {stamp} :: {described}\n".encode("utf-8"))
-
-    def log_path(self, name: str, source: str) -> Path:
-        for item in self.log_sources(name):
-            if item["id"] == source:
-                return Path(item["path"])
-        raise SupervisorError(f"unknown log source {source!r} for {name}")
 
     @staticmethod
     def _fingerprint(spec: ServiceSpec) -> str:

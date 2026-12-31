@@ -289,8 +289,8 @@ def test_ping_reports_version_and_frozen():
     from agent_nexus import web
     cfg = SimpleNamespace(root=Path("/r"), path=Path("/r/agent-nexus.json"), scan=[], base_url="http://x",
                           builtins=True)
-    info = web.manager_info(SimpleNamespace(cfg=cfg))
-    assert info["anx"] == __version__ and info["frozen"] is False
+    info = web.manager_info(SimpleNamespace(cfg=cfg, pid=7))
+    assert info["anx"] == __version__ and info["frozen"] is False and info["pid"] == 7
 
 
 def test_a_frozen_builtins_folder_never_changes_hands(frozen, tmp_path):

@@ -4,7 +4,8 @@ login at the screen, connects back and sends a picture.
 The unit tests stand in for Windows here, and that hid a whole broken path: from 0.8.72 to 0.8.77 the helper refused
 to run as SYSTEM, so no service installation could share its desktop. This does what the service does -- a one-off
 SYSTEM task (session 0) runs ``SessionRegistry``, a viewer connects to it, and the first picture must arrive from a
-helper in another session, started once, as SYSTEM::
+helper in another session, started once, as SYSTEM. Then the same through the process the core has for it
+(``anx __desktop``), as a tunnel's stream reaches it::
 
     uv run python scripts/session_helper_smoke.py            # CI: creates, runs and deletes the task
     python scripts/session_helper_smoke.py --inner OUT.json  # what the task runs
@@ -25,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TASK = "AnxSessionHelperSmoke"
 WAIT_S = 90
+TASK_S = 2 * WAIT_S
 
 
 async def first_picture(reader, writer) -> dict:
@@ -97,6 +99,28 @@ async def inner(launch=None) -> dict:
         await registry.stop()
 
 
+async def through_the_process() -> dict:
+    """The first picture as another device gets it: the core's ticket, then a stream to the remote desktop process."""
+    from agent_nexus import remote_hub as rh
+    from agent_nexus.desktop_process import DesktopProcess
+    root = Path(tempfile.mkdtemp(prefix="anx-desktop-smoke-"))
+    desktop = DesktopProcess(root, name="smoke", service="helpers", host="127.0.0.1", console_port=8399,
+                             lane=lambda: {"mode": "off", "setting": "off", "reflectors": []}, connector=lambda: None,
+                             routes_changed=lambda: None, stderr=root / "stderr.log")
+    try:
+        issued = await desktop.ticket({"service": "desktop", "from": "smoke"})
+        if "ticket" not in issued:
+            raise RuntimeError(f"no ticket: {issued}")
+        reader, writer = await rh.Path(desktop.ports["desktop"]).open("desktop", issued["ticket"])
+        try:
+            return {"pid": desktop.child.pid, "picture": await asyncio.wait_for(first_picture(reader, writer), WAIT_S - 20)}
+        finally:
+            writer.close()
+    finally:
+        await desktop.stop()
+        print((root / "stderr.log").read_text(encoding="utf-8", errors="replace") if (root / "stderr.log").is_file() else "")
+
+
 def check(report: dict) -> list[str]:
     """What is wrong with the task's report; [] when the helper did its work."""
     if report.get("error"):
@@ -110,6 +134,9 @@ def check(report: dict) -> list[str]:
         problems.append(f"no helper in the login's session: {report['helper_sessions']}")
     if min(report["picture"]["screen"]) < 1 or not report["picture"]["rects"]:
         problems.append(f"no picture: {report['picture']}")
+    through = (report.get("process") or {}).get("picture") or {}
+    if not through.get("rects") or through["screen"] != report["picture"]["screen"]:
+        problems.append(f"no picture through the remote desktop process: {report.get('process')}")
     return problems
 
 
@@ -121,7 +148,7 @@ def run_task(out: Path) -> dict:
                     "/RU", "SYSTEM", "/RL", "HIGHEST", "/F"], check=True)
     try:
         subprocess.run(["schtasks", "/Run", "/TN", TASK], check=True)
-        deadline = time.monotonic() + WAIT_S
+        deadline = time.monotonic() + TASK_S
         while time.monotonic() < deadline and not out.is_file():
             time.sleep(0.5)
     finally:
@@ -131,7 +158,7 @@ def run_task(out: Path) -> dict:
         if log.is_file():
             print(log.read_text(encoding="utf-8", errors="replace")[-6000:])
     if not out.is_file():
-        return {"error": f"the SYSTEM task left no report within {WAIT_S}s"}
+        return {"error": f"the SYSTEM task left no report within {TASK_S}s"}
     return json.loads(out.read_text(encoding="utf-8"))
 
 
@@ -145,6 +172,7 @@ def main(argv=None) -> int:
         sys.path.insert(0, str(ROOT))
         try:
             report = asyncio.run(inner())
+            report["process"] = asyncio.run(through_the_process())
         except Exception as error:
             logging.exception("inner")
             report = {"error": f"{type(error).__name__}: {error}"}

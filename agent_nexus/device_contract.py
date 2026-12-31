@@ -13,7 +13,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator
 
 CONTRACT = "anx.device/1"
 SCHEMA_NAME = "device-contract.v1.json"
@@ -63,6 +62,7 @@ def standard_capability(tool: str) -> str | None:
 
 def validate(block: Any) -> list[str]:
     """Problems with a device descriptor (empty when it conforms)."""
+    from jsonschema import Draft202012Validator  # here: the command line loads this module for every command
     validator = Draft202012Validator(schema())
     problems = []
     for error in sorted(validator.iter_errors(block), key=lambda item: [str(part) for part in item.path]):

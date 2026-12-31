@@ -123,9 +123,4 @@ def exclusive_root(root: Path):
         except OSError as exc:
             raise RootOwnerUnavailable("Supervisor ownership unavailable; no offline action taken") from exc
         _refuse_live_legacy(state)
-        from .plugins import install_interlock
-        try:
-            install_interlock.require_clear(state.parent)
-        except install_interlock.InstallRecoveryRequired as exc:
-            raise RootOwnerUnavailable("installation maintenance required; Supervisor left unchanged") from exc
         yield

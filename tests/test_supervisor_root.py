@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -25,8 +24,8 @@ def held(tmp_path):
     code = """
 import sys
 from pathlib import Path
-from agent_nexus.supervisor_owner import owner_lease
-with owner_lease(Path(sys.argv[1])):
+from agent_nexus.supervisor_root import exclusive_root
+with exclusive_root(Path(sys.argv[1])):
     print('held',flush=True)
     sys.stdin.buffer.read(1)
 """

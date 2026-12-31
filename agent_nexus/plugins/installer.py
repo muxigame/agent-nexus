@@ -716,14 +716,12 @@ class Installer:
     """
 
     def __init__(self, root: Path, sup: Any = None, log: Log | None = None, *, health_timeout: float | None = None,
-                 lock: threading.Lock | None = None, drive_health: bool = False, install_fence=None):
+                 lock: threading.Lock | None = None):
         self.root = Path(root).resolve()
-        self.install_fence = install_fence
         self.sup = sup
         self.log_lines: list[str] = []
         self._log = log
         self.health_timeout = health_timeout
-        self.drive_health = drive_health
         self._lock = lock or threading.Lock()
 
     def log(self, line: str) -> None:
@@ -750,10 +748,7 @@ class Installer:
     def _running(self, name: str) -> bool:
         sup = self._supervisor()
         sup.rescan()
-        if name not in sup.specs:
-            return False
-        rt = sup.rt.get(name)
-        return bool(rt and rt.pid is not None)
+        return sup.running(name)
 
     def _stop(self, name: str) -> None:
         sup = self._supervisor()
@@ -783,13 +778,9 @@ class Installer:
         timeout = self.health_timeout or float(self._manifest_health(spec.dir).get("startup_timeout_s") or HEALTH_TIMEOUT_S)
         self.log(f"等待健康检查（最长 {int(timeout)} 秒）…")
         deadline = time.monotonic() + timeout
-        background = getattr(sup, "_thread", None) is not None
         last = ""
         while time.monotonic() < deadline:
-            if self.drive_health or not background:
-                # An owner may hold its reentrant supervision lock throughout
-                # install, so the periodic thread cannot advance health here.
-                # This is the same Supervisor, driven by the transaction thread.
+            if not sup.ticking:
                 sup.tick()
             snap = sup.snapshot(name)
             status, last = snap["status"], snap.get("message") or ""
@@ -832,7 +823,6 @@ class Installer:
         undo: list[Callable[[], None]] = []
         name = version = ""
         restart_after_rollback = False
-        marked = committed = False
         try:
             plugin, resolved = fetch(source, work, self.log)
             manifest = read_manifest(plugin)
@@ -843,11 +833,6 @@ class Installer:
                                    "checksum_mismatch")
             self._validate(name, manifest, plugin, source)
 
-            # Fetch/inspect only touched staging. Establish the durable fence
-            # before even querying/stopping the prior supervised instance.
-            if self.install_fence is not None:
-                self.install_fence.start(name)
-                marked = True
             lock_before = read_lock(root)
             entry_before = read_entry(root, name)
             previous = lock_before.get(name) if isinstance(lock_before.get(name), dict) else None
@@ -912,32 +897,9 @@ class Installer:
                       }.get(state, f"{name} {version} 已安装（{message or state}）"))
             self._prune(name, keep={version, record.get("previous")})
             self._rescan()
-            if marked:
-                committed = True
-                # Only the established terminal Result plus product records
-                # justify completion. Legacy undo swallows substep errors;
-                # it deliberately cannot clear this marker on exceptions.
-                lock_ok = read_lock(root).get(name) == record
-                entry_ok = read_entry(root, name) == entry
-                manifest_ok = sha256_of(target / MANIFEST_NAME) == record["manifest_sha256"]
-                selector_ok = (record["mode"] != "managed"
-                               or (plugins_dir(root) / name / "current").read_text(encoding="utf-8").strip() == version)
-                if not (lock_ok and entry_ok and manifest_ok and selector_ok):
-                    raise InstallError("installation records could not be verified; maintenance required",
-                                       "install_recovery_required")
-                self.install_fence.commit_verified()
             return Result(name, version, state, message, list(self.log_lines))
         except Exception as exc:
-            from .install_interlock import InstallRecoveryRequired
-            if isinstance(exc, InstallRecoveryRequired) or committed:
-                error = InstallError("installation completion could not be verified; maintenance required",
-                                     "install_recovery_required")
-            else:
-                error = exc if isinstance(exc, InstallError) else InstallError(f"{type(exc).__name__}: {exc}")
-            if self.install_fence is not None and (not marked or committed):
-                # No real mutation yet, or the terminal apply already ran.
-                # Neither case authorizes an implicit second stop/rollback.
-                raise error from None
+            error = exc if isinstance(exc, InstallError) else InstallError(f"{type(exc).__name__}: {exc}")
             self.log(f"安装失败：{error}")
             if name:
                 self._stop_quietly(name)
@@ -953,8 +915,6 @@ class Installer:
                 self._restart_after_rollback(name)
             raise error from None
         finally:
-            if marked:
-                self.install_fence.leave()
             remove_tree(work)
 
     def _private_supervisor(self) -> bool:
@@ -972,7 +932,7 @@ class Installer:
         try:
             sup = self._supervisor()
             sup.rescan()
-            if name in sup.specs and sup.rt.get(name) and sup.rt[name].pid is not None:
+            if sup.running(name):
                 sup.stop(name)
         except Exception:
             pass

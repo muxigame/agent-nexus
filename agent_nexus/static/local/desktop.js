@@ -76,13 +76,17 @@ export function loadNoVNC() {
   return novnc;
 }
 
-/** The desktop socket; ``screen``: the host's monitor to show (web.py forwards ?screen= to the host). */
-export function desktopSocketURL(deviceId, loc = location, screen = null, passive = false) {
+/** The desktop socket; ``screen``: the host's monitor to show. ``socket``: what the prepare call answered, the port
+ *  and the token of the remote desktop process (desktop_part.py). Without one the console itself has the socket:
+ *  an independent network's device, a device card's picture. */
+export function desktopSocketURL(deviceId, loc = location, screen = null, socket = null) {
   const scheme = loc.protocol === "https:" ? "wss" : "ws";
   const params = new URLSearchParams();
+  if (socket) params.set("token", socket.token);
   if (Number.isInteger(screen) && screen >= 0) params.set("screen", String(screen));
   const query = params.size ? `?${params}` : "";
-  return `${scheme}://${loc.host}/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/${passive ? "passive/" : ""}ws${query}`;
+  return socket ? `${scheme}://${loc.hostname}:${socket.port}/desktop/ws${query}`
+    : `${scheme}://${loc.host}/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/ws${query}`;
 }
 
 const prefKey = (deviceId) => `anx.desktop.${deviceId}`;
@@ -559,7 +563,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     const sid = laneVideoSid(ext.hello, h264 && !jpegOnly);
     if (!sid || session !== rfb || !session.anxDecoder || laneVideo?.sid === sid) return;
     closeLaneVideo();
-    const handle = openLaneVideo(videoSocketURL(deviceId, sid), {
+    const handle = openLaneVideo(videoSocketURL(link.port, sid), {
       api: session.anxDecoder.api,
       draw: (frame, width, height) => (session === rfb ? session.anxDrawVideo(frame, width, height) : true),
       size: () => [session._fbWidth, session._fbHeight],
@@ -883,7 +887,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     setStatus("connecting", attempts ? "重连中…" : "连接中…");
     showOverlay(attempts ? `正在重连（第 ${attempts} 次）…` : peer ? "正在连接独立设备…" : "正在建立直连…",
       { hint: attempts || peer ? "" : "首次连接要打洞，可能需要几秒" });
-    let RFB;
+    let RFB, socket;
     try {
       // Independent streams authenticate at open; a duplicate probe doesn't
       // warm a socket or reserve a ticket on that route.
@@ -894,7 +898,8 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       preparing = null;  // a reconnect prepares again
       if (prepared.failed) throw prepared.failed;
       if (passive && prepared.passive_desktop !== true) throw new Error("Passive desktop unavailable");
-      link = { relayed: peer ? null : Boolean(prepared.relayed), tunnel: prepared.tunnel || null };
+      socket = prepared.socket;
+      link = { relayed: peer ? null : Boolean(prepared.relayed), tunnel: prepared.tunnel || null, port: prepared.socket?.port };
       drawStatus();
       [RFB, h264] = await Promise.all([loadNoVNC(), h264Check.then((how) => {
         hardware = how === "hardware";
@@ -908,9 +913,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     }
     if (leaving || turn !== connecting) return;
     showOverlay("正在打开画面…");
-    const viewerURL = new URL(desktopSocketURL(deviceId, location, screenIndex, passive));
-    if (gateway) viewerURL.searchParams.set("gateway_id", gateway);
-    const session = new RFB(screen, viewerURL.href, { wsProtocols: ["binary"], anxPassive: passive });
+    const session = new RFB(screen, desktopSocketURL(deviceId, location, screenIndex, socket), { wsProtocols: ["binary"], anxPassive: passive });
     rfb = session;
     if (!passive) transfers.begin(session);
     ext = new ExtState(screenIndex);
@@ -978,7 +981,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
           fetchJSON(`/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/route`, { quiet: true }).then((now) => {
             if (session !== rfb || !now || now.relayed === null) return;
             if (now.relayed !== link.relayed) commitBoundary();
-            link = { relayed: now.relayed, tunnel: now.tunnel };
+            link = { ...link, relayed: now.relayed, tunnel: now.tunnel };
             drawStatus();
           }).catch(() => {});
         }
@@ -1031,7 +1034,9 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       if (outcome?.kind === "refused") { refused(outcome.info); return; }
       if (outcome?.kind === "retry") { scheduleRetry(outcome.hint); return; }
       if (outcome?.kind === "failed") { cannotConnect(outcome.hint, outcome.title); return; }
-      if (event.detail?.clean) {
+      // noVNC calls every close from the other end clean. What this page ends itself never gets here, so it is a
+      // process that died or was updated over there (or here): it is back within seconds.
+      if (passive && event.detail?.clean) {
         setStatus("offline", "已断开");
         showOverlay("远程桌面已断开", { busy: false,
           action: el("button", { class: "btn btn-primary", type: "button", onclick: () => { attempts = 0; connect(); } }, icon("refresh-cw", { size: 14 }), "重新连接") });

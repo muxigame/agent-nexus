@@ -46,10 +46,10 @@ export function parseVideoMessage(data) {
   };
 }
 
-/** The video socket's URL (web.py remote_desktop_video). */
-export function videoSocketURL(deviceId, sid, loc = location) {
+/** The video socket's URL, on the port of the remote desktop process (desktop_part.py). */
+export function videoSocketURL(port, sid, loc = location) {
   const scheme = loc.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${loc.host}/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/video?sid=${encodeURIComponent(sid)}`;
+  return `${scheme}://${loc.hostname}:${port}/desktop/video?sid=${encodeURIComponent(sid)}`;
 }
 
 /** The sid to open the video socket with, or "" to keep the video inline: the core offered it (hello.laneWs)

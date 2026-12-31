@@ -77,8 +77,8 @@ test("the socket opens only for a core that offers it and a browser that decodes
   assert.equal(laneVideoSid({ laneWs: "abcdefgh12" }, true, false), "", "no WebCodecs: inline");
   assert.equal(laneVideoSid({ laneWs: "" }, true, true), "", "an older core: inline");
   assert.equal(laneVideoSid(null, true, true), "");
-  assert.equal(videoSocketURL("pc b", "s_1", { protocol: "https:", host: "127.0.0.1:8770" }),
-    "wss://127.0.0.1:8770/api/remote/devices/pc%20b/desktop/video?sid=s_1");
+  assert.equal(videoSocketURL(50123, "s_1", { protocol: "http:", host: "127.0.0.1:8770", hostname: "127.0.0.1" }),
+    "ws://127.0.0.1:50123/desktop/video?sid=s_1", "the remote desktop process's port, not the console's");
 });
 
 test("the hello's lane_ws reaches ExtState (only a well-formed sid)", async () => {

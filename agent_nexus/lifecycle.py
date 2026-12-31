@@ -27,8 +27,6 @@ from .paths import STATE_DIR_NAME
 log = logging.getLogger(__name__)
 
 STATE_NAME = "anx-manager.state"
-LOG_NAME = "anx.log"
-FAULTS_NAME = "anx-faults.log"
 #: Where a legacy (MCP 管理器) desktop shell looks for the state. Written only
 #: for a manager such a shell started, so it can still tell a requested exit
 #: from a death instead of resurrecting a manager the user quit.
@@ -42,8 +40,8 @@ def state_path(root: Path) -> Path:
     return root / STATE_DIR_NAME / "run" / STATE_NAME
 
 
-def log_path(root: Path) -> Path:
-    return root / STATE_DIR_NAME / "logs" / LOG_NAME
+def log_path(root: Path, name: str = "anx") -> Path:
+    return root / STATE_DIR_NAME / "logs" / f"{name}.log"
 
 
 def started_by_legacy_shell(environ=None) -> bool:
@@ -57,8 +55,12 @@ def _stamp(at: float | None) -> str:
 
 
 class Lifecycle:
-    def __init__(self, root: Path, *, strict_owner: bool = False):
+    """``name``: whose log this is (``<name>.log``, ``<name>-faults.log``). ``record``: this process is the one whose
+    end is the manager's end -- the guard (guard.py); the core it keeps only logs."""
+
+    def __init__(self, root: Path, *, strict_owner: bool = False, name: str = "anx", record: bool = True):
         self.root = root
+        self.name, self.record = name, record
         self.strict_owner = strict_owner
         self.path = state_path(root)
         self.mirror = root / LEGACY_STATE if started_by_legacy_shell() else None
@@ -76,7 +78,7 @@ class Lifecycle:
         if self.strict_owner:
             # Refuse a live legacy/unleased owner before installing hooks or rewriting state.
             self._report_previous()
-        target = log_path(self.root)
+        target = log_path(self.root, self.name)
         target.parent.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(target, maxBytes=2 * 1024 * 1024, backupCount=5, encoding="utf-8")
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s [%(threadName)s]: %(message)s",
@@ -85,7 +87,7 @@ class Lifecycle:
         logging.getLogger("agent_nexus").setLevel(logging.INFO)
         # Native crashes (access violations in GUI/COM libraries) print a
         # Python traceback here instead of vanishing.
-        self._log_file = open(target.with_name(FAULTS_NAME), "a", encoding="utf-8")
+        self._log_file = open(target.with_name(f"{self.name}-faults.log"), "a", encoding="utf-8")
         faulthandler.enable(self._log_file, all_threads=True)
         previous_hook = threading.excepthook
 
@@ -95,7 +97,7 @@ class Lifecycle:
             previous_hook(args)
 
         threading.excepthook = thread_hook
-        if not self.strict_owner:
+        if self.record and not self.strict_owner:
             self._report_previous()
         self._write("running")
         parent = None
@@ -129,8 +131,8 @@ class Lifecycle:
                 log.warning("could not end the previous manager: %s", exc)
         elif previous.get("state") == "running" and not _alive(previous):
             log.warning("previous manager (pid %s, started %s) ended without a clean exit; last heartbeat %s. "
-                        "It was killed or crashed natively; see anx-faults.log for a native traceback.",
-                        previous.get("pid"), _stamp(previous.get("started")), _stamp(previous.get("heartbeat")))
+                        "It was killed or crashed natively; see %s-faults.log for a native traceback.",
+                        previous.get("pid"), _stamp(previous.get("started")), _stamp(previous.get("heartbeat")), self.name)
         elif previous.get("state") == "exited":
             log.info("previous manager (pid %s) exited at %s: %s", previous.get("pid"),
                      _stamp(previous.get("exited")), previous.get("reason"))
@@ -185,7 +187,7 @@ class Lifecycle:
             if stale > STALL_S and not self._stalled:
                 self._stalled = True
                 log.error("event loop (console + cloud agent) has not run for %.0fs; thread stacks follow in %s",
-                          stale, self._log_file.name if self._log_file else FAULTS_NAME)
+                          stale, self._log_file.name if self._log_file else "no file")
                 if self._log_file:
                     self._log_file.write(f"\n===== event loop stalled {stale:.0f}s at {_stamp(time.time())}\n")
                     self._log_file.flush()
@@ -196,6 +198,8 @@ class Lifecycle:
                 log.warning("event loop running again")
 
     def _write(self, state: str, **extra) -> None:
+        if not self.record:
+            return
         data = {"pid": os.getpid(), "create_time": _create_time(), "started": self.started,
                 "heartbeat": time.time(), "state": state, **extra}
         for path in (self.path, self.mirror):

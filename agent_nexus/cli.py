@@ -79,10 +79,6 @@ def _uptime(seconds: int | None) -> str:
     return f"{h}h{m:02d}m" if h else f"{m}m{s:02d}s"
 
 
-#: How long the tray may take to end after the console stopped (cmd_serve).
-TRAY_STOP_GRACE_S = 15.0
-
-
 def server_config(app, host: str, port: int):
     """The local console's uvicorn configuration.
 
@@ -101,114 +97,20 @@ def server_config(app, host: str, port: int):
 
 
 def cmd_serve(args: argparse.Namespace, cfg: ManagerConfig) -> int:
-    if getattr(args, "preview_supervisor_process", False):
-        from .supervisor_trial import preview_main
-        return preview_main(cfg, args)
-    if getattr(args, "qa_supervisor_owner", False) or getattr(args, "qa_supervisor_product", False):
-        from . import supervisor_trial
-        return supervisor_trial.main(cfg,args)
     if Api(cfg).alive():
         print(f"agent-nexus is already running at {cfg.base_url}")
         return 0
     with exclusive_root(cfg.root):
-        from .enrollment import enroll_if_needed
-        if enroll_if_needed(cfg.root):
-            cfg = load_manager_config(cfg.root)
+        if (cfg.root / ".private" / "enrollment.json").is_file():  # else its libraries stay out of the guard
+            from .enrollment import enroll_if_needed
+            if enroll_if_needed(cfg.root):
+                cfg = load_manager_config(cfg.root)
         return _serve_owned(args, cfg)
 
 
 def _serve_owned(args: argparse.Namespace, cfg: ManagerConfig) -> int:
-    import uvicorn
-
-    from .lifecycle import Lifecycle
-    from .web import build_app
-
-    life = Lifecycle(cfg.root, strict_owner=os.name == "nt")
-    sup = None
-    installed = False
-    try:
-        life.install()
-        installed = True
-        from . import owner_cli
-        owner_cli.on_start(cfg.root)  # macOS: <root>/bin/anx for the owner's own terminals
-        sup = Supervisor(cfg.root)
-        return _run_console(args, cfg, life, sup, uvicorn, build_app)
-    finally:
-        try:
-            if sup is not None:
-                sup.shutdown()
-        finally:
-            if installed:
-                life.finish()
-
-
-def _run_console(args, cfg, life, sup, uvicorn, build_app) -> int:
-    if not args.no_autostart:
-        for line in sup.autostart():
-            print(f"  {line}", flush=True)
-    sup.run_background()
-
-    tray = None
-    server: uvicorn.Server | None = None
-
-    def request_exit(reason: str = "console request") -> None:
-        life.request_exit(reason)
-        if server is not None:
-            server.should_exit = True
-        if tray is not None:
-            tray.stop()
-
-    server = uvicorn.Server(server_config(build_app(sup, request_exit=request_exit, lifecycle=life), cfg.host, cfg.port))
-    if args.tray:
-        try:
-            from .tray import Tray
-
-            tray = Tray(sup, cfg.base_url, lambda: request_exit("tray menu"))
-        except Exception as exc:  # no desktop session, or no GUI backend for pystray
-            print(f"tray unavailable, running without it: {exc}", file=sys.stderr, flush=True)
-
-    print(f"agent-nexus console: {cfg.base_url}   (managed servers stop when the manager exits)", flush=True)
-    if args.open:
-        threading.Timer(1.5, open_console, [cfg.base_url]).start()
-    if tray is None:
-        server.run()
-        life.note_exit("console server returned")
-        return 0
-
-    # The tray owns the main thread (macOS requires it); HTTP runs beside it.
-    http = threading.Thread(target=server.run, name="anx-http", daemon=True)
-    http.start()
-    while not server.started and http.is_alive():
-        time.sleep(0.1)
-    if not server.started:  # uvicorn ends its thread when it cannot bind
-        print(f"console could not listen on {cfg.base_url}", file=sys.stderr)
-        return 1
-
-    tray_done = threading.Event()
-
-    def stop_tray_with_console() -> None:
-        http.join()
-        life.note_exit("console HTTP server stopped")
-        tray.stop()
-        # pystray's Windows message loop has been seen to keep running after stop(): the process
-        # then lingers with its tray icon and no console, and the next manager shows a second
-        # icon. Do not linger: stop the plugins, take the icon away and end the process.
-        if not tray_done.wait(TRAY_STOP_GRACE_S):
-            life.note_exit(f"tray did not stop within {TRAY_STOP_GRACE_S:.0f}s; ending the process")
-            try:
-                sup.shutdown()
-                tray.hide()
-            finally:
-                life.finish()
-                os._exit(0)
-
-    threading.Thread(target=stop_tray_with_console, name="anx-http-watch", daemon=True).start()
-    tray.run()
-    tray_done.set()
-    life.note_exit("tray message loop ended")
-    server.should_exit = True
-    http.join(timeout=10)
-    return 0
+    from .guard import serve
+    return serve(cfg, autostart=not args.no_autostart, tray=args.tray, open_page=args.open)
 
 
 def cmd_status(args: argparse.Namespace, cfg: ManagerConfig) -> int:
@@ -901,9 +803,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("serve", help="run the supervisor and the web console")
-    p.add_argument("--qa-supervisor-product", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--preview-supervisor-process", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--qa-supervisor-owner", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-autostart", action="store_true", help="do not start autostart services")
     p.add_argument("--open", action="store_true", help="open the console in a browser")
     p.add_argument("--tray", action="store_true",
@@ -1073,9 +972,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 #: What ``anx self-check`` imports. Required: a frozen build missing one cannot serve. Optional: platform parts
 #: (tray, video, remote desktop capture, terminal) whose absence only disables a feature, reported but not fatal.
-SELF_CHECK_REQUIRED = ("agent_nexus.cli", "agent_nexus.web", "agent_nexus.supervisor", "agent_nexus.terminal",
+SELF_CHECK_REQUIRED = ("agent_nexus.cli", "agent_nexus.guard", "agent_nexus.core_process", "agent_nexus.web", "agent_nexus.supervisor", "agent_nexus.terminal",
                        "agent_nexus.vnc", "agent_nexus.agents.runner", "agent_nexus.agents.approve_mcp",
-                       "agent_nexus.agents.api.fileops", "agent_nexus.session_helper", "mcpkit", "fastmcp",
+                       "agent_nexus.agents.api.fileops", "agent_nexus.session_helper", "agent_nexus.desktop_part",
+                       "mcpkit", "fastmcp",
                        "starlette", "httpx", "psutil", "websockets", "mss", "zstandard", "uvicorn",
                        "uvicorn.protocols.http.h11_impl", "uvicorn.protocols.websockets.websockets_sansio_impl",
                        "uvicorn.loops.asyncio")
@@ -1143,6 +1043,11 @@ def cmd_self_check() -> int:
     return 0 if result["ok"] else 1
 
 
+def _hidden_desktop(_rest: list[str]) -> int:
+    from .desktop_part import main as run
+    return run()
+
+
 def _hidden_session_helper(rest: list[str]) -> int:
     from .session_helper import main as helper_main
     return helper_main()
@@ -1163,11 +1068,17 @@ def _hidden_workspace_fileops(rest: list[str]) -> int:
     return standalone_workspace_worker()
 
 
+def _hidden_core(rest: list[str]) -> int:
+    from .core_process import main as core_main
+    return core_main()
+
+
 #: Verbs a frozen build runs instead of ``python -m <module>`` / ``python -I <copied script>`` (paths.self_argv):
 #: not in ``--help``, found before argparse, and none reads a root or sets up logging (their stdout is a protocol).
 HIDDEN_COMMANDS = {"self-check": lambda rest: cmd_self_check(), "session-helper": _hidden_session_helper,
                    "approve-mcp": _hidden_approve_mcp, "__fileops": _hidden_fileops,
-                   "__workspace-fileops": _hidden_workspace_fileops}
+                   "__workspace-fileops": _hidden_workspace_fileops, "__desktop": _hidden_desktop,
+                   "__core": _hidden_core}
 
 
 def _frozen_windows_startup() -> None:
@@ -1184,9 +1095,6 @@ def main(argv: list[str] | None = None) -> int:
     _frozen_windows_startup()
     paths.restore_library_path()
     raw = sys.argv[1:] if argv is None else list(argv)
-    if raw[:1] == ["__qa-supervisor-owner"]:
-        from .supervisor_trial import child_main
-        return child_main(raw[1:])
     if raw and raw[0] in HIDDEN_COMMANDS:
         return HIDDEN_COMMANDS[raw[0]](raw[1:])
     if raw[:1] == ["--version"]:

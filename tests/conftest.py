@@ -10,10 +10,25 @@ import pytest
 DESKTOP_SHELL_VARS = ("ANX_DESKTOP_APP", "MCPM_DESKTOP_APP")
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_process: the core's parts run in processes of their own, as installed")
+
+
 @pytest.fixture(autouse=True)
 def _no_real_desktop_shell(monkeypatch):
     for name in DESKTOP_SHELL_VARS:
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _parts_in_this_process(request, monkeypatch):
+    """The core's parts with a process of their own (agent_nexus/child.py) run on the test's event loop, where its
+    fakes reach them; ``@pytest.mark.real_process`` starts the real ones."""
+    if request.node.get_closest_marker("real_process") is None:
+        from parts import in_process
+
+        from agent_nexus.child import Child
+        monkeypatch.setattr(Child, "_open", in_process)
 
 
 @pytest.fixture(autouse=True)

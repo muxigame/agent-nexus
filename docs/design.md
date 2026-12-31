@@ -272,6 +272,28 @@ anx migrate [--from <old_root>] [--to <new_root>] [--in-place] [--port-offset N]
 - 启动这类插件时设置 `MCPM_ROOT=<root>/.anx/compat-root`，同时也设置 `ANX_ROOT=<root>`。
 - 好处：真正的 `mcp-manager.json` 原封不动，回滚目标保持干净。等所有插件都升级到 mcpkit 0.2，这个机制就自然不再使用。
 
+### 4.6 进程划分：守护进程、主进程、远程桌面进程（0.8.81）
+
+以前一个 `anx serve` 做所有事：看护插件，又跑控制台、网关连接、Agent 和远程桌面。主进程死了插件一起死，插件目录每 30 秒刷新一次（插件多时占住主循环 0.05–0.22 秒）远程画面就跟着停一下。现在分成三个：
+
+| 进程 | 做什么 | 死了会怎样 |
+|---|---|---|
+| `anx serve`：守护进程（`guard.py`） | 启动和看护插件与其他服务（`supervisor.py`），看着主进程，写状态文件 | 全部结束，由外面的看护者（桌面程序、Windows 服务、systemd）重新拉起 |
+| `anx __core`：主进程（`core_process.py`） | 控制台、本机 MCP、网关连接、直连隧道、终端、文件、Agent、托盘 | 守护进程拉起新的一个，插件不受影响，进程号都不变 |
+| `anx __desktop`：远程桌面（`desktop_part.py`，主进程一侧是 `desktop_process.py`） | 共享本机屏幕、看别的设备屏幕的会话 | 主进程拉起新的一个，页面自己重连 |
+
+- **父子之间**（`child.py`）：子进程的标准输入输出上一行一个 JSON，双向调用。标准输入关了子进程就结束，所以父进程被强杀也不会留下孤儿。子进程自己先把这两个管道换到私有的句柄上（`take_stdio`），它启动的程序碰不到。意外结束后按 0.5 → 30 秒退避重启。
+- **守护进程保持小**：不加载 FastMCP、pydantic、httpx、cryptography（`tests/test_guard.py` 检查），macOS 上实测 44 MB，空的 Python 进程是 24 MB。`mcpkit` 包、`conformance`、`term_cli` 因此把这些库推迟到用时才加载。
+- **主进程看到的 supervisor** 是 `SupervisorLink`：和 `Supervisor` 同一套方法，`start`、`stop`、`restart`、`rescan`、`snapshot(s)`、`tick` 经链路交给守护进程，在它的线程里执行；日志路径、规格这些只读配置的方法（基类 `Services`）在本进程里做。
+- **主进程起不来或反复死**：第一次启动就失败，守护进程以同样的代码退出（端口被占等，和以前一样由外面报告）；10 分钟内死超过 5 次，守护进程也退出，不无限重启。
+- **退出**：请求退出时主进程先通知守护进程（`exit`）再收尾；守护进程等它最多 20 秒，再停服务，最后写状态文件。SIGTERM、SIGINT、SIGBREAK 走同一条路。
+- **`anx-manager.state` 和 `/api/ping` 里的 pid 是守护进程的**：外面的看护者只需要知道这一个进程，它结束就是全部结束，所以 Rust 外壳、Windows 服务、安装程序都不用改。
+- **远程桌面的画面不经过主进程**：页面先 `POST …/desktop/prepare` 向主进程要一次性的 token 和端口，再直接连远程桌面进程的本机 WebSocket（只认本机控制台的 Origin）；从别的设备来的流由 `muxi-p2p-agent` 按第一行里的 `service` 直接交给它，视频包按会话交给发过这个会话的本机端口（`LocalTargets.cs`，`serve` 的 `services`、`udp_targets` 和运行中的 `targets` 命令）。主进程只负责开场：路由、票据、中转分配、锁。独立网络（`peer.`）的设备和设备卡片的单张预览仍在主进程里。
+- **不拆的**：插件目录刷新留在主进程里。它现在影响不到画面，单独一个进程只多占内存。
+- 实测（两台真实的主进程，直连隧道，故意让主进程每 2 秒停 0.2 秒，各 14 秒）：以前画面停 7 次，每次 199–221 ms；现在一次没有，最长帧间隔 38 ms。代价是多两个进程：守护进程约 44 MB，远程桌面进程空闲约 60 MB、共享屏幕时约 240–285 MB（这部分以前算在主进程里）。
+- **死了自己恢复**（同一套环境，看着画面时强杀）：查看这边的远程桌面进程，1.2 秒后画面回来；对方的远程桌面进程，3.4 秒；对方的主进程（直连隧道也要重打），约 15 秒。为此改了三处：对端关闭连接时页面自己重连（noVNC 把对端的关闭都算“正常断开”，以前停在“已断开”等人点）；新进程回答“没有这个会话”（`NO_SESSION`）时立刻结束旧会话，不再试满 14 秒；直连会话断了又没有中转时，隧道还在就在隧道上再试（`desktop_redial`）。
+- 从没接进产品的 supervisor 试验代码（`supervisor_owner`、`supervisor_pipe`、`supervisor_trial` 等）一起删掉了。
+
 ---
 
 ## 5. R2：device 插件与设备能力契约
@@ -2237,7 +2259,7 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 - **怀疑、还没有数据**（下次反馈时看新的统计行）：GDI 截屏偶尔 50-110 ms 的尖峰（统计里的 capture max）；硬件编码器个别帧特别慢（encode max）；经中转（日志里 `(end-to-end, relayed)`）的链路抖动（fence RTT recent 比 min 高很多、window full 秒数）；核心进程里别的工作或 GC 让事件循环停顿（loop lag max）；SendInput 本身慢（input p95 / max，merged）。
 - **每个会话的统计**（`SessionStats`）：有帧的每 `STATS_INTERVAL` = 60 秒一行 `remote desktop stats: …`，会话结束时一行 `remote desktop session ended (<原因>): <时长>, <帧数>, <MB>, <卡顿次数>, longest gap while moving …; last …`。内容：帧数和动的时候的帧率；帧间隔 p50 / p95 / max（超过 `MOTION_GAP` = 1 秒的间隔算静止，不算）和卡顿次数（动的时候超过 max(`HITCH` = 100 ms, 3 个帧间隔)）；采集、编码耗时 p95 / max；Fence 往返 min / recent；在途的更新数和字节最大值、字节窗口满的秒数；发出的码率和编码器码率；输入事件数、注入耗时 p95 / max、队列最长、合并、丢弃；事件循环最长迟到（每 0.1 秒量一次）。结束原因：`the viewer left`、`the viewer stopped answering`、`the link took nothing for 20 s`、`the screen capture is stuck` 等。
 - 测试：`tests/test_desktop_stall.py`——每次注入 30 ms、或第一次注入卡 2 秒，拖动时画面仍约 30 fps、最长间隔 < 300 ms，卡住时的移动被合并；队列合并规则（按下的位置不被后面的移动改掉、不跨按键、满了丢移动并计数、松开挤掉最旧的移动）；队列满了也不丢松开（按住的键自动重复填满队列，松开仍进队列；注入卡 1 秒期间按住 100 次自动重复，恢复后最后注入的是松开）；会话结束时还按着的键和按钮被松开；采集一直失败时查看端照样收到心跳 Fence；采集线程卡住时会话在 `WORK_TIMEOUT` 后结束，不等采集回来；链路不收数据时 `_send` 在 `STALL_TIMEOUT` 后报错；统计行的数字和窗口重置；会话定时和结束时写统计。`tests/test_desktop_viewer.cjs`——解码队列、动的时候最长间隔、丢帧；`linkStuck` 只对有心跳的主机、页面可见时、10 秒后为真；desktop.js 静默时走 `dropStuck` → `scheduleRetry`（源码检查，不是立刻 `connect()`），`_recapture` 里有心跳。
-- 尚未做：在两台 Windows 主机上看新的统计行（这次它们都离线）；如果 capture max 证实 GDI 尖峰，考虑把 DXGI 设为默认（§22.3）；如果 loop lag 证实核心进程的停顿，考虑把远程桌面放进单独的进程（全员服务模式已经在会话助手里）。
+- 尚未做：在两台 Windows 主机上看新的统计行（这次它们都离线）；如果 capture max 证实 GDI 尖峰，考虑把 DXGI 设为默认（§22.3）；核心进程的停顿已经证实（插件目录每 30 秒刷新一次，停 0.05–0.22 秒），远程桌面因此有了自己的进程（§4.6）。
 
 ### 22.6 扩展通道：多屏幕与剪贴板（文本、图片、文件）
 

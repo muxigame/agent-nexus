@@ -71,17 +71,21 @@ async def _finish(daemon):
 
 def test_serving_and_every_tunnel_share_one_process(daemon, tmp_path):
     async def scenario():
-        prepared = []
+        prepared, changed = [], []
         daemon.prepare = lambda: prepared.append(1) or 1 / 0  # the firewall rule: it failing stops nothing
         sidecar, connector = p2p.AgentSidecar(daemon), p2p.Connector(daemon)
-        sidecar.apply(CONFIG, 5000, udp_target_port=5001)
+        sidecar.route({"desktop": 5002, "resume": 5002}, [5001, 5003, 5001])
+        sidecar.apply(CONFIG, 5000)
         # the serving half and three devices at once: they must not each start a process
         ports = [port for port, _ in await asyncio.gather(*(connector.port_for(CONFIG, f"dev-{n}", {}) for n in "abc"))]
         await _until(lambda: sidecar.status.get("state") == "running")
         assert len(set(ports)) == 3 and prepared == [1]
         assert connector.udp_bridge_for("dev-a")[1] is True and connector.udp_bridge_for("dev-b")[1] is False
-        sidecar.apply(CONFIG, 5000, udp_target_port=5001)  # unchanged: nothing is restarted
+        sidecar.apply(CONFIG, 5000)  # unchanged: nothing is restarted
+        sidecar.route({"desktop": 5004}, [5001])  # a process behind it started again: said without serving anew
+        connector.on_change = changed.append
         connector.forget("dev-b")
+        assert changed == ["dev-b"]
         assert connector.udp_port_for("dev-b") is None
         sidecar.apply(CONFIG, 6000)  # another port behind it: the same process serves again
         await _until(lambda: sum(n.get("cmd") == "serve" for n in daemon.notes()) == 2)
@@ -95,9 +99,13 @@ def test_serving_and_every_tunnel_share_one_process(daemon, tmp_path):
     notes = asyncio.run(scenario())
     assert [n for n in notes if "start" in n] == [{"start": ["connect-daemon"], "agent_log": str(tmp_path / "p2p-agent.log")}]
     first, second = (n for n in notes if n.get("cmd") == "serve")
-    assert (first["target"], first["udp_target"]) == ("127.0.0.1:5000", "127.0.0.1:5001")
+    assert first["target"] == "127.0.0.1:5000"
+    assert first["services"] == {"desktop": "127.0.0.1:5002", "resume": "127.0.0.1:5002"}
+    assert first["udp_targets"] == ["127.0.0.1:5001", "127.0.0.1:5003"]
+    now = {"services": {"desktop": "127.0.0.1:5004"}, "udp_targets": ["127.0.0.1:5001"]}
+    assert [n for n in notes if n.get("cmd") == "targets"] == [{"cmd": "targets", **now}]
     assert first["token"] == "t" and first["server_id"] == "me" and first["reflector"] == "r1,r2" and first["port"] > 0
-    assert second["target"] == "127.0.0.1:6000" and "udp_target" not in second
+    assert second["target"] == "127.0.0.1:6000" and second.items() >= now.items()
     assert {"cmd": "close", "target": "dev-b"} in notes
 
 

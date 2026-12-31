@@ -24,8 +24,6 @@ import threading
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-import httpx
-
 from . import paths
 
 ESCAPE = b"\x1d"  # Ctrl+]
@@ -85,6 +83,7 @@ def sign_in(origin: str) -> str:
     if not sys.stdin.isatty():
         raise TermCliError("not signed in: set ANX_OWNER_TOKEN or run this in an interactive terminal")
     password = getpass.getpass(f"{origin} 的 owner 密码: ")
+    import httpx
     response = httpx.post(f"{origin}/api/auth/token", json={"password": password, "remember": True},
                           timeout=20, trust_env=False)
     if response.status_code == 429:
@@ -111,6 +110,7 @@ class Gateway:
             if not self.token:
                 self.token = sign_in(self.origin)
                 _save_token(self.root, self.origin, self.token)
+            import httpx
             response = httpx.get(f"{self.origin}{path}", headers=self.headers, timeout=60, trust_env=False)
             if response.status_code == 401 and self.device:
                 raise TermCliError("网关不接受这台设备的凭据（网关需要 0.4.0 以上，或这台设备已被吊销）")
@@ -309,6 +309,7 @@ class LocalClient:
         self.headers: dict = {}
 
     def get(self, path: str) -> dict:
+        import httpx
         response = httpx.get(f"{self.origin}{path}", timeout=60, trust_env=False)
         body = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
         if response.status_code != 200:
@@ -335,6 +336,7 @@ def _term_via_client(args) -> int:
 
 
 def cmd_term(args, root: Path) -> int:
+    import httpx
     try:
         if getattr(args, "console", None):
             return _term_via_client(args)

@@ -154,13 +154,10 @@ def inbox_label(count: int | None) -> str:
 
 
 class Tray:
-    def __init__(self, sup: Supervisor, url: str, request_exit: Callable[[], None], *, owner=None, owner_preview=False):
+    def __init__(self, sup: Supervisor, url: str, request_exit: Callable[[], None]):
         self.sup, self.url, self.request_exit = sup, url, request_exit
         self.base = Image.open(ICON_PATH).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
-        self._owner = owner
-        self._owner_preview = owner_preview
-        self._owner_unavailable = False
-        self.services = self._service_rows()
+        self.services = self.sup.snapshots()
         self.root = Path(sup.cfg.root)
         self.update = read_update(self.root)
         self.inbox_count: int | None = None
@@ -170,17 +167,7 @@ class Tray:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.icon = pystray.Icon("agent-nexus", self.current_icon(),
-                                 self._service_title(), menu=pystray.Menu(self._items))
-
-    def _service_rows(self):
-        if self._owner is None:
-            return self.sup.snapshots()
-        rows = self._owner.cached()
-        self._owner_unavailable = rows is None
-        return rows if rows is not None else []
-
-    def _service_title(self):
-        return "服务守护进程暂不可用" if self._owner_unavailable else summary(self.services)
+                                 summary(self.services), menu=pystray.Menu(self._items))
 
     def connected(self) -> bool:
         """The gateway link (web.build_app shares its cloud status on the supervisor)."""
@@ -229,7 +216,7 @@ class Tray:
 
     def refresh(self, force: bool = False) -> None:
         with self._lock:
-            services = self._service_rows()
+            services = self.sup.snapshots()
             before = {s["name"]: s["status"] for s in self.services}
             self.services = services
             for s in services:
@@ -250,11 +237,11 @@ class Tray:
                 self.inbox_count = self._fetch_inbox()
             key = [(s["name"], s["status"], s["pid"], s["message"]) for s in services]
             key.append(("~desktop", self.connected(), update.get("version"), self.inbox_count,
-                        autostart_enabled(), self._owner_unavailable))
+                        autostart_enabled()))
             if force or key != self._key:
                 self._key = key
                 self.icon.icon = self.current_icon()
-                self.icon.title = self._service_title()
+                self.icon.title = summary(self.services)
                 self.icon.update_menu()
 
     def _fetch_inbox(self) -> int | None:
@@ -271,30 +258,24 @@ class Tray:
 
     def _items(self) -> list[pystray.MenuItem]:
         item, sep = pystray.MenuItem, pystray.Menu.SEPARATOR
-        items = ([item("服务守护进程预览", None, enabled=False), sep] if self._owner_preview else
-                 [item("打开控制台", self._open_console, default=True),
-                  item(inbox_label(self.inbox_count), self._open_inbox), sep])
-        if self._owner_unavailable:
-            items.append(item("服务守护进程暂不可用", None, enabled=False))
-        elif not self.services:
+        items = [item("打开控制台", self._open_console, default=True),
+                 item(inbox_label(self.inbox_count), self._open_inbox), sep]
+        if not self.services:
             items.append(item("没有发现服务", None, enabled=False))
         for svc in self.services:
             label = f"{svc['name']}  ·  {status_text(svc)}"
             items.append(item(label, pystray.Menu(*self._service_items(svc))))
-        autostart = None if self._owner_preview else autostart_enabled()
-        if not self._owner_preview:
-            items += [sep, item(update_label(self.update), self._update_action)]
+        autostart = autostart_enabled()
+        items += [sep, item(update_label(self.update), self._update_action)]
         if autostart is not None:
             items.append(item("开机自启", self._toggle_autostart, checked=lambda _item: bool(autostart_enabled())))
-        if not self._owner_preview:
-            items += [item("重新扫描服务", self._rescan if self._owner is None else None,
-                           enabled=self._owner is None), item("打开 MCP 目录", self._open_folder)]
+        items += [item("重新扫描服务", self._rescan), item("打开 MCP 目录", self._open_folder)]
         items += [sep, item("退出管理器并停止所有服务", self.request_exit)]
         return items
 
     def _service_items(self, svc: dict[str, Any]) -> list[pystray.MenuItem]:
         item, name = pystray.MenuItem, svc["name"]
-        items = [] if self._owner_preview else [item("查看状态和日志", self._open_tab(name))]
+        items = [item("查看状态和日志", self._open_tab(name))]
         if svc["message"]:
             items.append(item(svc["message"][:80], None, enabled=False))
         if observed(svc):
@@ -303,7 +284,7 @@ class Tray:
             items += [item("重启", self._action(name, "restart")), item("停止", self._action(name, "stop"))]
         elif svc["status"] in ("stopped", "crashed") and svc["enabled"] and svc["supported"] and not svc["error"]:
             items.append(item("启动", self._action(name, "start")))
-        elif svc["status"] == "external" and not self._owner_preview:
+        elif svc["status"] == "external":
             # Killing a process mcpm did not start deserves the console's confirmation.
             items.append(item("被外部进程占用，到控制台接管", self._open_tab(name)))
         return items
@@ -361,14 +342,10 @@ class Tray:
         return run
 
     def _perform(self, name: str, verb: str) -> None:
-        from .tray_owner import TrayOwnerError
         try:
-            if self._owner is None:
-                message = getattr(self.sup, verb)(name)
-                self.sup.tick()
-            else:
-                message = self._owner.action(verb, name)
-        except (SupervisorError, TrayOwnerError) as exc:
+            message = getattr(self.sup, verb)(name)
+            self.sup.tick()
+        except SupervisorError as exc:
             message = f"{name}: {exc}"
         self._notify(message)
         try:
@@ -377,8 +354,6 @@ class Tray:
             pass
 
     def _rescan(self) -> None:
-        if self._owner is not None:
-            return  # The owner control currently has no rescan operation for Tray.
         def run() -> None:
             self.sup.rescan()
             self.sup.tick()

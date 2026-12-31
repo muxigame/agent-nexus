@@ -12,7 +12,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 from urllib.parse import quote, unquote
 
 from . import remote
@@ -27,7 +27,8 @@ DESKTOP_FILE_CHUNK = 16 * 1024
 
 
 class BulkPacer:
-    """Process-wide QoS token bucket that yields bandwidth to active remote desktop sessions."""
+    """Process-wide QoS token bucket that yields bandwidth to active remote desktop sessions: those of this process
+    (:meth:`desktop_hold`) and those of the remote desktop process (:attr:`elsewhere`, desktop_process.py)."""
 
     def __init__(self, limit_bytes_per_s: int | None = None):
         env_limit = os.environ.get("ANX_DESKTOP_FILE_LIMIT_BPS")
@@ -35,23 +36,28 @@ class BulkPacer:
             limit_bytes_per_s = max(64 * 1024, int(env_limit))
         self.limit_bytes_per_s = float(limit_bytes_per_s or DESKTOP_FILE_LIMIT_BPS)
         self.active_desktops = 0
+        self.elsewhere = 0
+        #: called with the new count whenever :attr:`active_desktops` changes
+        self.on_change: Callable[[int], None] | None = None
         self._tokens = float(DESKTOP_FILE_CHUNK * 2)
         self._last = time.monotonic()
 
     @property
     def active(self) -> bool:
-        return self.active_desktops > 0
+        return self.active_desktops + self.elsewhere > 0
 
     @contextlib.contextmanager
     def desktop_hold(self):
-        self.active_desktops += 1
-        if self.active_desktops == 1:
-            self._tokens = float(DESKTOP_FILE_CHUNK * 2)
-            self._last = time.monotonic()
+        self._hold(1)
         try:
             yield
         finally:
-            self.active_desktops = max(0, self.active_desktops - 1)
+            self._hold(-1)
+
+    def _hold(self, step: int) -> None:
+        self.active_desktops += step
+        if self.on_change is not None:
+            self.on_change(self.active_desktops)
 
     def chunk_size(self, default: int = STREAM_CHUNK) -> int:
         return min(default, DESKTOP_FILE_CHUNK) if self.active else default

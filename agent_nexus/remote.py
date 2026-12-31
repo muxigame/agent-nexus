@@ -671,24 +671,7 @@ class DesktopSession:
                 if data is not None:
                     await local.send_bytes(data)
 
-    def request_connected_direct_upgrade(self, connector, note_route) -> bool:
-        """Check the current cached direct link at READY, even if its punch settled earlier."""
-        from .remote_hub import Path
-
-        if not self._service_ready or not self.path.relayed or not self.resumable:
-            return False
-        target = self.path.target or self.device_id
-        link = connector.links.get(target) if connector is not None else None
-        if link is None or not link.alive:
-            return False
-        with contextlib.suppress(Exception):
-            self.lane_recheck()
-        return self.request_direct_upgrade(
-            Path(link.port, resume=True),
-            lambda: note_route(self.device_id, "direct", link.route),
-        )
-
-    def request_direct_upgrade(self, path, moved) -> bool:
+    def request_direct_upgrade(self, path) -> bool:
         """One upgrade per ready relayed session; the direct path may settle before READY."""
         if (not self._service_ready or not self.resumable or not self.path.relayed
                 or path.relayed or not getattr(path, "resume", False)):
@@ -696,11 +679,7 @@ class DesktopSession:
         if self._direct_upgrade is not None and not self._direct_upgrade.done():
             return False
 
-        async def upgrade():
-            if await self.migrate(path, from_relay_only=True):
-                moved()
-
-        task = self._direct_upgrade = asyncio.create_task(upgrade())
+        task = self._direct_upgrade = asyncio.create_task(self.migrate(path, from_relay_only=True))
         task.add_done_callback(lambda t: t.cancelled() or t.exception())
         return True
 
@@ -750,6 +729,8 @@ class DesktopSession:
                 stream.thaw()
                 if not isinstance(exc, Exception):
                     raise
+                if stream.state == resume_mod.DETACHED and str(exc).endswith(rh.NO_SESSION):
+                    stream.abort()  # that process is a new one: only a new session helps, and the page opens it
                 return False
             self.ticket = ticket
             self.path = path
