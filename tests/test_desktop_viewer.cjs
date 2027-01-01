@@ -169,6 +169,8 @@ test("the pseudo-encodings are the host's (vnc.ANX_FPS_BASE, ANX_FPS_MAX, ANX_KE
   assert.equal(p.ANX_KEEPALIVE, p.ANX_FPS_BASE + 1);
   // the host parses ANX_FPS_BASE - n for n in 0..ANX_FPS_MAX: the keep-alive is outside that range
   assert.ok(p.ANX_KEEPALIVE > p.ANX_FPS_BASE);
+  assert.deepEqual(Object.entries(p.ANX_CODECS).map(([codec, number]) => [number - p.ANX_FPS_BASE, codec]),
+    [...vnc.match(/^ANX_CODECS = \{(.+)\}$/m)[1].matchAll(/ANX_FPS_BASE \+ (\d): "(\w+)"/g)].map(([, n, codec]) => [Number(n), codec]));
   // what of noVNC the viewer's subclass replaces
   const rfb = fs.readFileSync(path.join(STATIC, "vendor/novnc/core/rfb.js"), "utf8");
   assert.match(rfb, /\n {4}_handleMouse\(ev\) \{/, "noVNC renamed _handleMouse: update desktop-rfb.js's override");
@@ -293,6 +295,25 @@ test("the viewer offers H.264 and the 帧率 encodings once, and resends them li
   rfb._sendEncodings();
   assert.deepEqual(sent.pop(), [1, 7, -223], "the extension not offered: no ANX_EXT");
   assert.equal(StubRFB.messages.clientEncodings.name, "clientEncodings", "noVNC's function is put back");
+});
+
+test("the better codecs are asked for with the first message, in order, and again when that changes", async () => {
+  const { ANX_CODECS, ANX_VIDEO } = await load("local/desktop-protocol.js");
+  const { ANX_EXT } = await load("local/desktop-ext.js");
+  const { rfb, sent, ENCODING_H264 } = await stubSession();
+  rfb.anxH264 = true;
+  rfb.anxDecoder = {};
+  rfb.anxSetCodecs(["av1", "hevc"]);
+  assert.equal(sent.length, 0);
+  rfb._sendEncodings();
+  assert.deepEqual(sent.pop(), [1, ENCODING_H264, 7, -223, ANX_EXT, ANX_VIDEO, ANX_CODECS.av1, ANX_CODECS.hevc]);
+  rfb._rfbConnectionState = "connected";
+  rfb.anxSetCodecs(["av1", "hevc"]);
+  assert.equal(sent.length, 0);
+  rfb.anxSetCodecs(["hevc", "av1"]);
+  assert.deepEqual(sent.pop().slice(-2), [ANX_CODECS.hevc, ANX_CODECS.av1]);
+  rfb.anxSetCodecs([]);
+  assert.deepEqual(sent.pop().slice(-1), [ANX_VIDEO]);
 });
 
 test("a mouse's moves go out as it reports them, a quick one's last after the wait", async (t) => {
@@ -623,4 +644,109 @@ test("passive viewer gates keyboard, pointer and both clipboard paths, not media
   ordinary.sendKey(); ordinary.sendCtrlAltDel(); ordinary.clipboardPasteFrom(); ordinary._sendMouse();
   assert.equal(ordinary.anxSendExt({t:"clip"}),true);
   assert.deepEqual(events, ["extension","key","cad","cuttext","pointer","extension"]);
+});
+
+// -- HEVC and AV1 (desktop-codecs.js)
+
+const AV1_KEY = Uint8Array.from([0x12, 0, 0x0a, 0x0b, 0, 0, 0, 1]);
+const AV1_DELTA = Uint8Array.from([0x12, 0, 0x32, 0x1a, 0x30, 0x08]);
+const HEVC_KEY = Uint8Array.from([0, 0, 0, 1, 0x40, 1, 0x0c, 1, 0, 0, 0, 1, 0x42, 1, 1, 1, 0, 0, 0, 1, 0x28, 1, 0xaf]);
+const HEVC_DELTA = Uint8Array.from([0, 0, 0, 1, 0x02, 1, 0xd0, 1]);
+
+test("a picture's codec is told from its first bytes", async () => {
+  const { pictureKind } = await load("local/desktop-codecs.js");
+  assert.deepEqual([AV1_KEY, AV1_DELTA, HEVC_KEY, HEVC_DELTA].map((data) => pictureKind(data)),
+    [{ codec: "av1", key: true }, { codec: "av1", key: false }, { codec: "hevc", key: true }, { codec: "hevc", key: false }]);
+  assert.equal(pictureKind(Uint8Array.from([0, 0, 0, 1, 0x4e, 1, 3])).codec, "hevc", "NVENC's ordinary ones begin with an SEI");
+  // H.264's own first units: SPS, slices, an AUD, an SEI, a PPS
+  for (const start of [[0x67, 0x64], [0x27, 0x64], [0x41, 0xe0], [0x21, 0xe0], [0x61, 0xe0], [0x01, 0x9a], [0x65, 0x88], [0x09, 0xf0], [0x06, 1], [0x06, 5], [0x68, 0xce]]) {
+    assert.equal(pictureKind(Uint8Array.from([0, 0, 0, 1, ...start])).codec, "h264");
+    assert.equal(pictureKind(Uint8Array.from([0, 0, 1, ...start])).codec, "h264");
+  }
+  assert.equal(pictureKind(new Uint8Array(0)).codec, "h264");
+});
+
+test("the decoder follows the host from one codec to another, each from its key picture", async () => {
+  const { decoder, rect, events } = await setup();
+  rect(KEY); rect(DELTA);
+  assert.equal(FakeDecoder.made.length, 1);
+  rect(AV1_DELTA);
+  assert.equal(events.keyFrames, 1, "no AV1 decoder can start there");
+  assert.equal(FakeDecoder.made[0].state, "closed");
+  rect(AV1_KEY); rect(AV1_DELTA);
+  const av1 = FakeDecoder.made.at(-1);
+  assert.match(av1.config.codec, /^av01\.0\.13M\.08$/);
+  assert.deepEqual(av1.chunks.map((c) => c.type), ["key", "delta"]);
+  assert.equal(av1.chunks[0].data.length, AV1_KEY.length, "as it came");
+  assert.equal(decoder.codec, "av1");
+  rect(AV1_KEY);
+  assert.equal(FakeDecoder.made.at(-1), av1, "another key picture is not another decoder");
+  rect(HEVC_KEY); rect(HEVC_DELTA);
+  assert.match(FakeDecoder.made.at(-1).config.codec, /^hev1\./);
+  rect(DELTA);
+  assert.equal(FakeDecoder.made.at(-1).state, "closed", "H.264 is not fed to the HEVC decoder");
+  rect(KEY); rect(DELTA);
+  assert.equal(FakeDecoder.made.at(-1).config.codec, "avc1.42001f");
+  assert.equal(FakeDecoder.made.at(-1).chunks.length, 2);
+});
+
+test("a better codec that keeps failing is unfit: H.264 is asked for, nothing moves to software or JPEG", async () => {
+  const { SteadyH264Decoder } = await load("local/desktop-h264.js");
+  const { H264Parser } = await load("vendor/novnc/core/decoders/h264.js");
+  FakeDecoder.made = [];
+  const unfit = [], events = { software: 0, giveUp: 0 };
+  const decoder = new SteadyH264Decoder({ Parser: H264Parser, VideoDecoder: FakeDecoder, EncodedVideoChunk: Chunk },
+    { unfit: (codec) => unfit.push(codec), software: () => events.software++, giveUp: () => events.giveUp++ }, () => 0);
+  const rect = (payload) => decoder.decodeRect(0, 0, 64, 48, sock(payload), { videoFrame() {} });
+  rect(AV1_KEY); FakeDecoder.made.at(-1).crash();
+  assert.deepEqual(unfit, [], "once can be the graphics driver starting again");
+  rect(AV1_KEY); FakeDecoder.made.at(-1).crash();
+  assert.deepEqual(unfit, ["av1"]);
+  rect(KEY);
+  assert.equal(FakeDecoder.made.at(-1).config.hardwareAcceleration, "no-preference", "H.264 begins in hardware");
+  assert.deepEqual(events, { software: 0, giveUp: 0 });
+});
+
+test("the codecs asked for: those decoded in hardware, best first; one chosen by hand before them", async () => {
+  const { wantedCodecs } = await load("local/desktop-codecs.js");
+  const ask = (decodes, want = "", unfit = []) => wantedCodecs({ want, decodes, unfit: new Set(unfit) });
+  const all = { av1: "hardware", hevc: "hardware" };
+  assert.deepEqual(ask(all), ["av1", "hevc"]);
+  assert.deepEqual(ask(all, "hevc"), ["hevc", "av1"]);
+  assert.deepEqual(ask(all, "h264"), []);
+  assert.deepEqual(ask({ av1: "software", hevc: "hardware" }), ["hevc"]);
+  assert.deepEqual(ask({ av1: "software", hevc: "hardware" }, "av1"), ["av1", "hevc"]);
+  assert.deepEqual(ask({ av1: "hardware", hevc: "" }, "hevc"), ["av1"], "not decoded here: automatic");
+  assert.deepEqual(ask(all, "av1", ["av1"]), ["hevc"]);
+  assert.deepEqual(ask({}), [], "not known yet");
+});
+
+test("what this browser decodes: in hardware, in software, not at all", async () => {
+  const { decoding } = await load("local/desktop-codecs.js");
+  const scope = (yes, { media, chromium = true, late = 0 } = {}) => {
+    let asked = 0;
+    return {
+      VideoDecoder: { isConfigSupported: async ({ codec, hardwareAcceleration }) => {
+        assert.match(codec, /^(av01|hev1)\./);
+        return { supported: asked++ >= late && yes.includes(hardwareAcceleration) };
+      } },
+      navigator: { ...(chromium ? { userAgentData: {} } : {}), mediaCapabilities: { decodingInfo: async () => media } },
+    };
+  };
+  const now = async () => {};
+  assert.equal(await decoding("av1", scope(["prefer-hardware", "no-preference"]), now), "hardware");
+  assert.equal(await decoding("av1", scope(["no-preference"]), now), "software");
+  assert.equal(await decoding("hevc", scope([]), now), "");
+  assert.equal(await decoding("av1", { navigator: {} }, now), "", "no WebCodecs");
+  // the Mac app's web view: no at first; "prefer-hardware" says yes to a software one too
+  const webkit = (powerEfficient, late) => scope(["prefer-hardware", "no-preference"], { chromium: false, late, media: { supported: true, powerEfficient } });
+  assert.equal(await decoding("av1", webkit(true, 6), now), "hardware");
+  assert.equal(await decoding("av1", webkit(false, 0), now), "software");
+  assert.equal(await decoding("av1", scope([], { chromium: false, media: { supported: false } }), now), "");
+});
+
+test("控制中心 names the codec of the pictures that are drawn", async () => {
+  const { connectionFacts } = await load("local/desktop-protocol.js");
+  const named = (codec, h264 = true) => Object.fromEntries(connectionFacts({ relayed: false, screen: { width: 1, height: 1 }, h264, decoder: { codec } })).编码;
+  assert.deepEqual([named("av1"), named("hevc"), named("h264"), named(undefined), named("h264", false)], ["AV1", "HEVC", "H.264", "H.264", "JPEG"]);
 });

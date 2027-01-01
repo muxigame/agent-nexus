@@ -81,6 +81,7 @@ export class LaneVideo {
       keyFrame: () => this.askKey(true),
       backlog: () => this.askKey(true),
       software: () => events.software?.(),
+      unfit: (codec) => events.unfit?.(codec),
       giveUp: () => events.giveUp?.(),
     }, now);
     this.decoder.skipBacklog = true;  // behind: deltas skipped to the next key frame, asked for at once

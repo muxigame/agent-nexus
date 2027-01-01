@@ -129,6 +129,8 @@ def smoke(out: Path, timeout: float = 120, require_git: bool = False) -> dict:
         if "frozen ok" not in fileops.stdout:
             raise FreezeError(f"__fileops: {fileops.stdout!r} {fileops.stderr[-500:]!r}")
         report["fileops"] = True
+        encoders = subprocess.run([str(anx), "__encoders"], capture_output=True, text=True, timeout=60, check=False)
+        report["encoders"] = json.loads(encoders.stdout)  # those of this machine's graphics card, as a rule none
 
         root = work / "root"
         root.mkdir()

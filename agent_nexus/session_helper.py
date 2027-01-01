@@ -581,6 +581,8 @@ async def run_helper() -> None:
     from .controlled import controlled
     from .desktop_clipboard import LoginClipboard
     from .nested import nested
+    from .vnc_h264 import warm
+    warm()
     clipboard = LoginClipboard()  # opens the clipboard when it is first asked to
 
     async def clip(writer, message: dict) -> None:

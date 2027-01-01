@@ -1,4 +1,4 @@
-// H.264 for the 远程桌面 viewer, in place of noVNC's own decoder (vendor/novnc/core/decoders/h264.js).
+// The video decoder of the 远程桌面 viewer (H.264, and HEVC / AV1 from hosts asked for them), in place of noVNC's own decoder (vendor/novnc/core/decoders/h264.js).
 //
 // noVNC hands every decoded picture to its render queue as a promise, and the queue waits for each
 // one in order. When the browser's decoder failed (a hardware decoder that gives up, a GPU reset,
@@ -21,8 +21,10 @@
 //     ({"t":"kf"}, events.backlog) -- so a stalled decoder catches up to the present instead of working
 //     through seconds of old pictures;
 //   * the decoder is told that no picture is reordered when the host's encoder left that out
-//     (desktop-sps.js): otherwise a hardware decoder keeps several pictures back and the screen stands still.
+//     (desktop-sps.js): otherwise a hardware decoder keeps several pictures back and the screen stands still;
+//   * HEVC or AV1 that keeps failing is reported as unfit (the page goes back to H.264), before anything else.
 
+import { CODEC_NAMES, codecString, pictureKind } from "./desktop-codecs.js";
 import { withoutReordering } from "./desktop-sps.js";
 
 /** pictures a decoder may hold before the deltas behind them are skipped (skipBacklog) */
@@ -71,6 +73,8 @@ class Context {
     this.decoder = null;
     this.pending = new Map();  // timestamp -> pending picture
     this.clock = 0;
+    /** what the last key picture was in, and H.264's [profile, constraints, level] */
+    this.codec = "h264";
     this.profile = null;
     /** the profile the decoder was configured for (a key unit of another -- 4:2:0 <-> 4:4:4 -- reconfigures) */
     this.configuredProfile = null;
@@ -86,8 +90,8 @@ class Context {
 
   configure() {
     const { VideoDecoder } = this.owner.api;
-    const [profileIdc, constraintSet, levelIdc] = this.profile;
-    const codec = "avc1." + [profileIdc, constraintSet, levelIdc].map((n) => n.toString(16).padStart(2, "0")).join("");
+    const codec = this.codec === "h264" ? "avc1." + this.profile.map((n) => n.toString(16).padStart(2, "0")).join("")
+      : codecString(this.codec, this.width, this.height);
     const decoder = new VideoDecoder({
       output: (frame) => this.output(decoder, frame),
       error: (error) => this.fail(decoder, error),
@@ -161,27 +165,31 @@ class Context {
    *  decoder as one chunk. noVNC split it at every slice, and encoders that cut a picture into slices
    *  (x264's zero-latency threads, some hardware encoders) then decoded as torn, green pictures. */
   decode(payload, mediaWire = null) {
-    const parser = new this.owner.api.Parser(payload);
-    let key = false;
-    let slices = 0;
-    try {
-      for (let unit = parser.parse(); unit !== null; unit = parser.parse()) {
-        slices++;
-        key = key || unit.key;
-        if (parser.profileIdc !== null) this.profile = [parser.profileIdc, parser.constraintSet, parser.levelIdc];
+    let { codec, key = false } = pictureKind(payload);
+    let profile = codec;
+    if (codec === "h264") {
+      const parser = new this.owner.api.Parser(payload);
+      let slices = 0;
+      profile = this.codec === "h264" ? this.profile : null;
+      try {
+        for (let unit = parser.parse(); unit !== null; unit = parser.parse()) {
+          slices++;
+          key = key || unit.key;
+          if (parser.profileIdc !== null) profile = [parser.profileIdc, parser.constraintSet, parser.levelIdc];
+        }
+      } catch (error) {
+        this.release();  // one failure, reported once
+        this.owner.failed(error, "parse");
+        return null;
       }
-    } catch (error) {
-      this.release();  // one failure, reported once
-      this.owner.failed(error, "parse");
-      return null;
+      if (!slices) return null;
+      if (parser.profileIdc !== null) payload = withoutReordering(payload);  // this update carries an SPS
     }
-    if (!slices) return null;
-    if (parser.profileIdc !== null) payload = withoutReordering(payload);  // this update carries an SPS
-    if (key && this.configured() && !sameProfile(this.profile, this.configuredProfile)) {
-      // the host switched the profile at this size (4:2:0 <-> High 4:4:4): a decoder configured for the
-      // old one would be fed a stream it may not take (hardware rejects profile 244) -- configure afresh
-      this.release();
-    }
+    // the host switched the codec at this size, or the profile (4:2:0 <-> High 4:4:4): a decoder configured for
+    // the old one would be fed a stream it may not take (hardware rejects profile 244) -- configure afresh
+    if (this.configured() && (codec !== this.codec || (key && !sameProfile(profile, this.configuredProfile)))) this.release();
+    this.codec = this.owner.codec = codec;
+    this.profile = profile;
     if (!this.configured()) {
       if (!key || !this.profile) { this.owner.needKeyFrame(); return null; }
       try { this.configure(); } catch (error) { this.release(); this.owner.failed(error); return null; }
@@ -228,7 +236,7 @@ class Context {
 }
 
 function sameProfile(a, b) {
-  return Boolean(a && b) && a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+  return Boolean(a && b) && String(a) === String(b);
 }
 
 /** noVNC's render queue (Display._renderQ) without the decoded pictures that a newer ready picture of the
@@ -269,7 +277,8 @@ export function pruneRenderQueue(queue) {
 export class SteadyH264Decoder {
   /**
    * api: {Parser, VideoDecoder, EncodedVideoChunk} -- noVNC's H264Parser and WebCodecs (passed in for tests).
-   * events: {keyFrame(), software(), giveUp()} -- ask the server for a key frame; moved to software; no use.
+   * events: {keyFrame(), software(), giveUp(), unfit(codec)} -- ask the server for a key frame; moved to
+   * software; no use; HEVC or AV1 does not work here (without a taker it is treated as H.264 is).
    */
   constructor(api, events = {}, now = () => performance.now()) {
     this.api = api;
@@ -278,6 +287,8 @@ export class SteadyH264Decoder {
     this.contexts = new Map();
     this.tick = 0;
     this.software = false;
+    /** the codec of the last picture (desktop-codecs.js) */
+    this.codec = "h264";
     this.fallbackReason = "";
     this.failures = [];
     this.residenceMs = [];
@@ -424,11 +435,15 @@ export class SteadyH264Decoder {
     this.failures.push({ at: now, kind });
     if (kind === "stall") this.cadence.decodeTimeouts = Math.min(1000000, this.cadence.decodeTimeouts + 1);
     if (kind === "blocked") this.cadence.firstBlocked = Math.min(1000000, this.cadence.firstBlocked + 1);
-    console.warn("H.264 decoder failed:", error?.message || error);
+    console.warn(`${CODEC_NAMES[this.codec]} decoder failed:`, error?.message || error);
     // An invalid access unit never reached VideoDecoder. Request another IDR, but do not blame
     // hardware for a parse error. Repeated bad bitstreams must still have an escape to JPEG.
     const decoderErrors = this.failures.filter((f) => f.kind !== "parse").length;
-    if (!this.software && (kind === "blocked" || decoderErrors >= SOFTWARE_AFTER)) {
+    const failing = kind === "blocked" || decoderErrors >= SOFTWARE_AFTER;
+    if (failing && this.codec !== "h264" && this.events.unfit) {
+      this.failures = [];
+      this.events.unfit(this.codec);
+    } else if (!this.software && failing) {
       this.software = true;
       this.fallbackReason = kind === "blocked" ? "首帧阻塞" : kind === "stall" ? "出帧超时" : "解码错误";
       this.failures = [];

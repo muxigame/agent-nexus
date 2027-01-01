@@ -6,7 +6,7 @@
 import { ViewerFenceProbe } from "./desktop-fence-probe.js";
 import { ViewerMediaWireTrace } from "./desktop-media-wire.js";
 import { SteadyH264Decoder, pruneRenderQueue } from "./desktop-h264.js";
-import { ANX_VIDEO, MOVE_GAP, fpsEncodings } from "./desktop-protocol.js";
+import { ANX_CODECS, ANX_VIDEO, MOVE_GAP, fpsEncodings } from "./desktop-protocol.js";
 import { ANX_EXT, EXT_TYPE, encodeExt, readExt } from "./desktop-ext.js";
 import { HostKeys, wheelTurns } from "./desktop-input.js";
 
@@ -48,6 +48,8 @@ export function withH264(RFB, Parser) {
       this.anxEvents = {};
       /** pseudo-encodings added to SetEncodings (the 帧率 and heartbeats: anxSetFps) */
       this.anxExtra = [];
+      /** the codecs better than H.264 to ask for, best first (anxSetCodecs) */
+      this.anxCodecs = [];
       // A browser hands out mousemove once per picture of this screen: up to 17 ms late at 60 Hz. Chromium's
       // pointerrawupdate comes at once.
       this.anxRaw = false;
@@ -65,6 +67,7 @@ export function withH264(RFB, Parser) {
           keyFrame: () => this.anxRequestKeyFrame(),
           backlog: () => { if (!this.anxSendExt({ t: "kf" })) this.anxRequestKeyFrame(); },
           software: () => this.anxEvents.software?.(),
+          unfit: (codec) => this.anxEvents.unfit?.(codec),
           giveUp: () => this.anxEvents.giveUp?.(),
         });
         this._decoders[ENCODING_H264] = this.anxDecoder;
@@ -222,10 +225,17 @@ export function withH264(RFB, Parser) {
         if (!offer) encodings = encodings.filter((e) => e !== ENCODING_H264);
         encodings = [...encodings, ...extra.filter((e) => !encodings.includes(e))];
         if (this.anxExt && !encodings.includes(ANX_EXT)) encodings.push(ANX_EXT);
-        if (offer && this.anxDecoder && !encodings.includes(ANX_VIDEO)) encodings.push(ANX_VIDEO);
+        if (offer && this.anxDecoder) encodings.push(ANX_VIDEO, ...this.anxCodecs.map((codec) => ANX_CODECS[codec]));
         return original.call(RFB.messages, sock, encodings);
       };
       try { super._sendEncodings(); } finally { RFB.messages.clientEncodings = original; }
+    }
+
+    /** The codecs wanted from now on, best first: at once, as the 帧率 below. */
+    anxSetCodecs(codecs) {
+      const same = codecs.join() === this.anxCodecs.join();
+      this.anxCodecs = codecs;
+      if (!same && this._rfbConnectionState === "connected") this._sendEncodings();
     }
 
     /** The 帧率 for this device: its pseudo-encodings (sent now when connected -- the host switches

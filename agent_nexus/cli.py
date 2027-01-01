@@ -1053,6 +1053,11 @@ def _hidden_notice(_rest: list[str]) -> int:
     return run()
 
 
+def _hidden_encoders(_rest: list[str]) -> int:
+    from .vnc_h264 import try_out
+    return try_out()
+
+
 def _hidden_session_helper(rest: list[str]) -> int:
     from .session_helper import main as helper_main
     return helper_main()
@@ -1083,7 +1088,7 @@ def _hidden_core(rest: list[str]) -> int:
 HIDDEN_COMMANDS = {"self-check": lambda rest: cmd_self_check(), "session-helper": _hidden_session_helper,
                    "approve-mcp": _hidden_approve_mcp, "__fileops": _hidden_fileops,
                    "__workspace-fileops": _hidden_workspace_fileops, "__desktop": _hidden_desktop,
-                   "__notice": _hidden_notice,
+                   "__notice": _hidden_notice, "__encoders": _hidden_encoders,
                    "__core": _hidden_core}
 
 

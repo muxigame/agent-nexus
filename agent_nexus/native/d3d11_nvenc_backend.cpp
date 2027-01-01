@@ -65,6 +65,10 @@ struct anx_media_session {
     }
 };
 namespace {
+GUID codec(const anx_media_cfg_v1 &cfg) {
+    if(cfg.profile==ANX_MEDIA_AV1_420) return NV_ENC_CODEC_AV1_GUID;
+    return cfg.profile==ANX_MEDIA_HEVC_420?NV_ENC_CODEC_HEVC_GUID:NV_ENC_CODEC_H264_GUID;
+}
 bool owner(const anx_media_session *s) { return s && s->owner==GetCurrentThreadId(); }
 
 int32_t init(anx_media_session &s,const anx_media_cfg_v1 &cfg) {
@@ -92,38 +96,51 @@ int32_t init(anx_media_session &s,const anx_media_cfg_v1 &cfg) {
     op.device=device; op.deviceType=NV_ENC_DEVICE_TYPE_DIRECTX; op.apiVersion=NVENCAPI_VERSION;
     status=s.api.nvEncOpenEncodeSessionEx(&op,&s.enc);
     if(status!=NV_ENC_SUCCESS) return error("nvEncOpenEncodeSessionEx",status);
+    const GUID encode=codec(cfg);
     NV_ENC_CAPS_PARAM query{};
     query.version=NV_ENC_CAPS_PARAM_VER; query.capsToQuery=NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT;
     int async_supported=0;
-    status=s.api.nvEncGetEncodeCaps(s.enc,NV_ENC_CODEC_H264_GUID,&query,&async_supported);
-    if(status!=NV_ENC_SUCCESS || !async_supported) return error("H.264 asynchronous mode unavailable",status);
+    status=s.api.nvEncGetEncodeCaps(s.enc,encode,&query,&async_supported);
+    if(status!=NV_ENC_SUCCESS || !async_supported) return error("codec or its asynchronous mode unavailable",status);
     uint32_t format_count=0;
-    status=s.api.nvEncGetInputFormatCount(s.enc,NV_ENC_CODEC_H264_GUID,&format_count);
+    status=s.api.nvEncGetInputFormatCount(s.enc,encode,&format_count);
     if(status!=NV_ENC_SUCCESS || !format_count || format_count>128) return error("NVENC input format count",status);
     std::array<NV_ENC_BUFFER_FORMAT,128> formats{};
     uint32_t returned=0;
-    status=s.api.nvEncGetInputFormats(s.enc,NV_ENC_CODEC_H264_GUID,formats.data(),format_count,&returned);
+    status=s.api.nvEncGetInputFormats(s.enc,encode,formats.data(),format_count,&returned);
     bool supports_bgra=false;
     if(returned<=formats.size()) for(uint32_t i=0;i<returned;++i) supports_bgra|=formats[i]==NV_ENC_BUFFER_FORMAT_ARGB;
     if(status!=NV_ENC_SUCCESS || !supports_bgra) return error("NVENC BGRA input unavailable",status);
+    // The newer codecs are there for the better picture: a better preset (about 0.5 ms more at 1080p) too.
+    const GUID speed=cfg.profile==ANX_MEDIA_H264_420?NV_ENC_PRESET_P1_GUID:NV_ENC_PRESET_P4_GUID;
     NV_ENC_PRESET_CONFIG preset{};
     preset.version=NV_ENC_PRESET_CONFIG_VER; preset.presetCfg.version=NV_ENC_CONFIG_VER;
-    status=s.api.nvEncGetEncodePresetConfigEx(s.enc,NV_ENC_CODEC_H264_GUID,NV_ENC_PRESET_P1_GUID,
+    status=s.api.nvEncGetEncodePresetConfigEx(s.enc,encode,speed,
                                            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&preset);
     if(status!=NV_ENC_SUCCESS) return error("nvEncGetEncodePresetConfigEx",status);
     auto &ec=preset.presetCfg;
-    ec.profileGUID=NV_ENC_H264_PROFILE_HIGH_GUID; ec.gopLength=NVENC_INFINITE_GOPLENGTH; ec.frameIntervalP=1;
+    ec.gopLength=NVENC_INFINITE_GOPLENGTH; ec.frameIntervalP=1;
     ec.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR; ec.rcParams.averageBitRate=ec.rcParams.maxBitRate=cfg.bitrate;
     const uint64_t vbv_bits=static_cast<uint64_t>(cfg.bitrate)/2;
     ec.rcParams.vbvBufferSize=static_cast<uint32_t>(vbv_bits?vbv_bits:1);
     ec.rcParams.vbvInitialDelay=ec.rcParams.vbvBufferSize;
     ec.rcParams.enableLookahead=0; ec.rcParams.zeroReorderDelay=1;
-    ec.encodeCodecConfig.h264Config.idrPeriod=NVENC_INFINITE_GOPLENGTH;
-    ec.encodeCodecConfig.h264Config.repeatSPSPPS=1;
-    ec.encodeCodecConfig.h264Config.chromaFormatIDC=1;
+    if(cfg.profile==ANX_MEDIA_AV1_420) {
+        ec.profileGUID=NV_ENC_AV1_PROFILE_MAIN_GUID;
+        auto &c=ec.encodeCodecConfig.av1Config;
+        c.idrPeriod=NVENC_INFINITE_GOPLENGTH; c.repeatSeqHdr=1; c.chromaFormatIDC=1;
+    } else if(cfg.profile==ANX_MEDIA_HEVC_420) {
+        ec.profileGUID=NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        auto &c=ec.encodeCodecConfig.hevcConfig;
+        c.idrPeriod=NVENC_INFINITE_GOPLENGTH; c.repeatSPSPPS=1; c.chromaFormatIDC=1;
+    } else {
+        ec.profileGUID=NV_ENC_H264_PROFILE_HIGH_GUID;
+        auto &c=ec.encodeCodecConfig.h264Config;
+        c.idrPeriod=NVENC_INFINITE_GOPLENGTH; c.repeatSPSPPS=1; c.chromaFormatIDC=1;
+    }
     NV_ENC_INITIALIZE_PARAMS i{};
-    i.version=NV_ENC_INITIALIZE_PARAMS_VER; i.encodeGUID=NV_ENC_CODEC_H264_GUID;
-    i.presetGUID=NV_ENC_PRESET_P1_GUID; i.tuningInfo=NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+    i.version=NV_ENC_INITIALIZE_PARAMS_VER; i.encodeGUID=encode;
+    i.presetGUID=speed; i.tuningInfo=NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
     i.encodeWidth=i.darWidth=cfg.width; i.encodeHeight=i.darHeight=cfg.height;
     i.frameRateNum=cfg.fps_num; i.frameRateDen=cfg.fps_den;
     i.enableEncodeAsync=1; i.enablePTD=1; i.encodeConfig=&ec;
@@ -170,7 +187,8 @@ int32_t anx_media_open_v1(const anx_media_cfg_v1 *c,anx_media_session **out) {
     if(!v1(c) || !c->d3d11_device || !c->width || !c->height || c->width>4096 || c->height>4096 ||
        !c->bitrate || c->bitrate>100000000 || !c->fps_num || c->fps_num>240 || c->fps_den!=1 ||
        c->max_inflight!=1) return ANX_MEDIA_INVALID;
-    if((c->width&1u) || (c->height&1u) || c->input_format!=ANX_MEDIA_DXGI_BGRA8 || c->profile!=ANX_MEDIA_H264_420)
+    if((c->width&1u) || (c->height&1u) || c->input_format!=ANX_MEDIA_DXGI_BGRA8 ||
+       c->profile<ANX_MEDIA_H264_420 || c->profile>ANX_MEDIA_HEVC_420)
         return ANX_MEDIA_INCOMPATIBLE;
     auto *s=new(std::nothrow) anx_media_session{};
     if(!s) return error("alloc media session");
@@ -239,7 +257,7 @@ int32_t anx_media_reconfigure_bitrate_v1(anx_media_session *s,uint32_t rate) {
         query.version=NV_ENC_CAPS_PARAM_VER;
         query.capsToQuery=NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE;
         int supported=0;
-        const auto cap=s->api.nvEncGetEncodeCaps(s->enc,NV_ENC_CODEC_H264_GUID,&query,&supported);
+        const auto cap=s->api.nvEncGetEncodeCaps(s->enc,codec(s->cfg),&query,&supported);
         s->dynamic_rate=(cap==NV_ENC_SUCCESS && supported)?1:0;
     }
     if(!s->dynamic_rate) return ANX_MEDIA_INCOMPATIBLE;

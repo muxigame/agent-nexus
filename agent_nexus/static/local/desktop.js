@@ -14,6 +14,7 @@
 import { desktopTransfers } from "/local/desktop-transfers.js";
 import { tabWindow } from "/ui/tab-window.js";
 import { el, mount, icon, fetchJSON, cachedJSON, toast, pill } from "/ui/ui.js";
+import { BETTER, CODEC_NAMES, commonCodecs, decoding, wantedCodecs } from "/local/desktop-codecs.js";
 import { InlineCommitGaps } from "/local/desktop-commit-gaps.js";
 import { ENCODING_H264, armFirstPicture, withH264 } from "/local/desktop-rfb.js";
 import { factChips, hearRow, keySelect, volumeRow, wheelSelects } from "/local/desktop-controls.js";
@@ -160,6 +161,10 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     .catch((error) => ({ failed: error }));
   const h264Check = canDecodeH264();
   const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, ...loadPrefs(deviceId) };
+  /** HEVC and AV1: what this browser decodes, and what the host encodes; those whose pictures failed here */
+  const decodes = {};
+  let encodes = [];
+  const unfit = new Set();
   /** 文字锐利 (4:4:4): asked only when this browser decodes it (canDecodeH264444) and the host offers it */
   let decode444 = null;
   /** 自动 (8) needs a device of this release (desktop/2: flow control, adaptive rate, scaling); an older
@@ -268,6 +273,31 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     fpsSelect.title = fpsTitle(shown, device);  // with 主机上限 N fps (device.desktop_hz) when it applies
     rfb?.anxSetFps(prefs.fps, device);
   }
+  /** 编码: 自动 takes the best that both computers do in hardware; a choice is kept per device */
+  const codecSelect = el("select", { class: "desktop-select", "aria-label": "编码",
+    onchange: () => { prefs.codec = codecSelect.value; savePrefs(deviceId, prefs); askCodecs(); } });
+  function drawCodecs() {
+    const choices = ["", ...commonCodecs({ encodes, decodes, unfit }), "h264"];
+    mount(codecSelect, choices.map((codec) => el("option", { value: codec },
+      codec ? CODEC_NAMES[codec] + (decodes[codec] === "software" ? "（软解）" : "") : "自动")));
+    codecSelect.value = choices.includes(prefs.codec) ? prefs.codec : "";
+    const names = (list) => [...list, "h264"].map((codec) => CODEC_NAMES[codec]).join("、");
+    codecSelect.title = `对方能编：${names(encodes.filter((codec) => BETTER.includes(codec)))}\n这台能解：${names(BETTER.filter((codec) => decodes[codec]))}`;
+  }
+  drawCodecs();
+  /** Draw the choices and ask for what is wanted now (sent when it changed; a new session: with its first message). */
+  function askCodecs() {
+    drawCodecs();
+    rfb?.anxSetCodecs(wantedCodecs({ want: prefs.codec, decodes, unfit }));
+  }
+  Promise.all(BETTER.map(async (codec) => { decodes[codec] = await decoding(codec); })).then(askCodecs);
+  /** Its pictures do not decode here after all: the next best, and no more of it on this page. */
+  function codecUnfit(session, codec) {
+    if (session !== rfb || unfit.has(codec)) return;
+    unfit.add(codec);
+    askCodecs();
+    toast(`这台电脑解不了对方的 ${CODEC_NAMES[codec]} 画面，已换一种编码`, { type: "warn" });
+  }
   const fitButton = el("button", { class: "desktop-btn", type: "button", onclick: () => {
     prefs.fit = !prefs.fit;
     savePrefs(deviceId, prefs);
@@ -369,7 +399,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   const toggle = (input, label, ...rest) => el("label", { class: "desk-cc-row desk-cc-switch" }, input, el("span", {}, label), rest);
   const panel = el("div", { class: "desk-cc", id: `desk-cc-${deviceId}`, role: "dialog", "aria-label": "控制中心", hidden: true,
     onkeydown: (event) => { if (event.key === "Escape") { event.stopPropagation(); closePanel(true); } } },
-  group("画面", row("画质", quality), row("帧率", fpsSelect), row("视图", fitButton, fullButton),
+  group("画面", row("画质", quality), row("帧率", fpsSelect), row("编码", codecSelect), row("视图", fitButton, fullButton),
     toggle(chromaSwitch, "文字锐利（4:4:4）", chromaHint)),
   passive ? null : group("外设", row("按键", keySelect(prefs, inputChanged, mac || device?.os_family === "macos" ? "⌘" : "Win")),
     row("滚轮", ...wheelSelects(prefs, inputChanged)), hear, volume.row, padRow, toggle(lookSwitch, "仅观看")),
@@ -544,7 +574,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       silentMs: device?.desktop_fps ? performance.now() - (rfb.anxLastByte || performance.now()) : 0,
       relayed: link.relayed, tunnel: link.tunnel, rtt,
       screen: ext.screens.find((s) => s.index === ext.current) || { width: rfb._fbWidth, height: rfb._fbHeight },
-      h264, hardware, fps: liveFps, bits: liveBits, decoder, window: decodeWindow, lane: decoder !== rfb.anxDecoder });
+      h264, hardware: BETTER.includes(decoder?.codec) ? decodes[decoder.codec] === "hardware" : hardware, fps: liveFps, bits: liveBits, decoder, window: decodeWindow, lane: decoder !== rfb.anxDecoder });
   }
 
   // -- live numbers: pictures and bits a second, from the socket and the decoder
@@ -635,7 +665,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       api: session.anxDecoder.api,
       draw: (frame, width, height) => (session === rfb ? session.anxDrawVideo(frame, width, height) : true),
       size: () => [session._fbWidth, session._fbHeight],
-      events: { giveUp: () => { if (laneVideo === handle) closeLaneVideo(); } },
+      events: { giveUp: () => { if (laneVideo === handle) closeLaneVideo(); }, unfit: (codec) => codecUnfit(session, codec) },
     }, {
       onClose: () => { if (laneVideo === handle) laneVideo = null; },
       onBytes: (n) => { session.anxBytes = (session.anxBytes || 0) + n; session.anxLastByte = performance.now(); },
@@ -752,6 +782,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       else if (action.do === "volume") volume.show(action);
       else if (action.do === "sound") sound.play(action.number, action.data);
       else if (action.do === "rumble") rumble(padsHere()[action.index], action.strong, action.weak);
+      else if (action.do === "codecs") { encodes = action.encodes; drawCodecs(); }
       else if (action.do === "chroma") { chromaMode = action.mode; drawChroma(); }
       else if (action.do === "screens") {
         // Ignore stale in-flight screens notifications from the old monitor while a switch is pending.
@@ -1094,6 +1125,8 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     pendingScreen = null;
     chromaMode = null;
     chromaAsked = false;
+    encodes = [];
+    askCodecs();
     session.anxH264 = h264;
     session.scaleViewport = prefs.fit;
     applyInput();
@@ -1107,6 +1140,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     session.anxEvents.software = () => {
       if (session === rfb && connected) toast(`H.264 ${session.anxDecoder.fallbackReason}，已改为软件解码优先`, { type: "warn" });
     };
+    session.anxEvents.unfit = (codec) => codecUnfit(session, codec);
     session.anxEvents.giveUp = () => {
       if (session !== rfb) return;
       if (chromaAsked && connected) {

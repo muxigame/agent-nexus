@@ -118,7 +118,7 @@ class NativeAdapterTests(unittest.TestCase):
         enc = NativeEncoder(INFO, 60, 6_000_000, bind=abi.bind)
         enc.queue(TextureBorrow(INFO, 7), keyframe=False, started=1.0)
         abi.idle = 2
-        with patch("agent_nexus.vnc_nvenc_native.time.monotonic", side_effect=[1.0, 1.5]):
+        with patch("agent_nexus.vnc_nvenc_native.time.monotonic", side_effect=[1.0, 2.5]):
             with self.assertRaisesRegex(GpuRejected, "bounded"):
                 enc.finish()
         self.assertEqual(enc.pending, (1, 1_000_000, True))
@@ -306,12 +306,49 @@ class LiveRateTests(unittest.TestCase):
         self.assertEqual(enc.bitrate, 6_000_000)
         enc.close()
 
+    def test_each_codec_has_its_profile_and_its_own_key_picture(self):
+        keys = {"av1": (2, b"\x12\0\x0a\1s\x32\1x"), "hevc": (3, b"\0\0\0\1\x40\1v\0\0\0\1\x42\1s\0\0\0\1\x26\1x")}
+        for codec, (profile, key) in keys.items():
+            for data in (key, LiveRateABI.KEY):  # its own, and H.264's
+                abi, asked = LiveRateABI(), []
+                abi.KEY = data
+                plain = abi.open
+                abi.open = lambda cfg, out, go=plain, asked=asked: asked.append(cfg._obj.profile) or go(cfg, out)
+                enc = NativeEncoder(INFO, 60, 6_000_000, codec, bind=abi.bind)
+                self.assertEqual((asked, enc.codec), ([profile], codec))
+                enc.queue(TextureBorrow(INFO, 7), keyframe=True, started=1)
+                if data is key:
+                    self.assertEqual(enc.finish(), (key, True))
+                else:
+                    with self.assertRaisesRegex(GpuRejected, "lacks its sequence headers"):
+                        enc.finish()
+                enc.close()
+
+    def test_another_codec_is_another_encoder(self):
+        from agent_nexus import vnc_nvenc_native as nv
+        made = []
+
+        def make(info, fps, bitrate, codec):
+            abi = LiveRateABI()
+            abi.KEY = {"h264": abi.KEY, "av1": b"\x12\0\x0a\1s\x32\1x"}[codec]
+            made.append((codec, abi))
+            return NativeEncoder(info, fps, bitrate, codec, bind=abi.bind)
+        screen = NativeAdapterTests().make_screen([])
+        with patch.object(nv, "NativeEncoder", side_effect=make):
+            for codec in ("h264", "av1", "av1"):
+                screen.held = True
+                state, data, _, _, idr = screen.gpu_h264_step(SIZE, 60, 6_000_000, False, False, 0, codec)
+                self.assertEqual(state, "frame")
+        self.assertEqual([codec for codec, _ in made], ["h264", "av1"])
+        self.assertIn("close", made[0][1].events)
+        self.assertFalse(idr, "the second AV1 picture goes on from the first")
+
     def test_false_keyflag_must_not_reach_viewer(self):
         abi = LiveRateABI()
         enc = self.make(abi)
         abi.malformed = True
         enc.queue(TextureBorrow(INFO, 7), keyframe=True, started=1)
-        with self.assertRaisesRegex(GpuRejected, "lacks Annex-B"):
+        with self.assertRaisesRegex(GpuRejected, "lacks its sequence headers"):
             enc.finish()
         self.assertEqual(abi.releases, [1])
         enc.close()

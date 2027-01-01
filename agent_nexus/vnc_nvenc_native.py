@@ -8,11 +8,16 @@ from threading import get_ident
 import time
 
 from .vnc_gpu_bridge import GpuRejected
+from .vnc_h264 import av1_starts_key, hevc_starts_key
 
 U, L, P = C.c_uint32, C.c_uint64, C.c_void_p
-ABI, OK, AGAIN, GPU_BGRA8, H264_420 = 1, 0, 1, 1, 1
+ABI, OK, AGAIN, GPU_BGRA8 = 1, 0, 1, 1
+#: cfg.profile (anx_media_abi_v1.h)
+PROFILES = {"h264": 1, "av1": 2, "hevc": 3}
 MAX_CODED_BYTES = 16 * 1024 * 1024
-OUTPUT_WAIT_S = 0.120
+#: a picture that is not out by then: the module is given up for the session. Another encoder being opened on the
+#: card (a second viewer, a recorder, our own vnc_h264.better_codecs) holds ours up for 0.3 s (measured, RTX 4060).
+OUTPUT_WAIT_S = 1.0
 log = logging.getLogger(__name__)
 
 
@@ -20,9 +25,14 @@ def live_rate_enabled():
     return os.environ.get("ANX_DESKTOP_GPU_LIVE_RATE", "").strip().lower() not in ("0", "false", "off", "no")
 
 
-def _has_random_access_au(data):
+def _has_random_access_au(data, codec="h264"):
     # A decoder reset requires real Annex-B SPS, PPS and IDR, not just driver
     # keyframe metadata. Emulation prevention makes this start-code walk safe.
+    # (AV1: a sequence header; HEVC: a VPS, which NVENC writes with the SPS and PPS.)
+    if codec == "av1":
+        return av1_starts_key(data) is True
+    if codec == "hevc":
+        return data[:6] == b"\0\0\0\1\x40\1" and hevc_starts_key(data) is True
     if not data.startswith((b"\0\0\1", b"\0\0\0\1")):
         return False
     kinds, at = set(), 0
@@ -85,8 +95,8 @@ def bindings():
 
 
 class NativeEncoder:
-    def __init__(self, info, fps, bitrate, *, bind=bindings):
-        self.info, self.fps, self.bitrate = info, fps, bitrate
+    def __init__(self, info, fps, bitrate, codec="h264", *, bind=bindings):
+        self.info, self.fps, self.bitrate, self.codec = info, fps, bitrate, codec
         self.owner = get_ident()
         self.pending = None
         self.session = P()
@@ -94,7 +104,7 @@ class NativeEncoder:
         self.last_pts = -1
         self.api = bind()
         cfg = Config(C.sizeof(Config), ABI, info.luid, info.device, *info.size,
-                     H264_420, bitrate, fps, 1, 1, GPU_BGRA8)
+                     PROFILES[codec], bitrate, fps, 1, 1, GPU_BGRA8)
         self._check("open", self.api["open"](C.byref(cfg), C.byref(self.session)))
         if not self.session:
             raise GpuRejected("native module returned an empty session")
@@ -179,10 +189,10 @@ class NativeEncoder:
         try:
             if (au.id != frame_id or au.pts != pts or not au.payload or
                     not 0 < au.n <= MAX_CODED_BYTES or (forced_idr and not au.flags & 1)):
-                raise GpuRejected("native H.264 AU did not match the submitted picture")
+                raise GpuRejected("native AU did not match the submitted picture")
             data = C.string_at(au.payload, au.n)
-            if self._live_rate and forced_idr and not _has_random_access_au(data):
-                raise GpuRejected("native reset AU lacks Annex-B SPS/PPS/IDR")
+            if self._live_rate and forced_idr and not _has_random_access_au(data, self.codec):
+                raise GpuRejected("native reset AU lacks its sequence headers or key picture")
             output = data, bool(au.flags & 1)
         finally:
             self._check("release", self.api["release"](self.session, au.lease))

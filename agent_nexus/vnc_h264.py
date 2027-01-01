@@ -1,4 +1,5 @@
-"""H.264 for the built-in VNC (:mod:`agent_nexus.vnc`): the encoder, and the size a picture is sent at.
+"""Video for the built-in VNC (:mod:`agent_nexus.vnc`): the encoders (H.264 everywhere; HEVC and AV1 on the
+graphics cards that have them), and the size a picture is sent at.
 
 Split out of ``vnc.py`` so the encoder (candidates, options, rate control) changes on its own; ``vnc``
 re-exports every name here (``vnc.H264Encoder``, ``vnc.h264_available``, ``vnc.encoded_size``), which is
@@ -7,9 +8,17 @@ what the session and the tests use.
 from __future__ import annotations
 
 import contextlib
+import json
+import logging
 import os
+import subprocess
 import sys
+import threading
 import time
+
+from . import paths
+
+log = logging.getLogger(__name__)
 
 #: below 自动 (quality 8) the picture is sent at no more than about 1920x1200
 MAX_SCALED_PIXELS = 1920 * 1200
@@ -19,6 +28,8 @@ MAX_AUTO_PIXELS = 2560 * 1600
 #: the swscale filter for a picture that is scaled down: area averaging (each target pixel the mean of the
 #: source pixels it covers) keeps thin text readable where bilinear (4 taps, whatever the factor) aliases it
 SCALE_FILTER = "AREA"
+#: the colours' standard (ITU-R BT.709: H.273's and FFmpeg's number); swscale would take BT.601
+BT709 = 1
 #: the rate-control (VBV) buffer, in seconds of the bit rate (x264 and NVENC; NVENC's FFmpeg default is 2
 #: s). Not the plan's 1.5 frames: measured on a Windows test machine (NVENC, 2560x1440 small text, 8 Mbit/s, 60 fps,
 #: the decoded picture against the source) a 1.5-frame buffer gives the frame after a big change 19 dB
@@ -42,7 +53,7 @@ NVIDIA, INTEL, AMD = 0x10DE, 0x8086, 0x1002
 #: the GPU a vendor-specific encoder needs (h264_vaapi: Intel or AMD); the others (Media Foundation,
 #: VideoToolbox, x264) run anywhere
 ENCODER_VENDORS = {
-    "h264_nvenc": (NVIDIA,), "h264_qsv": (INTEL,), "h264_amf": (AMD,), "h264_vaapi": (INTEL, AMD),
+    "h264_nvenc": (NVIDIA,), "hevc_nvenc": (NVIDIA,), "av1_nvenc": (NVIDIA,), "h264_qsv": (INTEL,), "h264_amf": (AMD,), "h264_vaapi": (INTEL, AMD),
 }
 _vendors_cache: tuple[int, ...] | None = None
 
@@ -151,6 +162,40 @@ def _starts_idr(data: bytes) -> bool | None:
     return None
 
 
+def hevc_starts_key(data: bytes) -> bool | None:
+    """:func:`_starts_idr` for HEVC: whether the first slice is one a decoder can start at."""
+    pos = 0
+    while (start := data.find(b"\x00\x00\x01", pos)) >= 0 and start + 3 < len(data):
+        kind = data[start + 3] >> 1 & 63
+        if kind < 32:
+            return 16 <= kind <= 21
+        pos = start + 4
+    return None
+
+
+def av1_starts_key(data: bytes) -> bool | None:
+    """:func:`_starts_idr` for AV1: a sequence header before the first frame (written with every key frame)."""
+    pos = 0
+    while pos < len(data):
+        header = data[pos]
+        kind = header >> 3 & 15
+        if kind == 1:
+            return True
+        if kind in (3, 6) or not header & 2:  # a frame (header), or a unit without its size
+            return False
+        pos += 2 if header & 4 else 1
+        size = shift = 0
+        while pos < len(data):
+            byte = data[pos]
+            pos += 1
+            size |= (byte & 127) << shift
+            shift += 7
+            if not byte & 128:
+                break
+        pos += size
+    return None
+
+
 def strip_annexb_filler(data: bytes) -> bytes:
     """Remove only complete H.264 Annex B filler_data_rbsp NALs (type 12).
 
@@ -225,6 +270,9 @@ class H264Encoder:
     that later gives nothing back for a frame); the session needs output from settle frames before it
     stops sending them to those."""
 
+    #: what comes out, as the viewer names it ({"t":"codec"}), and how its key frames are told (_starts_idr)
+    codec = "h264"
+    starts_key = staticmethod(_starts_idr)
     CANDIDATES = {
         "win32": ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264"),
         "linux": ("h264_nvenc", "h264_vaapi", "h264_qsv", "libx264"),
@@ -246,6 +294,10 @@ class H264Encoder:
         # supported Macs. Keep the settle frames for older hardware/FFmpeg and the fallback variants.
         "h264_videotoolbox": {"realtime": "1", "prio_speed": "1", "allow_sw": "0", "profile": "high",
                               "flags": "+low_delay"},
+        # a better preset than H.264's: about 0.5 ms more for a 1080p picture, and they are there for the picture
+        "hevc_nvenc": {"preset": "p4", "tune": "ull", "zerolatency": "1", "rc": "cbr", "delay": "0", "forced-idr": "1"},
+        "av1_nvenc": {"preset": "p4", "tune": "ull", "zerolatency": "1", "rc": "cbr", "delay": "0", "forced-idr": "1"},
+        "hevc_videotoolbox": {"realtime": "1", "prio_speed": "1", "allow_sw": "0", "flags": "+low_delay"},
         "libx264": {"preset": "ultrafast", "tune": "zerolatency", "intra-refresh": "1"},
     }
     #: Optional NVENC setting. VideoToolbox has its own fallback sequence in _variants.
@@ -256,15 +308,15 @@ class H264Encoder:
     VT_LOW_DELAY_1080P = 3_000_000
     #: these follow a new ``bit_rate`` (and VBV buffer) on the next frame (FFmpeg reconfigures them);
     #: the others reopen. VideoToolbox: FFmpeg has no run-time reconfiguration for it, so it reopens.
-    DYNAMIC_BITRATE = frozenset({"h264_nvenc", "libx264"})
+    DYNAMIC_BITRATE = frozenset({"h264_nvenc", "hevc_nvenc", "av1_nvenc", "libx264"})
     #: of those, the ones whose in-place change costs a key frame (FFmpeg forces an IDR on any NVENC
     #: rate-control reconfiguration): the session spaces such changes out (vnc.IDR_RAISE_GAP)
-    RECONFIG_IDR = frozenset({"h264_nvenc"})
+    RECONFIG_IDR = frozenset({"h264_nvenc", "hevc_nvenc", "av1_nvenc"})
     #: encoders that can encode full-chroma 4:4:4 (``chroma="444"``; High 4:4:4 Predictive, profile_idc 244)
     #: and the options that ask for it; the others stay at 4:2:0 whatever is asked
     CHROMA444 = {"libx264": {"profile": "high444"}, "h264_nvenc": {"profile": "high444p"}}
     #: encoders whose rate control gets the VBV buffer (``rc_buffer_size``)
-    VBV = frozenset({"h264_nvenc", "libx264"})
+    VBV = frozenset({"h264_nvenc", "hevc_nvenc", "av1_nvenc", "libx264"})
     #: ... and those that start with FIRST_VBV_SECONDS of it (see there)
     FIRST_ROOM = frozenset({"libx264"})
     #: encoders that can be fed the screen's BGRA as is (``bgr0``: the alpha byte ignored), first try, with
@@ -277,7 +329,7 @@ class H264Encoder:
     #: hold frames whatever the probe says: VideoToolbox (see above), and the asynchronous hardware
     #: encoders, whose output for a frame comes back on the same call or not depending on timing (a blank
     #: probe frame is fast; a real 1440p frame under load may not be ready yet -- MF measured both ways)
-    FORCED_HOLDS = frozenset({"h264_videotoolbox", "h264_mf", "h264_qsv", "h264_amf"})
+    FORCED_HOLDS = frozenset({"h264_videotoolbox", "hevc_videotoolbox", "h264_mf", "h264_qsv", "h264_amf"})
     #: the encoder that worked in this process (tried first, and without a probe)
     working: str | None = None
     #: what worked for it: (pixel format, options left out, holds, VT rate-limited).
@@ -305,7 +357,9 @@ class H264Encoder:
         errors = []
         # ANX_DESKTOP_ENCODER=h264_mf (etc.) pins one encoder: troubleshooting, or a driver to avoid.
         pinned = os.environ.get("ANX_DESKTOP_ENCODER", "").strip()
-        names = [pinned] if pinned else order_candidates(self.CANDIDATES[platform], gpu_vendors())
+        names = order_candidates(self.CANDIDATES[platform], gpu_vendors())
+        if pinned:
+            names = [pinned] if self.codec == "h264" else [name for name in names if name == pinned]
         known = type(self).working
         variant = type(self)._working_variant
         if known in names:
@@ -314,7 +368,7 @@ class H264Encoder:
         self._vt_retry = None
         self._vt_empty = 0
         for name in names:
-            self._vt_limited = (name == "h264_videotoolbox" and
+            self._vt_limited = (name.endswith("_videotoolbox") and
                                 bitrate * 1920 * 1080 < self.VT_LOW_DELAY_1080P * self.width * self.height)
             if chroma == "444" and self._open_444(name):
                 break
@@ -331,7 +385,7 @@ class H264Encoder:
                 self.holds = holds
                 type(self).working = name
                 type(self)._working_variant = (pix_fmt, dropped, holds, self._vt_limited)
-                if name == "h264_videotoolbox" and "flags" not in dropped:
+                if name.endswith("_videotoolbox") and "flags" not in dropped:
                     self._vt_retry = dropped | {"flags"}
                 break
             except Exception as exc:  # no such GPU / driver: try the next one
@@ -340,7 +394,7 @@ class H264Encoder:
                 if name == known:
                     type(self).working = type(self)._working_variant = None
         if self.context is None:
-            raise RuntimeError("no H.264 encoder: " + ", ".join(errors))
+            raise RuntimeError(f"no {self.codec} encoder: " + ", ".join(errors))
         self.started = time.monotonic()
         self.pts = -1
         self.reset = False  # the returned picture (not the input) starts the requested decoder context
@@ -367,7 +421,7 @@ class H264Encoder:
     def _variants(self, name: str):
         """(pixel format, options left out) to try for ``name``: the best first, then the plain one."""
         plain = "yuv420p" if name == "libx264" else "nv12"
-        if name == "h264_videotoolbox":
+        if name.endswith("_videotoolbox"):
             # Older drivers can reject low-latency rate control; older FFmpeg may not take
             # prio_speed. Try both independently before giving up on hardware. Never allow_sw.
             ordinary = [("flags",), ("flags", "prio_speed")]
@@ -426,6 +480,8 @@ class H264Encoder:
         context.pix_fmt = pix_fmt or ("yuv420p" if name == "libx264" else "nv12")
         context.time_base = __import__("fractions").Fraction(1, 1000)
         context.framerate = self.fps
+        # said in the stream, and what _frame converts to (viewers take an HD picture without it for BT.709 too)
+        context.colorspace = context.color_primaries = context.color_trc = BT709
         context.bit_rate = self.bitrate
         if name in self.VBV:
             # x264 takes a new rate at run time only with VBV on from the start (plain ABR ignores it);
@@ -482,7 +538,7 @@ class H264Encoder:
             return source
         if _trace is not None:
             trace.stamp("reformat_begin", job)
-        result = source.reformat(width=self.width, height=self.height, format=self.context.pix_fmt,
+        result = source.reformat(width=self.width, height=self.height, format=self.context.pix_fmt, dst_colorspace=BT709,
                                  interpolation=SCALE_FILTER if (width, height) != (self.width, self.height) else None)
         if _trace is not None:
             trace.stamp("reformat_end", job)
@@ -543,7 +599,7 @@ class H264Encoder:
                 # across a path switch. If it ignores the request reopen it via the session.
                 start = 0
                 for i, packet in enumerate(packets):
-                    idr = _starts_idr(packet)
+                    idr = self.starts_key(packet)
                     if idr is False:
                         start = i + 1  # drop the old picture, but not the next one's SPS/PPS
                     elif idr:
@@ -615,6 +671,71 @@ class H264Encoder:
         if close is not None:
             with contextlib.suppress(Exception):
                 close()
+
+
+class HevcEncoder(H264Encoder):
+    """HEVC, on the graphics cards it was measured on. Nothing else here (Media Foundation, x265) is worth it."""
+
+    codec = "hevc"
+    starts_key = staticmethod(hevc_starts_key)
+    CANDIDATES = {"win32": ("hevc_nvenc",), "linux": ("hevc_nvenc",), "darwin": ("hevc_videotoolbox",)}
+    working = _working_variant = None
+
+
+class Av1Encoder(H264Encoder):
+    """AV1: NVIDIA cards from the RTX 40 series on."""
+
+    codec = "av1"
+    starts_key = staticmethod(av1_starts_key)
+    CANDIDATES = {"win32": ("av1_nvenc",), "linux": ("av1_nvenc",), "darwin": ()}
+    working = _working_variant = None
+
+
+#: the codecs a viewer that decodes them in hardware is better off with than H.264, best first. 1080p60, a window
+#: dragged over a picture, text scrolled -- RTX 4060: H.264 43.2 dB at 27 Mbit/s, AV1 43.4 and HEVC 42.4 at 15; Mac
+#: (M6): H.264 42.3 dB at 27 (its worst picture 37.3), HEVC 44.7 at 15 (44.0), in the same time.
+BETTER = {"av1": Av1Encoder, "hevc": HevcEncoder}
+
+
+def try_out() -> int:
+    """``anx __encoders``: those of ``BETTER`` that open here, as JSON."""
+    found = []
+    for codec, encoder in BETTER.items():
+        with contextlib.suppress(Exception):
+            encoder(640, 360, 2_000_000).close()
+            found.append(codec)
+    print(json.dumps(found))
+    return 0
+
+
+#: how long trying them out may take (a cold start of the program; a driver that hangs)
+TRY_TIMEOUT_S = 60
+_better: tuple[str, ...] = ()
+_trying = threading.Lock()
+
+
+def better_codecs(wait: bool = True) -> tuple[str, ...]:
+    """Those of ``BETTER`` this computer's graphics card encodes; without ``wait`` what is known of it by now. Tried
+    out in a process that ends again (its libraries would keep 30-40 MB here), until something was found."""
+    global _better
+    if wait:
+        with _trying:
+            if not _better and any(order_candidates(encoder.CANDIDATES.get(sys.platform, ()), gpu_vendors())
+                                   for encoder in BETTER.values()):
+                try:
+                    done = subprocess.run([*paths.self_argv(), "__encoders"], stdin=subprocess.DEVNULL, capture_output=True,
+                                          check=True, timeout=TRY_TIMEOUT_S, env=paths.clean_env(),
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    _better = tuple(codec for codec in json.loads(done.stdout) if codec in BETTER)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    log.warning("the better video encoders could not be tried out: %s", exc)
+    return _better
+
+
+def warm() -> None:
+    """Find that out now: at the start of the process that shares this computer's screen, so that a viewer's first
+    picture is in the best codec already."""
+    threading.Thread(target=better_codecs, name="encoders", daemon=True).start()
 
 
 def h264_available() -> tuple[bool, str]:

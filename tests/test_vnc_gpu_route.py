@@ -18,7 +18,7 @@ class Screen:
         self.steps = []
         self.stops = []
 
-    def gpu_h264_step(self, size, fps, rate, keyframe, repeat, wait):
+    def gpu_h264_step(self, size, fps, rate, keyframe, repeat, wait, codec="h264"):
         self.steps.append((get_ident(), size, fps, rate, keyframe, repeat, wait))
         result = self.results.pop(0)
         if isinstance(result, Exception):
@@ -44,6 +44,7 @@ class Session(vnc.Session):
         self.pending.set()
         self.encoder = None
         self.chroma = "420"
+        self.wants = []
         self.continuous = True
         self.announced = set()
         self.last_raw = b"old CPU picture"

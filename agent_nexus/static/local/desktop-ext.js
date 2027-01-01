@@ -120,6 +120,7 @@ export class ExtState {
         return [{ do: "hello" }];
       }
       case "pong": return [{ do: "pong", id: message.id }];
+      case "codecs": return [{ do: "codecs", encodes: (Array.isArray(message.encodes) ? message.encodes : []).map(String) }];
       case "chroma": return [{ do: "chroma", mode: message.mode === "444" ? "444" : "420" }];
       case "screens": {
         if (!Array.isArray(message.screens)) return [];

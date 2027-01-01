@@ -38,7 +38,7 @@ from .nested import nested
 from .vnc_cadence import CADENCE_MESSAGE, FenceCadence, SendCadence
 
 # The encoder lives in vnc_h264; these names stay importable (and patchable) here.
-from .vnc_h264 import MAX_SCALED_PIXELS, H264Encoder, encoded_size, h264_available  # noqa: F401
+from .vnc_h264 import BETTER, MAX_SCALED_PIXELS, H264Encoder, better_codecs, encoded_size, h264_available  # noqa: F401
 
 if sys.platform == "win32" and sys.version_info < (3, 13):
     class _FineTime:
@@ -209,6 +209,9 @@ ANX_KEEPALIVE = ANX_FPS_BASE + 1
 #: ANX_VIDEO: only such a viewer gets 自动's native size, high ceiling and fast ramp; an older one sending 8
 #: keeps the old 自动 (about 1920x1200, LEGACY_AUTO_BITRATE, LEGACY_RAMP_PER_SECOND), which it was built for
 ANX_VIDEO = ANX_FPS_BASE + 2
+#: the codecs better than H.264 that the viewer wants, in its order: the first that this computer's graphics card
+#: encodes (vnc_h264.better_codecs) is used, H.264 when none is. Sent again when the viewer's choice changes
+ANX_CODECS = {ANX_FPS_BASE + 3: "av1", ANX_FPS_BASE + 4: "hevc"}
 LEGACY_AUTO_BITRATE = 14_000_000
 LEGACY_RAMP_PER_SECOND = 1.5 ** 0.5
 #: The Agent Nexus RFB extension (docs/design.md §22.6): a viewer that lists ANX_EXT in SetEncodings may
@@ -230,6 +233,9 @@ SCREENS_POLL = 2.0
 #: 9: 原画) -- ceilings: the link decides how much of it is used (:meth:`Session._control`)
 H264_BITRATE = {0: 1_500_000, 1: 2_000_000, 2: 3_000_000, 3: 4_000_000, 4: 5_000_000, 5: 6_000_000,
                 6: 8_000_000, 7: 10_000_000, 8: 30_000_000, 9: 50_000_000}
+#: the share of 自动's and 原画's ceilings that gives the same picture in a better codec (vnc_h264.BETTER); the
+#: lower qualities keep their bits, for a better picture
+BETTER_BITS = 0.6
 #: the quality the warm encoder (opened during the handshake) is sized for: 自动, what a viewer of this
 #: release asks for by default (an older viewer's 均衡 gets a new encoder, as before)
 WARM_QUALITY = 8
@@ -239,7 +245,9 @@ WARM_QUALITY = 8
 #: ``kf`` -- it takes ``{"t":"kf"}`` (a key frame now: a viewer that skipped deltas behind a decoder backlog;
 #: at most one per KF_GAP, one asked for sooner put off to then); ``stats`` -- it takes ``{"t":"stats"}`` (decode_q, render_lag ms, decoded,
 #: dropped: a viewer more than STATS_QUEUE pictures or STATS_LAG behind gets at most STATS_FPS and no raise);
-#: ``ping`` -- it answers ``{"t":"ping","id"}`` with ``{"t":"pong","id"}`` (the viewer's round-trip time)
+#: ``ping`` -- it answers ``{"t":"ping","id"}`` with ``{"t":"pong","id"}`` (the viewer's round-trip time).
+#: After the hello ``{"t":"codecs","encodes":["av1","hevc"]}``: what the viewer can choose from (ANX_CODECS; not sent
+#: when nothing). Which one a picture is in the viewer sees in the picture itself
 VIDEO_FEATURES = ("feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1", "ping")
 KF_GAP = 0.3
 #: capture failing: the first retry after this long, doubling up to RECAPTURE_MAX (a lock screen or UAC prompt
@@ -1431,7 +1439,11 @@ class Session:
         #: the one last told to it
         self.chroma = "420"
         self.chroma_told = None
-        self.chroma_reopen = False
+        #: the better codecs the viewer wants (ANX_CODECS), and those this computer encodes (one that fails goes)
+        self.wants: list[str] = []
+        self.codecs = better_codecs(wait=False)
+        #: the codec or the chroma changed
+        self.reopen = False
         #: the JPEG path: the capture's dirty rectangle for the last grab (``dirty_box``; None: unknown)
         self.dirty_hint = None
         self.last_sent = 0.0
@@ -1673,7 +1685,14 @@ class Session:
         """The quality's bit-rate ceiling, scaled with a frame rate the viewer chose (×fps/60, at most ×2:
         about the same bits per frame); 自动 keeps the quality's own."""
         cap = LEGACY_AUTO_BITRATE if self._legacy_auto() else H264_BITRATE.get(self.quality, 8_000_000)
+        if self.quality >= 8 and self._codec() != "h264":
+            cap = int(cap * BETTER_BITS)
         return int(cap * min(2.0, self.fps / 60)) if self.fps else cap
+
+    def _codec(self) -> str:
+        """What to encode: the first the viewer wants that is here; 4:4:4 is H.264's alone (no decoder for the
+        others' in hardware)."""
+        return next((codec for codec in self.wants if codec in self.codecs and self.chroma == "420"), "h264")
 
     def _legacy_auto(self) -> bool:
         """自动 (8) asked by a viewer without ANX_VIDEO (older: no feedback, no render-queue pruning)."""
@@ -1715,6 +1734,9 @@ class Session:
                 count = struct.unpack(">H", head[1:3])[0]
                 values = struct.unpack(f">{count}i", await r.readexactly(4 * count))
                 self.encodings = list(values)
+                codec, self.wants = self._codec(), [ANX_CODECS[v] for v in values if v in ANX_CODECS]
+                if self._codec() != codec:
+                    self._reopen()
                 rates = [ANX_FPS_BASE - v for v in values if ANX_FPS_BASE - ANX_FPS_MAX <= v <= ANX_FPS_BASE]
                 fps = rates[0] if rates else 0
                 if fps != self.fps:  # a new frame rate: its pacing and bit-rate ceiling from the next frame
@@ -1883,9 +1905,12 @@ class Session:
             mode = "444" if message.get("mode") == "444" else "420"
             if mode != self.chroma:
                 self.chroma = mode
-                self.chroma_reopen = True  # a new encoder (and key frame) before the next capture: _apply_rate
-                self.rerate = True
-                self.pending.set()
+                self._reopen()
+
+    def _reopen(self) -> None:
+        """A new encoder (and key frame) before the next capture: _apply_rate."""
+        self.reopen = self.rerate = True
+        self.pending.set()
 
     async def _volume(self, level, muted) -> None:
         """This computer's volume, after the change the viewer asked for, if any."""
@@ -2044,12 +2069,22 @@ class Session:
         await self._ext_send(hello)
         await self._send_screens()
         self._spawn(self._screens_watch())
+        self._spawn(self._offer_codecs())
         if clip is not None and clip.backend is not None:
             self._spawn(self._clip_watch())
         if not self.passive:
             nested.join(self._ext_send)
         if self.yielding:
             await self._ext_send({"t": "yield", "on": True})
+
+    async def _offer_codecs(self) -> None:
+        """What this computer encodes better than H.264: known since the program's start, as a rule (vnc_h264.warm)."""
+        if not self.codecs:
+            self.codecs = await asyncio.to_thread(better_codecs)
+            if self._codec() != "h264":
+                self._reopen()
+        if self.codecs:
+            await self._ext_send({"t": "codecs", "encodes": list(self.codecs)})
 
     def _current_screen(self, screens: list[dict]) -> int:
         """The index of the monitor captured now: the one at the capture's origin, else the one asked
@@ -2447,9 +2482,24 @@ class Session:
         else:
             log.info("remote desktop: %s fps (the monitor: %d Hz)", self.fps or "自动", hz)
 
+    def _wanted(self, encoder) -> bool:
+        """Whether ``encoder`` has the codec and the chroma the viewer asked for."""
+        return (getattr(encoder, "codec", "h264"), getattr(encoder, "chroma", "420")) == (self._codec(), self.chroma)
+
+    def _without(self, codec: str) -> None:
+        """A better codec whose encoder failed is not tried again in this session."""
+        self.codecs = tuple(one for one in self.codecs if one != codec)
+
     def _new_encoder(self, width: int, height: int, bitrate: int):
-        """An H264Encoder, told the frame rate when it takes one, at 4:4:4 when the viewer asked for it and the
-        encoder takes it (on a worker thread: opening one takes time)."""
+        """The encoder of the viewer's codec; of the next one when that does not open after all. An H264Encoder is
+        told the frame rate when it takes one, at 4:4:4 when the viewer asked for it and the encoder takes it (on a
+        worker thread: opening one takes time)."""
+        while (codec := self._codec()) != "h264":
+            try:
+                return BETTER[codec](width, height, bitrate, fps=self._encoder_fps())
+            except Exception as exc:
+                log.warning("remote desktop: no %s after all (%s)", codec, exc)
+                self._without(codec)
         if _takes_fps(H264Encoder):
             if self.chroma == "444" and _takes(H264Encoder, "chroma"):
                 return H264Encoder(width, height, bitrate, fps=self._encoder_fps(), chroma="444")
@@ -2564,11 +2614,11 @@ class Session:
 
     def _apply_rate(self) -> None:
         """The encoder at the rate _bitrate() says now (a fixed-rate encoder is reopened on the next frame),
-        and at the chroma the viewer asked for (a new encoder for that)."""
+        and in the codec and chroma the viewer asked for (a new encoder for that)."""
         encoder = self.encoder
-        if self.chroma_reopen:
-            self.chroma_reopen = False
-            if encoder is not None and getattr(encoder, "chroma", "420") != self.chroma:
+        if self.reopen:
+            self.reopen = False
+            if encoder is not None and not self._wanted(encoder):
                 self.encoding.submit(encoder.close)
                 self.encoder = None
                 self.full = True
@@ -3053,9 +3103,8 @@ class Session:
                 if setter is None or (encoder.width, encoder.height) != self.fb or not setter(self._encoder_fps()):
                     self.encoding.submit(encoder.close)
                     encoder = None
-            if encoder is not None and ((encoder.width, encoder.height) != self.fb
-                                        or (self.chroma == "444" and getattr(encoder, "chroma", "420") != "444")):
-                self.encoding.submit(encoder.close)  # another size, or 4:2:0 where 4:4:4 was asked for
+            if encoder is not None and ((encoder.width, encoder.height) != self.fb or not self._wanted(encoder)):
+                self.encoding.submit(encoder.close)  # another size, codec or chroma
                 encoder = None
         try:
             if encoder is not None and encoder.bitrate != self._bitrate() and not encoder.set_bitrate(self._bitrate()):
@@ -3075,9 +3124,10 @@ class Session:
             log.warning("remote desktop: H.264 unavailable (%s); using JPEG", exc)
             self.encoder_failed = True
             raise _NoH264() from None
-        if "h264" not in self.announced:
-            self.announced.add("h264")
-            log.info("remote desktop: H.264 with %s, %dx%d of %dx%d, %s fps (monitor %d Hz), 4:%s", encoder.name,
+        codec = getattr(encoder, "codec", "h264")
+        if codec not in self.announced:
+            self.announced.add(codec)
+            log.info("remote desktop: video with %s, %dx%d of %dx%d, %s fps (monitor %d Hz), 4:%s", encoder.name,
                      *self.fb, self.screen.width, self.screen.height, self.fps or "自动", self._refresh_hz(),
                      "4:4" if getattr(encoder, "chroma", "420") == "444" else "2:0")
         self.encoder = encoder
@@ -3136,7 +3186,7 @@ class Session:
             try:
                 state, data, started, changed, idr = await self._bounded(loop.run_in_executor(
                     self.capture, self.screen.gpu_h264_step, self.fb, self._encoder_fps(), self._bitrate(),
-                    requested_idr, repeat or self.settle > 0, wait), "native capture/encode")
+                    requested_idr, repeat or self.settle > 0, wait, self._codec()), "native capture/encode")
             except _Stuck:
                 raise  # the existing capture-worker timeout/teardown remains authoritative
             except Exception as exc:
@@ -3183,9 +3233,9 @@ class Session:
                     self.settle_outputs += 1
                 self.pending.clear()
                 self.full = False
-                if "h264-gpu-direct" not in self.announced:
-                    self.announced.add("h264-gpu-direct")
-                    log.info("remote desktop: opt-in DXGI/NVENC native %dx%d H.264 4:2:0", *self.fb)
+                if (direct := self._codec() + "-gpu-direct") not in self.announced:
+                    self.announced.add(direct)
+                    log.info("remote desktop: opt-in DXGI/NVENC native %dx%d %s 4:2:0", *self.fb, self._codec())
                 await self._write_h264_au(data, self.fb, idr, started, await self._cursor_rect())
                 return True
             cursor = await self._cursor_rect()
@@ -3289,6 +3339,7 @@ class Session:
         except Exception as exc:
             self.encode_failures += 1
             log.warning("remote desktop: %s failed (%s)", encoder.name, exc)
+            self._without(getattr(encoder, "codec", "h264"))
             if H264Encoder.working == encoder.name:
                 H264Encoder.working = None  # the next encoder probes every candidate again
             encoder.close()

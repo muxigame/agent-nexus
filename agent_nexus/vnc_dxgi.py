@@ -1127,7 +1127,7 @@ class DxgiScreen:
             self._drop()
             self.retry_at = 0
 
-    def gpu_h264_step(self, size, fps, bitrate, keyframe, repeat, wait):
+    def gpu_h264_step(self, size, fps, bitrate, keyframe, repeat, wait, codec="h264"):
         """Return (state, media, started, changed, reset) on the capture owner.
 
         The probe is invoked only by the explicit experiment. Both DXGI and
@@ -1164,7 +1164,7 @@ class DxgiScreen:
                     if native.info.size != size:
                         raise GpuRejected("native DXGI requires the exact output dimensions")
                     if encoder is not None:
-                        incompatible = native.info != encoder.info or fps != encoder.fps
+                        incompatible = native.info != encoder.info or (fps, codec) != (encoder.fps, encoder.codec)
                         rate_changed = bitrate < encoder.bitrate * 0.80 or bitrate > encoder.bitrate * 1.25
                         if rate_changed and not incompatible:
                             # Optional, same codec/geometry/FPS only. A rejected
@@ -1180,7 +1180,7 @@ class DxgiScreen:
                             self._close_native_encoder()
                             encoder = None
                     if encoder is None:
-                        self._native_encoder = encoder = NativeEncoder(native.info, fps, bitrate)
+                        self._native_encoder = encoder = NativeEncoder(native.info, fps, bitrate, codec)
                     encoder.queue(native, keyframe=keyframe, started=started)
                 self.held = False
                 original.release()

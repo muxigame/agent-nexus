@@ -7,6 +7,7 @@
 //   * 拒绝: a host that will not share its desktop closes the viewer's socket with 4404 and the reason
 //     "code:<x> <text>" (remote.desktop_close_reason, at most 123 bytes -- too short for Chinese, so the
 //     ASCII code comes first and the guidance is worded here).
+import { CODEC_NAMES } from "./desktop-codecs.js";
 
 /** Must match vnc.ANX_FPS_BASE / ANX_FPS_MAX / ANX_KEEPALIVE (tests/test_desktop_viewer.cjs checks). */
 export const ANX_FPS_BASE = -0x414E5000;
@@ -16,6 +17,8 @@ export const ANX_KEEPALIVE = ANX_FPS_BASE + 1;
  *  host of this release may give 自动 its native size, high ceiling and fast ramp (an older viewer's 自动
  *  keeps the old profile). Always listed: an older host ignores it. */
 export const ANX_VIDEO = ANX_FPS_BASE + 2;
+/** Must match vnc.ANX_CODECS: the codecs better than H.264 that the viewer wants, in its order. */
+export const ANX_CODECS = { av1: ANX_FPS_BASE + 3, hevc: ANX_FPS_BASE + 4 };
 /** the 帧率 menu (0 = 自动: the host adapts 15-60 to the link) */
 export const FPS_CHOICES = [0, 15, 30, 60, 90, 120, 144];
 /** what a host without desktop/3 can do (its loop is fixed at 60) */
@@ -114,7 +117,7 @@ export function liveFacts({ relayed = null, fps = null, rtt = null, bits = null,
 /** 控制中心's details while connected, [[name, value], ...]: names and values only, "—" while not known.
  *  ``silentMs``: since the host's last byte, when it is one that sends heartbeats; ``relayed``: null in a mesh;
  *  ``tunnel``: [this machine's, the peer's] address and port, null when the core does not say; ``screen``:
- *  { name, width, height }; ``hardware``: this browser has a hardware H.264 decoder; ``decoder``: the one that
+ *  { name, width, height }; ``hardware``: this browser decodes the picture's codec in hardware; ``decoder``: the one that
  *  draws, ``window`` its takeWindow, ``lane`` whether that is the video socket's. */
 export function connectionFacts({ silentMs = 0, relayed, tunnel, rtt, screen, h264, hardware, fps, bits, decoder, window, lane }) {
   const ms = (value) => (value == null ? "—" : `${Math.max(1, Math.round(value))} ms`);
@@ -124,7 +127,7 @@ export function connectionFacts({ silentMs = 0, relayed, tunnel, rtt, screen, h2
     ...(tunnel ? [["隧道", tunnel.join(" → ")]] : []),
     ["延迟", ms(rtt)],
     ["屏幕", [screen.name, `${screen.width}×${screen.height}`].filter(Boolean).join(" ")],
-    ["编码", h264 ? "H.264" : "JPEG"],
+    ["编码", h264 ? CODEC_NAMES[decoder?.codec] || CODEC_NAMES.h264 : "JPEG"],
     ["帧率", fps == null ? "—" : fps > 0 ? `${fps} fps` : "静止"],
     ["码率", bits == null ? "—" : bitrateLabel(bits)],
     ["解码方式", h264 && hardware && !decoder?.software ? "硬件解码" : "软件解码"],

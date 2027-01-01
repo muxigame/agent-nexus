@@ -25,7 +25,8 @@ enum {
     ANX_MEDIA_INVALID = -1, ANX_MEDIA_INCOMPATIBLE = -2, ANX_MEDIA_RESOURCE = -3
 };
 enum { ANX_MEDIA_DXGI_BGRA8 = 1, ANX_MEDIA_DXGI_NV12 = 2 };
-enum { ANX_MEDIA_H264_420 = 1 };
+/* A card that does not encode one of them: RESOURCE. */
+enum { ANX_MEDIA_H264_420 = 1, ANX_MEDIA_AV1_420 = 2, ANX_MEDIA_HEVC_420 = 3 };
 enum { ANX_MEDIA_AU_IDR = 1 };
 
 typedef struct {
@@ -62,7 +63,8 @@ ANX_MEDIA_API int32_t anx_media_try_submit_v1(anx_media_session *s, const anx_me
 
 /* Success returns oldest completed unit and a nonzero, session-scoped lease.
  * Bytes are borrowed up to release. AGAIN/INVALID leave output unchanged.
- * In the real backend each unit is a complete Annex-B H.264 access unit. */
+ * In the real backend each unit is a complete Annex-B H.264 or HEVC access unit, or an
+ * AV1 temporal unit (low-overhead OBUs). */
 ANX_MEDIA_API int32_t anx_media_poll_v1(anx_media_session *s, anx_media_au_v1 *out);
 ANX_MEDIA_API int32_t anx_media_release_v1(anx_media_session *s, uint64_t lease);
 

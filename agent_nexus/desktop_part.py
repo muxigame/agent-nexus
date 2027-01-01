@@ -76,7 +76,9 @@ class DesktopPart:
                 log.warning("session helpers unavailable: %s", exc)
         elif service == "own":
             from . import vnc
+            from .vnc_h264 import warm
             desktop = vnc.DesktopService(name, root=Path(root))
+            warm()
         if desktop is not None:
             self.hub = RemoteHub(None, desktop=desktop)
             self.hub.on_visits = lambda: self._busy_changed(bulk_pacer.active_desktops)

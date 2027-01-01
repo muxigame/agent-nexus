@@ -441,7 +441,7 @@ def test_the_session_reopens_at_the_asked_chroma_and_tells_the_viewer(monkeypatc
         first = await session._encoder()
         assert first.chroma == "420" and session.chroma_told is None  # not asked: nothing said
         session._ext_message(b'{"t":"chroma","mode":"444"}')
-        assert session.rerate and session.chroma_reopen
+        assert session.rerate and session.reopen
         session._apply_rate()
         assert session.encoder is None and session.full
         second = await session._encoder()
