@@ -13,6 +13,7 @@
 // 下载 chip for files.
 import { desktopTransfers } from "/local/desktop-transfers.js";
 import { tabWindow } from "/ui/tab-window.js";
+import { viewerLink } from "/ui/viewer-window.js";
 import { el, mount, icon, fetchJSON, cachedJSON, toast, pill } from "/ui/ui.js";
 import { BETTER, CODEC_NAMES, commonCodecs, decoding, wantedCodecs } from "/local/desktop-codecs.js";
 import { InlineCommitGaps } from "/local/desktop-commit-gaps.js";
@@ -23,6 +24,7 @@ import { DesktopSound, soundPlays } from "/local/desktop-sound.js";
 import { ENDED, GATEWAY_AWAY, LIVE_SHOWN, closeOutcome, connectionFacts, displayDecoder, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, liveFacts, macPermissionGaps, macPermissionText, STUCK_MS } from "/local/desktop-protocol.js";
 import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath,
   feedbackMessage, filesChipText, h264444Codec, isPasteKey, pasteChord, shortStatus } from "/local/desktop-ext.js";
+import { NativeDecoder, NativePicture, newId, pictureApp } from "/local/desktop-native.js";
 import { laneVideoSid, openLaneVideo, videoSocketURL } from "/local/desktop-video.js";
 /** how often the page asks the host for the round-trip time, and the core for the route in use (ms) */
 const PING_MS = 2000;
@@ -82,12 +84,13 @@ export function loadNoVNC() {
 
 /** The desktop socket; ``screen``: the host's monitor to show. ``socket``: what the prepare call answered, the port
  *  and the token of the remote desktop process (desktop_part.py). Without one the console itself has the socket:
- *  an independent network's device, a device card's picture. */
-export function desktopSocketURL(deviceId, loc = location, screen = null, socket = null) {
+ *  an independent network's device, a device card's picture. ``picture``: the sid of the app's socket for the pictures. */
+export function desktopSocketURL(deviceId, loc = location, screen = null, socket = null, picture = "") {
   const scheme = loc.protocol === "https:" ? "wss" : "ws";
   const params = new URLSearchParams();
   if (socket) params.set("token", socket.token);
   if (Number.isInteger(screen) && screen >= 0) params.set("screen", String(screen));
+  if (picture) params.set("picture", picture);
   const query = params.size ? `?${params}` : "";
   return socket ? `${scheme}://${loc.hostname}:${socket.port}/desktop/ws${query}`
     : `${scheme}://${loc.host}/api/remote/devices/${encodeURIComponent(deviceId)}/desktop/ws${query}`;
@@ -131,6 +134,11 @@ const catalogOf = (deviceId) => (deviceId.startsWith("peer.") ? `/api/peer-netwo
 export async function desktopPage(ctx, { params, query, passive = false }) {
   const { page, shell: appShell } = ctx;
   const back = params.device.startsWith("peer.") ? { label: "独立组网", href: "#/network" } : { label: "设备", href: "#/devices" };
+  if (window.__ANX_DESKTOP__ && !passive) {  // the app draws the picture in windows of their own
+    viewerLink("desktop", params.device, ctx.gatewayId || "").open();
+    location.replace(back.href);
+    return;
+  }
   appShell.setTitle("远程桌面", [back]);
   page.classList.add("wide", "tabwin-page");
   const win = tabWindow(page, { embedded: true, movable: !passive, onEmpty: () => { location.hash = back.href; },
@@ -159,7 +167,9 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     { method: "POST", quiet: true, keepCache: true, signal: requests.signal,
       headers: gateway ? { "X-ANX-Gateway": gateway } : {} })
     .catch((error) => ({ failed: error }));
-  const h264Check = canDecodeH264();
+  /** the desktop app, which draws the picture itself, or null: this browser does */
+  const app = pictureApp();
+  const h264Check = app ? Promise.resolve(app.decodes.h264 || "software") : canDecodeH264();
   const prefs = { quality: DEFAULT_QUALITY, fps: 0, fit: true, ...loadPrefs(deviceId) };
   /** HEVC and AV1: what this browser decodes, and what the host encodes; those whose pictures failed here */
   const decodes = {};
@@ -290,7 +300,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     drawCodecs();
     rfb?.anxSetCodecs(wantedCodecs({ want: prefs.codec, decodes, unfit }));
   }
-  Promise.all(BETTER.map(async (codec) => { decodes[codec] = await decoding(codec); })).then(askCodecs);
+  Promise.all(BETTER.map(async (codec) => { decodes[codec] = app ? app.decodes[codec] || "" : await decoding(codec); })).then(askCodecs);
   /** Its pictures do not decode here after all: the next best, and no more of it on this page. */
   function codecUnfit(session, codec) {
     if (session !== rfb || unfit.has(codec)) return;
@@ -378,7 +388,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     const width = Math.max(session._fbWidth || 0, 2560), height = Math.max(session._fbHeight || 0, 1600);
     if (prefs.yuv444 && (decode444 === null || probedSize !== `${width}x${height}`)) {
       probedSize = `${width}x${height}`;
-      decode444 = await canDecodeH264444(width, height);
+      decode444 = app ? app.decodes.full === true : await canDecodeH264444(width, height);
       if (session !== rfb || !connected) return;
       drawChroma();
     }
@@ -498,8 +508,11 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   const yieldChip = el("div", { class: "desk-yield", hidden: true, role: "status" }, icon("mouse-pointer-2", { size: 13 }), "对方正在操作，稍等");
   /** the last picture of a tab that came from another window (or slept), until the live one is here */
   const poster = el("img", { class: "desktop-poster", alt: "", hidden: !spec.poster, ...(spec.poster ? { src: spec.poster } : {}) });
-  const root = el("div", { class: "tw-view desktop-view" }, el("div", { class: "desktop-stage" }, poster, screen, hud, overlay, clipChip, yieldChip), panel);
+  const hole = app && el("div", { class: "desktop-hole" });
+  const native = app && new NativePicture(app, screen, hole, spec);
+  const root = el("div", { class: "tw-view desktop-view" }, el("div", { class: "desktop-stage" }, hole && el("div", { class: "desktop-behind" }, hole), poster, screen, hud, overlay, clipChip, yieldChip), panel);
   function picture() {
+    if (native) return "";  // it keeps the last one, and goes with the tab
     const canvas = screen.querySelector("canvas");
     if (!connected || !canvas?.width) return "";
     const small = document.createElement("canvas");
@@ -517,7 +530,11 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       notes.map((note) => el("p", {}, note)));
     mount(overlayAction, action);
   }
-  function hideOverlay() { overlay.hidden = true; poster.hidden = true; }
+  overlay.classList.toggle("late", Boolean(native && spec.picture));  // the picture is here already: nothing over it if it is quick
+  function hideOverlay() {
+    overlay.hidden = poster.hidden = true;
+    overlay.classList.remove("late");
+  }
   showOverlay("正在建立直连…", { hint: "首次连接要打洞，可能需要几秒" });
 
   function applyFit() {
@@ -574,7 +591,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
       silentMs: device?.desktop_fps ? performance.now() - (rfb.anxLastByte || performance.now()) : 0,
       relayed: link.relayed, tunnel: link.tunnel, rtt,
       screen: ext.screens.find((s) => s.index === ext.current) || { width: rfb._fbWidth, height: rfb._fbHeight },
-      h264, hardware: BETTER.includes(decoder?.codec) ? decodes[decoder.codec] === "hardware" : hardware, fps: liveFps, bits: liveBits, decoder, window: decodeWindow, lane: decoder !== rfb.anxDecoder });
+      h264, hardware: app ? true : BETTER.includes(decoder?.codec) ? decodes[decoder.codec] === "hardware" : hardware, fps: liveFps, bits: liveBits, decoder, window: decodeWindow, lane: decoder !== rfb.anxDecoder });
   }
 
   // -- live numbers: pictures and bits a second, from the socket and the decoder
@@ -649,6 +666,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   }
 
   function closeLaneVideo() {
+    native?.leave();
     const old = laneVideo;
     laneVideo = null;
     old?.close();
@@ -659,7 +677,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
    *  the video inline -- the core moves the frames back into the RFB stream when the socket closes. */
   function startLaneVideo(session) {
     const sid = laneVideoSid(ext.hello, h264 && !jpegOnly);
-    if (!sid || session !== rfb || !session.anxDecoder || laneVideo?.sid === sid) return;
+    if (!sid || native || session !== rfb || !session.anxDecoder || laneVideo?.sid === sid) return;
     closeLaneVideo();
     const handle = openLaneVideo(videoSocketURL(link.port, sid), {
       api: session.anxDecoder.api,
@@ -1118,7 +1136,16 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     }
     if (leaving || turn !== connecting) return;
     showOverlay("正在打开画面…");
-    const session = new RFB(screen, desktopSocketURL(deviceId, location, screenIndex, socket), { wsProtocols: ["binary"], anxPassive: passive });
+    const sid = native ? newId() : "";
+    const decoder = native ? new NativeDecoder(app, {
+      first: () => { session.anxUncover(); session.anxEvents.firstPicture?.(); },
+      bytes: (n) => { session.anxBytes = (session.anxBytes || 0) + n; session.anxLastByte = performance.now(); },
+      software: (codec) => { if (session === rfb) toast(`显卡解不了对方的 ${CODEC_NAMES[codec]} 画面，已改为软件解码`, { type: "warn" }); },
+      unfit: (codec) => (codec === "h264" ? session.anxEvents.giveUp() : codecUnfit(session, codec)),
+      ended: () => setTimeout(takePictures, 300),
+    }) : undefined;
+    const session = new RFB(screen, desktopSocketURL(deviceId, location, screenIndex, socket, sid), { wsProtocols: ["binary"], anxPassive: passive, anxDecoder: decoder });
+    const takePictures = () => { if (session === rfb && connected) native.take(decoder, { port: link.port || Number(location.port), sid, peer }); };
     rfb = session;
     if (!passive) transfers.begin(session);
     ext = new ExtState(screenIndex);
@@ -1135,7 +1162,8 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     session.compressionLevel = 2;
     session.focusOnClick = true;
     session.anxSetFps(prefs.fps, device);
-    session.background = "#000";
+    session.background = native ? "transparent" : "#000";
+    native?.follow(screen.querySelector("canvas"));
     session.anxEvents.ext = (message) => onExt(session, message);
     session.anxEvents.software = () => {
       if (session === rfb && connected) toast(`H.264 ${session.anxDecoder.fallbackReason}，已改为软件解码优先`, { type: "warn" });
@@ -1153,9 +1181,10 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
         sendChroma();
         session.anxDecoder?.recover?.();
         drawChroma();
-        toast("这台电脑的浏览器解不了 4:4:4 画面，已改回 4:2:0", { type: "warn" });
+        toast(`这台电脑${app ? "" : "的浏览器"}解不了 4:4:4 画面，已改回 4:2:0`, { type: "warn" });
         return;
       }
+      if (app) { drop(); cannotConnect("这台电脑解不了对方的 H.264 画面"); return; }
       jpegOnly = true;
       toast("这台电脑解不了 H.264 画面，已改用 JPEG", { type: "warn" });
       connect();
@@ -1168,6 +1197,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     session.addEventListener("connect", () => {
       if (session !== rfb) return;
       connected = true;
+      if (native) takePictures();
       setStatus("online", "已连接");
       showOverlay("等待第一帧画面…");
       const socket = session._sock?._websocket;
@@ -1198,8 +1228,9 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
         if (session === rfb && h264 && session.anxDecoder && ext.has("feedback")) {
           const now = performance.now();
           // the source that draws now: the lane's video socket, else the inline decoder
-          const lane = laneVideo?.video.active() ? laneVideo.video : null;
-          const message = lane ? feedbackMessage(lane.feedbackWindow(), lane.renderQueue(), session.anxBytes || 0, now, reported)
+          const separate = laneVideo?.video.active() ? laneVideo.video : null;
+          const lane = decoder || separate;  // not through noVNC
+          const message = lane ? feedbackMessage(lane.feedbackWindow(), separate?.renderQueue() ?? 0, session.anxBytes || 0, now, reported)
             : feedbackMessage(session.anxDecoder.feedbackWindow(), session.anxRenderQueue(), session.anxBytes || 0, now, reported);
           if (Boolean(lane) !== laneWasActive) {
             laneWasActive = Boolean(lane);
@@ -1225,7 +1256,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
           session.anxSendExt(message);
         }
         // JPEG and legacy hosts can still draw without ever calling our H.264 decoder.
-        if (session.anxStats.updates > 0 && !session.anxDecoder?.received) session.anxEvents.firstPicture?.();
+        if (session.anxStats.painted > 0 && !session.anxDecoder?.received) session.anxEvents.firstPicture?.();
       }, FEEDBACK_MS);
       setTimeout(() => { if (session === rfb && connected) attempts = 0; }, 30000);
     });
@@ -1277,6 +1308,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     requests.abort();
     clearTimeout(sleepTimer);
     stop();
+    native?.close();
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("visibilitychange", commitBoundary);
     document.removeEventListener("fullscreenchange", commitBoundary);
@@ -1294,6 +1326,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     right: el("div", { class: "tw-view-right" }, permTag, status, statusLive, ccButton),
     show(tab) {
       root.classList.remove("hidden");
+      native?.show();
       clearTimeout(sleepTimer);
       drawTabs();
       if (Number.isInteger(tab.screen)) selectScreen(tab.screen);
@@ -1301,6 +1334,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     },
     hide() {
       root.classList.add("hidden");
+      native?.hide();
       closePanel();
       drawTabs();
       clearTimeout(sleepTimer);
@@ -1310,10 +1344,12 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     /** a link to this device's desktop finds the window that shows all of it */
     scope: (tab) => (only ? { screen: tab.screen, only: true } : {}),
     describe: (tab, light) => ({ ...(Number.isInteger(tab.screen) ? { screen: tab.screen } : {}), only: Boolean(only) || ext.screens.length > 1,
+      ...(native && !light && win.isShown(view) ? native.describe(win.tabsOf(view).length > 1) : {}),
       poster: light || !win.isShown(view) ? "" : picture() }),
     /** a tab of the same desktop joins this connection */
     take(other) {
       if (passive || other.kind !== "desktop" || other.device !== deviceId || (other.gateway || "") !== gateway) return null;
+      if (app && other.picture) app.tell({ do: "close", id: other.picture });  // this view has its own
       const own = win.tabsOf(view);
       if (!Number.isInteger(other.screen)) return own[0];
       const here = own.find((tab) => tab.screen === other.screen);

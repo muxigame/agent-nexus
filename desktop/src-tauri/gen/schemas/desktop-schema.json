@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the remote_picture command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remote-picture",
+          "markdownDescription": "Enables the remote_picture command without any pre-configured scope."
+        },
+        {
           "description": "Enables the tab_window command without any pre-configured scope.",
           "type": "string",
           "const": "allow-tab-window",
@@ -187,6 +193,12 @@
           "type": "string",
           "const": "allow-window-shell",
           "markdownDescription": "Enables the window_shell command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remote_picture command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remote-picture",
+          "markdownDescription": "Denies the remote_picture command without any pre-configured scope."
         },
         {
           "description": "Denies the tab_window command without any pre-configured scope.",

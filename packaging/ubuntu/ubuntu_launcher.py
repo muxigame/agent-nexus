@@ -1063,6 +1063,13 @@ def create_desktop_application():
     gi.require_version("AyatanaAppIndicator3", "0.1")
     from gi.repository import Gtk, Gdk, Gio, GLib, WebKit2, AyatanaAppIndicator3
 
+    nvidia = Path("/dev/nvidiactl").exists()
+    if nvidia:
+        # With NVIDIA's driver WebKit paints without the graphics card, and there a page that is transparent keeps what
+        # it showed before. The remote windows (remote_windows.py) need the other way; the console's window keeps this one.
+        os.environ.setdefault("WEBKIT_FORCE_DMABUF_RENDERER", "1")
+        os.environ.setdefault("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1")
+
     class Application(Gtk.Application):
         def __init__(self):
             super().__init__(application_id=APPLICATION_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
@@ -1091,6 +1098,7 @@ def create_desktop_application():
             self.zoom_section = None
             self.actions = {}
             self.fell_back = False
+            self.remote_windows = None
             self.start_lock = threading.Lock()
 
         def do_activate(self):
@@ -1138,6 +1146,8 @@ def create_desktop_application():
                 self.view = WebKit2.WebView(web_context=self.web_context, user_content_manager=content)
             else:
                 self.view = WebKit2.WebView.new_with_context(self.web_context)
+            if nvidia:
+                self.view.get_settings().set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
             self.view.connect("load-changed", self.page_loaded)
             self.view.connect("decide-policy", self.decide_policy)
             self.view.connect("create", self.create_view)
@@ -1424,11 +1434,15 @@ def create_desktop_application():
             return True
 
         def create_view(self, _view, action):
-            """window.open (the 远程桌面's 在新窗口打开 a monitor): this launcher has one window, so the page opens in the
-            default browser (the console's address works there too); no second view is made."""
+            """window.open: a device's terminal or desktop gets a window of remote tabs (remote_windows.py), any other
+            page opens in the default browser. No view is made for the page that asks."""
             try:
                 uri = action.get_request().get_uri()
-            except Exception:
+                if bridge_allowed(uri, base_url()) and self.remote().open(uri):
+                    return None
+            except Exception as exc:  # a broken installation: say so, the click would do nothing
+                LOG.warning("Could not open a remote window: %s", exc)
+                GLib.idle_add(self.show_error, f"远程窗口打不开：{exc}")
                 return None
             if uri and uri.startswith(("http://", "https://")):
                 try:
@@ -1436,6 +1450,13 @@ def create_desktop_application():
                 except Exception as exc:
                     LOG.warning("Could not open a window: %s", type(exc).__name__)
             return None
+
+        def remote(self):
+            """The windows of remote tabs (none yet); made with the console."""
+            if self.remote_windows is None:
+                from remote_windows import RemoteWindows  # beside this program
+                self.remote_windows = RemoteWindows(HERE, base_url, lambda uri: bridge_allowed(uri, base_url()), self.decide_policy, self.create_view)
+            return self.remote_windows
 
         def console_load_failed(self, view, _event, uri, _error):
             """The console did not load because the core is gone (it died, or restarts for an update): WebKit's
@@ -1469,6 +1490,10 @@ def create_desktop_application():
 
         def show_console(self, console):
             """The console, replacing the startup page in the history (后退 never goes back to it)."""
+            try:
+                self.remote()
+            except Exception as exc:  # a broken installation: create_view says so when a window is asked for
+                LOG.warning("No remote windows: %s", exc)
             view = self.view
             if not (view.get_uri() or "").startswith(STARTUP_BASE):
                 view.load_uri(console)
@@ -1750,6 +1775,8 @@ def create_desktop_application():
                 self.refresh_source = None
             if self.window is not None:
                 self.close_window(self.window)
+            if self.remote_windows is not None:
+                self.remote_windows.close_all()
             def run():
                 if system_mode():  # the window only: the core keeps serving the gateway
                     GLib.idle_add(self.quit)

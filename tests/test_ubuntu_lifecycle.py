@@ -784,6 +784,34 @@ class UbuntuLifecycleTests(unittest.TestCase):
         assert app.window is app.view is app.web_context is None
         assert view.destroyed and view.terminated == 0
 
+    def test_a_device_opens_in_a_remote_window_and_other_pages_in_the_browser(self):
+        opened, browser, made = [], [], []
+
+        class RemoteWindows:
+            def __init__(self, folder, console, allowed, *_):
+                made.append(folder)
+                assert allowed(console() + "/#/viewer?viewer=1") and not allowed("https://example.com/")
+
+            def open(self, uri):
+                opened.append(uri)
+                return "viewer=1" in uri
+
+            def close_all(self):
+                made.append("closed")
+
+        self.monkeypatch.setitem(sys.modules, "remote_windows", types.SimpleNamespace(RemoteWindows=RemoteWindows))
+        sys.modules["gi.repository"].Gio.AppInfo = types.SimpleNamespace(launch_default_for_uri=lambda uri, _: browser.append(uri))
+        app = self.desktop.app
+        app.do_activate()
+        console = "http://127.0.0.1:8399"
+        for uri in (console + "/#/terminal/a?viewer=1", console + "/#/desktop/b?viewer=1", console + "/#/devices", "https://example.com/"):
+            action = types.SimpleNamespace(get_request=lambda uri=uri: types.SimpleNamespace(get_uri=lambda: uri))
+            assert app.create_view(app.view, action) is None
+        assert made == [self.desktop.module.HERE] and len(opened) == 3
+        assert browser == [console + "/#/devices", "https://example.com/"]
+        app.stop()
+        assert made[-1] == "closed"
+
 
 if __name__ == "__main__":
     unittest.main()

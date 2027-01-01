@@ -8,13 +8,16 @@
 //! the pointer with every window's bar -- each page reports where its own is (`sync`). The pages only hear about it:
 //! `over` / `leave` (open or close a place), `adopt` (the tab is yours; a running terminal is taken over by its
 //! session id, agent_nexus/term_sessions.py). The window the tab came in is closed once the new one `adopted` it.
+//! A remote desktop's picture goes with its tab (picture.rs).
 //!
 //! One blank window is kept ready while there are others (`spare`): making a WebView takes a few hundred
-//! milliseconds, too long for something that must already be under the pointer.
+//! milliseconds, too long for something that must already be under the pointer. On Windows it is shown but cloaked:
+//! a hidden window's page draws nothing until it is shown, and its first moments would be empty.
 //!
 //! Who may call the command: these windows' pages, on the console's current origin only (a runtime capability for
 //! the labels `view-*`, plus [`may_ask`]). A tab's description is data to this file: it goes from page to page.
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,14 +28,16 @@ use tauri::webview::{Color, NewWindowResponse};
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Position, Url, Webview,
     WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
+use crate::picture;
 use crate::console_window::{console_pattern, console_target, profile, same_origin, state_of, LABEL, POPUP_CLOSE_SCRIPT, POPUP_CLOSE_URL};
 
 /// The pages' command and the permission the ACL manifest (build.rs) generates for it.
 pub const COMMAND: &str = "tab_window";
 pub const PERMISSION: &str = "allow-tab-window";
 const PREFIX: &str = "view-";
-/// The bar and the terminal's background (ui.css .tabwin): no white frame before the page is there.
-const BACKGROUND: Color = Color(0x0e, 0x11, 0x16, 0xff);
+/// The bar and the terminal's background (ui.css .tabwin): no white frame before the page is there. The page itself
+/// is transparent where it draws nothing, for the pictures behind it; the window ignores the 0.
+const BACKGROUND: Color = Color(0x0e, 0x11, 0x16, if cfg!(windows) { 0 } else { 0xff });
 const SIZE: LogicalSize<f64> = LogicalSize::new(1100.0, 740.0);
 const SPARE_AFTER: Duration = Duration::from_millis(1200);
 const TICK: Duration = Duration::from_millis(7);
@@ -87,13 +92,12 @@ impl Frame {
 
 fn frame_of(window: &WebviewWindow, dpr: f64) -> Option<Frame> {
     let origin = window.inner_position().ok()?;
-    let scale = window.scale_factor().ok()?;
-    Some(if cfg!(target_os = "macos") {
-        Frame { origin: Point { x: f64::from(origin.x) / scale, y: f64::from(origin.y) / scale }, unit: dpr / scale }
-    } else {
-        Frame { origin: Point { x: f64::from(origin.x), y: f64::from(origin.y) }, unit: dpr }
-    })
+    let scale = if cfg!(target_os = "macos") { window.scale_factor().ok()? } else { 1.0 };
+    Some(Frame { origin: Point { x: f64::from(origin.x) / scale, y: f64::from(origin.y) / scale }, unit: unit(window, dpr) })
 }
+
+/// How many of the window's units a CSS pixel of its page is, by what the page says its pixel ratio is.
+pub fn unit(window: &WebviewWindow, dpr: f64) -> f64 { if cfg!(target_os = "macos") { dpr / window.scale_factor().unwrap_or(1.0) } else { dpr } }
 
 /// The bar under the pointer: the one it is already over keeps it a little longer; among several, the front window's.
 fn bar_under(p: Point, bars: &[(String, Rect, f64)], held: Option<&str>, front: impl Fn(&str) -> bool) -> Option<String> {
@@ -127,11 +131,13 @@ pub struct TabWindows {
     authorized: Mutex<HashSet<String>>,
     /// what a page of the console without a bar of its own gets (window_shell.rs FALLBACK_BAR)
     fallback: &'static str,
+    /// where FFmpeg's libraries are, for the pictures
+    ffmpeg: fn(&AppHandle) -> Option<PathBuf>,
 }
 
 impl TabWindows {
-    pub fn new(fallback: &'static str) -> Self {
-        Self { inner: Mutex::default(), build: Mutex::new(()), authorized: Mutex::default(), fallback }
+    pub fn new(fallback: &'static str, ffmpeg: fn(&AppHandle) -> Option<PathBuf>) -> Self {
+        Self { inner: Mutex::default(), build: Mutex::new(()), authorized: Mutex::default(), fallback, ffmpeg }
     }
 }
 
@@ -194,7 +200,8 @@ fn blank_address(console: &Url) -> Url {
 
 /// ``window.__ANX_VIEWER_CAPTION__``: the page draws the window's bar (winbar.js mountViewerCaption) and has a way to
 /// talk about tabs (tab-host.js nativeHost).
-fn script(fallback: &str) -> String {
+/// ``window.__ANX_PICTURE__``: this app draws the remote desktops' pictures (desktop-native.js).
+fn script(fallback: &str, decodes: &Value) -> String {
     let platform = if cfg!(target_os = "windows") { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
     format!(r#"(function () {{
   if (window.top !== window) return;
@@ -206,8 +213,13 @@ fn script(fallback: &str) -> String {
   }};
   var info = {{ platform: "{platform}", controls: {controls}, call: function (action) {{ return ask(action); }}, tabs: ask }};
   Object.defineProperty(window, "__ANX_VIEWER_CAPTION__", {{ value: Object.freeze(info) }});
+  var tell = function (message) {{
+    window.__TAURI_INTERNALS__.invoke("{picture}", {{ message: Object.assign({{ dpr: window.devicePixelRatio || 1 }}, message) }})
+      .catch(function (error) {{ console.warn("remote picture:", error); }});
+  }};
+  Object.defineProperty(window, "__ANX_PICTURE__", {{ value: Object.freeze({{ decodes: {decodes}, tell: tell }}) }});
 {fallback}
-}})();"#, controls = !cfg!(target_os = "macos"))
+}})();"#, controls = !cfg!(target_os = "macos"), picture = picture::COMMAND)
 }
 
 /// Let these windows' pages -- the console at its exact origin, in windows labelled ``view-*`` -- use the command.
@@ -218,7 +230,7 @@ fn authorize(app: &AppHandle, console: &Url) -> bool {
     if done.contains(&pattern) { return true; }
     let name: String = pattern.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let capability = CapabilityBuilder::new(format!("remote-tabs-{name}")).remote(pattern.clone()).local(false)
-        .window(format!("{PREFIX}*")).permission(PERMISSION);
+        .window(format!("{PREFIX}*")).permission(PERMISSION).permission(picture::PERMISSION);
     match app.add_capability(capability) {
         Ok(()) => { done.insert(pattern); true }
         Err(error) => { eprintln!("Cannot authorize the remote windows: {error}"); false }
@@ -238,7 +250,7 @@ fn build(app: &AppHandle, size: LogicalSize<f64>) -> Result<WebviewWindow, Strin
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
         .title("Agent Nexus").visible(false).background_color(BACKGROUND).disable_drag_drop_handler()
         .inner_size(size.width.clamp(420.0, 4000.0), size.height.clamp(280.0, 3000.0)).min_inner_size(420.0, 280.0)
-        .initialization_script(POPUP_CLOSE_SCRIPT).initialization_script(script(state.fallback))
+        .initialization_script(POPUP_CLOSE_SCRIPT).initialization_script(script(state.fallback, picture::decodes(|| (state.ffmpeg)(app))))
         .on_new_window(move |next, features| {
             if same_origin(&next, &opener_origin) && viewer_tab(&next).is_some() {
                 let (app, size, parent) = (opener.clone(), features.size(), parent.clone());
@@ -265,6 +277,8 @@ fn build(app: &AppHandle, size: LogicalSize<f64>) -> Result<WebviewWindow, Strin
     let window = builder.build().map_err(|error| error.to_string())?;
     #[cfg(target_os = "macos")]
     crate::console_window::centre_lights(&window);
+    picture::known(app, &window);
+    inner(app).order.insert(0, label.clone());  // behind the others until it is used
     let (events, own) = (app.clone(), label);
     window.on_window_event(move |event| match event {
         WindowEvent::Resized(_) | WindowEvent::Focused(_) => {
@@ -282,7 +296,7 @@ fn build(app: &AppHandle, size: LogicalSize<f64>) -> Result<WebviewWindow, Strin
                 }
             }
         }
-        WindowEvent::Destroyed => gone(&events, &own),
+        WindowEvent::Destroyed => { picture::closed(&events, &own); gone(&events, &own); }
         _ => {}
     });
     Ok(window)
@@ -314,8 +328,8 @@ fn gone(app: &AppHandle, label: &str) {
     if let Some(spare) = spare { close(app, &spare); }
 }
 
-/// The spare window, or a new one, with ``tab`` in it; still hidden.
-fn window_with(app: &AppHandle, tab: &Value, size: LogicalSize<f64>) -> Result<WebviewWindow, String> {
+/// The spare window, or a new one, with ``tab`` in it; still out of sight ([`reveal`]).
+fn window_with(app: &AppHandle, tab: &mut Value, size: LogicalSize<f64>) -> Result<WebviewWindow, String> {
     let ready = {
         let mut inner = inner(app);
         match inner.spare.take() {
@@ -325,10 +339,12 @@ fn window_with(app: &AppHandle, tab: &Value, size: LogicalSize<f64>) -> Result<W
     };
     if let Some(window) = ready.and_then(|label| app.get_webview_window(&label)) {
         let _ = window.set_size(size);
+        picture::go(app, tab, &window, true);
         tell(&window, json!({"type": "adopt", "tab": tab}));
         return Ok(window);
     }
     let window = build(app, size)?;
+    picture::go(app, tab, &window, true);
     let label = window.label().to_owned();
     let mut inner = inner(app);
     if inner.idle.remove(&label) {  // its page was up before this line
@@ -336,6 +352,15 @@ fn window_with(app: &AppHandle, tab: &Value, size: LogicalSize<f64>) -> Result<W
         tell(&window, json!({"type": "adopt", "tab": tab}));
     } else { inner.pending.insert(label, tab.clone()); }
     Ok(window)
+}
+
+fn reveal(window: &WebviewWindow) {
+    let _ = window.show();
+    #[cfg(windows)]
+    {
+        let _ = window.set_skip_taskbar(false);
+        pointer::cloak(window, false);
+    }
 }
 
 /// Windows: a frameless window has a strip of its own over the page's top edge to be resized by. In full screen there
@@ -358,6 +383,8 @@ fn stock(app: &AppHandle) {
             if inner.spare.is_some() || inner.dragging || !shown { return; }
         }
         if let Ok(window) = build(&app, SIZE) {
+            #[cfg(windows)]
+            { let _ = window.set_skip_taskbar(true); pointer::cloak(&window, true); }
             let label = window.label().to_owned();
             let extra = { let mut inner = inner(&app); if inner.spare.is_none() { inner.spare = Some(label.clone()); false } else { true } };
             if extra { close(&app, &label); }
@@ -386,9 +413,9 @@ fn show(app: &AppHandle, tab: &Value, size: Option<LogicalSize<f64>>, parent: &s
             return Ok(());
         }
     }
-    let window = window_with(app, tab, size)?;
+    let window = window_with(app, &mut tab.clone(), size)?;
     place(app, &window, parent);
-    let _ = window.show();
+    reveal(&window);
     let _ = window.set_focus();
     stock(app);
     Ok(())
@@ -436,12 +463,17 @@ fn tab_of(payload: &Value) -> Result<Value, String> {
     Ok(tab.clone())
 }
 
+/// The remote window whose page asks, if it may.
+pub fn asking(app: &AppHandle, webview: &Webview) -> Result<WebviewWindow, String> {
+    let page = webview.url().map_err(|error| error.to_string())?;
+    if !may_ask(webview.label(), &page, console_target(app).as_ref()) { return Err("not a remote window of this console".into()); }
+    app.get_webview_window(webview.label()).ok_or("window unavailable".into())
+}
+
 #[tauri::command(async)]
 pub fn tab_window(app: AppHandle, webview: Webview, action: String, payload: Value) -> Result<Value, String> {
-    let label = webview.label().to_owned();
-    let page = webview.url().map_err(|error| error.to_string())?;
-    if !may_ask(&label, &page, console_target(&app).as_ref()) { return Err("not a remote window of this console".into()); }
-    let window = app.get_webview_window(&label).ok_or("window unavailable")?;
+    let window = asking(&app, &webview)?;
+    let label = window.label().to_owned();
     let done = |result: tauri::Result<()>| result.map_err(|error| error.to_string());
     match action.as_str() {
         "state" => {}
@@ -457,10 +489,12 @@ pub fn tab_window(app: AppHandle, webview: Webview, action: String, payload: Val
         "ready" => {
             let mut inner = inner(&app);
             let tab = inner.pending.remove(&label);
-            if tab.is_none() { inner.idle.insert(label); }
+            if tab.is_none() { inner.idle.insert(label.clone()); }
+            drop(inner);
+            picture::end(&app, &label, tab.as_ref().and_then(|tab| tab["picture"].as_str()));
             return Ok(json!({ "tab": tab }));
         }
-        "open" => { show_moved(&app, &tab_of(&payload)?, &window)?; return Ok(Value::Null); }
+        "open" => { show_moved(&app, tab_of(&payload)?, &window)?; return Ok(Value::Null); }
         "tear" => { tear(&app, &window, tab_of(&payload)?, grab_of(&payload)?)?; return Ok(Value::Null); }
         "lift" => { lift(&app, window, tab_of(&payload)?, grab_of(&payload)?)?; return Ok(Value::Null); }
         "adopted" => {
@@ -483,13 +517,13 @@ fn grab_of(payload: &Value) -> Result<Point, String> {
 }
 
 /// 移到新窗口, from a tab's menu.
-fn show_moved(app: &AppHandle, tab: &Value, source: &WebviewWindow) -> Result<(), String> {
-    let window = window_with(app, tab, logical_size(source))?;
+fn show_moved(app: &AppHandle, mut tab: Value, source: &WebviewWindow) -> Result<(), String> {
+    let window = window_with(app, &mut tab, logical_size(source))?;
     if let Ok(at) = source.outer_position() {
         let step = (32.0 * source.scale_factor().unwrap_or(1.0)) as i32;
         let _ = window.set_position(PhysicalPosition::new(at.x + step, at.y + step));
     }
-    let _ = window.show();
+    reveal(&window);
     let _ = window.set_focus();
     stock(app);
     Ok(())
@@ -521,15 +555,15 @@ fn begin(app: &AppHandle) -> Result<(), String> {
 }
 
 /// A tab left its bar: put it in a window of its own under the pointer and move that.
-fn tear(app: &AppHandle, source: &WebviewWindow, tab: Value, grab: Point) -> Result<(), String> {
+fn tear(app: &AppHandle, source: &WebviewWindow, mut tab: Value, grab: Point) -> Result<(), String> {
     begin(app)?;
     let made = if source.is_maximized().unwrap_or(false) { Ok(SIZE) } else { Ok::<_, String>(logical_size(source)) }
-        .and_then(|size| window_with(app, &tab, size))
+        .and_then(|size| window_with(app, &mut tab, size))
         .and_then(|window| floating(app, window, tab, grab, bar_of(app, source.label())));
     match made {
         Ok(floating) => {
             floating.move_to(position().unwrap_or_default());
-            let _ = floating.window.show();
+            reveal(&floating.window);
             let app = app.clone();
             thread::spawn(move || follow(&app, floating));
             Ok(())
@@ -591,7 +625,7 @@ fn pressed() -> bool { played().map_or_else(pointer::pressed, |(.., down)| down)
 
 /// Move the window with the pointer until the button is let go; then it stays, or its tab joins the window whose bar
 /// is under the pointer.
-fn follow(app: &AppHandle, floating: Floating) {
+fn follow(app: &AppHandle, mut floating: Floating) {
     let own = floating.window.label().to_owned();
     let mut bars: Vec<(String, Rect, f64)> = Vec::new();
     let mut frames: HashMap<String, Frame> = HashMap::new();
@@ -642,11 +676,13 @@ fn follow(app: &AppHandle, floating: Floating) {
         }
         Some((label, target)) => {
             inner(app).leaving = Some(own.clone());
+            picture::go(app, &mut floating.tab, &target, false);
             tell(&target, json!({"type": "adopt", "tab": floating.tab, "x": frames[label].to_page(p), "from": own}));
             let _ = target.set_focus();
             let until = Instant::now() + ADOPT_TIMEOUT;
             while Instant::now() < until && inner(app).leaving.as_deref() == Some(&own) { thread::sleep(Duration::from_millis(40)); }
             if inner(app).leaving.take_if(|label| *label == own).is_some() {  // no answer: the tab keeps its window
+                picture::go(app, &mut floating.tab, &floating.window, true);
                 floating.move_to(p);
                 floating.stow(false);
                 let _ = floating.window.set_focus();
@@ -680,7 +716,14 @@ mod pointer {
         fn GetWindowLongW(window: Hwnd, index: i32) -> i32;
     }
     #[link(name = "dwmapi")]
-    extern "system" { fn DwmGetWindowAttribute(window: Hwnd, attribute: u32, value: *mut c_void, size: u32) -> i32; }
+    extern "system" {
+        fn DwmGetWindowAttribute(window: Hwnd, attribute: u32, value: *mut c_void, size: u32) -> i32;
+        fn DwmSetWindowAttribute(window: Hwnd, attribute: u32, value: *const c_void, size: u32) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" { fn ShowWindow(window: Hwnd, how: i32) -> i32; }
+    const DWMWA_CLOAK: u32 = 13;
+    const SW_SHOWNA: i32 = 8;
     const SM_SWAPBUTTON: i32 = 23;
     const GW_HWNDNEXT: u32 = 2;
     const GWL_EXSTYLE: i32 = -20;
@@ -688,6 +731,16 @@ mod pointer {
     const DWMWA_CLOAKED: u32 = 14;
 
     pub fn supported() -> bool { true }
+
+    /// Shown (its page draws) but out of sight, without taking the keyboard; or in sight again.
+    pub fn cloak(window: &WebviewWindow, on: bool) {
+        let Ok(handle) = window.hwnd().map(|h| h.0 as Hwnd) else { return };
+        let value = i32::from(on);
+        unsafe {
+            DwmSetWindowAttribute(handle, DWMWA_CLOAK, (&value as *const i32).cast(), 4);
+            if on { ShowWindow(handle, SW_SHOWNA); }
+        }
+    }
 
     pub fn position() -> Option<Point> {
         let mut p = Xy::default();
@@ -779,7 +832,9 @@ mod pointer {
             // screen coordinates go up from the bottom of the primary screen here
             let point = NSPoint::new(p.x, unsafe { CGDisplayBounds(CGMainDisplayID()) }.size.height - p.y);
             let number = |window: &WebviewWindow| native(window).map(|w| w.windowNumber());
-            let mut top = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, main);
+            // the native test's windows lie under the desktop: from there down
+            let from = native(&dragged).filter(|w| w.level() < 0).map_or(0, |w| w.windowNumber());
+            let mut top = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, from, main);
             if Some(top) == number(&dragged) { top = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, top, main); }
             let _ = answer.send(Some(top) == number(&target));
         });
@@ -787,7 +842,7 @@ mod pointer {
     }
 }
 
-/// Wayland tells no window where the pointer is: the page opens the window where the tab is let go (tab-host.js).
+/// This shell is not built for Linux; the Ubuntu launcher has these windows in packaging/ubuntu/remote_windows.py.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod pointer {
     use super::Point;
@@ -880,7 +935,8 @@ mod tests {
 
     #[test]
     fn the_page_script_draws_the_bar_and_names_the_command() {
-        let script = script("/*fallback*/");
+        let script = script("/*fallback*/", &json!({"av1": "hardware"}));
+        assert!(script.contains(r#"decodes: {"av1":"hardware"}"#) && script.contains(r#"invoke("remote_picture""#));
         assert!(script.contains(r#"ipc.invoke("tab_window""#) && script.contains("__ANX_VIEWER_CAPTION__") && script.contains("/*fallback*/"));
         assert!(script.contains(&format!("controls: {}", !cfg!(target_os = "macos"))));
         // every word the pages send is an action here

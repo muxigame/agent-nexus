@@ -83,7 +83,7 @@ class VerificationTests(unittest.TestCase):
         self.source = {name: ("source: " + name).encode() for name in (*v.CORE_SOURCE, *v.WECHAT_SOURCE, "README.md")}
         self.source.update({v.VIEWER_STATIC + name: ("viewer: " + name).encode() for name in v.DESKTOP_VIEWER_ASSETS})
         self.source.update({
-            "packaging/ubuntu/ubuntu_launcher.py": b"launcher",
+            "packaging/ubuntu/ubuntu_launcher.py": b"launcher", "packaging/ubuntu/remote_windows.py": b"windows",
             "packaging/ubuntu/agent-nexus": b"launcher-shell",
             "packaging/ubuntu/agent-nexus.desktop": b"desktop",
             "desktop/dist/index.html": b"startup",
@@ -125,7 +125,7 @@ class VerificationTests(unittest.TestCase):
                    "builtins/device/bin/anx-device": (self.ELF + b"device", 0o755),
                    "builtins/device/mcp-service.json": (b'{"command":["{dir}/bin/anx-device"]}', 0o644),
                    "builtins/mcpkit/src/mcpkit/__init__.py": (b"mcpkit", 0o644),
-                   "tools/uv": (self.ELF, 0o755),
+                   "tools/uv": (self.ELF, 0o755), "libanx_picture.so": (self.ELF + b"picture", 0o644),
                    "default-config.json": (b'{"cloud":{"enabled":false},"services":{"device":{"settings":'
                                            b'{"bash_path":"/bin/bash"}}}}', 0o644),
                    "VERSION": (b"0.1.4\n", 0o644)}
@@ -137,8 +137,9 @@ class VerificationTests(unittest.TestCase):
         program["SHA256.json"] = (json.dumps(manifest).encode(), 0o644)
         prefix = "usr/lib/agent-nexus/"
         entries = {prefix + name: value for name, value in program.items()}
-        for name, src in (("ubuntu_launcher.py", "packaging/ubuntu/ubuntu_launcher.py"), ("agent-nexus", "packaging/ubuntu/agent-nexus"), ("startup.html", "desktop/dist/index.html")):
-            entries[prefix + name] = self.source[src], 0o644 if name == "startup.html" else 0o755
+        for name, src, mode in (("ubuntu_launcher.py", "packaging/ubuntu/ubuntu_launcher.py", 0o755), ("agent-nexus", "packaging/ubuntu/agent-nexus", 0o755),
+                                ("remote_windows.py", "packaging/ubuntu/remote_windows.py", 0o644), ("startup.html", "desktop/dist/index.html", 0o644)):
+            entries[prefix + name] = self.source[src], mode
         entries.update({
             "usr/bin/agent-nexus": (b'#!/bin/sh\nexec /usr/lib/agent-nexus/agent-nexus "$@"\n', 0o755),
             "usr/bin/anx": (b"../lib/agent-nexus/core/anx", None),

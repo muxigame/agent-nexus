@@ -595,6 +595,20 @@ fn locate(root: &Path) -> Result<Program, String> {
     Ok(Program::Frozen { dir: install_runtime(root)?, kind: Layout::Versioned })
 }
 
+/// The folder with FFmpeg's libraries in the program of this app's root, which the remote picture decodes with. Found,
+/// never unpacked; None on macOS, whose system decodes.
+pub(crate) fn ffmpeg_dir(app: &AppHandle) -> Option<PathBuf> {
+    if cfg!(target_os = "macos") { return None; }
+    let root = data_root(app).or_else(|| resolve_root().ok())?;
+    let libraries = |dir: PathBuf| Some(dir.join("av.libs")).filter(|dir| dir.is_dir());
+    if let Some(project) = source_project(&root) { return libraries(project.join(".venv/Lib/site-packages")); }
+    let frozen = |dir: PathBuf| libraries(dir.join("core").join("_internal"));
+    if let Some(dir) = portable_program(&root) { return frozen(dir); }
+    let base = root.join(RUNTIME_DIR);
+    let current = || fs::read_to_string(base.join("current")).ok().filter(|_| !untrusted_entries(&base).iter().any(|name| name == "current"));
+    [runtime_tag().ok(), current()].into_iter().flatten().find_map(|tag| frozen(base.join(tag.trim())))
+}
+
 /// Whether `root` runs an installed program (not a development checkout or portable folder), without unpacking
 /// anything.
 fn installed_layout(root: &Path) -> bool { source_project(root).is_none() && portable_program(root).is_none() }
@@ -1495,8 +1509,9 @@ pub fn run() {
         .on_menu_event(|app, event| crate::app_menu::on_event(app, event.id().as_ref()));
     let app = builder.manage(StartupState::default()).manage(ConsoleWindowState::with_chrome(crate::window_shell::chrome()).with_viewer(crate::tab_windows::open))
         .manage(crate::window_shell::ConsoleAcl::default())
-        .manage(crate::tab_windows::TabWindows::new(crate::window_shell::FALLBACK_BAR))
-        .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell, crate::tab_windows::tab_window])
+        .manage(crate::tab_windows::TabWindows::new(crate::window_shell::FALLBACK_BAR, ffmpeg_dir))
+        .manage(crate::picture::Pictures::default())
+        .invoke_handler(tauri::generate_handler![crate::window_shell::window_shell, crate::tab_windows::tab_window, crate::picture::remote_picture])
         .plugin(tauri_plugin_single_instance::init(|app, args, _| launch(app, &args, false)))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
@@ -1505,6 +1520,8 @@ pub fn run() {
             let args = env::args().collect::<Vec<_>>();
             if verbs::parse(&args).one_shot() { launch(app.handle(), &args, true); return Ok(()); }
             startup_tray(app.handle())?;
+            let handle = app.handle().clone();
+            thread::spawn(move || crate::picture::decodes(|| ffmpeg_dir(&handle)));
             // Installed for all users, the core updates the installation itself (linux_update.py).
             if !crate::system::system_mode() {
                 if let Ok(root) = resolve_root() { updates::schedule(app.handle().clone(), root); }

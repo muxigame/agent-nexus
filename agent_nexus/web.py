@@ -1615,6 +1615,14 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             log.warning("the remote desktop process is not available: %s", exc)
             return JSONResponse({"error": "远程桌面进程没有启动，请重试", "code": "desktop_process"}, status_code=503)
 
+    peer_desktops: set = set()
+
+    async def peer_desktop_video(socket) -> None:
+        """The pictures of such a session for the app, which draws them (desktop_video.py)."""
+        from . import desktop_video
+        await socket.accept()
+        await desktop_video.answer(socket, peer_desktops)
+
     async def remote_desktop_socket(socket) -> None:
         """The desktop socket of an independent network's device: its streams end in this process. Every other
         session has its socket in the remote desktop process."""
@@ -1628,7 +1636,13 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
                 try:
                     path = peer_path(device_id, socket)
                     from .vnc import screen_index
-                    await remote.DesktopSession(path, "", screen=screen_index(dict(socket.query_params))).run(socket)
+                    session = remote.DesktopSession(path, "", screen=screen_index(dict(socket.query_params)),
+                                                    picture=remote.picture_sid(socket))
+                    peer_desktops.add(session)
+                    try:
+                        await session.run(socket)
+                    finally:
+                        peer_desktops.discard(session)
                 except (PeerError, OSError, asyncio.TimeoutError):
                     with contextlib.suppress(Exception):
                         await socket.close(code=4404, reason="peer desktop unavailable")
@@ -3662,6 +3676,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/remote/devices/{device_id}/files/download", remote_files_download),
         Route("/api/remote/devices/{device_id}/files/upload", remote_files_upload, methods=["POST"]),
         WebSocketRoute("/api/remote/devices/{device_id}/desktop/ws", remote_desktop_socket),
+        WebSocketRoute("/api/remote/desktop/video", peer_desktop_video),
         vendor_route("novnc", STATIC_DIR / "vendor" / "novnc"),
     ]
     from .features import UPDATE_NOTICE

@@ -32,7 +32,8 @@ export function withH264(RFB, Parser) {
       super(target, url, options);
       this.anxPassive = options?.anxPassive === true;
       if (this.anxPassive) this.viewOnly = true;
-      this.anxStats = { updates: 0 };
+      /** framebuffer updates, and the rectangles in them that are drawn here but are not video (JPEG, an old host) */
+      this.anxStats = { updates: 0, painted: 0 };
       if (typeof this._sock?.rQlen === "function")
         this._sock._anxFenceProbe = new ViewerFenceProbe(this._sock.rQlen());
       // Private QA profile explicitly sets this sessionStorage flag before navigation.
@@ -62,7 +63,9 @@ export function withH264(RFB, Parser) {
       this.anxClose = null;
       /** offer ANX_EXT (the extension); its messages go to anxEvents.ext(message) */
       this.anxExt = true;
-      if ("VideoDecoder" in window) {
+      if (options?.anxDecoder) {  // the app's (desktop-native.js): the video is not in this stream
+        this.anxDecoder = options.anxDecoder;
+      } else if ("VideoDecoder" in window) {
         this.anxDecoder = new SteadyH264Decoder({ Parser, VideoDecoder: window.VideoDecoder, EncodedVideoChunk: window.EncodedVideoChunk }, {
           keyFrame: () => this.anxRequestKeyFrame(),
           backlog: () => { if (!this.anxSendExt({ t: "kf" })) this.anxRequestKeyFrame(); },
@@ -208,6 +211,20 @@ export function withH264(RFB, Parser) {
         if (sock.rQwait("inline H.264 trailing cursor", next + 12 + cursorBytes, 1)) return null;
       }
       return pending < 2 ? true : oldest;
+    }
+
+    _handleRect() {
+      const encoding = this._FBU.encoding, done = super._handleRect();
+      if (done && encoding >= 0 && encoding !== ENCODING_H264) this.anxStats.painted++;
+      return done;
+    }
+
+    /** The app drew a picture behind this page: what was painted here before it goes. */
+    anxUncover() {
+      const { _display: display, anxStats: stats } = this;
+      if (stats.painted === (stats.uncovered || 0)) return;
+      stats.uncovered = stats.painted;
+      for (const context of [display._drawCtx, display._targetCtx]) context.clearRect(0, 0, context.canvas.width, context.canvas.height);
     }
 
     _framebufferUpdate() {

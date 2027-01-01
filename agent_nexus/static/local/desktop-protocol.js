@@ -118,8 +118,9 @@ export function liveFacts({ relayed = null, fps = null, rtt = null, bits = null,
  *  ``silentMs``: since the host's last byte, when it is one that sends heartbeats; ``relayed``: null in a mesh;
  *  ``tunnel``: [this machine's, the peer's] address and port, null when the core does not say; ``screen``:
  *  { name, width, height }; ``hardware``: this browser decodes the picture's codec in hardware; ``decoder``: the one that
- *  draws, ``window`` its takeWindow, ``lane`` whether that is the video socket's. */
+ *  draws, ``window`` its takeWindow, ``lane`` whether that is the video socket's (``native``: the app's). */
 export function connectionFacts({ silentMs = 0, relayed, tunnel, rtt, screen, h264, hardware, fps, bits, decoder, window, lane }) {
+  const channel = decoder?.native ? "原生" : lane ? "独立" : "RFB";
   const ms = (value) => (value == null ? "—" : `${Math.max(1, Math.round(value))} ms`);
   return [
     ["状态", silentMs >= SILENT_MS ? "无响应" : "已连接"],
@@ -132,7 +133,7 @@ export function connectionFacts({ silentMs = 0, relayed, tunnel, rtt, screen, h2
     ["码率", bits == null ? "—" : bitrateLabel(bits)],
     ["解码方式", h264 && hardware && !decoder?.software ? "硬件解码" : "软件解码"],
     ...(h264 ? [
-      ["视频通道", lane ? "独立" : "RFB"],
+      ["视频通道", channel],
       ["解码延迟", ms(window?.outputP95)],
       ["解码队列", window ? `${window.queue}，最长 ${window.queueMax}` : "—"],
       ["最长间隔", window ? `${window.gapMax} ms` : "—"],

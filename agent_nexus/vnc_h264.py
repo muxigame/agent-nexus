@@ -196,6 +196,20 @@ def av1_starts_key(data: bytes) -> bool | None:
     return None
 
 
+#: the NAL units an HEVC picture of ours can begin with (desktop-codecs.js HEVC_UNITS)
+_HEVC_UNITS = frozenset((0, 1, 19, 20, 32, 33, 34, 35, 39))
+
+
+def starts_key(data: bytes) -> bool:
+    """Whether a decoder can start at this picture, in any of the three codecs (desktop-codecs.js pictureKind tells
+    them apart the same way)."""
+    if data[:2] == b"\x12\x00":
+        return av1_starts_key(data) is True
+    at = 3 if data[2:3] == b"\x01" else 4
+    hevc = len(data) > at + 1 and not data[at] & 1 and data[at + 1] == 1 and data[at] >> 1 in _HEVC_UNITS
+    return (hevc_starts_key if hevc else _starts_idr)(data) is True
+
+
 def strip_annexb_filler(data: bytes) -> bytes:
     """Remove only complete H.264 Annex B filler_data_rbsp NALs (type 12).
 

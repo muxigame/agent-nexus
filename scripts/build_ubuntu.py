@@ -8,15 +8,18 @@ The package installs the program itself, never source (docs/design.md §9.5.2)::
     /usr/lib/agent-nexus/tools/{uv, rg, muxi-p2p-agent}    uv only for plugins the user installs
     /usr/lib/agent-nexus/default-config.json               a new root's first configuration
     /usr/lib/agent-nexus/{SHA256.json, VERSION}            the program's manifest and version
-    /usr/lib/agent-nexus/{ubuntu_launcher.py, agent-nexus, startup.html}
+    /usr/lib/agent-nexus/{ubuntu_launcher.py, remote_windows.py, agent-nexus, startup.html}
                                                             the GTK shell on the distro's python3 + gi
+    /usr/lib/agent-nexus/libanx_picture.so                 the remote desktop's picture in it (desktop/picture)
     /usr/bin/anx -> ../lib/agent-nexus/core/anx            the frozen core itself
     /usr/bin/agent-nexus                                   the launcher
 
 Nothing is copied into the data root, built or synced on the machine: the launcher runs ``core/anx --root``.
-Freeze on the oldest Ubuntu the package supports (22.04 in CI): a onedir only runs on its build's glibc or newer.
+Freeze on the oldest Ubuntu the package supports (22.04 in CI): a onedir only runs on its build's glibc or newer, and
+so does the picture's library.
 
     uv run --no-project python scripts/freeze.py --out build/frozen/linux-x86_64
+    (cd desktop/picture && cargo rustc --release --locked --lib --crate-type cdylib)
     uv run python scripts/build_ubuntu.py --uv "$(command -v uv)" [--frozen build/frozen/linux-x86_64]
 """
 import argparse
@@ -50,6 +53,8 @@ LAUNCHER = "agent-nexus"
 DESKTOP_ID = "agent-nexus"
 #: The frozen core inside LIB; /usr/bin/anx links to it (the bootloader finds its _internal through /proc/self/exe).
 CORE = "core/anx"
+#: desktop/picture built as a library for the launcher (packaging/ubuntu/remote_windows.py).
+PICTURE = "libanx_picture.so"
 DEFAULT_CONFIG = build_release.DEFAULT_CONFIG
 #: Package maintainer scripts (packaging/ubuntu/<name>).
 SCRIPTS = ("postinst", "prerm", "postrm")
@@ -129,9 +134,20 @@ def program_entries(frozen, uv, rg=None):
     return entries
 
 
-def build(uv, out, enrollment=None, frozen=None, rg=None, portable=True):
+def picture_library(path=None):
+    path = Path(path or ROOT / "desktop/picture/target/release" / PICTURE)
+    if not path.is_file():
+        raise FileNotFoundError(f"{path}: build it first (cd desktop/picture && cargo rustc --release --lib --crate-type cdylib)")
+    data = path.read_bytes()
+    if not linux_x86_64(data):
+        raise ValueError(f"{path} is not a Linux x86_64 library")
+    return data
+
+
+def build(uv, out, enrollment=None, frozen=None, rg=None, portable=True, picture=None):
     """The .deb (and the portable tar.xz) of the frozen program ``frozen`` (default: build_release.default_frozen
-    for Linux), with ``uv`` (a Linux x86_64 uv) as tools/uv for user-installed plugins."""
+    for Linux), with ``uv`` (a Linux x86_64 uv) as tools/uv for user-installed plugins and ``picture`` (default: where
+    cargo leaves it) as libanx_picture.so."""
     private = bool(enrollment)
     enrollment_data = load_enrollment(enrollment) if private else None
     name = PRIVATE_PACKAGE if private else PACKAGE
@@ -146,6 +162,7 @@ def build(uv, out, enrollment=None, frozen=None, rg=None, portable=True):
     if private:
         for relative, data in private_entries(enrollment_data).items():
             program[relative] = (data, 0o644)
+    program[PICTURE] = (picture_library(picture), 0o644)
     program["VERSION"] = (VERSION.encode() + b"\n", 0o644)
     manifest = {relative: hashlib.sha256(b"symlink:" + data if mode is SYMLINK else data).hexdigest()
                 for relative, (data, mode) in program.items()}
@@ -153,6 +170,7 @@ def build(uv, out, enrollment=None, frozen=None, rg=None, portable=True):
     entries = {LIB + relative: value for relative, value in program.items()}
     for filename in ("ubuntu_launcher.py", LAUNCHER):
         entries[LIB + filename] = ((ROOT / "packaging/ubuntu" / filename).read_bytes(), 0o755)
+    entries[LIB + "remote_windows.py"] = ((ROOT / "packaging/ubuntu/remote_windows.py").read_bytes(), 0o644)
     entries[LIB + "startup.html"] = ((ROOT / "desktop/dist/index.html").read_bytes(), 0o644)
     entries["usr/bin/" + LAUNCHER] = (f'#!/bin/sh\nexec /{LIB}{LAUNCHER} "$@"\n'.encode(), 0o755)
     # `anx` in the owner's own terminals is the frozen core (relative, so the package also unpacks anywhere).
@@ -216,9 +234,10 @@ if __name__ == "__main__":
                                                                 "plugins a user installs")
     parser.add_argument("--frozen", type=Path, help="scripts/freeze.py output on Linux (default: ANX_FROZEN, else "
                                                     "build/frozen/linux-<arch>)")
+    parser.add_argument("--picture", type=Path, help=f"{PICTURE} (default: desktop/picture/target/release)")
     parser.add_argument("--rg", help="ripgrep to bundle as tools/rg (default: rg on PATH)")
     parser.add_argument("--out", type=Path, default=ROOT / "artifacts/ubuntu")
     parser.add_argument("--enrollment-file", type=Path)
     parser.add_argument("--no-portable", action="store_true", help="only the .deb, not the portable tar.xz")
     args = parser.parse_args()
-    build(args.uv, args.out, args.enrollment_file, frozen=args.frozen, rg=args.rg, portable=not args.no_portable)
+    build(args.uv, args.out, args.enrollment_file, frozen=args.frozen, rg=args.rg, portable=not args.no_portable, picture=args.picture)

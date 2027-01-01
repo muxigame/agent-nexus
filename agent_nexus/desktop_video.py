@@ -12,9 +12,13 @@ browser, only when it runs a lane for the session (``remote.udp_lane`` lan / on 
 lane/1). A browser without desktop-video.js ignores the field and keeps getting spliced frames; a browser
 that cannot decode, or whose socket closes, falls back to the same -- the session never depends on it.
 
+The app draws the picture itself (desktop/picture): its page asks for the session with a ``picture``
+of its own choosing in the address, which is then this socket's sid. *Every* picture goes here from the start, those in
+the host's RFB stream too, and they wait (:data:`HOLD`) until the app's socket is there.
+
 Message, both big-endian: ``u8 ver (1), u8 flags (1 key, 2 reset the decoder), u32 frame_no, u32 cap_ts
-(the host's capture clock, ms), u16 width, u16 height, AU`` (14 bytes, then the Annex B access unit). The
-browser sends ``{"t":"kf"}`` as text: a key frame now, which becomes the lane's PLI; and
+(the host's capture clock, ms), u16 width, u16 height, AU`` (14 bytes, then the Annex B access unit); a picture
+out of the RFB stream has no number (0) and no capture time. The browser sends ``{"t":"kf"}`` as text: a key frame now, which becomes the lane's PLI; and
 ``{"t":"drawn","f":[[frame_no, ms], ...]}``: when it drew those frames, after it got them -- the browser's part
 of the frame age (lane_metrics.py; an older browser never sends it, an older core ignores it).
 """
@@ -22,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
 import struct
@@ -35,6 +40,8 @@ F_KEY, F_RESET = 1, 2
 HEADER = struct.Struct(">BBIIHH")
 #: frames waiting for the socket (queued plus the one being written) beyond which deltas are dropped
 BACKLOG_FRAMES = 2
+#: the same for the app, whose own queue takes them at once, and for pictures whose socket is not there yet
+HOLD = 240
 #: a key frame is asked for at most this often while one is awaited (the lane's PLI throttles too)
 KEY_GAP_S = 0.3
 #: the longest text message read from the browser (a drawn report of DRAWN_MAX frames fits)
@@ -118,6 +125,15 @@ class VideoSink:
         self.queue.append(pack(frame.frame, frame.cap_ts, width, height, au, key=frame.key, reset=frame.reset))
         self.wake.set()
 
+    def take_over(self, waiting: "VideoSink") -> None:
+        """The pictures that waited for this socket, from their key frame on."""
+        self.backlog = waiting.backlog
+        self.queue.extend(waiting.queue)
+        self.await_key = waiting.await_key
+        self.wake.set()
+        if self.await_key:
+            self.ask_key(True)
+
     def close(self) -> None:
         self.closed = True
         self.queue.clear()
@@ -137,6 +153,16 @@ class VideoSink:
             finally:
                 self.writing = False
             self.stats["sent"] += 1
+
+
+async def answer(socket, sessions) -> None:
+    """The video socket (accepted, its sid in the address) for one of the live ``sessions``."""
+    sid = socket.query_params.get("sid", "").encode()
+    session = next((live for live in sessions if hmac.compare_digest(live.video_sid.encode(), sid)), None)
+    if session is None:
+        await socket.close(code=4404, reason="code:no_session no live desktop session")
+        return
+    await serve(socket, session)
 
 
 async def serve(socket, session) -> None:

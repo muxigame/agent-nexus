@@ -13,6 +13,7 @@ import logging
 import os
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -506,6 +507,13 @@ def desktop_close_reason(error, code=None) -> str:
     return text.encode("utf-8")[:CLOSE_REASON_BYTES].decode("utf-8", "ignore").rstrip()
 
 
+def picture_sid(socket) -> str:
+    """The sid of the socket the app takes this session's pictures from (``?picture=``, chosen by its page), or "":
+    the page draws them."""
+    sid = socket.query_params.get("picture", "")
+    return sid if 16 <= len(sid) <= 64 and sid.isascii() and sid.isalnum() else ""
+
+
 async def p2p_desktop(local, port, ticket: str, screen: int | None = None) -> None:
     """Bridge noVNC (a local WebSocket carrying raw RFB) to the other device's VNC over the tunnel.
 
@@ -530,13 +538,15 @@ class DesktopSession(ResumableSession):
 
     ``telemetry`` (lane_metrics.SessionTelemetry): what this session measures for ``links_report`` -- pictures
     per source, the lane's state and freezes, frame ages, fallbacks (only where the splice runs). ``measure``:
-    run the splice without a lane too (``remote.udp_lane`` auto at stage off: the inline video's baseline)."""
+    run the splice without a lane too (``remote.udp_lane`` auto at stage off: the inline video's baseline).
+
+    ``picture``: the app draws the pictures (:func:`picture_sid`); all of them go to the video socket of that sid."""
 
     what = "remote desktop"
 
     def __init__(self, path, ticket: str, *, screen: int | None = None, fresh_ticket=None, redial=None,
                  on_route=None, on_ready=None, lane_mode: str = "off", lane_reflectors=(), lane_options: dict | None = None,
-                 telemetry=None, measure: bool = False, passive: bool = False):
+                 telemetry=None, measure: bool = False, passive: bool = False, picture: str = ""):
         super().__init__(path, ticket, fresh_ticket=fresh_ticket, redial=redial, on_route=on_route)
         self.passive = passive
         if passive and (fresh_ticket is not None or redial is not None or lane_mode != "off" or measure):
@@ -552,7 +562,8 @@ class DesktopSession(ResumableSession):
         self.splice = None
         #: the browser's video socket (desktop_video.py): its sid (in the hello the browser gets, when the
         #: session runs a lane) and the sink attached now
-        self.video_sid = secrets.token_urlsafe(16)
+        self.video_sid = picture or secrets.token_urlsafe(16)
+        self.native = bool(picture)
         self.video = None
         self.screen = screen
         self.on_ready = on_ready
@@ -624,7 +635,7 @@ class DesktopSession(ResumableSession):
 
             stream = self.stream
             splice = self._lane_splice(local, lambda: stream.writer if stream is not None else writer) \
-                if self.lane_mode != "off" or self.measure else None
+                if self.lane_mode != "off" or self.measure or self.native else None
             sending = asyncio.Lock()
 
             async def down():
@@ -786,15 +797,26 @@ class DesktopSession(ResumableSession):
             if self.lane is not None:
                 self.lane.on_message(message)
 
-        def request_key() -> None:
-            if self.lane is not None:
-                self.lane.request_key()
+        def refresh() -> None:
+            """A whole picture of the host's RFB stream: its answer is a key frame."""
+            if splice.can_post:
+                current_writer().write(struct.pack(">BBHHHH", 3, 0, 0, 0, *splice.server.size))
 
-        splice = rfb_splice.Splice(on_lane=lane_message, on_hello=hello, request_key=request_key)
+        self._refresh = refresh
+        splice = rfb_splice.Splice(on_lane=lane_message, on_hello=hello, request_key=self.request_lane_key)
         if self.telemetry is not None:
             splice.on_picture = self.telemetry.picture
         self.splice = splice
+        if self.native:
+            self._hold_pictures()
         return splice
+
+    def _hold_pictures(self) -> None:
+        """Every picture waits for the app's socket, from a key frame on."""
+        from . import desktop_video
+        self.video = desktop_video.VideoSink(None, backlog=desktop_video.HOLD)
+        self.splice.take_pictures = True
+        self.splice.set_sink(self.video.offer)
 
     def lane_recheck(self) -> None:
         """The direct tunnel to the host just got through: a lane on a cloud relay's forwarder checks the
@@ -803,9 +825,11 @@ class DesktopSession(ResumableSession):
             self.lane.recheck()
 
     def request_lane_key(self) -> None:
-        """A key frame over the lane now (its PLI; the lane throttles)."""
-        if self.lane is not None:
+        """A key frame now: over the lane (its PLI; the lane throttles), or for the app in the RFB stream."""
+        if self.lane is not None and not (self.native and not self.splice.video_on):
             self.lane.request_key()
+        elif self.native:
+            self._refresh()
 
     def video_drawn(self, items) -> None:
         """The browser's video socket says when it drew which frames (desktop_video ``{"t":"drawn"}``)."""
@@ -817,9 +841,13 @@ class DesktopSession(ResumableSession):
         frame on, in place of the RFB stream (and of a socket attached before). False: this session runs no
         lane (the browser then keeps getting the video inline)."""
         splice = self.splice
-        if splice is None or splice.passthrough or self.lane is None:
+        if splice is None or splice.passthrough or (self.lane is None and not self.native):
             return False
         old, self.video = self.video, sink
+        if old is not None and old.send is None:
+            splice.sink = sink.offer
+            sink.take_over(old)
+            return True
         if old is not None and old is not sink:
             old.close()
         splice.set_sink(sink.offer)
@@ -828,6 +856,9 @@ class DesktopSession(ResumableSession):
     def detach_video(self, sink) -> None:
         """The video socket closed: the lane's frames go into the RFB stream again, from a key frame."""
         if self.video is not sink:
+            return
+        if self.native:
+            self._hold_pictures()
             return
         self.video = None
         if self.splice is not None:

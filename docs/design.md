@@ -1425,7 +1425,7 @@ for job in due(state=queued, next_at<=now):
 
 `.deb` 装的就是冻结好的程序，用户机器上不复制、不建环境、不 `uv sync`（`scripts/build_ubuntu.py`，`packaging/ubuntu/`）：
 
-- **布局**：`/usr/lib/agent-nexus/{core/anx + core/_internal, builtins/<名字>/bin/anx-<名字>, builtins/mcpkit（源码，只给用户自装插件做路径依赖）, tools/{uv, rg, muxi-p2p-agent}, default-config.json, SHA256.json, VERSION}`，加上 GTK 启动器自己的 `ubuntu_launcher.py`、`agent-nexus`、`startup.html`；`/usr/bin/anx` 是指向 `../lib/agent-nexus/core/anx` 的相对符号链接，`/usr/bin/agent-nexus` 是启动器。程序树来自 `build_release.frozen_files`（和 Windows/macOS 同一套检查：没有 `.venv`、`pyvenv.cfg`、`agent-nexus.json`、`uv.lock`、源码），冻结树里的符号链接（`av.libs` 的库）原样进包。私有版的 `.private/` 也在程序目录里，启动器第一次启动时复制到根目录（目录 0700、文件 0600）。`SHA256.json` 覆盖程序目录里除启动器三个文件外的一切（链接按 `symlink:<目标>` 计）。
+- **布局**：`/usr/lib/agent-nexus/{core/anx + core/_internal, builtins/<名字>/bin/anx-<名字>, builtins/mcpkit（源码，只给用户自装插件做路径依赖）, tools/{uv, rg, muxi-p2p-agent}, default-config.json, SHA256.json, VERSION}`，加上 GTK 启动器自己的 `ubuntu_launcher.py`、`agent-nexus`、`startup.html`，远程窗口的 `remote_windows.py` 和它的画面库 `libanx_picture.so`（`desktop/picture`，同在 22.04 上编译，§22.14）；`/usr/bin/anx` 是指向 `../lib/agent-nexus/core/anx` 的相对符号链接，`/usr/bin/agent-nexus` 是启动器。程序树来自 `build_release.frozen_files`（和 Windows/macOS 同一套检查：没有 `.venv`、`pyvenv.cfg`、`agent-nexus.json`、`uv.lock`、源码），冻结树里的符号链接（`av.libs` 的库）原样进包。私有版的 `.private/` 也在程序目录里，启动器第一次启动时复制到根目录（目录 0700、文件 0600）。`SHA256.json` 覆盖程序目录里除启动器三个文件外的一切（链接按 `symlink:<目标>` 计）。
 - **构建**：`freeze.py` 只能在目标系统上原生冻结，onedir 只能在构建时的 glibc 或更新的系统上运行，所以 CI 在 ubuntu-22.04 上冻结（包支持的最旧版本），`build_ubuntu.py --uv <Linux uv> --frozen build/frozen` 打包（`--no-portable` 只出 `.deb`；默认还出同样内容的便携 `tar.xz`）。核心不是 x86_64 ELF、`--uv` 不是 Linux uv、冻结树没有 `core/anx` 都拒绝。`make ubuntu` 用 `LINUX_FROZEN_DIR`（默认 `FROZEN_DIR`；在 Windows 上做全量构建时要把 Linux 上冻结好的树拷过来）。
 - **启动器只剩 GTK 外壳**（发行版的 `/usr/bin/python3` + `python3-gi`，只用标准库和 gi）：`--serve`、`anx …`、`anx exec|devices|wait|kill|cp`（以调用者身份 `execve`，不经 sudo）都直接运行 `core/anx --root <根>`；`session` 运行 `core/anx session-helper`；`--serve` 把 `/usr/lib/agent-nexus/tools` 放到 PATH 前面。删掉了把程序复制进根目录的 `prepare`、`presync`、`runtime_projects`、`runtime_env` 和所有 uv 路径；`prepare` 现在只建根目录、第一次时把 `default-config.json` 写成 `agent-nexus.json`、复制私有版的 `.private/`、清掉旧版本的程序副本。系统服务模式的根仍是 `/var/lib/agent-nexus`（`paths.frozen_root`：没有 `--root` 的 `/usr/bin/anx` 在有 `.system` 标记时就用它）。
 - **从旧版本迁移**（`ubuntu_launcher.retire_flat_copy`，第一次由冻结版启动时）：旧版本把程序复制进了根目录。只在根目录有 `.installed-version` 或 `.bundled-version`（旧启动器每次都写）、而且不是 git 检出（没有 `.git`）时动手——`ANX_ROOT` 指向开发目录时绝不删源码，按明确的清单删除：`agent_nexus/`、`mcpm/`、`.venv`、`builtins/`、`tools/{uv,python,uv-cache}`、`pyproject.toml`、`uv.lock`、`SHA256.json`、`.installed-version`、`.bundled-version`、`anx.ps1`、`anx.sh`，再加旧副本自己的 `SHA256.json` 列出的文件（README、`config/`、`schemas/`、`third_party/`、`tools/rg`……）和它们留下的空目录。永远不删 `agent-nexus.json`/`mcp-manager.json`、`secrets`、`plugins`、`plugin-data`、`.anx`、`wheels`、`.private`、`.system`、`migrated-from`；清单里的路径不能是绝对路径、不能含 `..`，路径上任何一级是符号链接就跳过（不会顺着链接删到根目录外面）。删之前把旧副本里内置插件的状态 `builtins/<名字>/logs` 移到 `plugin-data/<名字>/logs`；那里已经有了（冻结插件先启动过）就移到旁边的 `logs.migrated-<时间>`，永不随副本删掉。还有核心在为这个根应答（旧核心还在从副本里运行）时这次不删，下次启动再删。
@@ -2422,14 +2422,15 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
   - 事件用 `anx:tabs`（CustomEvent）推给页面。命令 `tab_window` 有自己的权限 `allow-tab-window`，运行时只授给 `view-*` 窗口里控制台的准确来源，参数里的 spec 逐项检查；主窗口调不到它，这些窗口也调不到 `window_shell`。
   - 藏窗口：macOS 不让窗口整个离开屏幕，用透明度 0；别的系统移到屏幕外。
   - 拖动中的窗口是由程序移动的，所以拖**标签页**时没有 Windows 的贴边分屏；拖栏上的空白处是系统拖动，贴边照常。
-- **普通浏览器和 Ubuntu 启动器**没有这一层：标签页脱出后在页面里画虚线框，松手时用 `BroadcastChannel`（`anx.tab-windows`）问别的窗口谁的栏在这个位置，没有就 `window.open`（`tab-host.js` 的 `browserHost`）。
+- **Ubuntu**（`packaging/ubuntu/remote_windows.py`，启动器自己的窗口，消息和页面与上面相同）：Wayland 既不告诉程序指针在哪，也不让程序摆放窗口，所以标签页交给系统的拖放（GTK 的 drag and drop）。松手前标签页留在原来的窗口里；到了另一个窗口的栏上，那边让出位置，松手就合并；放在别处成为新窗口（X11 上在松手的地方，Wayland 上由系统摆）。Wayland 不区分“放在别处”和按 Esc，两者都成为新窗口。
+- **普通浏览器**没有这一层：标签页脱出后在页面里画虚线框，松手时用 `BroadcastChannel`（`anx.tab-windows`）问别的窗口谁的栏在这个位置，没有就 `window.open`（`tab-host.js` 的 `browserHost`）。
 - **终端会话归核心**：`/api/remote/devices/{id}/terminal/ws` 的第一条消息是 `{"type":"session","id":…}`，接着是最近 2 MiB 输出的回放，再是 `{"type":"live"}`，之后和以前一样。另一个页面用 `?session=<id>` 接上同一个会话，原来的页面收到 `{"type":"moved"}` 和关闭码 4410。页面断开时会话立即结束，除非它先发过 `{"type":"hold"}`（正在换窗口），那样保留 30 秒；接不上的会话是 `{"type":"gone"}` 和 4411。到对方设备的那条连接不变，所以对方不需要更新。
-- **远程桌面**：换窗口是重新连接（`?screen=n`），连上之前显示拖出时的最后一帧。隐藏的桌面标签页 30 秒后断开，切回来再连。
+- **远程桌面**：换窗口是重新连接（`?screen=n`）；应用里画面跟着标签页走，不会黑（§22.14），浏览器里连上之前显示拖出时的最后一帧。隐藏的桌面标签页 30 秒后断开，切回来再连。
 - **一条中线**：栏高 40px，标签页文字、＋、状态、控制中心和窗口按钮的中心都在 20px。macOS 的红黄绿按钮由系统摆放：标题栏高度由窗口的工具栏样式决定，所以 `centre_lights` 给窗口装一个空的 `NSToolbar`（`UnifiedCompact`），系统的标题栏正好 40pt，按钮就居中，缩放和退出全屏后也一样；以前用固定坐标，窗口一缩放系统就把按钮放回 16pt。主窗口用同一段代码。
 - **颜色**：栏和内容总是深色（`color-scheme: dark`），状态颜色（`--ok` 等）在 `.tabwin` 里固定为深色底用的那组，不随应用的浅色主题变。
 - **全屏**：栏收起，指针碰到屏幕顶端时滑出来，Esc 退出。Windows 上无边框窗口的顶端盖着一条系统缩放区（Tauri 的 `undecorated_resizing`），会把指针截走，所以全屏期间窗口设为不可缩放（`free_top_edge`），退出时恢复。
 - **快捷键**只在终端标签页里生效（远程桌面要把按键原样送过去）：Ctrl+Shift+T / W、Ctrl+Tab；macOS 上是 ⌘T / ⌘W / ⌘1–9。
-- 测试：`tests/test_tab_window.cjs`（几何、命名、让位、两个浏览器窗口之间的合并）、`tests/test_term_sessions.py`、`tab_windows.rs` 的单元测试、`tests/test_tab_windows_native.py`（真实窗口：拖出后同一个会话、跟随、预览、合并、整窗合并、两块屏幕各成一窗再并回、中线对齐；需要 `ANX_NATIVE_VIEWER_FIXTURE`）。macOS 和 Windows 11 上都跑过；Windows 11 上另外用 `SendInput` 的真实鼠标试过排序、拖出、合并、全屏。Ubuntu 启动器还没在真机上试过。
+- 测试：`tests/test_tab_window.cjs`（几何、命名、让位、两个浏览器窗口之间的合并）、`tests/test_term_sessions.py`、`tab_windows.rs` 的单元测试、`tests/test_tab_windows_native.py`（真实窗口：拖出后同一个会话、跟随、预览、合并、整窗合并、两块屏幕各成一窗再并回、中线对齐；需要 `ANX_NATIVE_VIEWER_FIXTURE`）。macOS 和 Windows 11 上都跑过；Windows 11 上另外用 `SendInput` 的真实鼠标试过排序、拖出、合并、全屏。Ubuntu 是 `tests/test_remote_windows_gtk.py`：在一个没有屏幕的 GNOME（`tests/gtk/desktop.sh`）里用它自己的指针拖，Wayland 和 X11 都跑。
 
 ### 22.11 远程里又开了远程：由发起的人直接打开
 
@@ -2466,3 +2467,27 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
   - hello 的 `pads`：`yes`；`driver`，Windows 上没有 ViGEmBus 驱动（装过 Sunshine 之类串流软件的电脑一般已经有）；`no`，macOS 造虚拟手柄要苹果单独批准的权限，做不了。
   - Linux 用 uinput，只有 root 能用：系统服务里由核心建，会话助手用一行 `{"pad","state"}` 告诉它；不传震动。
 - 测试：`tests/test_sound.py`、`tests/test_gamepad.py`（CI 的 Linux 上建一个真的）、`tests/test_lane.py`、`tests/test_system_mode.py`、`tests/test_desktop_sound.cjs`、`tests/test_desktop_pads.cjs`。
+
+### 22.14 应用里的远程画面由应用自己画
+
+主人的决定：应用里的远程画面不走网页，Windows、macOS、Linux 各写各的显示部分；出错时**不退回**网页画面。网页画面（`desktop-h264.js`、`desktop-video.js`）留给浏览器里的控制台，两者并行，谁也不替谁。
+
+实测（1080p，从收到一张到它上屏，中位数）：网页 39–43 ms，原生 14–19 ms（Windows，RTX 4060，60 fps）。
+
+- **分工**：页面（`local/desktop.js`）仍管会话、键鼠和画面上面的一切（标签栏、控制中心、提示），画面所在的地方是透明的；应用在页面后面解码、显示。页面只发单向消息告诉应用拿哪个会话的画面、画在哪（`local/desktop-native.js`：`take`、`leave`、`show`、`hide`、`close`），应用用事件 `anx:picture` 报计数。
+- **从核心拿画面**：页面自己选一个 sid，放在会话地址里（`?picture=<sid>`）；这个会话的**每一张**画面，包括夹在 RFB 流里的，都送到同一个 sid 的视频连接（`/desktop/video?sid=`，中心模式的别的设备是 `/api/remote/desktop/video?sid=`）。应用的连接到之前先存着（最多 240 张，从关键帧开始）。
+- **画面属于标签页，不属于会话**：编号写在标签页的描述里（`picture`），会话重连、休眠时最后一张留着。标签页换窗口时应用先把画面移过去，再告诉那边的页面，所以没有黑的时候；多屏幕的一块拖出去时复制一份当时的画面（`copy`）。一个画面只归一个窗口，别的窗口发来的消息不理。
+- **共用的部分**（`desktop/picture`，crate `anx-picture`）：视频连接、排队、丢旧图要关键帧、30 秒内失败两次就换处理器解，处理器也不行才报 `unfit`、双方换编码（§22.4）、计数。每个系统一个文件，三样东西：位置（`Layer`）、画（`Painter`）、解码（`Decoder`）。
+
+| 系统 | 解码 | 显示 |
+| --- | --- | --- |
+| Windows | FFmpeg：显卡（D3D11VA）或处理器 | 页面下面的 DirectComposition 视觉对象，交换链 `FLIP_DISCARD`，`Present(0, RESTART)` |
+| macOS | VideoToolbox | WKWebView 下面的 `AVSampleBufferDisplayLayer` |
+| Linux | FFmpeg：NVIDIA 显卡（NVDEC）或处理器 | 透明的 WebKitGTK 下面的 `Gtk.GLArea`，OpenGL 换算颜色 |
+
+- **FFmpeg 不另外带**：用核心里 PyAV 已有的那份（`core/_internal/av.libs`），按名字取函数，所以程序没有变大多少，HEVC 也不需要微软的扩展。能解什么在启动时各真解一张试出来，放进握手（§22.4 的协商）。自动时仍只要能硬解的 AV1 / HEVC，其余用 H.264；4:4:4 在 Windows、Linux 上由处理器解，macOS 没有。
+- **Windows**：窗口不透明，WebView2 背景透明，视觉对象放在它下面（`topmost = false`）。显示器刷新率和画面帧率相同时，交换链里排着的旧图会被新的顶掉（`RESTART`，3 个缓冲），不会一直欠一帧。
+- **macOS**：不能用 Tauri 的 `with_webview`（它会让网页视图不释放），网页视图从窗口里找（`see_through`）。视图只在主线程释放。
+- **Linux**：启动器是 Python，所以 crate 编成 `libanx_picture.so`，用 ctypes 调（`launcher.rs`）；解好的图从显卡拷回内存再交给 OpenGL。PyAV 的 Linux 版 FFmpeg 只带 NVDEC，没有 VAAPI，**Intel、AMD 显卡的 Linux 电脑用处理器解**。用 NVIDIA 驱动时 WebKitGTK 默认不用显卡画页面，而那条路不清掉透明处的旧内容，所以启动器给远程窗口打开另一条（`WEBKIT_FORCE_DMABUF_RENDERER`、`WEBKIT_DMABUF_RENDERER_FORCE_SHM`），主窗口照旧。
+- **命令**：Windows、macOS 是 `remote_picture`，自己的权限 `allow-remote-picture`，和 `tab_window` 一样只给 `view-*` 窗口里控制台的准确来源；Linux 的消息带每次启动随机的口令，只认控制台的页面。
+- **测试**：`cargo test`（`desktop/picture`；`ANX_FFMPEG` 指向 `av.libs` 时每种编码在显卡和处理器上各解一遍，对颜色）、`tests/test_desktop_native.cjs`、`tests/test_desktop_video.py`；真实窗口里看屏幕上的颜色：`tests/test_tab_windows_native.py`（Windows、macOS）、`tests/test_remote_windows_gtk.py`（Linux）。CI 在三个系统上跑 crate 的测试，真实窗口的测试要手动跑。

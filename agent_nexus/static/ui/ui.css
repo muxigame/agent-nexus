@@ -750,6 +750,11 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .tabwin[data-kind="desktop"] { --tw-active: #06080b; }
 .tabwin.embedded { height: calc(100dvh - var(--winbar-h) - var(--topbar-h, 52px)); min-height: 320px; }
 :root[data-viewer] body { padding: 0; overflow: hidden; background: #0e1116; }
+/* the desktop app draws a remote desktop's picture behind the page (local/desktop-native.js) */
+:root[data-picture], :root[data-picture] body, :root[data-picture] .tabwin:not([data-kind]), :root[data-picture] .tabwin[data-kind="desktop"],
+:root[data-picture] .desktop-screen { background: transparent; }
+.desktop-behind { position: absolute; inset: 0; overflow: hidden; }
+.desktop-hole { position: absolute; box-shadow: 0 0 0 100vmax #000; }
 .page.tabwin-page { max-width: none; padding: 0; gap: 0; overflow: hidden; }
 
 /* one centre line, 20px down: the tabs' words, + and the menu, the status, the window's own buttons (on macOS the
@@ -937,6 +942,8 @@ kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--border-stro
 .desktop-poster { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; filter: blur(3px) brightness(.75); }
 .desktop-poster[hidden] { display: none; }
 .desktop-overlay[hidden] { display: none; }
+.desktop-overlay.late { animation: desktop-overlay-late .2s .8s both; }
+@keyframes desktop-overlay-late { from { opacity: 0; } }
 .desktop-overlay-text { font-size: 15px; font-weight: 600; }
 .desktop-overlay-hint { font-size: 12.5px; color: var(--desk-dim); max-width: 520px; text-wrap: pretty; }
 .desktop-overlay-hint:empty, .desktop-overlay-action:empty, .desktop-overlay-steps:empty { display: none; }

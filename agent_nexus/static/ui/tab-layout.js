@@ -66,6 +66,9 @@ export function cleanSpec(value) {
     if (Number.isInteger(value.screen) && value.screen >= 0 && value.screen < 100) spec.screen = value.screen;
     if (value.only) spec.only = true;
     if (/^data:image\/(jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value.poster || "") && value.poster.length < 400000) spec.poster = value.poster;
+    // the desktop app's picture goes with the tab (local/desktop-native.js)
+    for (const key of ["picture", "copy"]) if (/^[A-Za-z0-9]{16,64}$/.test(value[key] || "")) spec[key] = value[key];
+    if (spec.picture && Array.isArray(value.size) && value.size.length === 2 && value.size.every((n) => n > 0 && n < 65536)) spec.size = [...value.size];
   }
   for (const key of ["name", "detail", "os"]) if (value[key]) spec[key] = text(value[key], 200);
   return spec;

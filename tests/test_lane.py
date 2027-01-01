@@ -492,7 +492,7 @@ def _desktop_env(monkeypatch):
     return vnc
 
 
-async def _desktop(vnc, *, host_lane, viewer_mode, until, seconds=8.0):
+async def _desktop(vnc, *, host_lane, viewer_mode, until, seconds=8.0, picture=""):
     from agent_nexus import remote
     from agent_nexus import remote_hub as rh
     sessions = []
@@ -506,7 +506,7 @@ async def _desktop(vnc, *, host_lane, viewer_mode, until, seconds=8.0):
             await session.run()
 
     server = await asyncio.start_server(serve, "127.0.0.1", 0)
-    viewer = remote.DesktopSession(FakePath(server.sockets[0].getsockname()[1]), "the ticket", lane_mode=viewer_mode)
+    viewer = remote.DesktopSession(FakePath(server.sockets[0].getsockname()[1]), "the ticket", lane_mode=viewer_mode, picture=picture)
     browser = Browser()
     log: list = []
     running = asyncio.create_task(viewer.run(browser))

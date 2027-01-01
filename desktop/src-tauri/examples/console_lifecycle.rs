@@ -6,6 +6,10 @@ mod console_window;
 #[path = "../src/tab_windows.rs"]
 #[allow(dead_code)]
 mod tab_windows;
+#[path = "../src/picture.rs"]
+mod picture;
+#[path = "support/look.rs"]
+mod look;
 
 use std::{env, fs, path::PathBuf, sync::{Arc, atomic::{AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
 use serde_json::{json, Value};
@@ -36,6 +40,30 @@ fn lights(app: &tauri::AppHandle, window: &tauri::WebviewWindow) -> Value {
 #[cfg(not(target_os = "macos"))]
 fn lights(_: &tauri::AppHandle, _: &tauri::WebviewWindow) -> Value { Value::Null }
 
+/// The colours of a window at ``points`` (fractions of it), on the main thread; null when it cannot be read.
+fn colours(app: &tauri::AppHandle, window: &tauri::WebviewWindow, points: &Value) -> Value {
+    let points: Vec<(f64, f64)> = points.as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect();
+    let (own, (answer, answered)) = (window.clone(), std::sync::mpsc::channel());
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        let handle = own.ns_window().ok();
+        #[cfg(windows)]
+        let handle = own.hwnd().ok().map(|w| w.0);
+        let _ = answer.send(handle.and_then(look::look).map(|look| points.iter().map(|(x, y)| look.at(*x, *y)).collect::<Vec<_>>()));
+    });
+    json!(answered.recv_timeout(Duration::from_secs(2)).ok().flatten())
+}
+
+#[cfg(target_os = "macos")]
+fn unseen() -> bool { env::var_os("ANX_FIXTURE_UNSEEN").is_some_and(|value| !value.is_empty()) }
+
+/// Shown, and not only kept ready out of sight (tab_windows.rs stock).
+fn visible(window: &tauri::WebviewWindow) -> bool {
+    #[cfg(windows)]
+    if window.hwnd().is_ok_and(|w| look::cloaked(w.0)) { return false; }
+    window.is_visible().unwrap_or(false)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     assert_eq!(args.len(), 5, "expected fixture URL, isolated profile, control file, status file");
@@ -52,15 +80,23 @@ fn main() {
     let close_in_worker = close_requests.clone();
     let destroyed_in_worker = destroyed.clone();
     let app = tauri::Builder::default().manage(ConsoleWindowState::isolated(profile).with_viewer(tab_windows::open))
-        .manage(tab_windows::TabWindows::new(""))
-        .invoke_handler(tauri::generate_handler![tab_windows::tab_window])
+        .manage(tab_windows::TabWindows::new("", |_| env::var_os("ANX_FFMPEG").map(PathBuf::from)))
+        .manage(picture::Pictures::default()).invoke_handler(tauri::generate_handler![tab_windows::tab_window, picture::remote_picture])
+        .plugin(tauri::plugin::Builder::<_, ()>::new("unseen").on_webview_ready(|webview| {
+            #[cfg(target_os = "macos")]
+            if unseen() { if let Ok(window) = webview.window().ns_window() { look::hide(window); } }
+            let _ = webview;
+        }).build())
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            if unseen() { look::quiet(); }
             let app = app.handle().clone();
             console_window::open(&app, Target::Console(url.clone()));
             thread::spawn(move || {
                 let started = Instant::now();
                 let mut last_id = 0;
                 let mut error = String::new();
+                let mut seen = Value::Null;
                 loop {
                     if started.elapsed() > Duration::from_secs(240) { app.exit(2); return; }
                     if let Ok(command) = fs::read(&control).ok().and_then(|data| serde_json::from_slice::<Value>(&data).ok()).ok_or(()) {
@@ -113,6 +149,7 @@ fn main() {
                                         .map(|(x, y)| (x, y, command["down"].as_bool().unwrap_or(false)));
                                     Ok(())
                                 }
+                                "look" => { seen = window.as_ref().map(|window| colours(&app, window, &command["points"])).unwrap_or_default(); Ok(()) }
                                 "exit" => { app.exit(0); return; }
                                 _ => { error = format!("unknown test command: {action}"); Ok(()) }
                             };
@@ -130,11 +167,11 @@ fn main() {
                             "width":logical.map(|value|value.width), "height":logical.map(|value|value.height)})
                     });
                     write_status(&status, &json!({"pid":std::process::id(),"last_command":last_id,
-                        "windows":app.webview_windows().len(),"window":details,"error":error,
+                        "windows":app.webview_windows().len(),"window":details,"error":error,"look":seen,
                         "tab_windows":app.webview_windows().iter().filter(|(label, _)| label.starts_with("view-")).map(|(label, w)| {
                             let (at, size, scale) = (w.inner_position().unwrap_or_default(), w.inner_size().unwrap_or_default(), w.scale_factor().unwrap_or(1.0));
-                            json!({"label":label,"visible":w.is_visible().ok(),"title":w.title().ok(),"focused":w.is_focused().ok(),
-                                "lights":lights(&app, w),                                "x":at.x,"y":at.y,"width":size.width,"height":size.height,"scale":scale})
+                            json!({"label":label,"visible":visible(w),"title":w.title().ok(),"focused":w.is_focused().ok(),
+                                "lights":lights(&app, w), "x":at.x,"y":at.y,"width":size.width,"height":size.height,"scale":scale})
                         }).collect::<Vec<_>>(),
                         "close_requests":close_in_worker.load(Ordering::SeqCst),
                         "destroyed":destroyed_in_worker.load(Ordering::SeqCst)}));

@@ -19,7 +19,7 @@ _spec.loader.exec_module(_version)
 VERSION = _version.read_version(ROOT)
 PRIVATE_PACKAGE = "agent-nexus-private"
 #: The launcher's files in the program folder, outside its SHA256.json.
-LAUNCHER_FILES = ("ubuntu_launcher.py", "agent-nexus", "startup.html")
+LAUNCHER_FILES = ("ubuntu_launcher.py", "remote_windows.py", "agent-nexus", "startup.html")
 
 
 def packages(base, version=VERSION):
@@ -65,7 +65,7 @@ def verify_package(package):
             payload = files.get(prefix + path)
             payload = b"symlink:" + links[prefix + path].encode() if payload is None else payload
             assert hashlib.sha256(payload).hexdigest() == digest, path
-        for program_file in ("core/anx", "tools/uv"):
+        for program_file in ("core/anx", "tools/uv", "libanx_picture.so"):
             binary = files[prefix + program_file]
             assert binary[:4] == b"\x7fELF" and binary[18:20] == b"\x3e\x00", program_file
         assert links["usr/bin/anx"] == "../lib/agent-nexus/core/anx"
@@ -76,7 +76,8 @@ def verify_package(package):
         private = package.name.startswith(PRIVATE_PACKAGE + "_")
         assert (prefix + ".private/enrollment.json" in files) == private
         assert not json.loads(files[prefix + "default-config.json"])["cloud"]["enabled"]
-        compile(files["usr/lib/agent-nexus/ubuntu_launcher.py"], "ubuntu_launcher.py", "exec")
+        for source in ("ubuntu_launcher.py", "remote_windows.py"):
+            compile(files[prefix + source], source, "exec")
     print(package.name + ": Debian structure, hashes, the frozen Linux program and credential boundary passed")
 
 

@@ -59,7 +59,7 @@ class BuildPipelineTests(unittest.TestCase):
             "agent_nexus/static/icon.png": "fixture icon",
             "mcpm/cli.py": "# compatibility shim\n",
             "desktop/dist/index.html": "<html>startup</html>",
-            "packaging/ubuntu/ubuntu_launcher.py": "# current launcher\n",
+            "packaging/ubuntu/ubuntu_launcher.py": "# current launcher\n", "packaging/ubuntu/remote_windows.py": "# its windows\n",
             "packaging/ubuntu/agent-nexus": "#!/bin/sh\nexit 0\n",
             "packaging/ubuntu/agent-nexus.desktop": "[Desktop Entry]\nName=fixture\n",
             "packaging/ubuntu/agent-nexus.service": "[Unit]\n", "packaging/ubuntu/agent-nexus-session.desktop": "[Desktop Entry]\n",
@@ -407,6 +407,7 @@ class BuildPipelineTests(unittest.TestCase):
         (frozen / "core/anx").write_bytes(elf + b"core")
         (frozen / "core/_internal/libx.so.1.2").write_bytes(elf + b"lib")
         os.symlink("libx.so.1.2", frozen / "core/_internal/libx.so.1")
+        self.write("desktop/picture/target/release/libanx_picture.so", elf + b"picture")
         return frozen
 
     def test_ubuntu_package_is_the_frozen_program(self):
@@ -447,8 +448,10 @@ class BuildPipelineTests(unittest.TestCase):
             self.assertEqual(files["VERSION"], ubuntu.VERSION.encode() + b"\n")
             manifest = json.loads(files["SHA256.json"])
             self.assertIn("core/_internal/libx.so.1", manifest)
-            self.assertNotIn("ubuntu_launcher.py", manifest)
-            self.assertEqual(files["ubuntu_launcher.py"], (self.root / "packaging/ubuntu/ubuntu_launcher.py").read_bytes())
+            self.assertIn("libanx_picture.so", manifest)
+            for name in ("ubuntu_launcher.py", "remote_windows.py"):
+                self.assertNotIn(name, manifest)
+                self.assertEqual(files[name], (self.root / "packaging/ubuntu" / name).read_bytes())
         with open(self.out / f"agent-nexus_{ubuntu.VERSION}_amd64.deb", "rb") as handle:
             deb = handle.read()
         data = deb[deb.index(b"data.tar.xz/"):]
@@ -472,8 +475,14 @@ class BuildPipelineTests(unittest.TestCase):
                 ubuntu.build(linux_uv, self.out, frozen=release.stub_frozen(self.root / "stub-linux", windows=False))
             with self.assertRaisesRegex(FileNotFoundError, "freeze the client first"):
                 ubuntu.build(linux_uv, self.out, frozen=self.frozen)  # the Windows tree has no core/anx
+            frozen = self.linux_frozen()
             with self.assertRaisesRegex(ValueError, "--uv must be a Linux"):
-                ubuntu.build(self.uv, self.out, frozen=self.linux_frozen())
+                ubuntu.build(self.uv, self.out, frozen=frozen)
+            (self.root / "desktop/picture/target/release/libanx_picture.so").unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "build it first"):
+                ubuntu.build(linux_uv, self.out, frozen=frozen)
+            with self.assertRaisesRegex(ValueError, "not a Linux x86_64 library"):
+                ubuntu.build(linux_uv, self.out, frozen=frozen, picture=self.uv)
         self.assertFalse(list(self.out.glob("*.deb")) if self.out.exists() else [])
 
     def test_runtime_builds_without_optional_business_plugins(self):

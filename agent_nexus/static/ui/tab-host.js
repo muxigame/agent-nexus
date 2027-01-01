@@ -2,12 +2,12 @@
 //
 // Two hosts with one interface (tab-window.js uses whichever is there):
 //
-//   * nativeHost  -- the desktop app (desktop/src-tauri/src/tab_windows.rs). The page says "this tab left my bar"; from
-//     then on the app has a real window with that tab under the pointer, knows every window's tab strip, and tells
-//     the window it is dropped on. Nothing is drawn or measured across windows by a page.
-//   * browserHost -- a plain browser (and the Ubuntu launcher): pages cannot move windows there, so the tab becomes a
-//     window where it is dropped, or joins the window whose strip is under the pointer. The windows find each other
-//     over a BroadcastChannel.
+//   * nativeHost  -- the desktop app (desktop/src-tauri/src/tab_windows.rs; on Ubuntu packaging/ubuntu/
+//     remote_windows.py). The page says "this tab left my bar"; from then on the app moves it -- as a real window under
+//     the pointer, on Ubuntu by the system's drag and drop -- knows every window's tab strip, and tells the window it is
+//     dropped on. Nothing is drawn or measured across windows by a page.
+//   * browserHost -- a plain browser: pages cannot move windows there, so the tab becomes a window where it is dropped,
+//     or joins the window whose strip is under the pointer. The windows find each other over a BroadcastChannel.
 //
 // What travels is a tab's spec (tab-layout.js cleanSpec). A terminal's running session goes with it as an id.
 import { cleanSpec } from "/ui/tab-layout.js";
@@ -44,8 +44,8 @@ export function nativeHost(bridge, win = globalThis) {
   return {
     native: true,
     ...events,
-    /** the tab becomes a window under the pointer, which the app moves until the button is let go */
-    tear: (spec, grab) => ask("tear", { tab: spec, grab }).then(() => true, (error) => { console.warn("tab tear refused:", error); return false; }),
+    /** the tab becomes a window of its own or another's; false: it stays (on Ubuntu also after a drag back to its bar) */
+    tear: (spec, grab) => ask("tear", { tab: spec, grab }).then((left) => left !== false, (error) => { console.warn("tab tear refused:", error); return false; }),
     /** the window's only tab was dragged: the app moves this window, which another strip can take in */
     lift: (spec, grab) => ask("lift", { tab: spec, grab }).then(() => true, () => false),
     open: (spec) => ask("open", { tab: spec }).then(() => true, () => false),
@@ -103,7 +103,7 @@ export function browserHost({ win = globalThis, blocked = () => {} } = {}) {
     const id = win.crypto?.randomUUID?.() || String(Date.now());
     try { win.localStorage.setItem(ADOPT_KEY + id, JSON.stringify({ at: Date.now(), tab: spec })); } catch { return false; }
     const opened = win.open(`${win.location.href.split("#")[0]}#/viewer?viewer=1&adopt=${id}`, `anx-tab-${id}`, features);
-    // the desktop app and the Ubuntu launcher open it themselves and give the page nothing back
+    // an app opens it itself and gives the page nothing back
     if (opened || win.__ANX_DESKTOP__ || win.__ANX_NATIVE_POPUPS__) return true;
     win.localStorage.removeItem(ADOPT_KEY + id);
     blocked();

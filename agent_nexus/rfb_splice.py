@@ -14,7 +14,8 @@ injects lane frames only between those two markers, starting at the first key fr
 ``frame``; frames that arrive over UDP before the marker do over TCP wait for it.
 
 With the browser's video socket attached (desktop_video, ``set_sink``) the same admitted frames go there
-instead of into the RFB stream; the marker and size rules are the same.
+instead of into the RFB stream; the marker and size rules are the same. For the app, which draws the picture itself
+(``take_pictures``), the pictures the host writes into the RFB stream go there as well: the page gets none.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ import struct
 from collections import deque
 
 from . import lane_wire as lw
+from .vnc_h264 import starts_key
 
 log = logging.getLogger(__name__)
 
@@ -248,6 +250,7 @@ class ServerParser:
         bpp = self.client.bpp
         size = None
         picture = False
+        rects = []  # the H.264 rectangles: (start, end, width, height)
         for _ in range(count):
             if len(buf) < pos + 12:
                 return None
@@ -259,7 +262,8 @@ class ServerParser:
             elif encoding == H264:
                 if len(buf) < pos + 8:
                     return None
-                pos += 8 + struct.unpack_from(">I", buf, pos)[0]
+                rects.append((pos - 12, pos + 8 + struct.unpack_from(">I", buf, pos)[0], w, h))
+                pos = rects[-1][1]
                 picture = True
             elif encoding == CURSOR:
                 pos += w * h * bpp + ((w + 7) // 8) * h
@@ -294,7 +298,7 @@ class ServerParser:
             self.size = size
         if picture:
             self.pictures += 1
-        return self._take(pos, 0, size)
+        return self._take(pos, 0, rects)
 
 
 def h264_update(width: int, height: int, data: bytes, reset: bool) -> bytes:
@@ -333,6 +337,8 @@ class Splice:
         #: (the browser's video socket, desktop_video.VideoSink.offer); None -- into the RFB stream
         self.sink = None
         self.sunk = 0
+        #: the sink gets the RFB stream's own pictures as well
+        self.take_pictures = False
         #: ``on_picture(source)`` for every picture the browser gets: "inline" (a framebuffer update with one,
         #: from the host's RFB stream) or "lane" (a lane frame let in, or given to the sink) -- lane_metrics
         self.on_picture = None
@@ -378,7 +384,9 @@ class Splice:
         self._picture("inline", self.server.pictures - before)
         out: list[bytes] = []
         run: list[bytes] = []
-        for kind, chunk, _info in items:
+        for kind, chunk, rects in items:
+            if self.take_pictures and rects:
+                chunk = self._without_pictures(chunk, rects)
             if kind == EXT_TYPE and len(chunk) <= EXT_PEEK + 8:
                 message = self._ext(chunk)
                 if message is not None:
@@ -406,6 +414,22 @@ class Splice:
         if run:
             out.append(b"".join(run))
         return out
+
+    def _without_pictures(self, update: bytes, rects: list) -> bytes:
+        """A framebuffer update with its pictures given to the sink. What is left goes to the page, an update without
+        a rectangle too: noVNC asks for the next one when it has read it."""
+        left, at = [], 4
+        for start, end, width, height in rects:
+            left.append(update[at:start])
+            at = end
+            data = update[start + 20:end]
+            if not data:
+                continue
+            flags = (lw.F_KEY if starts_key(data) else 0) | (lw.F_RESET_CTX if update[start + 19] else 0)
+            self.sunk += 1
+            self.sink(lw.Frame(0, 0, data, flags), width, height, data)
+        count = struct.unpack_from(">H", update, 2)[0] - len(rects)
+        return b"".join((struct.pack(">BxH", 0, count), *left, update[at:]))
 
     @staticmethod
     def _ext(chunk: bytes):

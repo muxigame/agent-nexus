@@ -37,7 +37,7 @@ NVENC_LICENSE = "LICENSE-nvEncodeAPI.txt"
 # shell's frontendDist. These modules jointly define the inline FBU contract.
 DESKTOP_VIEWER_ASSETS = (
     "local/app.js", "local/desktop.js", "local/desktop-rfb.js", "local/desktop-h264.js",
-    "local/desktop-sps.js",
+    "local/desktop-native.js", "local/desktop-sps.js",
     "vendor/novnc/core/rfb.js", "vendor/novnc/core/display.js",
     "vendor/novnc/core/websock.js", "vendor/novnc/core/decoders/h264.js",
 )
@@ -156,6 +156,7 @@ FROZEN_CORE = "core/anx.exe"
 FROZEN_UV = "tools/uv.exe"
 LINUX_CORE = "core/anx"
 LINUX_UV = "tools/uv"
+LINUX_PICTURE = "libanx_picture.so"
 DEFAULT_CONFIG = "default-config.json"
 #: Never in a frozen runtime: an environment to build, a project to sync, or the source it would run.
 FROZEN_FORBIDDEN_NAMES = {"pyvenv.cfg", "uv.lock", "anx.ps1", "anx.sh", CLIENT_CONFIG, "mcp-manager.json"}
@@ -174,6 +175,7 @@ def verify_frozen_runtime(entries, config=DEFAULT_CONFIG, linux=False):
     if linux:
         require(linux_x86_64(entries.get(LINUX_CORE, b"")), "Ubuntu core is not a frozen Linux x86_64 executable")
         require(linux_x86_64(entries.get(LINUX_UV, b"")), "Ubuntu uv is not Linux x86_64 ELF")
+        require(linux_x86_64(entries.get(LINUX_PICTURE, b"")), "Ubuntu picture library is not Linux x86_64 ELF")
         require(not any(name.endswith(".exe") for name in entries), "Ubuntu program carries a Windows executable")
     else:
         require(entries.get(FROZEN_CORE, b"").startswith(b"MZ"), "Runtime core is not a frozen PE executable")
@@ -296,12 +298,13 @@ def read_tar(data):
 
 
 #: The launcher's files in the program folder (not part of its SHA256.json).
-LAUNCHER_FILES = ("ubuntu_launcher.py", UBUNTU_LAUNCHER, "startup.html")
+LAUNCHER_FILES = ("ubuntu_launcher.py", "remote_windows.py", UBUNTU_LAUNCHER, "startup.html")
 
 
 def verify_launcher(entries, modes, root, prefix):
     source_map = {
         "ubuntu_launcher.py": "packaging/ubuntu/ubuntu_launcher.py",
+        "remote_windows.py": "packaging/ubuntu/remote_windows.py",
         UBUNTU_LAUNCHER: "packaging/ubuntu/" + UBUNTU_LAUNCHER,
         "startup.html": "desktop/dist/index.html",
     }
@@ -309,7 +312,7 @@ def verify_launcher(entries, modes, root, prefix):
         path = prefix + name
         require(path in entries and entries[path] == (root / relative).read_bytes(),
                 "Ubuntu launcher source mismatch: " + name)
-        require(modes[path] == (0o644 if name == "startup.html" else 0o755),
+        require(modes[path] == (0o644 if name in ("startup.html", "remote_windows.py") else 0o755),
                 "Ubuntu launcher permissions mismatch: " + name)
 
 

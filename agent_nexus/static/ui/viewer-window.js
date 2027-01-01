@@ -42,6 +42,7 @@ export async function mountViewer(route, kinds) {
   restoreTheme();
   cacheGets(["/api/devices", "/api/peer-network/device"]);  // every tab asks for its device's name and what it offers
   document.documentElement.dataset.viewer = "";
+  if (window.__ANX_PICTURE__) document.documentElement.dataset.picture = "";
   document.title = "Agent Nexus";
   const win = tabWindow(document.body, { kinds });
   window.addEventListener("pagehide", () => win.dispose(), { once: true });

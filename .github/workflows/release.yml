@@ -357,6 +357,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "9.0.x"
@@ -378,6 +379,7 @@ jobs:
           ANX_P2P_TOOLS: build/p2p
         run: |
           set -eu
+          (cd desktop/picture && cargo rustc --release --locked --lib --crate-type cdylib)
           uv run python scripts/build_ubuntu.py --uv "$(command -v uv)" --frozen build/frozen --out build/ubuntu
           uv run python scripts/verify_ubuntu.py build/ubuntu
           cp build/ubuntu/agent-nexus_*_amd64.deb dist/

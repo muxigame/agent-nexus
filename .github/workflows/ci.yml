@@ -240,7 +240,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: desktop/src-tauri
+          workspaces: |
+            desktop/src-tauri
+            desktop/picture
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -255,6 +257,8 @@ jobs:
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
       - name: anx forwarder (desktop/anx-forwarder)
         run: cargo test --locked --manifest-path desktop/anx-forwarder/Cargo.toml
+      - name: The remote desktop's picture (desktop/picture)
+        run: cargo test --locked --manifest-path desktop/picture/Cargo.toml
 
   # The app as a user gets it (docs/design.md §9.5.1-9.5.2): the real frozen program, the real installer/bundle/
   # package, then an install and a first start. Windows: the public NSIS installer (unsigned: no updater key here),
@@ -287,11 +291,11 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
       - uses: dtolnay/rust-toolchain@stable
-        if: runner.os != 'Linux'
       - uses: Swatinem/rust-cache@v2
-        if: runner.os != 'Linux'
         with:
-          workspaces: desktop/src-tauri
+          workspaces: |
+            desktop/src-tauri
+            desktop/picture
           cache-all-crates: true
       - name: Tauri CLI
         if: runner.os != 'Linux'
@@ -321,10 +325,19 @@ jobs:
           else
             uv run --no-project python scripts/freeze.py --out build/frozen
           fi
+      # every codec decodes with the FFmpeg that ships (on macOS with the system's own)
+      - name: The remote desktop's picture, with the frozen program's FFmpeg
+        timeout-minutes: 15
+        env:
+          ANX_FFMPEG: ${{ github.workspace }}/build/frozen/core/_internal/av.libs
+        run: cargo test --locked --manifest-path desktop/picture/Cargo.toml -- --nocapture
       - name: Ubuntu package (.deb of the frozen program)
         if: runner.os == 'Linux'
         timeout-minutes: 20
-        run: uv run python scripts/build_ubuntu.py --uv "$(command -v uv)" --frozen build/frozen --out build/ubuntu --no-portable
+        run: |
+          set -eu
+          (cd desktop/picture && cargo rustc --release --locked --lib --crate-type cdylib)
+          uv run python scripts/build_ubuntu.py --uv "$(command -v uv)" --frozen build/frozen --out build/ubuntu --no-portable
       - name: Ubuntu package installs and runs in clean containers (22.04, 24.04)
         if: runner.os == 'Linux'
         timeout-minutes: 20

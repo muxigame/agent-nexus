@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import struct
 import sys
@@ -1650,8 +1651,6 @@ def test_the_lane_video_reaches_the_browsers_video_socket_end_to_end(monkeypatch
     """A real host VNC with the lane and a viewer core asking for it (test_lane's harness): the hello the
     browser gets carries lane_ws (the host's own does not), the video socket attached by that sid gets the
     lane's frames starting with a key frame, and the RFB stream stops carrying them."""
-    import contextlib
-
     from test_lane import Browser, FakePath, _browser, _desktop_env
 
     from agent_nexus import desktop_video as dv
@@ -1713,6 +1712,86 @@ def test_the_lane_video_reaches_the_browsers_video_socket_end_to_end(monkeypatch
         assert viewer.video is None and sink.closed, "the session's end closes the video socket"
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["off", "lan"])
+def test_every_picture_of_an_app_session_goes_to_its_socket(monkeypatch, mode):
+    """The app draws the picture (remote.picture_sid): what the host writes into the RFB stream and what comes over
+    the lane both wait for the app's socket, from a key frame on and in order; the page gets its updates without
+    them. A socket that comes back starts at a new key frame."""
+    from test_lane import _desktop, _desktop_env
+
+    from agent_nexus import desktop_video as dv
+    from agent_nexus import lane_wire as wire
+    from agent_nexus import remote
+    vnc = _desktop_env(monkeypatch)
+    viewers, tasks = [], []
+    hold = remote.DesktopSession._hold_pictures
+    monkeypatch.setattr(remote.DesktopSession, "_hold_pictures", lambda self: (viewers.append(self), hold(self))[1])
+
+    async def pictures(viewer, count):
+        got = []
+
+        async def send(data):
+            got.append(dv.unpack(data))
+        sink = dv.VideoSink(send, viewer.request_lane_key)
+        assert viewer.attach_video(sink)
+        tasks.append(asyncio.create_task(sink.run()))
+        while len(got) < count:
+            await asyncio.sleep(0.01)
+        sink.close()
+        viewer.detach_video(sink)
+        return got
+
+    async def app():
+        while not viewers or len(viewers[0].video.queue) < 3 or (mode == "lan" and not viewers[0].splice.video_on):
+            await asyncio.sleep(0.01)
+        return [await pictures(viewers[0], 12), await pictures(viewers[0], 8)]
+
+    async def scenario():
+        lane = {"digest": wire.ticket_digest("the ticket").hex(), "mode": "lan"} if mode == "lan" else None
+        running = asyncio.create_task(app())
+        log = []
+        with contextlib.suppress(asyncio.TimeoutError):  # the page's stream is still once the lane has the video
+            *_, log = await _desktop(vnc, host_lane=lane, viewer_mode=mode, until=lambda *_: running.done(), picture="a" * 22,
+                                     seconds=4.0 if mode == "lan" else 8.0)
+        first, second = await asyncio.wait_for(running, 1)
+        assert not [item for item in log if item[0] == "h264"], "the page decodes nothing"
+        for got in (first, second):
+            assert got[0]["key"] and (got[0]["width"], got[0]["height"]) == (64, 48)
+            numbers = [g["frame"] for g in got if g["frame"]]  # those of the lane; 0: out of the RFB stream
+            assert numbers == sorted(numbers) and bool(numbers) is (mode == "lan")
+
+    asyncio.run(scenario())
+
+
+def test_an_update_without_its_pictures_keeps_the_rest_of_it():
+    """A framebuffer update with a picture, a cursor and a new size: the sink gets the picture with its flags, the
+    page the other two rectangles and the right count -- none left is an update still (noVNC then asks again)."""
+    from agent_nexus import rfb_splice
+    splice = rfb_splice.Splice()
+    splice.client.phase = splice.server.phase = "msgs"
+    got = []
+    splice.take_pictures = True
+    splice.set_sink(lambda frame, w, h, au: got.append((frame.key, frame.reset, w, h, au)))
+    key = b"\x00\x00\x00\x01\x67sps\x00\x00\x00\x01\x65idr"
+    size = struct.pack(">HHHHi", 0, 0, 64, 48, rfb_splice.DESKTOP_SIZE)
+    cursor = struct.pack(">HHHHi", 0, 0, 8, 1, rfb_splice.CURSOR) + bytes(8 * 4 + 1)
+    picture = rfb_splice.h264_update(64, 48, key, True)[4:]
+    (left,) = splice.down(struct.pack(">BxH", 0, 3) + size + picture + cursor)
+    assert left == struct.pack(">BxH", 0, 2) + size + cursor
+    assert got == [(True, True, 64, 48, key)] and splice.server.size == (64, 48)
+    (left,) = splice.down(rfb_splice.h264_update(64, 48, b"\x00\x00\x00\x01\x41p", False))
+    assert left == struct.pack(">BxH", 0, 0) and got[1][:2] == (False, False)
+
+
+@pytest.mark.parametrize("data, key", [
+    (b"\0\0\0\1\x67s\0\0\0\1\x68p\0\0\0\1\x65i", True), (b"\0\0\0\1\x09\x10\0\0\0\1\x41p", False), (b"\0\0\1\x41p", False),
+    (b"\0\0\0\1\x40\1v\0\0\0\1\x42\1s\0\0\0\1\x26\1i", True), (b"\0\0\0\1\x02\1p", False),
+    (b"\x12\0\x0a\x01\0", True), (b"\x12\0\x32\x01\0", False), (b"", False)])
+def test_a_key_picture_is_told_in_every_codec(data, key):
+    from agent_nexus.vnc_h264 import starts_key
+    assert starts_key(data) is key
 
 
 def test_a_session_without_a_lane_refuses_the_video_socket_and_its_hello_has_no_lane_ws(monkeypatch):

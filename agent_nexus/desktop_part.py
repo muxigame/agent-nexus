@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hmac
 import logging
 import socket
 from pathlib import Path
@@ -178,8 +177,8 @@ class DesktopPart:
         return True
 
     async def view(self, websocket) -> None:
-        """``/desktop/ws?token=&screen=``: one viewer session, for the page the core gave the token to."""
-        from .remote import DesktopSession, desktop_close_reason
+        """``/desktop/ws?token=&screen=&picture=``: one viewer session, for the page the core gave the token to."""
+        from .remote import DesktopSession, desktop_close_reason, picture_sid
         if not await self._accept(websocket):
             return
         token = websocket.query_params.get("token", "")
@@ -210,7 +209,7 @@ class DesktopPart:
                            "lane_reflectors": self.reflectors, "lane_options": self._lane_options(token, mode),
                            "telemetry": telemetry, "measure": self.lane_setting == "auto",
                            "on_ready": lambda _session: self.link.note("ready", token=token), **self._moves(token, path)}
-            session = self.sessions[token] = DesktopSession(path, opened["ticket"], **options)
+            session = self.sessions[token] = DesktopSession(path, opened["ticket"], picture=picture_sid(websocket), **options)
             self.sockets[token] = websocket
             await session.run(websocket)
         except (ConnectionError, OSError, asyncio.TimeoutError) as exc:
@@ -264,12 +263,7 @@ class DesktopPart:
         from . import desktop_video
         if not await self._accept(websocket):
             return
-        sid = websocket.query_params.get("sid", "").encode()
-        session = next((live for live in self.sessions.values() if hmac.compare_digest(live.video_sid.encode(), sid)), None)
-        if session is None:
-            await websocket.close(code=4404, reason="code:no_session no live desktop session")
-            return
-        await desktop_video.serve(websocket, session)
+        await desktop_video.answer(websocket, self.sessions.values())
 
     async def stop(self) -> None:
         if self.server is not None:
