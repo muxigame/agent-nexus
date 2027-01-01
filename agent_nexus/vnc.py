@@ -2519,8 +2519,12 @@ class Session:
             if reason is not None:
                 state.update(reason.row)
             self._trace_frame_pace_state = (pace,state)
-        if wait > 0:
+        # Again until it has passed: before Python 3.13 asyncio's clock moves in 15.6 ms steps on Windows, and a timer due
+        # within one step runs with whatever wakes the loop -- each mouse message of a drag: 150 pictures a second at a
+        # limit of 60, the extra ones settle frames of a picture already sent.
+        while wait > 0:
             await asyncio.sleep(wait)
+            wait = interval - (time.monotonic() - self.last_capture)
         # the lane's pre-encode skip: no capture while its pacer still holds more than a frame interval
         # (the pacer flushes what is older than lane.PACER_AGE, so this never waits long)
         for _ in range(20):

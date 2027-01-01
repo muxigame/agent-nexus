@@ -424,6 +424,29 @@ def test_frames_keep_to_the_frame_interval_with_the_prefetch(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_a_timer_that_fires_early_does_not_shorten_the_frame_interval(monkeypatch):
+    """Windows before Python 3.13: any message wakes the loop, and a timer due within 15.6 ms runs with it. A drag then
+    gave 150 pictures a second at a limit of 60."""
+    from types import SimpleNamespace
+
+    from agent_nexus import vnc
+    real = asyncio.sleep
+
+    async def scenario():
+        async def nothing():
+            pass
+
+        host = SimpleNamespace(pending=asyncio.Event(), flow=SimpleNamespace(wait=nothing), _control=lambda: None, rerate=False,
+                               _interval=lambda: 0.05, last_capture=vnc.time.monotonic(), on_lane=False, lane=None, switch_to=None,
+                               relayout=False, screen=SimpleNamespace(width=64, height=48), _screen_size=(64, 48))
+        host.pending.set()
+        monkeypatch.setattr(asyncio, "sleep", lambda delay, *a: real(min(delay, 0.002), *a))
+        await vnc.Session._pace(host)
+        assert vnc.time.monotonic() - host.last_capture >= 0.05
+
+    asyncio.run(scenario())
+
+
 def test_a_new_quality_takes_effect_on_a_still_screen(monkeypatch):
     class Big(FakeScreen):
         width, height = 2560, 1440
