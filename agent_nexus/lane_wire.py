@@ -7,7 +7,7 @@ back; the endpoint, punching and congestion control live elsewhere.
 Datagram::
 
     header (14 bytes, also the AEAD associated data)
-        u8  0xA0 | type     MEDIA 1, FEC 2, NACK 3, FB 4, PLI 5, PROBE 6, PONG 7, BYE 8, BIND 0xF
+        u8  0xA0 | type     MEDIA 1, FEC 2, NACK 3, FB 4, PLI 5, PROBE 6, PONG 7, BYE 8, SOUND 9, BIND 0xF
         u8  dir             0 host->viewer (h2v), 1 viewer->host (v2h)
         u64 sid             lane session id (the relay routes on it without decrypting)
         u32 pseq            per-direction packet sequence, never reused under one key
@@ -36,6 +36,8 @@ Inner bodies (all big endian):
     PROBE  u8 gen, u16 pair, u32 token, u64 ts_us, padding
     PONG   u8 gen, u16 pair, u32 token, u64 echo_ts_us, u32 hold_us
     BYE    u8 reason
+    SOUND  n x (u32 number, u16 length, Opus packet)   -- 20 ms each, the newest first: a lost datagram's
+           packet is in the next ones too, and sound is never sent again
 
 MEDIA flags: KEY (an IDR access unit), RESET_CTX (the decoder must be reset first: new
 encoder or resolution), RTX (a retransmission; it has a new pseq). ``gen`` is the lane
@@ -63,8 +65,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 # --------------------------------------------------------------------------- constants
 
 MAGIC = 0xA0
-MEDIA, FEC, NACK, FB, PLI, PROBE, PONG, BYE, BIND = 1, 2, 3, 4, 5, 6, 7, 8, 0xF
-TYPES = frozenset((MEDIA, FEC, NACK, FB, PLI, PROBE, PONG, BYE, BIND))
+MEDIA, FEC, NACK, FB, PLI, PROBE, PONG, BYE, SOUND, BIND = 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xF
+TYPES = frozenset((MEDIA, FEC, NACK, FB, PLI, PROBE, PONG, BYE, SOUND, BIND))
 H2V, V2H = 0, 1
 HOST, VIEWER = "host", "viewer"
 
@@ -90,6 +92,7 @@ MAX_FB_SAMPLES = 128
 _PLI = struct.Struct(">II")
 _PROBE = struct.Struct(">BHIQ")
 _PONG = struct.Struct(">BHIQI")
+_SOUND = struct.Struct(">IH")
 BIND_TOKEN_LEN = 16
 _U32 = 0xFFFFFFFF
 #: the types sealed in the checks' own pseq space (see the module docstring)
@@ -429,6 +432,35 @@ class Bye:
         return bytes((self.reason,))
 
 
+@dataclass(frozen=True)
+class Sound:
+    """``packets``: (number, Opus packet), the newest first; those that do not fit are left out."""
+    packets: tuple[tuple[int, bytes], ...]
+    ptype = SOUND
+
+    def pack(self) -> bytes:
+        out = b""
+        for number, packet in self.packets:
+            item = _SOUND.pack(number & _U32, len(packet)) + packet
+            if len(out) + len(item) > MAX_BODY:
+                break
+            out += item
+        return out
+
+
+def _sound(body: bytes) -> Sound | None:
+    packets, at = [], 0
+    while at < len(body):
+        if len(body) - at < _SOUND.size:
+            return None
+        number, size = _SOUND.unpack_from(body, at)
+        at += _SOUND.size + size
+        if at > len(body):
+            return None
+        packets.append((number, body[at - size:at]))
+    return Sound(tuple(packets)) if packets else None
+
+
 def _media(body: bytes) -> Media | None:
     if len(body) < _MEDIA.size or len(body) - _MEDIA.size > MAX_FRAG:
         return None
@@ -495,6 +527,7 @@ _DECODERS = {
     PROBE: _fixed(Probe, _PROBE, exact=False),
     PONG: _fixed(Pong, _PONG),
     BYE: _fixed(Bye, struct.Struct(">B")),
+    SOUND: _sound,
 }
 
 

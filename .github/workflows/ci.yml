@@ -76,6 +76,10 @@ jobs:
       - name: Install Linux desktop test dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb
+      - name: Let the tests make a game pad (tests/test_gamepad.py)
+        if: runner.os == 'Linux'
+        run: sudo modprobe uinput && sudo chmod 666 /dev/uinput
+        continue-on-error: true
       - run: uv sync --frozen
       - name: Runtime imports resolve without dev dependencies
         run: uv run --frozen --no-dev --isolated python scripts/check_runtime_imports.py

@@ -33,6 +33,7 @@ import time
 from collections import deque
 from threading import local
 
+from . import gamepad, sound
 from .nested import nested
 from .vnc_cadence import CADENCE_MESSAGE, FenceCadence, SendCadence
 
@@ -1363,6 +1364,12 @@ class Session:
         self.lane = None
         self.on_lane = False
         self.lane_gen = None
+        #: the viewer hears this computer (sound.py): ends that; and what waits for the stream, 0.2 s at most
+        self.unhear = None
+        self.sounds: deque = deque(maxlen=10)
+        self.sounding: asyncio.Task | None = None
+        self.pads = gamepad.Pads(self._rumble)
+        self.loop: asyncio.AbstractEventLoop | None = None
         self.lane_fps: int | None = None
         # mss keeps per-thread handles: every capture call runs on this one thread (the capture thread:
         # it also sleeps to each capture's deadline and compares the picture, off the event loop).
@@ -1519,6 +1526,7 @@ class Session:
         hooks = getattr(self.reader, "resume_hooks", None)  # a resumable stream (remote_hub, resume/1)
         if isinstance(hooks, list):
             hooks.append(self._resumed)
+        self.loop = loop
         self.screen = await loop.run_in_executor(self.capture, self._open_screen)
         if not self.passive:
             self.input = make_input(self.screen)
@@ -1585,6 +1593,8 @@ class Session:
                     if self.lane.link is not None:
                         log.info("remote desktop UDP lane: %s", self.lane.link.summary())
                     self.lane.close()
+            self._hear(False)
+            self.pads.close()
             if self.clip is not None:  # the paste folder goes with the session
                 self.clip.close()
             nested.viewers.discard(self._ext_send)
@@ -1842,6 +1852,11 @@ class Session:
             nested.taken(message.get("id"))
         elif kind == "volume" and not self.passive:
             self._spawn(self._volume(message.get("level"), message.get("muted")))
+        elif kind == "sound" and not self.passive:
+            self._hear(message.get("on") is True)
+        elif kind == "pad" and not self.passive:
+            if not self.yielding or message.get("s") is None:
+                self.pads.set(message.get("i"), message.get("s"))
         elif kind == "fb":
             # the viewer's report: acted on before the next frame (_pace -> _control), not here
             self.feedback.update(message)
@@ -1877,6 +1892,28 @@ class Session:
         from . import volume
         now = await asyncio.to_thread(volume.volume, level, muted)
         await self._ext_send({"t": "volume", **(now or {"level": None})})
+
+    def _hear(self, on: bool) -> None:
+        """``{"t":"sound","on"}``: what this computer plays goes to the viewer from now on, or no more."""
+        if self.unhear is not None:
+            self.unhear()
+        self.unhear = sound.sound.listen(self._sound) if on else None
+
+    def _sound(self, number: int, packet: bytes) -> None:
+        if self.lane is not None and self.lane.sound(number, packet):
+            return
+        self.sounds.append((number, packet))
+        if self.sounding is None or self.sounding.done():
+            self.sounding = self._spawn(self._send_sounds())
+
+    async def _send_sounds(self) -> None:
+        while self.sounds:
+            await self._ext_send(sound.message(*self.sounds.popleft()))
+
+    def _rumble(self, index: int, strong: int, weak: int) -> None:
+        """A game has pad ``index`` shake (on a thread of gamepad.py)."""
+        with contextlib.suppress(RuntimeError):  # the loop is gone
+            self.loop.call_soon_threadsafe(lambda: self._spawn(self._ext_send({"t": "rumble", "i": index, "s": [strong, weak]})))
 
     def _key_frame_asked(self) -> None:
         """``{"t":"kf"}``: a key frame now, at most one per KF_GAP. One asked for within the gap is put off to
@@ -1997,9 +2034,10 @@ class Session:
                 await clip.start()
             except Exception as exc:
                 log.warning("remote desktop: no clipboard (%s)", exc)
+        ours = () if self.passive else ("volume", "sound") if sound.available() else ("volume",)
         hello = {"t": "hello", "v": EXT_VERSION, "host_os": host_os(),
-                 "features": ["screens", *(clip.features if clip is not None else ()), *(() if self.passive else ("volume",))],
-                 "virtual_screen": not self.passive,
+                 "features": ["screens", *(clip.features if clip is not None else ()), *ours],
+                 "virtual_screen": not self.passive, "pads": "no" if self.passive else gamepad.offered(),
                  "video": list(VIDEO_FEATURES) + (["lane"] if self.lane_config is not None else [])}
         if clip is not None and clip.dir_ok:
             hello["clip_dir"] = str(clip.clip_dir.path)
@@ -2229,6 +2267,7 @@ class Session:
             self.keys_down.clear()
             self.input_mask = 0
             self._release_held()
+            self.pads.rest()
         if self.ext:
             self._spawn(self._ext_send({"t": "yield", "on": on}))
 

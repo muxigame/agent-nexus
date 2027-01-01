@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from . import paths
+from . import paths, sound
 from .federation import RoutingError
 
 log = logging.getLogger(__name__)
@@ -547,6 +547,8 @@ class DesktopSession(ResumableSession):
         self.lane_reflectors = list(lane_reflectors or [])
         self.lane_options = dict(lane_options or {})
         self.lane = None
+        #: what came over the lane of the host's sound, for the browser
+        self.sounds: asyncio.Queue = asyncio.Queue(50)
         self.splice = None
         #: the browser's video socket (desktop_video.py): its sid (in the hello the browser gets, when the
         #: session runs a lane) and the sink attached now
@@ -699,7 +701,8 @@ class DesktopSession(ResumableSession):
                             timing.finish(row)
 
             tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
-            frames = [asyncio.create_task(self._lane_frames(local, splice, sending))] \
+            frames = [asyncio.create_task(self._lane_frames(local, splice, sending)),
+                      asyncio.create_task(self._lane_sounds(local, splice, sending))] \
                 if splice is not None and self.lane_mode != "off" else []
             try:
                 self._service_ready = True
@@ -770,7 +773,7 @@ class DesktopSession(ResumableSession):
                             outer()
                     options["on_change"] = on_change
                 self.lane = lane_mod.ViewerLane(self.lane_mode, digest, post, reflectors=self.lane_reflectors,
-                                                **options)
+                                                on_sound=self._heard, **options)
                 if telemetry is not None:
                     telemetry.attach_lane(self.lane)
                 self.lane.start()
@@ -844,6 +847,19 @@ class DesktopSession(ResumableSession):
                 data = splice.frame(frame)
                 if data is not None:
                     await local.send_bytes(data)
+
+    def _heard(self, number: int, packet: bytes) -> None:
+        if not self.sounds.full():  # the browser takes nothing
+            self.sounds.put_nowait((number, packet))
+
+    async def _lane_sounds(self, local, splice, sending: asyncio.Lock) -> None:
+        """The lane's sound into the browser's stream, as the host puts it there without a lane."""
+        from . import rfb_splice
+        while True:
+            number, packet = await self.sounds.get()
+            async with sending:
+                if not splice.passthrough:
+                    await local.send_bytes(rfb_splice.ext_message(sound.message(number, packet)))
 
     def request_direct_upgrade(self, path) -> bool:
         """Move a ready session onto a direct tunnel that just opened, off a relay or the tunnel it replaces;

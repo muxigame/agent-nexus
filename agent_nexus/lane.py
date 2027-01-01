@@ -122,6 +122,8 @@ SAFETY_IDR = 10.0
 KEY_GAP = 0.3
 KEEPALIVE = 0.25
 SILENCE = 2.0
+#: a sound datagram's packets (20 ms each): its own and the ones before it
+SOUND_COPIES = 3
 #: the hole speaks after every report of the far end while video goes through it (at most 0.1 s apart)
 HOLE_STATE_LIFE = 5.0
 CHECK_WINDOW = lp.CHECK_WINDOW
@@ -1549,7 +1551,7 @@ class LaneLink:
 
     def __init__(self, endpoint: LaneEndpoint, role: str, sid: int, h2v: bytes, v2h: bytes, gen: int,
                  remote: list, *, rate: float = 3_000_000, on_change=None, on_use=None, on_frames=None,
-                 on_key=None, on_rate=None, check_window: float = CHECK_WINDOW, silence: float = SILENCE,
+                 on_key=None, on_rate=None, on_sound=None, check_window: float = CHECK_WINDOW, silence: float = SILENCE,
                  relay: lp.Relay | None = None, tunnel: tuple | None = None):
         now = time.monotonic()
         self.endpoint = endpoint
@@ -1587,6 +1589,10 @@ class LaneLink:
         self.consented: set[tuple] = set()
         self.ctl_top = -1
         self.on_change, self.on_use, self.on_frames = on_change, on_use, on_frames
+        #: viewer: ``on_sound(number, packet)``, each once and in order; host: the last packets
+        self.on_sound = on_sound
+        self.sound_top = -1
+        self.sounds: deque = deque(maxlen=SOUND_COPIES)
         self.wake: asyncio.Event | None = None
         self.task: asyncio.Task | None = None
         self.rx_dir = self.cipher.rx_dir
@@ -1708,6 +1714,11 @@ class LaneLink:
                     self._latch(tuple(addr), now)  # NAT rebinding, or the viewer moved to another pair
                 self.ctl_top = max(self.ctl_top, pseq)
                 self.sender.on_message(msg, now)
+        elif isinstance(msg, lw.Sound) and self.on_sound is not None:
+            for number, packet in reversed(msg.packets):
+                if number > self.sound_top:
+                    self.sound_top = number
+                    self.on_sound(number, packet)
         elif isinstance(msg, lw.Bye):
             self.close("bye", bye=False)
             return
@@ -1715,6 +1726,13 @@ class LaneLink:
             self.on_frames(self)
         if self.wake is not None:
             self.wake.set()
+
+    def sound(self, number: int, packet: bytes) -> None:
+        """Host: 20 ms of sound, at once and past the video's pacer. The peer tunnel's hole repairs what is lost;
+        elsewhere the packets before it go along."""
+        self.sounds.appendleft((number, packet))
+        packets = tuple(self.sounds) if self.sender.ctl.hole is None else ((number, packet),)
+        self.endpoint.sendto(self._seal(lw.Sound(packets)), self.dest)
 
     def _latch(self, addr: tuple, now: float) -> None:
         """Host: send the video to ``addr`` if it is a checked address, else check it first (``_consent``)."""
@@ -1929,6 +1947,13 @@ class HostLane:
             link.wake.set()
         return frame
 
+    def sound(self, number: int, packet: bytes) -> bool:
+        """False: not over the lane now."""
+        if not self.usable:
+            return False
+        self.link.sound(number, packet)
+        return True
+
     def backlogged(self, interval: float) -> bool:
         sender = self.sender
         return sender is not None and self.usable and sender.backlog() > interval
@@ -2019,7 +2044,7 @@ class ViewerLane:
 
     def __init__(self, mode: str, digest: bytes, post, *, reflectors=(), endpoint=None, gather_fn=None,
                  retry_every: float = RETRY_EVERY, retry_max: int = RETRY_MAX, check_window: float = CHECK_WINDOW,
-                 on_change=None, relay_fn=None, p2p_udp_fn=None):
+                 on_change=None, on_sound=None, relay_fn=None, p2p_udp_fn=None):
         self.mode = mode_of(mode)
         self.digest = digest
         self.post = post
@@ -2030,6 +2055,7 @@ class ViewerLane:
         self.retry_max = retry_max
         self.check_window = check_window
         self.on_change = on_change
+        self.on_sound = on_sound
         #: ``p2p_udp_fn()``: (loopback port, in a shared hole?) of the live peer tunnel's datagram bridge, or None
         self.p2p_udp_fn = p2p_udp_fn
         self.gen = 0
@@ -2165,7 +2191,8 @@ class ViewerLane:
             # an older host ignores the relay: it never binds there, so neither does this end
             relay = self.relay if message.get("relay") == 1 else None
             self.link = LaneLink(self.endpoint, lw.VIEWER, sid, *keys, self.gen, remote, on_change=self._changed,
-                                 on_use=self._use, on_frames=self._frames, check_window=self.check_window,
+                                 on_use=self._use, on_frames=self._frames, on_sound=self.on_sound,
+                                 check_window=self.check_window,
                                  relay=relay, tunnel=bridge.addr if bridge is not None and not shared else None)
             self.link.start()
         elif kind == "lane-close":

@@ -16,7 +16,9 @@ import { tabWindow } from "/ui/tab-window.js";
 import { el, mount, icon, fetchJSON, cachedJSON, toast, pill } from "/ui/ui.js";
 import { InlineCommitGaps } from "/local/desktop-commit-gaps.js";
 import { ENCODING_H264, armFirstPicture, withH264 } from "/local/desktop-rfb.js";
-import { factChips, keySelect, volumeRow, wheelSelects } from "/local/desktop-controls.js";
+import { factChips, hearRow, keySelect, volumeRow, wheelSelects } from "/local/desktop-controls.js";
+import { HostPads, padName, rumble } from "/local/desktop-pads.js";
+import { DesktopSound, soundPlays } from "/local/desktop-sound.js";
 import { ENDED, GATEWAY_AWAY, LIVE_SHOWN, closeOutcome, connectionFacts, displayDecoder, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, liveFacts, macPermissionGaps, macPermissionText, STUCK_MS } from "/local/desktop-protocol.js";
 import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath,
   feedbackMessage, filesChipText, h264444Codec, isPasteKey, pasteChord, shortStatus } from "/local/desktop-ext.js";
@@ -284,6 +286,37 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   }
   const inputChanged = () => { savePrefs(deviceId, prefs); applyInput(); };
   const volume = volumeRow((message) => Boolean(ext.has("volume") && rfb?.anxSendExt(message)));
+  /** what the host plays, heard here */
+  const sound = new DesktopSound(deviceId, (on) => rfb?.anxSendExt({ t: "sound", on }));
+  const hear = hearRow(prefs, () => { savePrefs(deviceId, prefs); applySound(); });
+  function applySound() {
+    const offered = ext.has("sound") && soundPlays();
+    hear.hidden = !offered;
+    sound.setLevel((prefs.hear ?? 100) / 100);
+    sound.want(offered && prefs.deaf !== true);
+  }
+  /** this computer's game pads, for the host while this view is in front */
+  const pads = new HostPads((message) => rfb?.anxSendExt(message));
+  const padsHere = () => [...(navigator.getGamepads?.() || [])];
+  const padNames = el("span", { class: "desk-cc-hint" });
+  const padRow = el("div", { class: "desk-cc-row", hidden: true }, el("span", { class: "desk-cc-label" }, "手柄"), padNames);
+  let padFrame = 0;
+  function followPads() {
+    cancelAnimationFrame(padFrame);
+    padFrame = 0;
+    const offer = ext.hello?.pads || "", here = padsHere().filter((pad) => pad?.connected);
+    padRow.hidden = !offer;
+    padNames.textContent = offer === "driver" ? "对方没有手柄驱动" : offer === "no" ? "对方系统不支持" : here.map((pad) => padName(pad.id)).join("、") || "未连接";
+    if (!connected || offer !== "yes") return;
+    pads.tell(here, false);  // one that is gone
+    if (here.length) padFrame = requestAnimationFrame(pollPads);
+  }
+  function pollPads() {
+    pads.tell(padsHere(), !looking && document.hasFocus() && win.isShown(view));
+    padFrame = requestAnimationFrame(pollPads);
+  }
+  const padEvents = ["gamepadconnected", "gamepaddisconnected", "blur"];  // in the back no frame comes to let its buttons go
+  for (const event of padEvents) window.addEventListener(event, followPads);
   const lookSwitch = el("input", { type: "checkbox", role: "switch", onchange: () => { looking = lookSwitch.checked; applyInput(); } });
 
   /** 显示: the live numbers in the bar, and over the picture too when wanted (the bar is away in fullscreen) */
@@ -339,7 +372,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   group("画面", row("画质", quality), row("帧率", fpsSelect), row("视图", fitButton, fullButton),
     toggle(chromaSwitch, "文字锐利（4:4:4）", chromaHint)),
   passive ? null : group("外设", row("按键", keySelect(prefs, inputChanged, mac || device?.os_family === "macos" ? "⌘" : "Win")),
-    row("滚轮", ...wheelSelects(prefs, inputChanged)), volume.row, toggle(lookSwitch, "仅观看")),
+    row("滚轮", ...wheelSelects(prefs, inputChanged)), hear, volume.row, padRow, toggle(lookSwitch, "仅观看")),
   group("显示", factChips(prefs, shownChanged), toggle(hudSwitch, "显示在画面上")),
   group("连接", details), el("div", { class: "desk-cc-row desk-cc-actions desk-cc-end" }, reconnectButton, exitButton));
   const ccButton = el("button", { class: "tw-btn", type: "button", title: "控制中心", "aria-label": "控制中心",
@@ -629,6 +662,9 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     if (!passive) document.removeEventListener("paste", onDocumentPaste);
     resetClipboardWork();
     closeLaneVideo();
+    sound.want(false);
+    cancelAnimationFrame(padFrame);
+    for (const event of padEvents) window.removeEventListener(event, followPads);
     clearTimeout(retryTimer);
     clearInterval(statsTimer);
     pending.fail("连接已断开");
@@ -704,12 +740,18 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
         sendChroma();
         if (session.anxDecoder) session.anxDecoder.skipBacklog = ext.has("kf");
         startLaneVideo(session);
+        sound.connected();
+        applySound();
+        pads.connected();
+        followPads();
         if (!panel.hidden) volume.ask();
       }
       else if (action.do === "pong") { if (action.id === pinged?.id) { rtt = performance.now() - pinged.at; pinged = null; drawStatus(); } }
       else if (action.do === "yield") yieldChip.hidden = !action.on;
       else if (action.do === "ended") { drop(); refused(ENDED); return; }
       else if (action.do === "volume") volume.show(action);
+      else if (action.do === "sound") sound.play(action.number, action.data);
+      else if (action.do === "rumble") rumble(padsHere()[action.index], action.strong, action.weak);
       else if (action.do === "chroma") { chromaMode = action.mode; drawChroma(); }
       else if (action.do === "screens") {
         // Ignore stale in-flight screens notifications from the old monitor while a switch is pending.

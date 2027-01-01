@@ -5,12 +5,13 @@ graphical session runs ``agent-nexus session`` (XDG autostart), which keeps a co
 to the core's socket::
 
     helper -> core   ANX-SESSION/1 {"hello": {...display, session id, the UDP port of its video lanes...}}\\n
-    core   -> helper {"open": "<id>", "request": {...}}\\n          (one per desktop viewer)
+    core   -> helper {"open": "<id>", "request": {...}, "pads": <bool>}\\n          (one per desktop viewer)
     helper -> core   ANX-SESSION/1 {"attach": "<id>"}\\n            (a new connection)
                      ... then the remote hub's desktop stream (READY/ERROR frames, RFB) ...
     core   -> helper {"nested": [...]}; helper -> core {"nested_take": <device>}\\n   (nested.py)
     core   -> helper {"clip": <n>, "do": ..., "args": {...}}\\n   (desktop_clipboard.LoginClipboard)
     helper -> core   {"clip": <n>, "ok": ...} or {"clip": <n>, "error": "..."}\\n
+    helper -> core   {"pad": <index>, "state": [...] or null}\\n   (gamepad.Core; Linux, after "pads": true)
 
 The core finds the helper of the *active* session (loginctl: Active=yes, x11/wayland, local) by
 the uid the kernel reports for the connection (SO_PEERCRED), and only pipes bytes: capture and
@@ -36,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, paths
+from . import __version__, gamepad, paths
 from .session_cadence_log import helper_cadence_log
 
 log = logging.getLogger("agent_nexus.session")
@@ -282,6 +283,8 @@ class _Helper:
     hello: dict
     writer: asyncio.StreamWriter
     pending: dict = field(default_factory=dict)  # id -> Future[(reader, writer)]
+    #: the game pads of its viewers, where only root can make them
+    pads: gamepad.Pads | None = None
     #: from another release than the core: replaced by a helper of this one (see SessionRegistry._replace)
     stale: bool = False
 
@@ -397,6 +400,9 @@ class SessionRegistry:
                     if "nested_take" in answer:
                         self.on_nested_taken(str(answer["nested_take"]))
                         continue
+                    if "pad" in answer:
+                        helper.pads.set(answer["pad"], answer.get("state"))
+                        continue
                     future = helper.pending.get(f"clip-{answer.get('clip')}")
                     if future is not None and not future.done():
                         future.set_result(answer)
@@ -404,6 +410,8 @@ class SessionRegistry:
             pass
         finally:
             self.helpers.remove(helper)
+            if helper.pads is not None:
+                helper.pads.close()
             self._on_media()
             if helper.stale and not self._stopping:
                 task = asyncio.ensure_future(self._relaunch(helper.uid))
@@ -504,7 +512,9 @@ class SessionRegistry:
         future = asyncio.get_running_loop().create_future()
         helper.pending[token] = future
         try:
-            helper.writer.write(json.dumps({"open": token, "request": request}).encode() + b"\n")
+            if helper.pads is None and not WINDOWS and gamepad.offered() == "yes":
+                helper.pads = gamepad.Pads()
+            helper.writer.write(json.dumps({"open": token, "request": request, "pads": helper.pads is not None}).encode() + b"\n")
             await helper.writer.drain()
             their_reader, their_writer = await asyncio.wait_for(future, timeout=ATTACH_TIMEOUT)
         except (asyncio.TimeoutError, asyncio.CancelledError, ConnectionError):
@@ -578,6 +588,13 @@ async def run_helper() -> None:
         writer.write(json.dumps({"clip": message["clip"], **answer}).encode() + b"\n")
         await writer.drain()
 
+    loop = asyncio.get_running_loop()
+
+    def pads_at(writer):
+        def tell(index: int, state) -> None:  # on a thread of gamepad.py
+            loop.call_soon_threadsafe(writer.write, json.dumps({"pad": index, "state": state}).encode() + b"\n")
+        return tell
+
     def begin(work) -> None:
         task = asyncio.create_task(work)
         tasks.add(task)
@@ -600,6 +617,7 @@ async def run_helper() -> None:
                     clipboard.close()
                     return
                 if "open" in message:
+                    gamepad.core.tell = pads_at(writer) if message.get("pads") else None
                     begin(_serve_one(str(message["open"]), dict(message.get("request") or {}), name))
                 elif "clip" in message:
                     begin(clip(writer, message))

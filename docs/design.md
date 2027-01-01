@@ -2330,8 +2330,8 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
 
 - **栏**是远程窗口的标签栏（§22.10）：右边是 Mac 缺权限的标签、状态、控制中心按钮。状态是一个圆点加几个字（`shortStatus`）：“连接中…”“重连中…”“直连 · 60fps · 32ms”“中转 · 静止 · 80ms”“连接中断”“需要授权”等，没有悬停说明。显示哪几项在控制中心的“显示”里选（默认线路、帧率、延迟）。延迟是到主机的往返：hello 的 `video` 有 `ping` 的主机，查看端每 2 秒发一次 `{"t":"ping","id"}`，主机回 `{"t":"pong","id"}`；走的是会话自己的那条流，所以中转时也是全程的延迟。旧主机没有这一项。状态不是 live region（帧率每秒都变）：连接状态变了才由一个只给读屏的节点念一次。
 - **控制中心**（滑块图标，`role="dialog"`）：画面（画质、帧率、视图：适应窗口 / 原始大小、全屏、文字锐利）、外设、显示、连接（各项数据；“重新连接”“断开”固定在面板底部）。连接的数据排成两列，只有名称和值，不加说明（`connectionFacts`）：状态、线路、`隧道 <本机 ip:端口> → <对方 ip:端口>`、延迟、屏幕、`编码 H.264`、帧率、码率、`解码方式 硬件解码`、视频通道、解码延迟（送解到出帧的 P95）、解码队列、最长间隔、丢帧，后五项每秒取一次（`takeWindow`），还没有值时是“—”；没连上时只有状态。每秒只改变了的值，选中的地址不会丢。隧道的两端由 muxi-p2p 的 `ready` 事件给出（`local`、`peer`），中转时是到中转的那条。剪贴板同步一直开着，没有开关，也没有“发送按键”。打开时焦点进面板，Esc 或点面板外关闭，Esc 关闭后焦点回到按钮。
-  - **外设**（`desktop-input.js`、`desktop-controls.js`；除了仅观看都按设备记住）：按键“原样 / Ctrl 与 ⌘、Win 互换”；滚轮的速度（慢、标准、快、很快）和方向；对方的音量和静音；仅观看（不发键鼠，关掉页面就恢复）。noVNC 在 Mac 上把 ⌘ 当 Alt、⌥ 当 AltGr 发，`HostKeys` 改回来，所以 Mac 控制 Mac 时 ⌘C 就是 ⌘C。互换时松开的键和按下时发出去的一样。
-  - **音量**（`volume.py`）：hello 的 `features` 有 `volume` 的主机，查看端发 `{"t":"volume"[,"level":0–100][,"muted"]}`，主机回 `{"t":"volume","level","muted"}`，没有能调的输出设备时 `level` 是 null，页面不显示这一行。macOS 用 osascript，Windows 用 IAudioEndpointVolume，Linux 用 wpctl 或 pactl。调的是对方电脑自己的音量，声音不传过来。
+  - **外设**（`desktop-input.js`、`desktop-controls.js`；除了仅观看都按设备记住）：按键“原样 / Ctrl 与 ⌘、Win 互换”；滚轮的速度（慢、标准、快、很快）和方向；音量（对方的声音在这里多响）、外放（对方电脑自己的音量）和手柄，见 §22.13；仅观看（不发键鼠和手柄，关掉页面就恢复）。noVNC 在 Mac 上把 ⌘ 当 Alt、⌥ 当 AltGr 发，`HostKeys` 改回来，所以 Mac 控制 Mac 时 ⌘C 就是 ⌘C。互换时松开的键和按下时发出去的一样。
+  - **外放**（`volume.py`）：hello 的 `features` 有 `volume` 的主机，查看端发 `{"t":"volume"[,"level":0–100][,"muted"]}`，主机回 `{"t":"volume","level","muted"}`，没有能调的输出设备时 `level` 是 null，页面不显示这一行。macOS 用 osascript，Windows 用 IAudioEndpointVolume，Linux 用 wpctl 或 pactl。调的是对方电脑自己的音量，和传过来的声音（§22.13）无关：Windows 上对方静音了这边照样听得到。
   - **显示**：状态里显示哪几项（线路、帧率、延迟、码率、丢帧、解码），以及要不要在画面右上角也显示一份，全屏时也看得到。
 - **屏幕标签页**：hello 的 `features` 有 `screens` 且 `screens` 消息里多于一块时，每块一个标签页“设备名 屏幕 N”（按系统顺序）。一个窗口里同一台设备只有一条连接：点标签页在同一条连接上发 `{"t":"screen","index":n}`（不再打一次洞，比每个标签页一条连接省得多），标签页先高亮，主机的 `screens` 到了以它为准（8 秒没到就恢复）。选的屏幕按设备存在 `screen`，重连时用 `?screen=n` 直接打开那块；主机从别的屏幕开始（转发不了查询参数的旧核心）时查看端补发一次 `screen` 消息。拖出去的屏幕在新窗口里有自己的一条连接，拖回来就并回原来那条。
 - **拖出、合并、新窗口**：见 §22.10。
@@ -2442,3 +2442,16 @@ Windows 上不再多一层转义（POSIX 上 execve 没有命令行解析，原�
   - 提示上的按钮，和「活跃连接」里每一行的“断开”（`POST /api/remote-sessions/{id}/end`）走的是同一条路：会话在本机就直接结束；在别的设备上由网关转给那台（`visit_end`）；终端由网关自己转发时在网关结束。服务器桌面的页面没有持续的连接，没有这个按钮。
   - 没连上网关时，本机的「活跃连接」照样列出正在控制本机的设备（`/api/active-exec-self` 的 `remote`），也能断开。
 - 测试：`tests/test_controlled.py`（礼让、按着的键松开、断开、提示的文字和按钮、音量；CI 的 Xvfb 里还启动真的提示窗口）、`tests/test_desktop_process.py`、`tests/test_links_topology.py`、`tests/test_desktop_input.cjs`、`tests/test_desktop_ext.cjs`。
+
+### 22.13 对方电脑的声音、这边的手柄
+
+- **声音**（`sound.py`）：对方电脑正在放的声音在查看端播放，默认开着，控制中心的“音量”调这边多响或静音（`hear`、`deaf`，按设备记住；静音时对方不采集）。
+  - 取声音：Windows 是默认输出设备的 WASAPI 环回，macOS 是 ScreenCaptureKit（13 起，用的是已有的屏幕录制权限，`sound_mac.py`），Linux 是 PulseAudio / PipeWire 的 `@DEFAULT_MONITOR@`（`libpulse-simple.so.0`，没有就不提供）。都不装驱动。输出设备换了、采集断了，3 秒后重新打开。
+  - 一台电脑只采集一次、编码一次（Opus，48 kHz 立体声，96 kbit/s，20 毫秒一个包），所有在听的会话共用，没人听就停。安静 0.5 秒后不再发，包的序号照样往下数。
+  - 协议：hello 的 `features` 有 `sound` 时，查看端发 `{"t":"sound","on":true|false}`，主机发 `{"t":"sound","n":<序号>,"d":"<base64>"}`。有 UDP 媒体通道时走通道（`lane_wire.SOUND`，类型 9）：每个数据报带上前两个包，丢了不用等重传；走 P2P 隧道的洞时隧道自己会补，不重复带。查看端核心按序号去重，再用同一条消息交给页面。旧版本丢掉不认识的类型。走流时最多等 0.2 秒，再多就丢最早的。
+  - 播放（`desktop-sound.js`、`desktop-sound-worklet.js`）：WebCodecs 解 Opus，AudioWorklet 播放。先攒 40 毫秒，断过就多攒一点（最多 240 毫秒），攒多了快 0.5% 放掉，丢的包用静音补。同一台电脑开了几个窗口时只有一个出声（Web Lock）。浏览器不让自动播放时，第一次点击或按键后开始。没有 `AudioDecoder` 的浏览器（Safari 26 以前）不提供声音。
+- **手柄**（`gamepad.py`、`desktop-pads.js`）：插在这边的手柄（最多 4 个），对方电脑上出现一个虚拟的 Xbox 360 手柄，震动传回来。
+  - 查看端用 Gamepad API 读，有变化才发 `{"t":"pad","i":0–3,"s":[按键,左扳机,右扳机,左x,左y,右x,右y]}`（按键和范围同 XInput），`"s":null` 是拔掉；主机发 `{"t":"rumble","i","s":[强,弱]}`（0–255）。窗口不在前面或“仅观看”时按键全部松开；对方的人在动键鼠时（§22.12）也松开。会话结束就拔掉。
+  - hello 的 `pads`：`yes`；`driver`，Windows 上没有 ViGEmBus 驱动（装过 Sunshine 之类串流软件的电脑一般已经有）；`no`，macOS 造虚拟手柄要苹果单独批准的权限，做不了。
+  - Linux 用 uinput，只有 root 能用：系统服务里由核心建，会话助手用一行 `{"pad","state"}` 告诉它；不传震动。
+- 测试：`tests/test_sound.py`、`tests/test_gamepad.py`（CI 的 Linux 上建一个真的）、`tests/test_lane.py`、`tests/test_system_mode.py`、`tests/test_desktop_sound.cjs`、`tests/test_desktop_pads.cjs`。

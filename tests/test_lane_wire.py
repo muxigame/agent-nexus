@@ -137,7 +137,7 @@ def test_seal_caller_errors():
     with pytest.raises(ValueError):
         host.seal(lw.BIND, b"")
     with pytest.raises(ValueError):
-        host.seal(0x9, b"")
+        host.seal(0xA, b"")
     assert len(host.seal(lw.MEDIA, bytes(lw.MAX_BODY))) == lw.MAX_PACKET
     aead = ChaCha20Poly1305(bytes(32))
     with pytest.raises(ValueError):
@@ -167,7 +167,7 @@ def test_parse_header_rejects_non_lane_data():
     assert lw.parse_header(good[:13]) is None
     assert lw.parse_header(good + bytes(lw.MAX_PACKET)) is None
     assert lw.parse_header(struct.pack(">BBQI", 0xB1, 0, 1, 2)) is None  # magic
-    assert lw.parse_header(struct.pack(">BBQI", 0xA9, 0, 1, 2)) is None  # unknown type
+    assert lw.parse_header(struct.pack(">BBQI", 0xAA, 0, 1, 2)) is None  # unknown type
     assert lw.parse_header(struct.pack(">BBQI", 0xA1, 2, 1, 2)) is None  # dir
     assert lw.parse_header("not bytes") is None
     aead = ChaCha20Poly1305(bytes(32))
@@ -287,7 +287,9 @@ def test_feedback_clamps_and_truncates():
     (lw.BYE, b""),
     (lw.BYE, b"\x00\x00"),
     (lw.BIND, bytes(16)),
-    (0x9, b""),
+    (lw.SOUND, b""),
+    (lw.SOUND, b"\x00" * 5),
+    (0xA, b""),
 ])
 def test_malformed_bodies_return_none(ptype, body):
     assert lw.decode(ptype, body) is None

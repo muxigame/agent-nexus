@@ -20,7 +20,7 @@ export const IMAGE_MAX = 16 * 1024 * 1024;
 export const CLIP_TIMEOUT_MS = 20000;
 /** a Ctrl/Cmd+V whose DOM paste event did not come by then is forwarded as the plain key chord */
 export const PASTE_EVENT_MS = 300;
-export const FEATURES = ["screens", "clip-text", "clip-image", "clip-files", "volume"];
+export const FEATURES = ["screens", "clip-text", "clip-image", "clip-files", "volume", "sound"];
 /** the video features a host may offer in its hello's ``video`` list (vnc.VIDEO_FEATURES): "feedback" -- send
  *  it {"t":"fb"} reports; "yuv444" -- it takes {"t":"chroma","mode":"444"}. A host without the list (older)
  *  is sent neither. "kf": it takes {"t":"kf"} (a key frame now, throttled), so the decoder may skip deltas
@@ -90,6 +90,8 @@ export function hostClip(message) {
  *    { do: "yield", on }                   the person at the host uses it: input from here does not count meanwhile
  *    { do: "ended" }                       they ended the session (agent_nexus/controlled.py)
  *    { do: "volume", level, muted }        the host's volume; level null: it has none to set
+ *    { do: "rumble", index, strong, weak }  a game has a pad shake (desktop-pads.js)
+ *    { do: "sound", number, data }         20 ms of what the host plays (desktop-sound.js)
  *  ``want``: the monitor this connection asked for (?screen=), or null. */
 export class ExtState {
   constructor(want = null) {
@@ -113,7 +115,8 @@ export class ExtState {
         // of their own (agent_nexus/desktop_video.py, desktop-video.js); added by the core, not the host
         const laneWs = typeof message.lane_ws === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(message.lane_ws) ? message.lane_ws : "";
         this.hello = { v: Number(message.v) || 1, features, clipDir, hostOs: String(message.host_os || ""), laneWs,
-          virtualScreen: Boolean(message.virtual_screen) };
+          virtualScreen: Boolean(message.virtual_screen),
+          pads: ["yes", "driver", "no"].includes(message.pads) ? message.pads : "" };
         return [{ do: "hello" }];
       }
       case "pong": return [{ do: "pong", id: message.id }];
@@ -146,6 +149,8 @@ export class ExtState {
       case "yield": return [{ do: "yield", on: Boolean(message.on) }];
       case "ended": return [{ do: "ended" }];
       case "volume": return [{ do: "volume", level: Number.isFinite(message.level) ? message.level : null, muted: Boolean(message.muted) }];
+      case "rumble": return Array.isArray(message.s) ? [{ do: "rumble", index: message.i, strong: Number(message.s[0]) || 0, weak: Number(message.s[1]) || 0 }] : [];
+      case "sound": return Number.isInteger(message.n) && typeof message.d === "string" ? [{ do: "sound", number: message.n, data: message.d }] : [];
       default: return [];
     }
   }

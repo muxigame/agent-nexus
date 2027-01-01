@@ -552,6 +552,33 @@ def test_the_desktop_video_goes_over_the_lane_end_to_end(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_the_desktops_sound_goes_over_the_lane_too(monkeypatch):
+    """The browser asks for it and gets one and the same message, whichever way the packet came."""
+    from agent_nexus import lane_wire as wire
+    from agent_nexus import sound
+    vnc = _desktop_env(monkeypatch)
+    shared = sound.Sound()
+    shared._run = lambda loop, stop: None
+    monkeypatch.setattr(sound, "sound", shared)
+    monkeypatch.setattr(sound, "available", lambda: True)
+    host_lane = {"digest": wire.ticket_digest("the ticket").hex(), "mode": "lan"}
+    asked = []
+
+    def until(viewer, sessions, log):
+        if not asked and viewer.splice is not None and viewer.splice.injected:
+            session = sessions[0]
+            session._hear(True)
+            asked.append(session)
+            for number in range(1, 6):
+                shared._spread(shared.stop, number, b"opus%d" % number)
+            assert session.sounding is None, "none through the stream"
+        return [m["n"] for kind, m, *_ in log if kind == "ext" and m["t"] == "sound"] == [1, 2, 3, 4, 5]
+
+    _viewer, _sessions, log = asyncio.run(_desktop(vnc, host_lane=host_lane, viewer_mode="lan", until=until))
+    assert next(m for kind, m, *_ in log if kind == "ext" and m["t"] == "sound") == sound.message(1, b"opus1")
+    assert not shared.listeners, "the session is over"
+
+
 def test_feature_gate_older_peers_never_see_lane_messages(monkeypatch):
     """A host without the lane (desktop/3, or remote.udp_lane off) offers none and the viewer core asks for
     none; a viewer core with the lane off never asks a host that offers it -- no lane-* message anywhere."""

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_nexus import accounts, session_helper
+from agent_nexus import accounts, gamepad, session_helper
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "packaging" / "ubuntu" / "ubuntu_launcher.py"
 PACKAGING = LAUNCHER.parent
@@ -306,6 +306,8 @@ def test_registry_pipes_the_desktop_stream_to_the_active_sessions_helper(tmp_pat
     import agent_nexus.vnc as vnc
     monkeypatch.setattr(vnc, "DesktopService", FakeDesktop)
     monkeypatch.setenv("XDG_SESSION_ID", "7")
+    monkeypatch.setattr(gamepad, "offered", lambda: "yes")
+    monkeypatch.setattr(gamepad, "core", gamepad.Core())
 
     async def scenario():
         registry = session_helper.SessionRegistry(sock, root=tmp_path, active=lambda: me,
@@ -327,6 +329,14 @@ def test_registry_pipes_the_desktop_stream_to_the_active_sessions_helper(tmp_pat
         view_writer.write(b"hello\n")
         await view_writer.drain()
         assert await view_reader.readline() == b"echo:hello\n"
+        if sys.platform != "win32":  # a viewer's game pad: the helper may not make one, root may
+            made = []
+            monkeypatch.setattr(registry.helpers[0].pads, "set", lambda index, state: made.append((index, state)))
+            gamepad.core.tell(1, (0x1000, 0, 0, 0, 0, 0, 0))
+            gamepad.core.tell(1, None)
+            while len(made) < 2:
+                await asyncio.sleep(0.01)
+            assert made == [(1, [0x1000, 0, 0, 0, 0, 0, 0]), (1, None)]
         view_writer.close()
         await asyncio.wait_for(served, 5)
         helper.cancel()
