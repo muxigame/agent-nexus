@@ -169,10 +169,11 @@ test("the pseudo-encodings are the host's (vnc.ANX_FPS_BASE, ANX_FPS_MAX, ANX_KE
   assert.equal(p.ANX_KEEPALIVE, p.ANX_FPS_BASE + 1);
   // the host parses ANX_FPS_BASE - n for n in 0..ANX_FPS_MAX: the keep-alive is outside that range
   assert.ok(p.ANX_KEEPALIVE > p.ANX_FPS_BASE);
-  // noVNC's own pointer limit, which the viewer's subclass replaces
+  // what of noVNC the viewer's subclass replaces
   const rfb = fs.readFileSync(path.join(STATIC, "vendor/novnc/core/rfb.js"), "utf8");
-  assert.equal(p.MOUSE_MOVE_DELAY, Number(rfb.match(/^const MOUSE_MOVE_DELAY = (\d+);$/m)[1]));
+  assert.match(rfb, /\n {4}_handleMouse\(ev\) \{/, "noVNC renamed _handleMouse: update desktop-rfb.js's override");
   assert.match(rfb, /\n {4}_handleMouseMove\(x, y\) \{/, "noVNC renamed _handleMouseMove: update desktop-rfb.js's override");
+  assert.match(fs.readFileSync(path.join(STATIC, "vendor/novnc/core/util/events.js"), "utf8"), /document\.captureElement = target;/);
   assert.match(rfb, /\n {4}_handleDelayedMouseMove\(\) \{/);
   assert.match(rfb, /\n {4}_socketClose\(e\) \{/);
 });
@@ -210,16 +211,6 @@ test("帧率 says 主机上限 N fps when the host's monitor is slower than aske
   assert.match(fpsTitle(0, { desktop_fps: true }), /^自动：按网速在 15–60 fps/);
   assert.match(fpsTitle(120, { desktop_auto: true }), /较旧/);
   assert.equal(fpsTitle(30, at60), "最高 30 fps");
-});
-
-test("pointer moves keep up with the frame rate above 60", async () => {
-  const { mouseDelay } = await load("local/desktop-protocol.js");
-  assert.equal(mouseDelay(0), 17);
-  assert.equal(mouseDelay(30), 17);
-  assert.equal(mouseDelay(60), 17);
-  assert.equal(mouseDelay(90), 11);
-  assert.equal(mouseDelay(144), 6);
-  assert.equal(mouseDelay(240), 4);
 });
 
 test("a refusal's close reason becomes Chinese guidance; every host code has words", async () => {
@@ -266,6 +257,7 @@ class StubRFB {
   _sendMouse(x, y) { this.moves.push([x, y, Date.now()]); }
   _handleDelayedMouseMove() { this._mouseMoveTimer = null; this._sendMouse(this._mousePos.x, this._mousePos.y);
     this._mouseLastMoveTime = Date.now(); }
+  _handleMouse(event) { event.stopPropagation(); this._handleMouseMove(event.clientX, event.clientY); }
   _socketClose(event) { this.closed = event; }
   disconnect() {}
 }
@@ -303,24 +295,53 @@ test("the viewer offers H.264 and the 帧率 encodings once, and resends them li
   assert.equal(StubRFB.messages.clientEncodings.name, "clientEncodings", "noVNC's function is put back");
 });
 
-test("pointer moves go out at the 帧率's rate, the last one after the wait", async (t) => {
+test("a mouse's moves go out as it reports them, a quick one's last after the wait", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
   const { rfb } = await stubSession();
-  rfb.anxSetFps(144, { desktop_fps: true });
-  assert.equal(rfb.anxMouseDelay, 6);
-  rfb._handleMouseMove(1, 1);  // long since the last one: at once
-  t.mock.timers.tick(3);
-  rfb._handleMouseMove(2, 2);  // 3 ms later: waits until 6 ms after the first
-  rfb._handleMouseMove(3, 3);  // replaces the waiting position
-  assert.deepEqual(rfb.moves, [[1, 1, 1000]]);
-  t.mock.timers.tick(3);
-  assert.deepEqual(rfb.moves, [[1, 1, 1000], [3, 3, 1006]]);
-  rfb.anxSetFps(60, { desktop_fps: true });
-  t.mock.timers.tick(10);
-  rfb._handleMouseMove(4, 4);  // 10 ms < noVNC's 17: waits
-  assert.equal(rfb.moves.length, 2);
-  t.mock.timers.tick(7);
-  assert.deepEqual(rfb.moves.at(-1), [4, 4, 1023]);
+  for (let n = 1; n <= 4; n++) {  // 125 a second: each at once
+    rfb._handleMouseMove(n, n);
+    t.mock.timers.tick(8);
+  }
+  assert.deepEqual(rfb.moves.splice(0), [[1, 1, 1000], [2, 2, 1008], [3, 3, 1016], [4, 4, 1024]]);
+  for (let n = 10; n < 20; n++) {  // 1000 a second: every fifth
+    rfb._handleMouseMove(n, n);
+    t.mock.timers.tick(1);
+  }
+  t.mock.timers.tick(5);
+  assert.deepEqual(rfb.moves, [[10, 10, 1032], [14, 14, 1037], [19, 19, 1042]]);
+});
+
+test("pointerrawupdate moves the pointer at once; the frame's mousemove only repeats it; a pen keeps mousemove", async () => {
+  const before = { window: global.window, document: global.document };
+  const listeners = new Map();
+  global.window = { addEventListener: (type, run) => listeners.set(type, run),
+    removeEventListener: (type, run) => { if (listeners.get(type) === run) listeners.delete(type); } };
+  global.document = { captureElement: null };
+  try {
+    const { rfb } = await stubSession();
+    rfb._canvas = {};
+    let stopped = 0;
+    const move = (x) => rfb._handleMouse({ type: "mousemove", clientX: x, clientY: 0, stopPropagation() { stopped++; }, preventDefault() {} });
+    const raw = (x, target = rfb._canvas, pointerType = "mouse") => listeners.get("pointerrawupdate")({ pointerType, target, clientX: x, clientY: 0.9, buttons: 0 });
+    const sent = () => { rfb._mouseLastMoveTime = 0; return rfb.moves.splice(0).map(([x, y]) => [x, y]); };
+    move(1);
+    assert.deepEqual(sent(), [[1, 0]], "a browser without pointerrawupdate");
+    raw(5.7);
+    assert.deepEqual(sent(), [[5, 0]], "whole pixels, as mousedown has them");
+    move(5);
+    assert.deepEqual(sent(), []);
+    assert.equal(stopped, 2, "noVNC keeps its events to itself, this one too");
+    raw(6, {});
+    assert.deepEqual(sent(), [], "over the page's own controls");
+    document.captureElement = rfb._canvas;
+    raw(7, {});
+    assert.deepEqual(sent(), [[7, 0]], "a button pressed on the picture is held: anywhere");
+    raw(8, rfb._canvas, "pen");
+    move(8);
+    assert.deepEqual(sent(), [[8, 0]], "a pen: once, by mousemove");
+    rfb._socketClose({});
+    assert.equal(listeners.size, 0);
+  } finally { Object.assign(global, before); }
 });
 
 test("a host's refusal stops the reconnects; the local core's 4404s and plain text keep them going", async () => {

@@ -1,12 +1,12 @@
 // The 远程桌面 viewer's noVNC subclass: H.264 through our steady decoder (desktop-h264.js), the 帧率 and
-// heartbeat pseudo-encodings sent live, a pointer rate that keeps up with 90-144 fps, the socket's
+// heartbeat pseudo-encodings sent live, pointer moves as the mouse reports them, the socket's
 // close event kept for the page (a host's refusal is 4404 + "code:<x> ..."), and the Agent Nexus extension
 // (ANX_EXT in SetEncodings, type-251 JSON messages both ways: desktop-ext.js). No DOM and no /ui/ imports:
 // node's tests subclass a stub RFB with it (tests/test_desktop_viewer.cjs).
 import { ViewerFenceProbe } from "./desktop-fence-probe.js";
 import { ViewerMediaWireTrace } from "./desktop-media-wire.js";
 import { SteadyH264Decoder, pruneRenderQueue } from "./desktop-h264.js";
-import { ANX_VIDEO, MOUSE_MOVE_DELAY, effectiveFps, fpsEncodings, mouseDelay } from "./desktop-protocol.js";
+import { ANX_VIDEO, MOVE_GAP, fpsEncodings } from "./desktop-protocol.js";
 import { ANX_EXT, EXT_TYPE, encodeExt, readExt } from "./desktop-ext.js";
 import { HostKeys, wheelTurns } from "./desktop-input.js";
 
@@ -48,8 +48,11 @@ export function withH264(RFB, Parser) {
       this.anxEvents = {};
       /** pseudo-encodings added to SetEncodings (the 帧率 and heartbeats: anxSetFps) */
       this.anxExtra = [];
-      /** pointer moves go out at most this often (noVNC's MOUSE_MOVE_DELAY is a module constant) */
-      this.anxMouseDelay = MOUSE_MOVE_DELAY;
+      // A browser hands out mousemove once per picture of this screen: up to 17 ms late at 60 Hz. Chromium's
+      // pointerrawupdate comes at once.
+      this.anxRaw = false;
+      this.anxRawMove = (event) => this._handleRawMove(event);
+      window.addEventListener?.("pointerrawupdate", this.anxRawMove);
       /** this keyboard's keys at the host, and how its wheel turns there ({ speed, reversed }) */
       this.anxKeys = new HostKeys(/mac|iphone|ipad/i.test(globalThis.navigator?.platform || ""));
       this.anxWheel = {};
@@ -226,28 +229,42 @@ export function withH264(RFB, Parser) {
     }
 
     /** The 帧率 for this device: its pseudo-encodings (sent now when connected -- the host switches
-     *  without a reconnect, as for 画质) and the pointer rate that goes with it. */
+     *  without a reconnect, as for 画质). */
     anxSetFps(fps, device) {
       const extra = fpsEncodings(fps, device);
-      this.anxMouseDelay = mouseDelay(effectiveFps(fps, device));
       const same = extra.length === this.anxExtra.length && extra.every((e, i) => e === this.anxExtra[i]);
       this.anxExtra = extra;
       if (!same && this._rfbConnectionState === "connected") this._sendEncodings();
     }
 
-    /** noVNC's _handleMouseMove with anxMouseDelay in place of its fixed 17 ms (60 Hz), so pointer moves
-     *  keep up with 90-144 fps. Mirrors vendor/novnc/core/rfb.js -- check it on a noVNC update. */
+    /** The mouse moved over the picture, or anywhere while a button pressed there is held (noVNC's setCapture). */
+    _handleRawMove(event) {
+      this.anxRaw = event.pointerType === "mouse";  // fingers and pens: noVNC's gestures, and mousemove
+      if (!this.anxRaw || (event.target !== this._canvas && document.captureElement !== this._canvas)) return;
+      // whole pixels, as the mousedown that may come next has them
+      super._handleMouse({ type: "mousemove", clientX: Math.floor(event.clientX), clientY: Math.floor(event.clientY),
+        buttons: event.buttons, stopPropagation() {}, preventDefault() {} });
+    }
+
+    /** noVNC's _handleMouse without the mousemove that only repeats what pointerrawupdate brought. */
+    _handleMouse(event) {
+      if (event.type !== "mousemove" || !this.anxRaw) { super._handleMouse(event); return; }
+      event.stopPropagation();
+      event.preventDefault();
+    }
+
+    /** noVNC's _handleMouseMove with MOVE_GAP in place of its fixed 17 ms. Mirrors vendor/novnc/core/rfb.js -- check
+     *  it on a noVNC update. */
     _handleMouseMove(x, y) {
       if (this.anxPassive) return;
       this._mousePos = { x, y };
       if (this._mouseMoveTimer != null) return;
-      const delay = this.anxMouseDelay;
       const since = Date.now() - this._mouseLastMoveTime;
-      if (since > delay) {
+      if (since >= MOVE_GAP) {
         this._sendMouse(x, y, this._mouseButtonMask);
         this._mouseLastMoveTime = Date.now();
       } else {
-        this._mouseMoveTimer = setTimeout(() => this._handleDelayedMouseMove(), delay - since);
+        this._mouseMoveTimer = setTimeout(() => this._handleDelayedMouseMove(), MOVE_GAP - since);
       }
     }
 
@@ -276,12 +293,14 @@ export function withH264(RFB, Parser) {
     }
 
     _socketClose(event) {
+      window.removeEventListener?.("pointerrawupdate", this.anxRawMove);
       if (this._sock) this._sock._anxFenceProbe = null;
       this.anxClose = { code: event?.code || 0, reason: event?.reason || "" };
       return super._socketClose(event);
     }
 
     disconnect() {
+      window.removeEventListener?.("pointerrawupdate", this.anxRawMove);
       if (this._sock) this._sock._anxFenceProbe = null;
       this.anxDecoder?.close();
       super.disconnect();

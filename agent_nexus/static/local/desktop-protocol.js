@@ -20,8 +20,9 @@ export const ANX_VIDEO = ANX_FPS_BASE + 2;
 export const FPS_CHOICES = [0, 15, 30, 60, 90, 120, 144];
 /** what a host without desktop/3 can do (its loop is fixed at 60) */
 export const LEGACY_FPS_MAX = 60;
-/** noVNC's MOUSE_MOVE_DELAY (vendor/novnc/core/rfb.js): pointer moves at most every 17 ms */
-export const MOUSE_MOVE_DELAY = 17;
+/** Pointer moves go out at least this many ms apart, in place of noVNC's 17: a mouse that reports 125 times a second is
+ *  never held back, one that reports 1000 times sends every fifth position. */
+export const MOVE_GAP = 5;
 /** the WebSocket close code of a refused desktop (remote.p2p_desktop) */
 export const CLOSE_REFUSED = 4404;
 /** the local core's code while its link to the gateway is away (web.py gateway_ready) */
@@ -66,11 +67,6 @@ export function fpsTitle(shown, device) {
   if (device && !device.desktop_fps) return "对方客户端版本较旧，最高 60 fps（升级后可选 90–144）";
   if (limit && shown > limit) return `${cap}：选 ${shown} fps 不会多出画面，主要是降低延迟；码率随帧率提高`;
   return shown > LEGACY_FPS_MAX ? `${shown} fps：码率随帧率提高` : `最高 ${shown} fps`;
-}
-
-/** How often pointer moves go out: noVNC's 17 ms up to 60 fps; faster above, to match the frames. */
-export function mouseDelay(fps) {
-  return fps > LEGACY_FPS_MAX ? Math.max(4, Math.floor(1000 / fps)) : MOUSE_MOVE_DELAY;
 }
 
 /** A desktop/3 host sends a heartbeat every 200 ms even on a still screen: nothing at all for this long
