@@ -97,6 +97,24 @@ def test_who_controls_whom():
     assert devices.remote_sessions() == []
 
 
+async def test_showing_one_of_them_out():
+    devices, hub = directory("a", "b")
+    devices.display_name = str
+    devices.links_report(hub.peers["b"], {"links": [], "visits": [{"id": "one", "service": "desktop", "caller": "a", "age_s": 9}]})
+    asked = []
+
+    async def call(method, params, timeout=None):
+        asked.append((method, params))
+        return {"ended": True}
+    hub.peers["b"].call = call
+    assert await devices.end_session("one") and asked == [("visit_end", {"id": "one"})]
+    assert not await devices.end_session("two")
+    with devices.carrying("terminal", "a", "") as over:
+        (row, _) = devices.remote_sessions()
+        assert not over.is_set() and await devices.end_session(row["id"]) and over.is_set()
+    assert len(asked) == 1
+
+
 def test_a_device_reports_who_came_and_left_at_once(tmp_path, monkeypatch):
     import json
 
@@ -113,7 +131,7 @@ def test_a_device_reports_who_came_and_left_at_once(tmp_path, monkeypatch):
     monkeypatch.setattr(p2p_firewall, "launch_path", lambda *_: "fake")
     monkeypatch.setattr(p2p, "AgentSidecar", lambda *_, **__: None)
     monkeypatch.setattr(p2p, "Connector", lambda *_, **__: SimpleNamespace(close=lambda: None, links={}))
-    reports = []
+    reports, admin = [], []
 
     def until(count):
         deadline = time.monotonic() + 5
@@ -121,12 +139,14 @@ def test_a_device_reports_who_came_and_left_at_once(tmp_path, monkeypatch):
             time.sleep(0.02)
         return [(visit["service"], visit["caller"]) for visit in reports[count - 1]["visits"]]
     app = build_app(Supervisor(tmp_path))
-    with TestClient(app, base_url=app.app.state.sup.cfg.base_url) as client:
+    with TestClient(app, base_url=app.app.state.sup.cfg.base_url, client=("127.0.0.1", 50000)) as client:
         state = app.app.state
 
         async def call(method, params, timeout=None):
             if method == "links_report":
                 reports.append(params)
+            if method == "device_admin":
+                admin.append(params)
             return {"links": 0} if method == "links_report" else {}
         state.hub.call = call
         client.portal.call(state.hub.attach, lambda message: None, {"features": ["hub_call/1", "links/1"]})
@@ -136,8 +156,16 @@ def test_a_device_reports_who_came_and_left_at_once(tmp_path, monkeypatch):
         assert until(2) == [("terminal", "pc-a")]
         # a desktop's viewers are counted by its own process
         client.portal.call(lambda: state.desktop._busy(1, {"desktop": 1}, [
-            {"id": "d", "service": "desktop", "caller": "pc-b", "since": time.time() - 60}]))
+            {"id": "d", "service": "desktop", "caller": "pc-b", "name": "PC B", "since": time.time() - 60}]))
         assert until(3) == [("terminal", "pc-a"), ("desktop", "pc-b")] and reports[2]["visits"][1]["age_s"] >= 60
+        # the page of this device alone shows them too, and ends one; the gateway's own ones go through it
+        rows = client.get("/api/active-exec-self", headers={"X-ANX": "1"}).json()["remote"]
+        assert [(row["id"], row["caller_device_label"]) for row in rows][1:] == [("d", "PC B")]
+        ended = []
+        monkeypatch.setattr(state.p2p["hub"], "end", lambda ident: ended.append(ident) or ident == rows[0]["id"])
+        assert client.post(f"/api/remote-sessions/{rows[0]['id']}/end", headers={"X-ANX": "1"}).json() == {"ended": True}
+        client.post("/api/remote-sessions/far/end", headers={"X-ANX": "1"})
+        assert ended == [rows[0]["id"], "far"] and admin == [{"op": "end_session", "id": "far"}]
         client.portal.call(session.__exit__, None, None, None)
         client.portal.call(lambda: state.desktop._busy(0, {}, []))
         assert until(4) == [] or until(5) == []

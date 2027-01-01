@@ -663,7 +663,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             if event:
                 found = local_mcp.activity.detail(event["event"])
                 return JSONResponse(found, headers=headers) if found else error(404, "event_gone")
-            return JSONResponse(local_mcp.activity.payload(ident, name), headers=headers)
+            return JSONResponse({**local_mcp.activity.payload(ident, name), "remote": [
+                {"id": row["id"], "service": row["service"], "age_ms": round(row["age_s"] * 1000), "way": {},
+                 "target_device_id": ident, "target_device_label": name,
+                 "caller_device_id": row["caller"], "caller_device_label": row["name"]} for row in visits()]}, headers=headers)
         binding = hub.connection_id
         if not binding or not hub.available:
             return error(503, "active_exec_unavailable")
@@ -1385,6 +1388,10 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
             return relayed
         import time as _time
         if link is not None and link.alive:  # the connection already there: every service shares it
+            if link.tcp and service == "desktop":  # its picture goes through a relay until UDP is through
+                relayed = await relay_path(device_id, ticket["ticket"], "UDP 直连未打通")
+                if relayed is not None:
+                    return relayed
             port, route = await tunnel_port(target)
             note_route(device_id, "direct", route)
             return HubPath(port, resume=resume), route, ticket["ticket"]
@@ -1683,7 +1690,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         connector = p2p_state["connector"]
         link = connector.links.get(device_id) if connector is not None else None
         tunnel = link is not None and link.alive
-        if direct or not tunnel:
+        if direct or not tunnel or link.tcp:
             relayed = await relay_path_any(device_id, "", "会话断线后经中转续上", True, {relay_id} if relay_id else None)
             if relayed:
                 return relayed[0]
@@ -1950,6 +1957,16 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         except OSError as exc:
             return JSONResponse({"error": f"无法打开终端：{exc}"}, status_code=500)
         return JSONResponse(result)
+
+    async def end_visit(params: dict) -> dict:
+        """Show one of :func:`visits` out."""
+        remote_hub, ident = p2p_state.get("hub"), str(params.get("id") or "")
+        return {"ended": remote_hub is not None and remote_hub.end(ident) or await screens.end_visit(ident)}
+
+    async def end_remote_session(request: Request) -> JSONResponse:
+        """The same for one of the active connections: this device's own also while it is locked or offline."""
+        ended = await end_visit(request.path_params)
+        return JSONResponse(ended) if ended["ended"] else await device_admin({"op": "end_session", "id": request.path_params["id"]})
 
     async def delete_device(request: Request) -> JSONResponse:
         return await device_admin({"op": "delete", "device_id": request.path_params["device_id"]})
@@ -2983,6 +3000,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         async def remote_ticket(params: dict) -> dict:
             return await (screens.ticket if params.get("service") in DESKTOP_SERVICES else remote_hub.issue)(params)
         hub.handlers["remote_ticket"] = remote_ticket
+        hub.handlers["visit_end"] = end_visit
         hub.handlers["private_port_intent"] = private_port_intent
         hub.handlers["relay_role"] = relay_role_call
         hub.handlers["relay_udp_alloc"] = relay_udp_alloc_call
@@ -3101,8 +3119,9 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         """Who controls this device now, for the gateway's active connections."""
         import time as _time
         now, remote_hub = _time.time(), p2p_state.get("hub")
-        return [{"id": row["id"], "service": row["service"], "caller": row["caller"], "age_s": max(0.0, now - row["since"])}
-                for row in [*(remote_hub.visits.values() if remote_hub is not None else ()), *screens.visits]]
+        rows = [*(remote_hub.visits.values() if remote_hub is not None else ()), *screens.visits]
+        return [{"id": row["id"], "service": row["service"], "caller": row["caller"], "name": row["name"],
+                 "age_s": max(0.0, now - row["since"])} for row in rows]
 
     def apply_lane_rollout(value) -> None:
         """The gateway's stage for a device with remote.udp_lane ``auto`` (lane_rollout.py): off / lan / on."""
@@ -3517,6 +3536,7 @@ def build_app(sup: Supervisor, request_exit: Callable[..., None] | None = None, 
         Route("/api/active-exec-self", self_active_exec),
         Route("/api/storage", storage_settings, methods=["GET", "PUT"]),
         Route("/api/active-exec/{device}", local_active_exec),
+        Route("/api/remote-sessions/{id}/end", end_remote_session, methods=["POST"]),
         Route("/api/topology", network_topology),
         Route("/api/devices/{device_id}/alias", put_device_alias, methods=["PUT"]),
         Route("/api/devices/{device_id}/wallpaper", device_wallpaper),

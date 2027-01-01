@@ -792,6 +792,10 @@ KEYSYM_VK = {
 EXTENDED_VK = {0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, 0xA3, 0xA5, 0x5B, 0x5C, 0x5D, 0x6F}
 
 
+#: dwExtraInfo of the input Agent Nexus sends into Windows: not the person's own (notice_win.py). The device plugin's too.
+INJECTED = 0x414E5849
+
+
 class WindowsInput:
     def __init__(self, screen: Screen):
         import ctypes
@@ -838,7 +842,7 @@ class WindowsInput:
 
     def _mouse(self, flags, dx=0, dy=0, data=0):
         item = self.INPUT(type=0)
-        item.u.mi = self.MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, 0)
+        item.u.mi = self.MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, INJECTED)
         return item
 
     def pointer(self, mask: int, x: int, y: int) -> None:
@@ -884,13 +888,13 @@ class WindowsInput:
             if vk in EXTENDED_VK:
                 flags |= 0x0001
             item = self.INPUT(type=1)
-            item.u.ki = self.KEYBDINPUT(vk, 0, flags, 0, 0)
+            item.u.ki = self.KEYBDINPUT(vk, 0, flags, 0, INJECTED)
             self._send(item)
             return
         char = keysym - 0x01000000 if keysym >= 0x01000000 else keysym
         if 0 < char <= 0xFFFF:
             item = self.INPUT(type=1)
-            item.u.ki = self.KEYBDINPUT(0, char, flags | 0x0004, 0, 0)  # KEYEVENTF_UNICODE
+            item.u.ki = self.KEYBDINPUT(0, char, flags | 0x0004, 0, INJECTED)  # KEYEVENTF_UNICODE
             self._send(item)
 
 
@@ -1457,6 +1461,11 @@ class Session:
         #: (kind, args, droppable: a pointer move -- merged -- or a key's autorepeat)
         self.inputs: deque = deque()
         self.input_mask = 0
+        #: the person at this computer is using it (controlled.py): what the viewer sends is dropped meanwhile, and the
+        #: buttons it held or pressed then count again only once they are let go
+        self.yielding = False
+        self.left_out = 0
+        self.over = asyncio.Event()  # they ended the session
         self.keys_down: set[int] = set()  # as queued (an autorepeat is a down of a key already down)
         #: as injected: released when the session ends (a press whose release never came)
         self.held_keys: set[int] = set()
@@ -1531,13 +1540,19 @@ class Session:
             sender = asyncio.create_task(self._updates())
             sender.add_done_callback(self._sender_done)
             reader = asyncio.create_task(self._messages())
-            helpers = [asyncio.create_task(self._watch())]
+            over = asyncio.create_task(self.over.wait())
+            helpers = [over, asyncio.create_task(self._watch())]
             if not self.passive:
                 helpers.append(asyncio.create_task(self._inject()))
             try:
                 # Either side ending ends the session: a stopped sender must not leave the
                 # viewer on a frozen picture of a session that still looks connected.
-                done, _ = await asyncio.wait({sender, reader}, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait({sender, reader, over}, return_when=asyncio.FIRST_COMPLETED)
+                if over in done:
+                    ended = "ended at this computer"
+                    if self.ext:
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(self._ext_send({"t": "ended"}), 2)
                 if sender in done and not sender.cancelled() and sender.exception() is not None:
                     ended = str(sender.exception()) or type(sender.exception()).__name__
                 if reader in done:
@@ -1825,6 +1840,8 @@ class Session:
             self._spawn(self._clip_apply(message))
         elif kind == "nested-take" and not self.passive:
             nested.taken(message.get("id"))
+        elif kind == "volume" and not self.passive:
+            self._spawn(self._volume(message.get("level"), message.get("muted")))
         elif kind == "fb":
             # the viewer's report: acted on before the next frame (_pace -> _control), not here
             self.feedback.update(message)
@@ -1854,6 +1871,12 @@ class Session:
                 self.chroma_reopen = True  # a new encoder (and key frame) before the next capture: _apply_rate
                 self.rerate = True
                 self.pending.set()
+
+    async def _volume(self, level, muted) -> None:
+        """This computer's volume, after the change the viewer asked for, if any."""
+        from . import volume
+        now = await asyncio.to_thread(volume.volume, level, muted)
+        await self._ext_send({"t": "volume", **(now or {"level": None})})
 
     def _key_frame_asked(self) -> None:
         """``{"t":"kf"}``: a key frame now, at most one per KF_GAP. One asked for within the gap is put off to
@@ -1974,7 +1997,8 @@ class Session:
                 await clip.start()
             except Exception as exc:
                 log.warning("remote desktop: no clipboard (%s)", exc)
-        hello = {"t": "hello", "v": EXT_VERSION, "features": ["screens", *(clip.features if clip is not None else ())], "host_os": host_os(),
+        hello = {"t": "hello", "v": EXT_VERSION, "host_os": host_os(),
+                 "features": ["screens", *(clip.features if clip is not None else ()), *(() if self.passive else ("volume",))],
                  "virtual_screen": not self.passive,
                  "video": list(VIDEO_FEATURES) + (["lane"] if self.lane_config is not None else [])}
         if clip is not None and clip.dir_ok:
@@ -1986,6 +2010,8 @@ class Session:
             self._spawn(self._clip_watch())
         if not self.passive:
             nested.join(self._ext_send)
+        if self.yielding:
+            await self._ext_send({"t": "yield", "on": True})
 
     def _current_screen(self, screens: list[dict]) -> int:
         """The index of the monitor captured now: the one at the capture's origin, else the one asked
@@ -2133,6 +2159,11 @@ class Session:
         one with the same buttons takes its place (only the newest position matters); a click, a release
         and keys always keep theirs. Full (INPUT_QUEUE_MAX, injection blocked): a move or an autorepeat
         makes room, a release is never dropped."""
+        if kind == "pointer":
+            self.left_out = args[0] if self.yielding else self.left_out & args[0]
+            args = (args[0] & ~self.left_out, *args[1:])
+        if self.yielding:
+            return
         trace = getattr(self, "_media_trace", None)
         if trace is not None and trace is not getattr(self, "_product_media_trace", None):
             self._trace_input_id = trace.next_id()
@@ -2189,8 +2220,24 @@ class Session:
         else:
             self.held_mask, self.held_at = args[0], (args[1], args[2])
 
+    def give_way(self, on: bool) -> None:
+        """The person at this computer started (``on``) or stopped using it: they go first (controlled.py)."""
+        self.yielding = on
+        if on:
+            self.left_out |= self.input_mask
+            self.inputs.clear()
+            self.keys_down.clear()
+            self.input_mask = 0
+            self._release_held()
+        if self.ext:
+            self._spawn(self._ext_send({"t": "yield", "on": on}))
+
+    def end(self) -> None:
+        """The person at this computer ended the session: the viewer is told, and does not come back by itself."""
+        self.over.set()
+
     def _release_held(self) -> None:
-        """The session ends with keys or buttons down (their release was still waiting, or never came):
+        """The session ends, or gives way, with keys or buttons down (their release was still waiting, or never came):
         release them on the input thread, after whatever it is injecting."""
         keys, mask, at, target = sorted(self.held_keys), self.held_mask, self.held_at, self.input
         if target is None or not (keys or mask):
@@ -2203,7 +2250,7 @@ class Session:
             if mask:
                 with contextlib.suppress(Exception):
                     target.pointer(0, *at)
-        log.info("remote desktop: releasing %d key(s)%s still down at the end of the session", len(keys),
+        log.info("remote desktop: releasing %d key(s)%s still down", len(keys),
                  " and the mouse buttons" if mask else "")
         self.held_keys, self.held_mask = set(), 0
         with contextlib.suppress(RuntimeError):
@@ -3434,8 +3481,16 @@ class DesktopService:
         kwargs = {"lane": lane} if isinstance(lane, dict) else {}
         if passive:
             kwargs["passive"] = True
-        await (Session(reader, writer, self.name, **kwargs) if screen is None else
-               Session(reader, writer, self.name, screen=screen, **kwargs)).run()
+        if screen is not None:
+            kwargs["screen"] = screen
+        session = Session(reader, writer, self.name, **kwargs)
+        from .controlled import controlled
+        with controlled.by(session, request.get("_viewer"), passive=passive):
+            await session.run()
+
+    def end(self, visit: str) -> None:
+        from .controlled import controlled
+        controlled.end(visit)
 
 
 def screen_index(request: dict | None) -> int | None:

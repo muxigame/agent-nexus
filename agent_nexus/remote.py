@@ -214,10 +214,10 @@ class ResumableSession:
     def resumable(self) -> bool:
         return self.stream is not None and self.fresh_ticket is not None
 
-    async def migrate(self, path, *, from_relay_only: bool = False) -> bool:
+    async def migrate(self, path, *, upgrade: bool = False) -> bool:
         """Move the session onto ``path`` (resume.py): a fresh ticket, the resume handshake, the replay.
-        False -- the session stays where it is -- when it is not resumable, the target refuses or the
-        path does not answer."""
+        False -- the session stays where it is -- when it is not resumable, the target refuses, the
+        path does not answer, or (``upgrade``) it is on that direct tunnel already."""
         from . import remote_hub as rh
         from . import resume as resume_mod
 
@@ -225,7 +225,7 @@ class ResumableSession:
         if stream is None or self.fresh_ticket is None or self.moving is None or not getattr(path, "resume", False):
             return False
         async with self.moving:
-            if (from_relay_only and not self.path.relayed) or not stream.can_migrate():
+            if (upgrade and self._on(path)) or not stream.can_migrate():
                 return False
             try:
                 ticket = await self.fresh_ticket()
@@ -271,6 +271,9 @@ class ResumableSession:
             with contextlib.suppress(Exception):
                 self.on_route(path)
         return True
+
+    def _on(self, path) -> bool:
+        return not self.path.relayed and self.path.port == path.port
 
     def _detached(self, stream) -> None:
         if self.redial is None or self.fresh_ticket is None:
@@ -843,14 +846,15 @@ class DesktopSession(ResumableSession):
                     await local.send_bytes(data)
 
     def request_direct_upgrade(self, path) -> bool:
-        """One upgrade per ready relayed session; the direct path may settle before READY."""
-        if (not self._service_ready or not self.resumable or not self.path.relayed
+        """Move a ready session onto a direct tunnel that just opened, off a relay or the tunnel it replaces;
+        one move at a time. The direct path may settle before READY."""
+        if (not self._service_ready or not self.resumable or self._on(path)
                 or path.relayed or not getattr(path, "resume", False)):
             return False
         if self._direct_upgrade is not None and not self._direct_upgrade.done():
             return False
 
-        task = self._direct_upgrade = asyncio.create_task(self.migrate(path, from_relay_only=True))
+        task = self._direct_upgrade = asyncio.create_task(self.migrate(path, upgrade=True))
         task.add_done_callback(lambda t: t.cancelled() or t.exception())
         return True
 

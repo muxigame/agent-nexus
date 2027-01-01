@@ -88,6 +88,8 @@ main:has(> #owner-exec) > p {
 .owner-visit > summary > .icon:first-child { color: var(--accent-text); }
 .owner-visit strong { flex: none; font-weight: 600; }
 .owner-visit-who { flex: 1; min-width: 0; color: var(--text-2); }
+.owner-visit-note:empty { display: none; }
+.owner-visit-note { min-width: 0; color: var(--bad); }
 .owner-visit-time { flex: none; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .owner-visit-live { flex: none; width: .5rem; height: .5rem; margin: 0 .3rem; border-radius: 50%; background: var(--ok); animation: owner-visit-live 2s ease-in-out infinite; }
 .owner-visit .chat-caret { flex: none; color: var(--text-3); transition: transform .15s; }

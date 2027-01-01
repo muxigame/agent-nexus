@@ -401,6 +401,15 @@ class Console:
             return self._json(exc.body(), exc.status)
         return self._json({"device": self.facade.devices.console_describe(agent_id), "closed": result["closed"]})
 
+    async def end_session(self, request: Request) -> Response:
+        """Show somebody out who controls a device (the active connections)."""
+        if await self.owner(request) is None:
+            return self.unauthorized()
+        try:
+            return self._json({"ended": await self.facade.devices.end_session(request.path_params["id"])})
+        except RoutingError as exc:
+            return self._json({"error": str(exc)}, 409)
+
     async def invites(self, request: Request) -> Response:
         if await self.owner(request) is None:
             return self.unauthorized()
@@ -502,6 +511,7 @@ class Console:
             Route("/api/topology", self.topology, methods=["GET"]),
             Route("/api/devices/{device_id}", self.devices, methods=["PUT", "DELETE"]),
             Route("/api/devices/{device_id}/revoke", self.revoke, methods=["POST"]),
+            Route("/api/remote-sessions/{id}/end", self.end_session, methods=["POST"]),
             Route("/api/invites", self.invites, methods=["GET", "POST"]),
             Route("/api/invites/{invite_id}", self.invites, methods=["DELETE"]),
             Route("/api/settings", self.settings, methods=["GET", "PUT"]),

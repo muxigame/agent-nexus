@@ -133,7 +133,7 @@ def test_relay_ticket_goes_through_the_check():
     hub.peers["r"].call = call
     hub.peer = lambda agent_id: hub.peers[agent_id]
     gateway = P2PGateway.__new__(P2PGateway)
-    gateway.hub, gateway.relay_check = hub, devices.relays.check
+    gateway.hub, gateway.relay_check, gateway.device_name = hub, devices.relays.check, devices.display_name
     assert asyncio.run(gateway.ticket(hub.peers["a"], {"device_id": "r", "service": "relay"}))["ticket"] == "t"
     with pytest.raises(RoutingError, match="relay_denied"):
         asyncio.run(gateway.ticket(hub.peers["b"], {"device_id": "r", "service": "relay"}))

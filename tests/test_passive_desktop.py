@@ -232,7 +232,7 @@ async def test_gateway_rejects_stale_version_or_generation_before_contacting_hos
         calls.append((method,params))
         return {"ticket":"synthetic","service":PASSIVE_SERVICE}
     peer.call=issue
-    gateway=SimpleNamespace(hub=SimpleNamespace(peer=peers.__getitem__),relay_check=None)
+    gateway=SimpleNamespace(hub=SimpleNamespace(peer=peers.__getitem__),relay_check=None,device_name=str)
     valid={"device_id":"fixture-host","service":PASSIVE_SERVICE,"target_version":"test",
            "target_generation":"x"*32}
     for change in ({"target_version":"old"},{"target_generation":"y"*32}):

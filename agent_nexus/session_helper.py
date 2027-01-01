@@ -455,8 +455,17 @@ class SessionRegistry:
             self._tell_nested(helper)
 
     def _tell_nested(self, helper: _Helper) -> None:
+        self._tell(helper, {"nested": self.nested})
+
+    @staticmethod
+    def _tell(helper: _Helper, message: dict) -> None:
         with contextlib.suppress(ConnectionError, OSError, RuntimeError):
-            helper.writer.write(json.dumps({"nested": self.nested}).encode() + b"\n")
+            helper.writer.write(json.dumps(message).encode() + b"\n")
+
+    def end(self, visit: str) -> None:
+        """A viewer of this computer's screen is shown out (``RemoteHub.end``): by the helper that has it."""
+        for helper in self.helpers:
+            self._tell(helper, {"end": visit})
 
     async def clip(self, do: str, args: dict) -> dict:
         """Something for the clipboard of the login at the screen (``LoginClipboard.ask``)."""
@@ -559,6 +568,7 @@ async def run_helper() -> None:
              "wayland": os.environ.get("WAYLAND_DISPLAY", ""), "pid": os.getpid(), "version": __version__,
              "udp": await _media_port()}
     tasks: set[asyncio.Task] = set()
+    from .controlled import controlled
     from .desktop_clipboard import LoginClipboard
     from .nested import nested
     clipboard = LoginClipboard()  # opens the clipboard when it is first asked to
@@ -593,6 +603,8 @@ async def run_helper() -> None:
                     begin(_serve_one(str(message["open"]), dict(message.get("request") or {}), name))
                 elif "clip" in message:
                     begin(clip(writer, message))
+                elif "end" in message:
+                    controlled.end(str(message["end"]))
                 elif "nested" in message:
                     nested.on_taken = lambda device: writer.write(json.dumps({"nested_take": device}).encode() + b"\n")
                     nested.changed(message["nested"])

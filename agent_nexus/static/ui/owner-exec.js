@@ -270,6 +270,20 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
       if (card.historyList.childNodes[i] !== node) card.historyList.insertBefore(node, card.historyList.childNodes[i] || null);
     });
   }
+  /** Show somebody out; the row goes with the next answer. */
+  async function endVisit(event, id, note) {
+    event.preventDefault();  // the row does not open or close
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const res = await fetch(`/api/remote-sessions/${encodeURIComponent(id)}/end`, { ...asking(), method: "POST" });
+      if (!res.ok) throw new Error((await res.json()).error);
+    } catch (error) {
+      note.textContent = `没能断开：${error.message || "没有回应"}`;
+    }
+    button.disabled = false;
+    refresh();
+  }
   /** Who controls whom now: one row per remote desktop, terminal or server desktop. */
   function renderVisits(rows) {
     const kept = new Set();
@@ -283,10 +297,14 @@ export function mountOwnerExecution(target, { deviceName = id => id, localDevice
       if (!visit) {
         const field = () => el("dd");
         visit = { since: Date.now() - row.age_ms, who: el("span", { class: "owner-visit-who truncate" }), time: el("span", { class: "owner-visit-time" }),
-          way: field(), from: field(), to: field() };
+          way: field(), from: field(), to: field(), note: el("span", { class: "owner-visit-note", role: "status" }) };
         visit.node = el("details", { class: "card owner-exec-row owner-visit" },
           el("summary", {}, icon(mark, { size: 16 }), el("strong", {}, name), visit.who, visit.time,
-            el("span", { class: "owner-visit-live", title: "进行中" }), icon("chevron-right", { size: 14, cls: "chat-caret" })),
+            el("span", { class: "owner-visit-live", title: "进行中" }), visit.note,
+            // a server desktop has no connection to end: each of its requests is one
+            row.service === "system" ? null : el("button", { type: "button", class: "btn btn-sm btn-danger",
+              onclick: (event) => endVisit(event, row.id, visit.note) }, "断开"),
+            icon("chevron-right", { size: 14, cls: "chat-caret" })),
           el("dl", { class: "chat-tool-fields" }, el("dt", {}, "发起设备"), visit.from, el("dt", {}, "被控设备"), visit.to,
             el("dt", {}, "开始时间"), el("dd", {}, new Date(visit.since).toLocaleString("zh-CN", { hour12: false })),
             el("dt", {}, "线路"), visit.way));

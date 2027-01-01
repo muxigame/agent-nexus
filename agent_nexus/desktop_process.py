@@ -138,6 +138,10 @@ class DesktopProcess:
         await self.child.up()
         return await self.child.call("ticket", params=params)
 
+    async def end_visit(self, visit: str) -> bool:
+        """Show a viewer of this computer's screen out (:attr:`visits`)."""
+        return self.child.running and await self.child.call("end_visit", visit=visit)
+
     # -- a desktop in the desktop (nested.py): whoever views this screen hears what is open on it
     def looked_at(self, device_id: str) -> None:
         """The page of ``device_id``'s server desktop asked for something."""
@@ -208,11 +212,11 @@ class DesktopProcess:
                 self.child.note("tunnel", token=token, **self._tunnel(target))
 
     def _tunnel(self, target: str) -> dict:
-        """The direct tunnel to ``target`` now: its loopback port (0: none) and its datagram bridge
-        (p2p.Connector.udp_bridge_for)."""
+        """The direct tunnel to ``target`` now: its loopback port and its datagram bridge
+        (p2p.Connector.udp_bridge_for). None, or only a TCP hole (a relay carries the picture better): port 0."""
         connector = self.connector()
         link = connector.links.get(target) if connector is not None else None
-        if link is None or not link.alive:
+        if link is None or not link.alive or link.tcp:
             return {"port": 0, "bridge": None}
         return {"port": link.port, "bridge": connector.udp_bridge_for(target)}
 

@@ -418,9 +418,9 @@ test("linkStuck: only a desktop/3 host silent for STUCK_MS in a visible tab", as
 
 test("a wedged session is dropped through the back-off; the host beats on while its capture fails", () => {
   const page = fs.readFileSync(path.join(STATIC, "local/desktop.js"), "utf8");
-  const stuck = page.slice(page.indexOf("function dropStuck()"), page.indexOf("function stop()"));
+  const stuck = page.slice(page.indexOf("function drop()"), page.indexOf("function stop()"));
   assert.match(stuck, /rfb = null;[\s\S]*old\?\.disconnect\(\)[\s\S]*scheduleRetry\(/, "detached first, then RECONNECT_DELAYS");
-  assert.doesNotMatch(page.slice(page.indexOf("linkStuck({"), page.indexOf("function dropStuck()")), /connect\(\)/,
+  assert.doesNotMatch(page.slice(page.indexOf("linkStuck({"), page.indexOf("function dropStuck()")), /\bconnect\(\)/,
     "no immediate connect() every STUCK_MS (it never gave up)");
   const vnc = fs.readFileSync(path.join(__dirname, "../agent_nexus/vnc.py"), "utf8");
   const recapture = vnc.slice(vnc.indexOf("async def _recapture"), vnc.indexOf("def _cursor_query"));

@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Callable
 
@@ -34,6 +35,9 @@ log = logging.getLogger(__name__)
 FEATURE = "p2p/1"
 EXE = "muxi-p2p-agent.exe" if sys.platform == "win32" else "muxi-p2p-agent"
 CONNECT_TIMEOUT_S = 25.0
+#: a tunnel that is only a TCP hole: UDP is tried again after this long, then at doubling pauses
+UDP_RETRY_S = 20.0
+UDP_RETRY_MAX_S = 300.0
 START_TIMEOUT_S = 30.0  # a busy computer right after boot, an antivirus reading the program first
 IDLE_S = 1800.0
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -407,16 +411,17 @@ class _Link:
     """One target's tunnel inside the daemon."""
 
     def __init__(self, port: int, route: str, udp_port: int | None = None, *, udp_raw: bool = False,
-                 ends: tuple[str, str] | None = None):
+                 ends: tuple[str, str] | None = None, tcp: bool = False):
         self.port, self.route, self.udp_port = port, route, udp_port
+        #: a TCP hole, because UDP did not get through. On a long line that loses packets it carries a few hundred
+        #: kbit/s and what does not fit piles up (a desktop seconds behind): Connector._seek_udp looks for a better one
+        self.tcp = tcp
         #: (this machine's, the peer's) address and port of the connection under the tunnel
         self.ends = ends
         #: the datagram bridge at udp_port goes past QUIC, into the hole they share (both ends 0.8.77 or later)
         self.udp_raw = udp_raw and udp_port is not None
         self.used = time.monotonic()
         self.alive = True
-        #: streams using the tunnel now (an open terminal or desktop): never idle meanwhile
-        self.streams = 0
 
 
 def _link(event: dict) -> _Link:
@@ -424,7 +429,7 @@ def _link(event: dict) -> _Link:
     udp_port, udp_raw = _udp_bridge(event)
     local, peer = event.get("local"), event.get("peer")
     return _Link(int(event["port"]), str(event.get("route") or "P2P"), udp_port, udp_raw=udp_raw,
-                 ends=(str(local), str(peer)) if local and peer else None)
+                 ends=(str(local), str(peer)) if local and peer else None, tcp=event.get("tcp") is True)
 
 
 class Connector:
@@ -436,6 +441,9 @@ class Connector:
         self.locks: dict[str, asyncio.Lock] = {}
         #: standing tunnels (relay mesh): never closed for being idle, only when dead
         self.pinned: set[str] = set()
+        #: target -> streams using its tunnel now (an open terminal or desktop): never idle meanwhile
+        self.held: Counter[str] = Counter()
+        self._seeking: dict[str, asyncio.Task] = {}
         self._pending: dict[str, tuple[asyncio.Future, list[str]]] = {}  # req_id -> (fut, [last_progress])
         self._pending_by_target: dict[str, str] = {}  # target -> req_id
         #: called with a target whose tunnel opened, was lost or was closed
@@ -465,7 +473,27 @@ class Connector:
             link.diagnostic_generation = diagnostic_generation
             self.links[target] = link
             self.on_change(target)
+            if link.tcp:
+                self._seeking[target] = asyncio.get_running_loop().create_task(self._seek_udp(config, target, headers))
             return link.port, link.route
+
+    async def _seek_udp(self, config: dict, target: str, headers: dict) -> None:
+        """While the tunnel to ``target`` is a TCP hole that something uses: try UDP again, less and less often.
+        The daemon keeps the hole until UDP is through, and then for the streams that are still on it."""
+        pause = UDP_RETRY_S
+        while True:
+            await asyncio.sleep(pause)
+            link = self.links.get(target)
+            if link is None or not link.alive or not link.tcp:
+                return
+            if self.held[target] or target in self.pinned:
+                self.daemon.send(self._command(config, target, headers, udp_only=True))
+                pause = min(pause * 2, UDP_RETRY_MAX_S)
+
+    @staticmethod
+    def _command(config: dict, target: str, headers: dict, **fields) -> dict:
+        return {"cmd": "open", "target": target, "control_plane": config["control_plane"],
+                "reflector": ",".join(config.get("reflectors") or []), "headers": dict(headers), **fields}
 
     def _on_event(self, event: dict) -> None:
         kind = event.get("event")
@@ -481,6 +509,10 @@ class Connector:
             fut, _ = self._pending.pop(req_id)
             if not fut.done():
                 fut.set_result(_link(event))
+        elif kind == "ready" and target in self.links:  # what _seek_udp asked for
+            log.info("p2p connect %s: UDP is through, the TCP hole is no longer used", target)
+            self.links[target] = _link(event)
+            self.on_change(target)
         elif kind == "error" and req_id in self._pending:
             fut, _ = self._pending.pop(req_id)
             if not fut.done():
@@ -507,9 +539,7 @@ class Connector:
         self._pending[req_id] = (fut, last)
         self._pending_by_target[target] = req_id
         try:
-            if not self.daemon.send({
-                    "cmd": "open", "id": req_id, "target": target, "control_plane": config["control_plane"],
-                    "reflector": ",".join(config.get("reflectors") or []), "headers": dict(headers)}):
+            if not self.daemon.send(self._command(config, target, headers, id=req_id)):
                 raise RuntimeError("打洞守护进程已退出")
             assert process.stdin is not None
             await process.stdin.drain()
@@ -525,7 +555,7 @@ class Connector:
     def reap(self) -> None:
         now = time.monotonic()
         for target, link in list(self.links.items()):
-            idle = now - link.used > IDLE_S and target not in self.pinned and link.streams <= 0
+            idle = now - link.used > IDLE_S and target not in self.pinned and not self.held[target]
             if not link.alive or idle:
                 self.links.pop(target, None)
                 self._close_link(target)
@@ -538,14 +568,13 @@ class Connector:
     def hold(self, target: str):
         """A stream uses ``target``'s tunnel meanwhile: it is not closed for being idle (a terminal
         left open longer than IDLE_S was cut when any other tunnel was asked for)."""
-        link = self.links.get(target)
-        if link is not None:
-            link.streams += 1
+        self.held[target] += 1
         try:
             yield
         finally:
+            self.held[target] -= 1
+            link = self.links.get(target)
             if link is not None:
-                link.streams -= 1
                 link.used = time.monotonic()
 
     def udp_port_for(self, target: str) -> int | None:
@@ -563,6 +592,8 @@ class Connector:
             self._close_link(target)
 
     def close(self) -> None:
+        for task in self._seeking.values():
+            task.cancel()
         links, self.links = self.links, {}
         for target in links:
             self._close_link(target)

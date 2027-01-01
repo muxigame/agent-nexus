@@ -1828,6 +1828,8 @@ class Gateway:
                 return {"device": device}
             if action == "delete":
                 return {"deleted": self.devices.delete(args.get("device_id"))}
+            if action == "end_session":
+                return {"ended": await self.devices.end_session(args.get("id"))}
             if action in ("revoke", "invite_create", "invite_list", "invite_revoke") and self.enrollment is not None:
                 return await self.device_admin_enrollment(action, args)
             raise RoutingError(f"unsupported device_admin op {action!r}")

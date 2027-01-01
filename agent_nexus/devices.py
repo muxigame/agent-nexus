@@ -8,6 +8,7 @@ every agent-facing input that takes a device accepts either spelling.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import time
 import uuid
@@ -384,11 +385,13 @@ class Devices:
 
     @contextlib.contextmanager
     def carrying(self, service: str, target: str, caller: str):
-        """A session the gateway itself carries to ``target``; ``caller``: a device, or "" for its own console."""
-        ident = uuid.uuid4().hex[:12]
-        self.carried[ident] = {"id": ident, "service": service, "target": target, "caller": caller, "at": time.monotonic()}
+        """A session the gateway itself carries to ``target``; ``caller``: a device, or "" for its own console. What it
+        gives is set once the session has to end (:meth:`end_session`)."""
+        ident, over = uuid.uuid4().hex[:12], asyncio.Event()
+        self.carried[ident] = {"id": ident, "service": service, "target": target, "caller": caller, "at": time.monotonic(),
+                               "over": over}
         try:
-            yield
+            yield over
         finally:
             del self.carried[ident]
 
@@ -404,6 +407,16 @@ class Devices:
                  "caller_device_id": row["caller"],
                  "caller_device_label": self.display_name(row["caller"]) if row["caller"] else "网关控制台"}
                 for row, way in sorted(rows, key=lambda pair: -pair[0]["at"]) if device in (None, row["target"], row["caller"])]
+
+    async def end_session(self, ident: Any) -> bool:
+        """Show one of :meth:`remote_sessions` out."""
+        if ident in self.carried:
+            self.carried[ident]["over"].set()
+            return True
+        for peer in list(self.hub.peers.values()):
+            if any(row["id"] == ident for row in peer.visits):
+                return bool((await peer.call("visit_end", {"id": ident})).get("ended"))
+        return False
 
     def _way(self, peers: dict[str, Peer], caller: str, target: str) -> dict:
         """How ``caller`` reaches ``target``, as either of them reported: {"kind", "via", "rtt_ms"}."""

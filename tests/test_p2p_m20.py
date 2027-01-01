@@ -59,7 +59,7 @@ def test_a_ticket_comes_from_the_target_device(tmp_path, monkeypatch):
         def answer():
             message = b.receive_json()
             assert message["method"] == "remote_ticket"
-            assert message["params"] == {"service": "terminal", "from": "pc-a"}
+            assert message["params"] == {"service": "terminal", "from": "pc-a", "from_name": "pc-a"}
             b.send_json({"id": message["id"], "result": {"ticket": "t-123", "expires_in": 60}})
 
         thread = threading.Thread(target=answer, daemon=True)

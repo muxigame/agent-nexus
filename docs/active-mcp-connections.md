@@ -79,6 +79,11 @@ every 30 seconds; a terminal that the gateway itself carries is known to the
 gateway. A row is on the page of both devices and once in the view of all of
 them. A controlled device older than this reports nobody.
 
+Each remote desktop or terminal can be ended from its row
+(`POST /api/remote-sessions/{id}/end`, design.md §22.12); a server desktop has
+no standing connection to end. Without a gateway a device still lists, and
+ends, who controls it.
+
 Legacy actor-specific active_exec_owner_clients and explicit
 active_exec_shares are compatibility modes only; they cannot be combined
 with active_mcp_connections and are not part of enabling this feature.

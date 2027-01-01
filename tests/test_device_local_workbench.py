@@ -402,6 +402,13 @@ def test_a_call_opens_to_its_input_and_output_and_remote_control_is_listed(fixtu
         pw.expect(rows.first.locator(".owner-visit-time")).to_have_text("2 分钟")
         rows.first.locator("summary").click()
         pw.expect(rows.first.get_by_text("直连 · 18 ms")).to_be_visible()
+        refused = []
+        context.route(origin + "/api/remote-sessions/v1/end", lambda route: (
+            refused.append(route.request.method), route.fulfill(status=502, json={"error": "设备没有回应"})))
+        rows.first.get_by_role("button", name="断开").click()
+        pw.expect(rows.first.locator(".owner-visit-note")).to_have_text("没能断开：设备没有回应")
+        assert refused == ["POST"]
+        pw.expect(rows.first.get_by_text("直连 · 18 ms")).to_be_visible()  # the row stays open
         card.locator(".owner-exec-toggle").click()
         assert not asked
         call = card.locator(".owner-exec-calls > details")

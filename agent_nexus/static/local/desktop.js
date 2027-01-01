@@ -16,7 +16,8 @@ import { tabWindow } from "/ui/tab-window.js";
 import { el, mount, icon, fetchJSON, cachedJSON, toast, pill } from "/ui/ui.js";
 import { InlineCommitGaps } from "/local/desktop-commit-gaps.js";
 import { ENCODING_H264, armFirstPicture, withH264 } from "/local/desktop-rfb.js";
-import { GATEWAY_AWAY, closeOutcome, connectionFacts, displayDecoder, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, macPermissionGaps, macPermissionText, STUCK_MS } from "/local/desktop-protocol.js";
+import { factChips, keySelect, volumeRow, wheelSelects } from "/local/desktop-controls.js";
+import { ENDED, GATEWAY_AWAY, LIVE_SHOWN, closeOutcome, connectionFacts, displayDecoder, effectiveFps, fpsChoices, fpsTitle, hostLimit, linkStuck, liveFacts, macPermissionGaps, macPermissionText, STUCK_MS } from "/local/desktop-protocol.js";
 import { ExtState, FEEDBACK_MS, PASTE_EVENT_MS, PendingClips, base64ToBytes, bytesToBase64, chromaRequest, classifyPaste, clipPath,
   feedbackMessage, filesChipText, h264444Codec, isPasteKey, pasteChord, shortStatus } from "/local/desktop-ext.js";
 import { laneVideoSid, openLaneVideo, videoSocketURL } from "/local/desktop-video.js";
@@ -272,10 +273,24 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   } });
   const fullButton = el("button", { class: "desktop-btn", type: "button",
     onclick: () => { closePanel(); return win.toggleFullscreen(); } });
-  function combo(chord) {
-    for (const [keysym, code] of chord) rfb?.sendKey(keysym, code, true);
-    for (const [keysym, code] of [...chord].reverse()) rfb?.sendKey(keysym, code, false);
+  /** 外设: the keyboard and the wheel as they are at the host, and only looking (until this view is closed) */
+  let looking = false;
+  const mac = /mac/i.test(navigator.platform);
+  function applyInput() {
+    if (!rfb) return;
+    rfb.anxKeys.swap = prefs.swap === true;
+    rfb.anxWheel = { speed: prefs.wheel, reversed: prefs.wheelBack === true };
+    if (!passive && rfb.viewOnly !== looking) rfb.viewOnly = looking;
   }
+  const inputChanged = () => { savePrefs(deviceId, prefs); applyInput(); };
+  const volume = volumeRow((message) => Boolean(ext.has("volume") && rfb?.anxSendExt(message)));
+  const lookSwitch = el("input", { type: "checkbox", role: "switch", onchange: () => { looking = lookSwitch.checked; applyInput(); } });
+
+  /** 显示: the live numbers in the bar, and over the picture too when wanted (the bar is away in fullscreen) */
+  const hud = el("div", { class: "desk-hud mono", hidden: true });
+  const shownChanged = () => { savePrefs(deviceId, prefs); drawStatus(); };
+  const hudSwitch = el("input", { type: "checkbox", role: "switch", checked: prefs.hud === true,
+    onchange: () => { prefs.hud = hudSwitch.checked; shownChanged(); } });
 
   /** 文字锐利 (4:4:4): off by default (4:2:0 halves the color resolution -- colored text on a colored
    *  background blurs -- but costs a third fewer bits and decodes in hardware) */
@@ -310,25 +325,30 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     if (mode === "420") chromaMode = null;
   }
 
-  const details = el("div", { class: "desk-cc-details mono" });
+  const details = el("div", { class: "desk-cc-details desk-cc-facts mono" });
   const reconnectButton = el("button", { class: "desktop-btn", type: "button", onclick: () => { closePanel(); attempts = 0; connect(); } },
     icon("refresh-cw", { size: 14 }), "重新连接");
   const exitButton = el("button", { class: "desktop-btn danger", type: "button", "data-action": "exit", title: "断开并关闭标签页",
     onclick: () => win.close(win.current()) }, icon("log-out", { size: 14 }), "断开");
 
   const group = (title, ...rows) => el("section", { class: "desk-cc-group" }, el("h3", {}, title), ...rows);
-  const row = (label, control) => el("label", { class: "desk-cc-row" }, el("span", { class: "desk-cc-label" }, label), control);
+  const row = (label, ...controls) => el(controls.length > 1 ? "div" : "label", { class: "desk-cc-row" }, el("span", { class: "desk-cc-label" }, label), controls);
+  const toggle = (input, label, ...rest) => el("label", { class: "desk-cc-row desk-cc-switch" }, input, el("span", {}, label), rest);
   const panel = el("div", { class: "desk-cc", id: `desk-cc-${deviceId}`, role: "dialog", "aria-label": "控制中心", hidden: true,
     onkeydown: (event) => { if (event.key === "Escape") { event.stopPropagation(); closePanel(true); } } },
-  group("画面", row("画质", quality), row("帧率", fpsSelect), el("div", { class: "desk-cc-row" }, el("span", { class: "desk-cc-label" }, "视图"), fitButton, fullButton),
-    el("label", { class: "desk-cc-row desk-cc-switch" }, chromaSwitch, el("span", {}, "文字锐利（4:4:4）"), chromaHint)),
-  group("连接", details, el("div", { class: "desk-cc-row desk-cc-actions" }, reconnectButton, exitButton)));
+  group("画面", row("画质", quality), row("帧率", fpsSelect), row("视图", fitButton, fullButton),
+    toggle(chromaSwitch, "文字锐利（4:4:4）", chromaHint)),
+  passive ? null : group("外设", row("按键", keySelect(prefs, inputChanged, mac || device?.os_family === "macos" ? "⌘" : "Win")),
+    row("滚轮", ...wheelSelects(prefs, inputChanged)), volume.row, toggle(lookSwitch, "仅观看")),
+  group("显示", factChips(prefs, shownChanged), toggle(hudSwitch, "显示在画面上")),
+  group("连接", details), el("div", { class: "desk-cc-row desk-cc-actions desk-cc-end" }, reconnectButton, exitButton));
   const ccButton = el("button", { class: "tw-btn", type: "button", title: "控制中心", "aria-label": "控制中心",
     "aria-haspopup": "dialog", "aria-expanded": "false", "aria-controls": panel.id,
     onclick: (event) => { event.stopPropagation(); if (panel.hidden) openPanel(); else closePanel(true); } }, icon("sliders-horizontal", { size: 15 }));
   function openPanel() {
     drawDetails();
     drawChroma();
+    volume.ask();
     panel.hidden = false;
     ccButton.setAttribute("aria-expanded", "true");
     panel.querySelector("select, button, input")?.focus();
@@ -411,9 +431,11 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   const overlay = el("div", { class: "desktop-overlay" }, spinner, overlayText, overlayHint, overlaySteps, overlayAction);
   /** what the host copied, when it cannot go to this clipboard by itself (files, a refused write) */
   const clipChip = el("div", { class: "desk-clip-chip", hidden: true, role: "status" });
+  /** the person at the host uses it: what is done here does not count until they stop */
+  const yieldChip = el("div", { class: "desk-yield", hidden: true, role: "status" }, icon("mouse-pointer-2", { size: 13 }), "对方正在操作，稍等");
   /** the last picture of a tab that came from another window (or slept), until the live one is here */
   const poster = el("img", { class: "desktop-poster", alt: "", hidden: !spec.poster, ...(spec.poster ? { src: spec.poster } : {}) });
-  const root = el("div", { class: "tw-view desktop-view" }, el("div", { class: "desktop-stage" }, poster, screen, overlay, clipChip), panel);
+  const root = el("div", { class: "tw-view desktop-view" }, el("div", { class: "desktop-stage" }, poster, screen, hud, overlay, clipChip, yieldChip), panel);
   function picture() {
     const canvas = screen.querySelector("canvas");
     if (!connected || !canvas?.width) return "";
@@ -462,18 +484,24 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     if (changed) drawTabs();
   }
   function drawStatus() {
-    const short = statusState === "online" ? shortStatus({ state: "online", relayed: link ? link.relayed : null, fps: liveFps, rtt })
-      : shortStatus({ state: statusState === "connecting" && attempts ? "reconnecting" : statusState, label: statusLabel });
-    mount(status, pill(statusState, short));
+    const online = statusState === "online";
+    const live = { relayed: link ? link.relayed : null, fps: liveFps, rtt, bits: liveBits, window: decodeWindow };
+    const shown = prefs.shown || LIVE_SHOWN;
+    mount(status, pill(statusState, shortStatus({ state: statusState === "connecting" && attempts ? "reconnecting" : statusState, label: statusLabel, shown, ...live })));
+    const facts = online && prefs.hud ? liveFacts(live) : {};
+    const lines = shown.map((name) => facts[name]).filter(Boolean);
+    hud.hidden = !lines.length;
+    if (lines.length) mount(hud, lines.map((line) => el("span", {}, line)));
     if (!panel.hidden) drawDetails();
   }
+  const LONG_FACTS = new Set(["隧道", "屏幕"]);
   /** name -> the element of its value: only what changed is written, so an address can be selected */
   let factRows = new Map();
   function drawDetails() {
     const facts = rfb && connected && link ? connectedFacts() : [["状态", statusLabel]];
     if (String([...factRows.keys()]) !== String(facts.map(([name]) => name))) {
       factRows = new Map(facts.map(([name]) => [name, el("span")]));
-      mount(details, [...factRows].map(([name, value]) => el("div", { class: "desk-cc-detail" }, el("span", {}, name), value)));
+      mount(details, [...factRows].map(([name, value]) => el("div", { class: `desk-cc-detail${LONG_FACTS.has(name) ? " is-long" : ""}` }, el("span", {}, name), value)));
     }
     for (const [name, value] of facts) if (factRows.get(name).textContent !== value) factRows.get(name).textContent = value;
   }
@@ -539,15 +567,21 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     }
   }
 
-  /** The session went silent (linkStuck): close it without its disconnect handler, then scheduleRetry. */
-  function dropStuck() {
+  /** Close the session without its disconnect handler. */
+  function drop() {
     clearInterval(statsTimer);
+    resetClipboardWork();
+    closeLaneVideo();
+    pending.fail("连接已断开");
     const old = rfb;
     rfb = null;
     connected = false;
-    closeLaneVideo();
-    pending.fail("连接已断开");
     try { old?.disconnect(); } catch { /* already closed */ }
+  }
+
+  /** The session went silent (linkStuck). */
+  function dropStuck() {
+    drop();
     scheduleRetry(`对方 ${Math.round(STUCK_MS / 1000)} 秒没有任何数据（会话卡住），正在重新连接`);
   }
 
@@ -579,13 +613,14 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   }
 
   function resetClipboardWork() {
+    yieldChip.hidden = true;
     hideNested();
     transfers.reset();
     localWrite = null;
     lastHostText = null;
     clearTimeout(pasteTimer);
     pasteTimer = null;
-    heldKey = heldModifier = null;
+    heldKey = null;
     hideChip();
   }
 
@@ -641,7 +676,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     setStatus(info.grantable ? "needs_login" : "error", info.grantable ? "需要授权" : info.status || "无法共享");
     showOverlay(info.title, { busy: false, hint: info.hint, steps: info.steps, notes: info.notes,
       action: el("button", { class: "btn btn-primary", type: "button", onclick: () => { attempts = 0; connect(); } },
-        icon("refresh-cw", { size: 14 }), "重试") });
+        icon("refresh-cw", { size: 14 }), info.again || "重试") });
   }
 
   // -- the extension's messages (desktop-ext.js ExtState)
@@ -669,8 +704,12 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
         sendChroma();
         if (session.anxDecoder) session.anxDecoder.skipBacklog = ext.has("kf");
         startLaneVideo(session);
+        if (!panel.hidden) volume.ask();
       }
       else if (action.do === "pong") { if (action.id === pinged?.id) { rtt = performance.now() - pinged.at; pinged = null; drawStatus(); } }
+      else if (action.do === "yield") yieldChip.hidden = !action.on;
+      else if (action.do === "ended") { drop(); refused(ENDED); return; }
+      else if (action.do === "volume") volume.show(action);
       else if (action.do === "chroma") { chromaMode = action.mode; drawChroma(); }
       else if (action.do === "screens") {
         // Ignore stale in-flight screens notifications from the old monitor while a switch is pending.
@@ -730,14 +769,12 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   function hideNested() { nestedAsked = null; nestedCard.hidden = true; }
 
   // -- paste: this clipboard to the host's, then the paste chord (Ctrl+V; Cmd+V on a Mac host)
-  const clipOn = () => Boolean(!passive && rfb && connected
+  const clipOn = () => Boolean(!passive && !looking && rfb && connected
     && (ext.has("clip-text") || ext.has("clip-image") || ext.has("clip-files")));
   /** the text the host copied last: pasting it back needs no clip message */
   let lastHostText = null;
   let heldKey = null;
   let pasteTimer = null;
-  /** the modifier of the Ctrl/Cmd+V just held back: noVNC already sent it down to the host */
-  let heldModifier = null;
   /** Files go from clipboard to clipboard through this computer's core (agent_nexus/clip_share.py), which reads them when
    *  they are pasted: { kind, state, ... }. null when it cannot (an independent device, no clipboard): then they are
    *  uploaded and downloaded. */
@@ -752,15 +789,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
   }
   /** the ``give`` of the Ctrl/Cmd+V under way */
   let given = null;
-  function sendChord() {
-    const mac = ext.hello?.hostOs === "darwin";
-    // Cmd on a Mac viewer is the host's Win key (Win+Ctrl+V is another shortcut there), Ctrl on a Mac host is
-    // not its paste key: let go of the one that does not belong first
-    if (heldModifier === "meta" && !mac) rfb?.sendKey(0xFFEB, "MetaLeft", false);
-    if (heldModifier === "ctrl" && mac) rfb?.sendKey(0xFFE3, "ControlLeft", false);
-    heldModifier = null;
-    combo(pasteChord(ext.hello?.hostOs));
-  }
+  const sendChord = () => rfb?.anxKeys.paste(pasteChord(ext.hello?.hostOs), (...key) => rfb.sendKey(...key));
   /** Whether the paste is dealt with: files that the host has now. */
   async function pasteFiles(owner, what) {
     const now = await given;
@@ -808,7 +837,6 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     // noVNC would send the V and keep the browser from pasting: hold it back, wait for the paste event
     event.stopPropagation();
     heldKey = event.code;
-    heldModifier = event.metaKey ? "meta" : "ctrl";
     given = give(hostChanged);
     clearTimeout(pasteTimer);
     pasteTimer = setTimeout(() => { pasteTimer = null; fallbackClipboardPaste(); }, PASTE_EVENT_MS);
@@ -1026,6 +1054,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     chromaAsked = false;
     session.anxH264 = h264;
     session.scaleViewport = prefs.fit;
+    applyInput();
     session.resizeSession = false;
     session.qualityLevel = sentQuality();
     session.compressionLevel = 2;
@@ -1163,14 +1192,7 @@ function desktopView(spec, firstTab, win, { onReady, passive }) {
     connecting += 1;  // a connect() under way stops
     clearTimeout(retryTimer);
     retryTimer = null;
-    clearInterval(statsTimer);
-    resetClipboardWork();
-    closeLaneVideo();
-    pending.fail("连接已断开");
-    const old = rfb;
-    rfb = null;
-    connected = false;
-    try { old?.disconnect(); } catch { /* already closed */ }
+    drop();
   }
 
   function dispose() {

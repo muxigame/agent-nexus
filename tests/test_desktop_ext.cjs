@@ -141,6 +141,12 @@ test("hello, screens, clip answers and host copies become the page's actions", a
   assert.deepEqual(ext.receive({ t: "clip-error", id: 5, error: "路径不在粘贴目录里" }), [{ do: "clip-done", id: 5, ok: false, error: "路径不在粘贴目录里" }]);
   assert.deepEqual(ext.receive({ t: "nested", devices: [{ id: "c", kind: "desktop" }, { id: "s", kind: "server" }, { id: "x", kind: "new" }, { kind: "desktop" }] }), [{ do: "nested", devices: [{ id: "c", kind: "desktop" }, { id: "s", kind: "server" }] }]);
   assert.deepEqual(ext.receive({ t: "nested" }), [{ do: "nested", devices: [] }]);
+  // the person at the host: uses it, stopped, ended the session; and its volume, when it has one to set
+  assert.deepEqual(ext.receive({ t: "yield", on: true }), [{ do: "yield", on: true }]);
+  assert.deepEqual(ext.receive({ t: "yield" }), [{ do: "yield", on: false }]);
+  assert.deepEqual(ext.receive({ t: "ended" }), [{ do: "ended" }]);
+  assert.deepEqual(ext.receive({ t: "volume", level: 40, muted: true }), [{ do: "volume", level: 40, muted: true }]);
+  assert.deepEqual(ext.receive({ t: "volume", level: null }), [{ do: "volume", level: null, muted: false }]);
   assert.deepEqual(ext.receive({ t: "clip", kind: "text", text: "hi" }), [{ do: "host-clip", clip: { kind: "text", text: "hi" } }]);
   assert.deepEqual(ext.receive({ t: "clip", kind: "image", omitted: true, bytes: 20000000 }), [{ do: "host-clip", clip: { kind: "image-omitted", bytes: 20000000 } }]);
   assert.deepEqual(ext.receive({ t: "clip", kind: "text", omitted: true, bytes: 10000000 }), [{ do: "host-clip", clip: { kind: "text-omitted", bytes: 10000000 } }]);
@@ -163,6 +169,12 @@ test("the bar's status is a few words", async () => {
   assert.equal(shortStatus({ state: "online", relayed: false, fps: 60, rtt: 32.4 }), "直连 · 60fps · 32ms");
   assert.equal(shortStatus({ state: "online", relayed: false, fps: 60, rtt: 0.3 }), "直连 · 60fps · 1ms");
   assert.equal(shortStatus({ state: "online", relayed: null, fps: null }), "已连接");
+  // the numbers chosen in 控制中心, in their own order; none of them known, or wanted: that it is connected
+  const live = { relayed: true, fps: 60, rtt: 32, bits: 2.4e6, window: { dropped: 3, outputP95: 7.6 } };
+  const { LIVE_FACTS } = await load("local/desktop-protocol.js");
+  assert.equal(shortStatus({ state: "online", shown: LIVE_FACTS, ...live }), "中转 · 60fps · 32ms · 2.4 Mbps · 丢 3 · 解码 8ms");
+  assert.equal(shortStatus({ state: "online", shown: ["延迟"], ...live, rtt: null }), "已连接");
+  assert.equal(shortStatus({ state: "online", shown: [], ...live }), "已连接");
   assert.equal(shortStatus({ state: "reconnecting" }), "重连中…");
   assert.equal(shortStatus({ state: "connecting" }), "连接中…");
   assert.equal(shortStatus({ state: "error", label: "无法直连" }), "无法直连");

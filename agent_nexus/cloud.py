@@ -676,6 +676,7 @@ def build_cloud_app(config: dict, root: Path):
     facade.p2p = p2p
     app.state.p2p = p2p
     p2p.relay_check = facade.devices.relays.check
+    p2p.device_name = facade.devices.display_name
 
     def _relay_tier_of(relay_id: str) -> str:
         from .relay_policy import relay_tier

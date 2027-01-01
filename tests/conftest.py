@@ -21,6 +21,12 @@ def _no_real_desktop_shell(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_notice(monkeypatch):
+    """Nothing on the screen of the computer the tests run on (agent_nexus/controlled.py)."""
+    monkeypatch.setenv("ANX_DESKTOP_NOTICE", "0")
+
+
+@pytest.fixture(autouse=True)
 def _parts_in_this_process(request, monkeypatch):
     """The core's parts with a process of their own (agent_nexus/child.py) run on the test's event loop, where its
     fakes reach them; ``@pytest.mark.real_process`` starts the real ones."""

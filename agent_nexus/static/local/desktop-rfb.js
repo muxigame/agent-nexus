@@ -8,6 +8,7 @@ import { ViewerMediaWireTrace } from "./desktop-media-wire.js";
 import { SteadyH264Decoder, pruneRenderQueue } from "./desktop-h264.js";
 import { ANX_VIDEO, MOUSE_MOVE_DELAY, effectiveFps, fpsEncodings, mouseDelay } from "./desktop-protocol.js";
 import { ANX_EXT, EXT_TYPE, encodeExt, readExt } from "./desktop-ext.js";
+import { HostKeys, wheelTurns } from "./desktop-input.js";
 
 export const ENCODING_H264 = 50;
 const ENCODING_CURSOR = -239;
@@ -49,6 +50,9 @@ export function withH264(RFB, Parser) {
       this.anxExtra = [];
       /** pointer moves go out at most this often (noVNC's MOUSE_MOVE_DELAY is a module constant) */
       this.anxMouseDelay = MOUSE_MOVE_DELAY;
+      /** this keyboard's keys at the host, and how its wheel turns there ({ speed, reversed }) */
+      this.anxKeys = new HostKeys(/mac|iphone|ipad/i.test(globalThis.navigator?.platform || ""));
+      this.anxWheel = {};
       /** the socket's close event ({ code, reason }): a refusal is 4404 + "code:<x> ..." */
       this.anxClose = null;
       /** offer ANX_EXT (the extension); its messages go to anxEvents.ext(message) */
@@ -76,6 +80,14 @@ export function withH264(RFB, Parser) {
     sendKey(...args) { if (!this.anxPassive) super.sendKey(...args); }
     sendCtrlAltDel(...args) { if (!this.anxPassive) super.sendCtrlAltDel(...args); }
     clipboardPasteFrom(...args) { if (!this.anxPassive) super.clipboardPasteFrom(...args); }
+    _handleKeyEvent(keysym, code, down, ...locks) {
+      super._handleKeyEvent(...this.anxKeys.press(keysym, code, down), down, ...locks);
+    }
+
+    _handleWheel(event) {
+      for (const turn of wheelTurns(event, this.anxWheel)) super._handleWheel(turn);
+    }
+
     _sendMouse(...args) { if (!this.anxPassive) super._sendMouse(...args); }
 
     /** Draw only the newest ready picture: before each scan of noVNC's render queue the older ready

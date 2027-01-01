@@ -56,6 +56,8 @@ class P2PGateway:
         self.device_credential, self.owner = device_credential, owner
         #: (relay device, caller) -> why no relay ticket, or None; set by build_cloud_app (relay_policy.py)
         self.relay_check = None
+        #: device id -> what its owner calls it; set by build_cloud_app
+        self.device_name = lambda device_id: device_id
         #: relay device id -> its relay tier (relay_policy.relay_tier: "cloud" / "home"); set by build_cloud_app
         self.relay_tier_of = None
         self._lock = threading.Lock()
@@ -195,7 +197,8 @@ class P2PGateway:
                         or PASSIVE_DESKTOP not in peer.features or self.hub.peer(caller.agent_id) is not caller
                         or args.get("target_generation") != peer.passive_generation):
             raise RoutingError("passive desktop unavailable")
-        result = await peer.call("remote_ticket", {"service": service, "from": caller.agent_id})
+        result = await peer.call("remote_ticket", {"service": service, "from": caller.agent_id,
+                                                   "from_name": self.device_name(caller.agent_id)})
         if passive and (self.hub.peer(target_id) is not peer or self.hub.peer(caller.agent_id) is not caller
                         or not isinstance(result, dict) or result.get("service") != PASSIVE_SERVICE):
             raise RoutingError("passive desktop generation changed")

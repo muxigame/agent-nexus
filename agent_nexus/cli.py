@@ -984,11 +984,11 @@ SELF_CHECK_REQUIRED = ("agent_nexus.cli", "agent_nexus.guard", "agent_nexus.core
 def _self_check_optional(platform: str = sys.platform) -> tuple[str, ...]:
     names = ["pystray", "av", "agent_nexus.vnc_h264", "PIL.Image"]
     if platform == "win32":
-        names += ["agent_nexus.vnc_dxgi", "winpty", "agent_nexus.winsession"]
+        names += ["agent_nexus.vnc_dxgi", "winpty", "agent_nexus.winsession", "agent_nexus.notice_win"]
     elif platform == "darwin":
-        names += ["agent_nexus.vnc_mac"]
+        names += ["agent_nexus.vnc_mac", "agent_nexus.notice_mac"]
     else:
-        names += ["Xlib"]
+        names += ["Xlib", "agent_nexus.notice_x11"]
     return tuple(names)
 
 
@@ -1048,6 +1048,11 @@ def _hidden_desktop(_rest: list[str]) -> int:
     return run()
 
 
+def _hidden_notice(_rest: list[str]) -> int:
+    from .notice import main as run
+    return run()
+
+
 def _hidden_session_helper(rest: list[str]) -> int:
     from .session_helper import main as helper_main
     return helper_main()
@@ -1078,6 +1083,7 @@ def _hidden_core(rest: list[str]) -> int:
 HIDDEN_COMMANDS = {"self-check": lambda rest: cmd_self_check(), "session-helper": _hidden_session_helper,
                    "approve-mcp": _hidden_approve_mcp, "__fileops": _hidden_fileops,
                    "__workspace-fileops": _hidden_workspace_fileops, "__desktop": _hidden_desktop,
+                   "__notice": _hidden_notice,
                    "__core": _hidden_core}
 
 

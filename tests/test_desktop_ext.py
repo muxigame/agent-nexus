@@ -421,7 +421,7 @@ def test_ext_negotiation_screens_and_clipboard(monkeypatch, tmp_path):
         seen = await _server_messages(reader, lambda k, p: k == 251 and p["t"] == "screens")
         hello = seen[0][1]
         assert hello["t"] == "hello" and hello["v"] == 1 and hello["host_os"] == "linux"
-        assert hello["features"] == ["screens", "clip-text", "clip-image", "clip-files"]
+        assert hello["features"] == ["screens", "clip-text", "clip-image", "clip-files", "volume"]
         clip_dir = hello["clip_dir"]
         assert os.path.isdir(clip_dir) and clip_dir.startswith(str(tmp_path / "clip"))
         assert seen[-1][1] == {"t": "screens", "screens": SCREENS, "current": 0}
@@ -705,7 +705,7 @@ def test_ext_hello_offers_the_video_features_and_takes_feedback_and_chroma(monke
         seen = await _server_messages(reader, lambda k, p: k == 251 and p["t"] == "screens")
         hello = seen[0][1]
         assert hello["video"] == ["feedback", "yuv444", "kf", "stats", "fence-join/1", "commit-gaps/1", "ping"]
-        assert hello["features"] == ["screens", "clip-text", "clip-image", "clip-files"]
+        assert hello["features"] == ["screens", "clip-text", "clip-image", "clip-files", "volume"]
         writer.write(_ext({"t": "fb", "rx": 250000, "q": 4, "rq": 1, "dec": 7.5, "drop": 0, "skip": 2, "fps": 58}))
         writer.write(_ext({"t": "fb", "rx": "lots"}))  # not a report: ignored
         writer.write(_ext({"t": "chroma", "mode": "444"}))

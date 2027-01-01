@@ -44,7 +44,8 @@ class DesktopPart:
     def __init__(self) -> None:
         self.link: Any = None  # the core (child.Link)
         self.handlers = {"start": self.start, "lane": self.lane, "ticket": self.ticket, "tunnel": self.tunnel,
-                         "report": TELEMETRY.report, "clip": self.clip, "nested": self.nested, "end": self.end}
+                         "report": TELEMETRY.report, "clip": self.clip, "nested": self.nested, "end": self.end,
+                         "end_visit": self.end_visit}
         self.hub: RemoteHub | None = None
         self.helpers: Any = None
         self.clipboard: Any = None
@@ -135,6 +136,9 @@ class DesktopPart:
             from .nested import nested
             nested.on_taken = taken
             nested.changed(devices)
+
+    def end_visit(self, *, visit: str) -> bool:
+        return self.hub is not None and self.hub.end(visit)
 
     # -- another device's screen for a page of this console
     async def end(self, *, token: str, code: str) -> None:
@@ -241,7 +245,7 @@ class DesktopPart:
         return {"p2p_udp_fn": lambda: self.bridges.get(token), **({"relay_fn": relay} if mode == "on" else {})}
 
     def tunnel(self, *, token: str, port: int, bridge: list | None) -> None:
-        """The direct tunnel to the session's device opened (``port``) or was lost (0). Open: a relayed session moves
+        """The direct tunnel to the session's device opened (``port``) or was lost (0). Open: the session moves
         onto it, and a video lane on a cloud relay's forwarder looks for a direct pair again (relay-udp/1)."""
         session = self.sessions.get(token)
         if session is None:

@@ -238,6 +238,7 @@ class Child:
             with contextlib.suppress(OSError, ValueError):  # ValueError: a line over MAX_LINE, the link is lost
                 while line := await process.stdout.readline():
                     link.received(line)
+            link.close()  # whoever waits for an answer hears at once that none comes
         reading = asyncio.ensure_future(read())
 
         async def end() -> None:

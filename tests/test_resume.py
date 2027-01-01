@@ -537,7 +537,7 @@ class Tunnels:
         await asyncio.sleep(self.punch_s)
         if target not in self.ports:
             raise RuntimeError("打洞未成功")
-        self.links[target] = SimpleNamespace(alive=True, port=self.ports[target], route="P2P 直连", used=0.0,
+        self.links[target] = SimpleNamespace(alive=True, port=self.ports[target], route="P2P 直连", used=0.0, tcp=False,
                                              ends=("192.0.2.4:2", "198.51.100.7:2"))
         self.on_change(target)
         return self.ports[target], "P2P 直连"
@@ -662,6 +662,34 @@ def test_fast_relay_false_keeps_the_long_wait_even_for_a_resumable_device(consol
         assert client.post("/api/remote/devices/pc-b/desktop/prepare", headers={"X-ANX": "1"}).status_code == 200
         assert time.monotonic() - started >= 1.9
         time.sleep(2.6)
+
+
+def test_a_desktop_keeps_off_a_tcp_hole_until_udp_is_through(console):
+    """A TCP hole is up already: on a line that loses packets the picture comes seconds late through it. The relay
+    carries it, and the hole does not call the session over; the UDP tunnel that replaces it does."""
+    desktop = Desktop(2048, pause=0.002, hold_at=1024)
+    local_only = console()
+    app = local_only.app
+    with TestClient(local_only, base_url=app.state.sup.cfg.base_url) as client:
+        tunnels = Tunnels(punch_s=0.0)
+        _wire(app, tunnels, features=["remote-hub/1", "resume/1"], desktop=desktop)
+        client.portal.call(app.state.hub.call, "p2p_config", {})  # (starts the hubs)
+        client.portal.call(tunnels.port_for, {}, "pc-b", {})
+        tunnels.links["pc-b"].tcp = True
+        answer = client.post("/api/remote/devices/pc-b/desktop/prepare", headers={"X-ANX": "1"}).json()
+        route = lambda: client.get("/api/remote/devices/pc-b/desktop/route").json().get("relayed")  # noqa: E731
+        with desktop_socket(app, answer["socket"]) as socket:
+            socket.recv()
+            client.portal.call(tunnels.on_change, "pc-b")
+            time.sleep(0.3)
+            assert answer["relayed"] is True and route() is True
+            tunnels.links["pc-b"].tcp = False
+            client.portal.call(tunnels.on_change, "pc-b")
+            deadline = time.monotonic() + 5
+            while route() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert route() is False
+            desktop.release.set()
 
 
 def test_the_console_moves_a_relayed_desktop_to_the_direct_tunnel_when_the_punch_is_through(console):

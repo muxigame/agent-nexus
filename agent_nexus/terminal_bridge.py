@@ -190,8 +190,12 @@ class TerminalBridge:
                  asyncio.create_task(self._pump_input(peer, sid, inputs, pipelined)),
                  asyncio.create_task(self._receive(socket, peer, sid, inputs))]
         try:
-            with self.console.facade.devices.carrying("terminal", peer.agent_id, caller):
-                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            with self.console.facade.devices.carrying("terminal", peer.agent_id, caller) as over:
+                leaving = asyncio.create_task(over.wait())
+                await asyncio.wait([*tasks, leaving], return_when=asyncio.FIRST_COMPLETED)
+                leaving.cancel()
+                if over.is_set():
+                    await self._fail(socket, "对方断开了这次连接")
         finally:
             # Never cancel a device call in flight: Peer.call retires the whole device link when
             # the cancel notice cannot go out within a second, which took the device offline

@@ -139,6 +139,12 @@ async def test_the_real_process_serves_the_page_restarts_after_a_crash_and_ends_
 class _Screen:
     """A desktop service that greets and echoes."""
 
+    def __init__(self):
+        self.ended = []
+
+    def end(self, visit):
+        self.ended.append(visit)
+
     async def serve(self, request, reader, writer):
         writer.write(rh.frame(rh.READY, {"service": "desktop"}) + b"RFB 003.008\n")
         await writer.drain()
@@ -151,17 +157,21 @@ async def test_this_computers_screen_is_reached_through_the_processs_own_hub(tmp
     """The gateway's ticket for a desktop comes from there, the tunnel's desktop streams go there, a stream that
     ends in the core (an independent network's) is handed over, and the core knows that somebody is watching."""
     from agent_nexus import vnc
-    monkeypatch.setattr(vnc, "DesktopService", lambda name, root=None: _Screen())
+    screen = _Screen()
+    monkeypatch.setattr(vnc, "DesktopService", lambda name, root=None: screen)
     desktop = _process(tmp_path, service="own")
     try:
-        issued = await desktop.ticket({"service": "desktop", "from": "pc-a"})
+        assert await desktop.end_visit("x") is False
+        issued = await desktop.ticket({"service": "desktop", "from": "pc-a", "from_name": "甲"})
         port = desktop.ports["desktop"]
         assert port and desktop.ports == dict.fromkeys(("desktop", "resume", PASSIVE_SERVICE), port) == desktop.told[-1][0]
         reader, writer = await rh.Path(port, resume=True).open("desktop", issued["ticket"])
         assert (await rh.read_frame(reader))[0] == rh.READY
         await _until(lambda: desktop.hosting.get("desktop") == 1)
         assert bulk_pacer.elsewhere >= 1, "a file copy in the core leaves room for the picture"
-        assert [(visit["service"], visit["caller"]) for visit in desktop.visits] == [("desktop", "pc-a")]
+        assert [(visit["service"], visit["caller"], visit["name"]) for visit in desktop.visits] == [("desktop", "pc-a", "甲")]
+        assert await desktop.end_visit("x") is False and screen.ended == []
+        assert await desktop.end_visit(desktop.visits[0]["id"]) is True and screen.ended == [desktop.visits[0]["id"]]
         came = []
         desktop.on_visits = lambda: came.append(len(desktop.visits))
         writer.close()

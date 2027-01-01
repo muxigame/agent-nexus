@@ -52,7 +52,7 @@ def console(monkeypatch, tmp_path):
         return {"server_id": state.target, "ticket": f"fake-{state.calls.count(op)}", "features": []}
 
     class Connector:
-        links = {"pc-b": SimpleNamespace(alive=True, ends=None, port=12345, route="fixture")}
+        links = {"pc-b": SimpleNamespace(alive=True, ends=None, port=12345, route="fixture", tcp=False)}
 
         async def port_for(self, config, device_id, headers):
             assert device_id == "pc-b"

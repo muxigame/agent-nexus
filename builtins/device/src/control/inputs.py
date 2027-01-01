@@ -65,6 +65,11 @@ KEYS: dict[str, tuple[int, bool]] = {
 }
 
 
+#: dwExtraInfo of what is sent from here: the remote desktop's notice knows by it that no person at the computer did it
+#: (agent_nexus/vnc.py INJECTED)
+INJECTED = 0x414E5849
+
+
 def _send(*inputs: INPUT) -> int:
     array = (INPUT * len(inputs))(*inputs)
     sent = user32.SendInput(len(inputs), array, ctypes.sizeof(INPUT))
@@ -79,12 +84,14 @@ def _mouse(flags: int, x: int = 0, y: int = 0, data: int = 0) -> INPUT:
     event.mi.dx, event.mi.dy = x, y
     event.mi.mouseData = data & 0xFFFFFFFF
     event.mi.dwFlags = flags
+    event.mi.dwExtraInfo = INJECTED
     return event
 
 
 def _key(vk: int, up: bool = False, extended: bool = False) -> INPUT:
     event = INPUT(type=INPUT_KEYBOARD)
     event.ki.wVk = vk
+    event.ki.dwExtraInfo = INJECTED
     event.ki.dwFlags = (KEYEVENTF_KEYUP if up else 0) | (KEYEVENTF_EXTENDEDKEY if extended else 0)
     return event
 
@@ -92,6 +99,7 @@ def _key(vk: int, up: bool = False, extended: bool = False) -> INPUT:
 def _unicode(code_unit: int, up: bool = False) -> INPUT:
     event = INPUT(type=INPUT_KEYBOARD)
     event.ki.wScan = code_unit
+    event.ki.dwExtraInfo = INJECTED
     event.ki.dwFlags = KEYEVENTF_UNICODE | (KEYEVENTF_KEYUP if up else 0)
     return event
 

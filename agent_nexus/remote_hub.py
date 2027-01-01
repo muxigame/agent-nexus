@@ -290,10 +290,14 @@ class RemoteHub:
         #: who controls this device now (:data:`CONTROL`): id -> {"id", "service", "caller", "since"}; the active
         #: connections show it. ``on_visits`` is called when somebody came or left.
         self.visits: dict[str, dict] = {}
+        #: visit id -> the task that serves it
+        self.visiting: dict[str, asyncio.Task] = {}
         self.on_visits: Callable[[], None] | None = None
         #: streams relayed at once (the gateway may set another limit: relay_role)
         self.relay_max_streams = RELAY_MAX_STREAMS
         self.tickets: dict[str, tuple[float, str, str]] = {}  # ticket -> (expires, service, caller)
+        #: caller -> its name, for the person at this computer (controlled.py)
+        self.names: dict[str, str] = {}
         self.server: asyncio.base_events.Server | None = None
         self.port = 0
         #: resumable sessions (resume/1): sid -> the live session
@@ -319,6 +323,7 @@ class RemoteHub:
         caller = str(params.get("from") or "")
         if service == "ports" and sum(v[1] == service and v[2] == caller for v in self.tickets.values()) >= 12:
             return {"error": "too many unclaimed port mapping tickets"}
+        self.names[caller] = str(params.get("from_name") or caller)
         ticket = secrets.token_urlsafe(24)
         self.tickets[ticket] = (now + TICKET_TTL_S, service, caller)
         return {"ticket": ticket, "expires_in": TICKET_TTL_S, "service": service}
@@ -419,7 +424,9 @@ class RemoteHub:
             counted = "clipboard" if service == "files" and str(request.get("op")).startswith("clip-") else service
             from .file_transfer import bulk_pacer
             qos = bulk_pacer.desktop_hold() if service in ("desktop", PASSIVE_SERVICE) else contextlib.nullcontext()
-            with self._counted(counted, caller), qos:
+            with self._counted(counted, caller) as visit, qos:
+                if service in ("desktop", PASSIVE_SERVICE):  # for the notice on this screen (controlled.py)
+                    request = {**request, "_viewer": {"id": caller, "name": self.names.get(caller, caller), "visit": visit}}
                 try:
                     if service == "terminal":
                         await self._terminal(request, reader, writer, live.stream if live is not None else None)
@@ -450,14 +457,27 @@ class RemoteHub:
         ident = secrets.token_hex(6)
         self.active[service] = self.active.get(service, 0) + 1
         if service in CONTROL:
-            self.visits[ident] = {"id": ident, "service": service, "caller": caller, "since": time.time()}
+            self.visits[ident] = {"id": ident, "service": service, "caller": caller, "name": self.names.get(caller, caller),
+                                  "since": time.time()}
+            self.visiting[ident] = asyncio.current_task()
             self._visited()
         try:
-            yield
+            yield ident
         finally:
             self.active[service] = max(0, self.active.get(service, 0) - 1)
+            self.visiting.pop(ident, None)
             if self.visits.pop(ident, None):
                 self._visited()
+
+    def end(self, ident: str) -> bool:
+        """Somebody at this device, or its owner, ended this visit (:attr:`visits`). A desktop's viewer hears why it ends."""
+        if ident not in self.visiting:
+            return False
+        if self.visits[ident]["service"] in ("desktop", PASSIVE_SERVICE) and self.desktop is not None:
+            self.desktop.end(ident)
+        else:
+            self.visiting[ident].cancel()
+        return True
 
     def _visited(self) -> None:
         if self.on_visits is not None:
@@ -655,6 +675,9 @@ class RemoteHub:
             tasks.append(asyncio.create_task(fast_input()))
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:  # shown out (end), or this device's core stops
+            writer.write(frame(ERROR, {"error": "对方断开了这次连接"}))
+            raise
         finally:
             if fast is not None:
                 fast.close()

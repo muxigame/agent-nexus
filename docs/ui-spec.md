@@ -460,7 +460,7 @@
 - **设备** `#/devices`（`static/local/devices.js`）：左栏“我的设备”，本机在前，然后是在线的、离线的；每行是状态点、系统图标和名字。右侧从上到下：
   - 标题行：深色状态胶囊、设备名（悬停显示设备 ID 和版本）、到网关的延迟和当前线路；列表 / 拓扑 / 地球的切换在右端。
   - 桌面卡片：5:2 的桌面壁纸，上面是“进入桌面 →”，下面一排操作。本机只显示壁纸；进不去的设备壁纸变灰，写上次连接时间或原因。
-  - 活跃连接（`static/ui/owner-exec.js`，见 docs/active-mcp-connections.md）：正在进行的远控，和各个连接的调用。
+  - 活跃连接（`static/ui/owner-exec.js`，见 docs/active-mcp-connections.md）：正在进行的远控（每行有“断开”），和各个连接的调用。
 - **设备壁纸**（`wallpaper.py`，`GET /api/devices/{id}/wallpaper`）：对方当前设置的桌面壁纸，不是屏幕画面。设备把它缩成 1280 宽的 JPEG，经文件服务以固定名字 `anx:wallpaper` 提供；控制台每台留最近一张，先显示旧的，超过 10 分钟再到后台要新的，设备离线时仍显示旧的。纯色桌面、没人登录或对方版本较旧时没有图片，用该系统的内置渐变（`ui/sd-wall.css`，与服务器桌面共用）。
 
 ### 4.2 插件 `#/plugins`、`#/plugins/<name>`（样稿 `local-plugins.html`，`?open=install`）

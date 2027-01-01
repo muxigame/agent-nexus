@@ -98,6 +98,23 @@ export function bitrateLabel(bitsPerSecond) {
   return bitsPerSecond >= 1e6 ? `${(bitsPerSecond / 1e6).toFixed(bitsPerSecond >= 1e7 ? 0 : 1)} Mbps` : `${Math.round(bitsPerSecond / 1e3)} kbps`;
 }
 
+/** the live numbers the bar (and the picture) can show, in this order, and the ones it shows unless told otherwise */
+export const LIVE_FACTS = ["线路", "帧率", "延迟", "码率", "丢帧", "解码"];
+export const LIVE_SHOWN = LIVE_FACTS.slice(0, 3);
+
+/** Each of them in as few characters as will do, "" while not known. ``relayed``: null in a mesh. */
+export function liveFacts({ relayed = null, fps = null, rtt = null, bits = null, window = null }) {
+  const ms = (value) => `${Math.max(1, Math.round(value))}ms`;
+  return {
+    线路: relayed === null ? "已连接" : relayed ? "中转" : "直连",
+    帧率: fps === null ? "" : fps > 0 ? `${fps}fps` : "静止",
+    延迟: rtt === null ? "" : ms(rtt),
+    码率: bits === null ? "" : bitrateLabel(bits),
+    丢帧: window ? `丢 ${window.dropped}` : "",
+    解码: window?.outputP95 == null ? "" : `解码 ${ms(window.outputP95)}`,
+  };
+}
+
 /** 控制中心's details while connected, [[name, value], ...]: names and values only, "—" while not known.
  *  ``silentMs``: since the host's last byte, when it is one that sends heartbeats; ``relayed``: null in a mesh;
  *  ``tunnel``: [this machine's, the peer's] address and port, null when the core does not say; ``screen``:
@@ -173,6 +190,9 @@ export const REFUSALS = {
   taken: { status: "已在别处打开", title: "已在另一台电脑上直接打开", hint: "正在远控这台电脑的人把这个桌面直接打开了。要在这里继续看，点「重试」。" },
   missing_dependency: { title: "那台设备缺少远程桌面组件", hint: "在那台设备上更新或重新安装 Agent Nexus。" },
 };
+
+/** The person at the host ended it ({"t":"ended"}): shown like a refusal, and no reconnecting either */
+export const ENDED = { title: "对方结束了远程控制", status: "已结束", again: "重新连接" };
 
 /** What the viewer does with a socket that closed ({ code, reason }; ``attempts`` = reconnects so far):
  *   { kind: "refused", info }  a host's refusal (a REFUSALS code): its guidance and 重试, no reconnecting

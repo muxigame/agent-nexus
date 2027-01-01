@@ -8,6 +8,8 @@
 //   * Framing, both ways: u8 type 251, 3 bytes padding, u32 big-endian length, that many bytes of UTF-8
 //     JSON (at most EXT_MAX; more is a protocol error).
 
+import { LIVE_SHOWN, liveFacts } from "./desktop-protocol.js";
+
 /** 0xBEACB800 as a signed 32-bit int (vnc.ANX_EXT; the host also takes 0xBEAD0000, vnc.ANX_EXT_ALT) */
 export const ANX_EXT = -1095976960;
 export const EXT_TYPE = 251;
@@ -18,7 +20,7 @@ export const IMAGE_MAX = 16 * 1024 * 1024;
 export const CLIP_TIMEOUT_MS = 20000;
 /** a Ctrl/Cmd+V whose DOM paste event did not come by then is forwarded as the plain key chord */
 export const PASTE_EVENT_MS = 300;
-export const FEATURES = ["screens", "clip-text", "clip-image", "clip-files"];
+export const FEATURES = ["screens", "clip-text", "clip-image", "clip-files", "volume"];
 /** the video features a host may offer in its hello's ``video`` list (vnc.VIDEO_FEATURES): "feedback" -- send
  *  it {"t":"fb"} reports; "yuv444" -- it takes {"t":"chroma","mode":"444"}. A host without the list (older)
  *  is sent neither. "kf": it takes {"t":"kf"} (a key frame now, throttled), so the decoder may skip deltas
@@ -85,6 +87,9 @@ export function hostClip(message) {
  *    { do: "clip-done", id, ok, error }    the host's answer to a paste
  *    { do: "host-clip", clip }             something was copied on the host (hostClip)
  *    { do: "nested", devices }             the desktops open on the host's screen: [{ id, kind }] (agent_nexus/nested.py)
+ *    { do: "yield", on }                   the person at the host uses it: input from here does not count meanwhile
+ *    { do: "ended" }                       they ended the session (agent_nexus/controlled.py)
+ *    { do: "volume", level, muted }        the host's volume; level null: it has none to set
  *  ``want``: the monitor this connection asked for (?screen=), or null. */
 export class ExtState {
   constructor(want = null) {
@@ -138,6 +143,9 @@ export class ExtState {
       }
       case "nested":
         return [{ do: "nested", devices: (Array.isArray(message.devices) ? message.devices : []).filter((d) => typeof d?.id === "string" && ["desktop", "server"].includes(d.kind)) }];
+      case "yield": return [{ do: "yield", on: Boolean(message.on) }];
+      case "ended": return [{ do: "ended" }];
+      case "volume": return [{ do: "volume", level: Number.isFinite(message.level) ? message.level : null, muted: Boolean(message.muted) }];
       default: return [];
     }
   }
@@ -173,16 +181,13 @@ export function h264444Codec(width, height) {
 
 /** The bar's status, a few characters (the tooltip has the rest):
  *  connecting "连接中…", reconnecting "重连中…", online "直连 · 60fps · 32ms" / "中转 · 静止 · 80ms", else the label.
- *  ``rtt``: the round trip to the host in ms, null while it is not known (an older host never answers). */
-export function shortStatus({ state, relayed = null, fps = null, rtt = null, label = "" }) {
+ *  ``shown``: which of LIVE_FACTS; ``live``: what liveFacts takes, null for what is not known. */
+export function shortStatus({ state, label = "", shown = LIVE_SHOWN, ...live }) {
   if (state === "connecting") return label || "连接中…";
   if (state === "reconnecting") return "重连中…";
-  if (state === "online") {
-    const route = relayed === null ? "已连接" : relayed ? "中转" : "直连";
-    return [route, fps === null ? "" : fps > 0 ? `${fps}fps` : "静止", rtt === null ? "" : `${Math.max(1, Math.round(rtt))}ms`]
-      .filter(Boolean).join(" · ");
-  }
-  return label;
+  if (state !== "online") return label;
+  const facts = liveFacts(live);
+  return shown.map((name) => facts[name]).filter(Boolean).join(" · ") || "已连接";
 }
 
 const IMAGE_TYPES = ["image/png", "image/jpeg"];
