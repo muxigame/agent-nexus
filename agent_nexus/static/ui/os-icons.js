@@ -49,22 +49,11 @@ const MARKS = {
   },
 };
 
-// The marks in one colour (white on a coloured tile): the ones that need more than their own colours swapped.
-const PLAIN = {
-  android: '<path fill="currentColor" fill-rule="evenodd" d="M3 18.5a9 9 0 0 1 18 0zM8.3 13.1a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 0 0 0-2.4zM15.7 13.1a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 0 0 0-2.4z"/>' +
-    '<path fill="currentColor" d="M6.4 8.4 4.6 5.3a.6.6 0 1 1 1-.6l1.9 3.2zM17.6 8.4l1.8-3.1a.6.6 0 1 0-1-.6l-1.9 3.2z"/>',
-  ubuntu: '<path fill="none" stroke="currentColor" stroke-width="2.6" d="M17.6 9.6a6.1 6.1 0 0 0-3.4-3.3M8.4 7.1a6.1 6.1 0 0 0-2.1 7.1M9.3 17.5a6.1 6.1 0 0 0 7.6-1.8"/>' +
-    '<g fill="currentColor"><circle cx="18.6" cy="13" r="2.3"/><circle cx="10.9" cy="4.8" r="2.3"/><circle cx="6.3" cy="17.6" r="2.3"/></g>',
-  fedora: '<path fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" d="M9.6 21V8.4A4.4 4.4 0 0 1 14 4h2.4M5.8 12.2h9"/>',
-  linux: '<path fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" d="m4.5 6.5 5.5 5.5-5.5 5.5M12.5 18h7"/>',
-};
-
-/** `{label, svg}` for an os_family, or null when there is no mark for it. ``plain``: in the text's colour only. */
-export function osMark(family, { size = 18, plain = false } = {}) {
+/** `{label, svg}` for an os_family, or null when there is no mark for it. */
+export function osMark(family, { size = 18 } = {}) {
   const mark = MARKS[family];
   if (!mark) return null;
-  const body = !plain ? mark.body : PLAIN[family] || mark.body.replace(/"#[0-9A-Fa-f]{6}"/g, '"currentColor"');
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true" focusable="false">${body}</svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true" focusable="false">${mark.body}</svg>`;
   return { label: mark.label, svg };
 }
 

@@ -56,14 +56,6 @@ function savedScope() {
   try { return localStorage.getItem("anx.devices.scope") === "global" ? "global" : "local"; } catch { return "local"; }
 }
 
-/** The device's system on a tile of the accent colour: a row of the list. */
-function tile(device) {
-  const mark = osMark(device.os_family, { size: 14, plain: true });
-  const label = mark?.label || "";
-  return el("span", { class: "device-tile", title: label || null, "aria-label": label || null, html: mark ? mark.svg : null },
-    mark ? null : icon(device.platform === "linux" ? "server" : "monitor", { size: 14 }));
-}
-
 function avatar(device) {
   const mark = osMark(device.os_family);
   if (mark) return el("span", { class: "avatar os-mark", title: mark.label, "aria-label": mark.label, html: mark.svg });
@@ -434,7 +426,7 @@ export async function devicesPage(ctx, { query } = {}) {
         return el("button", { type: "button", class: "device-row", dataset: { device: device.device_id, state },
           title: `${name}${device.self ? " · 本机" : ""} · ${device.device_id}`, "aria-label": `${name}${device.self ? " · 本机" : ""} · ${label}`,
           onclick: () => choose(device.device_id) },
-          el("span", { class: "device-dot", title: label, dataset: { state } }), tile(device),
+          el("span", { class: "device-dot", title: label, dataset: { state } }), avatar(device),
           el("span", { class: "truncate" }, name), device.self ? el("span", { class: "faint xs" }, "本机") : null);
       }), el("p", { class: "device-no-results muted small" }, "没有匹配的设备"));
       filterRows();

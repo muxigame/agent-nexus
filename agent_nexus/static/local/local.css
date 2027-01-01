@@ -114,9 +114,8 @@
 .device-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; }
 .device-dot[data-state=online] { background: var(--ok); }
 .device-dot[data-state=revoked] { background: var(--bad); }
-.device-tile { --tile: color-mix(in srgb, var(--accent) 84%, #12203a); flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; color: #fff;
-  background: linear-gradient(160deg, color-mix(in srgb, var(--tile) 78%, #fff), var(--tile)); }
-.device-row:not([data-state=online]) .device-tile { --tile: #9aa1ac; }
+.device-row .avatar.avatar:has(svg) { flex: none; height: 20px; width: 20px; background: transparent; color: var(--text-2); border: none; box-shadow: none; }
+.device-row:not([data-state=online]) .avatar { opacity: .5; }
 .device-no-results { text-align: center; padding: var(--sp-4) 0; }
 .device-detail { position: relative; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .device-bar { display: flex; align-items: center; gap: var(--sp-3); min-height: 56px; padding: 10px var(--sp-5); }
