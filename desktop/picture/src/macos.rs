@@ -255,10 +255,16 @@ const fn four(name: &[u8; 4]) -> u32 { u32::from_be_bytes(*name) }
 
 fn code(codec: Codec) -> u32 { match codec { Codec::H264 => four(b"avc1"), Codec::Hevc => four(b"hvc1"), Codec::Av1 => four(b"av01") } }
 
-/// How each codec is decoded here. AV1 only by the graphics processor: the system has no other decoder for it.
+/// How each codec is decoded here. AV1 only by the graphics processor: the system has no other decoder for it. A virtual
+/// machine's system says it has one where there is none, so a picture is tried.
 pub fn decodes() -> Vec<(Codec, &'static str)> {
     let card = |codec| unsafe { VTIsHardwareDecodeSupported(code(codec)) } != 0;
-    Codec::ALL.iter().filter_map(|codec| match card(*codec) { true => Some((*codec, "hardware")), false => (*codec != Codec::Av1).then_some((*codec, "software")) }).collect()
+    let av1 = || crate::clips::ALL.iter().find(|(name, _)| *name == Codec::Av1.name())
+        .is_some_and(|(_, clip)| Decoder::of(Codec::Av1).decode(crate::clips::pictures(clip)[0]).is_ok_and(|new| new));
+    Codec::ALL.iter().filter_map(|codec| match card(*codec) {
+        yes if *codec == Codec::Av1 => (yes && av1()).then_some((*codec, "hardware")),
+        yes => Some((*codec, if yes { "hardware" } else { "software" })),
+    }).collect()
 }
 
 /// What the decoder's callback leaves.
@@ -286,8 +292,10 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn new(_painter: &Painter, codec: Codec, _card: bool) -> Done<Self> {
-        Ok(Self { codec, sets: vec![], format: None, session: None, hardware: false, next: Box::default(), picture: Out::default(), made: (0, 0), shown: true })
+    pub fn new(_painter: &Painter, codec: Codec, _card: bool) -> Done<Self> { Ok(Self::of(codec)) }
+
+    fn of(codec: Codec) -> Self {
+        Self { codec, sets: vec![], format: None, session: None, hardware: false, next: Box::default(), picture: Out::default(), made: (0, 0), shown: true }
     }
 
     pub fn hardware(&self) -> bool { self.hardware }
@@ -467,11 +475,12 @@ mod tests {
             fn CVPixelBufferGetBaseAddressOfPlane(image: Ref, plane: usize) -> *const u8;
             fn CVPixelBufferGetBytesPerRowOfPlane(image: Ref, plane: usize) -> usize;
         }
+        let here = decodes();
         for (name, clip) in crate::clips::ALL {
             let pictures = crate::clips::pictures(clip);
             let (codec, full) = crate::kind::kind(pictures[0]);
-            if full || !decodes().iter().any(|(c, _)| *c == codec) { continue; }
-            let mut decoder = Decoder { codec, sets: vec![], format: None, session: None, hardware: false, next: Box::default(), picture: Out::default(), made: (0, 0), shown: true };
+            if full || !here.iter().any(|(c, _)| *c == codec) { println!("{name}: not here"); continue; }
+            let mut decoder = Decoder::of(codec);
             for picture in &pictures { assert!(decoder.decode(picture).unwrap(), "{name}: a picture out for each one in"); }
             let image = decoder.picture.image.as_ref().unwrap().0;
             let at = |x: usize| unsafe {

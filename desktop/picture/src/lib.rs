@@ -414,7 +414,7 @@ impl Drawing {
 }
 
 /// Three pictures in each codec, 256x144: red (200, 30, 40) on the left, blue (30, 60, 200) on the right.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, not(windows)))]
 mod clips {
     pub const ALL: [(&str, &[u8]); 4] = [("h264", include_bytes!("../testdata/h264.bin")), ("h264-full", include_bytes!("../testdata/h264-full.bin")),
         ("hevc", include_bytes!("../testdata/hevc.bin")), ("av1", include_bytes!("../testdata/av1.bin"))];
